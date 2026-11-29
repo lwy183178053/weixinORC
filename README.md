@@ -10,20 +10,24 @@
 
 ### 1. 微信 / 企微统一四视图工作台
 左侧导航提供四个视觉与交互比例完全统一的 IM 视图（左列表 `268px` · 中会话 · 右资料 `356px`）：
-- **微信个人 / 微信群聊**：按微信标签或群聊分类导入并实时监听个人微信 4.x；支持收发文字、图片上传与 `Ctrl+V` 粘贴、图片全屏预览、语音播放与转文字、全文记录搜索、群成员列表与点选真 `@`、快捷跳转至微信会话。
-- **企微个人 / 企微群聊**：按所属企业分组导入并实时监听企业微信 4.x/5.x；支持与个人微信对等的收发文字/图片/搜索/气泡复制/真 `@`，并内置**多企业 OCR 自动切换**（发送或定位前自动点击企微左下角「我的企业」切换至目标企业，也可右键企业分组手动切换）。
+- **微信个人 / 微信群聊**：按微信标签或群聊分类导入并实时监听个人微信 4.x；支持收发文字、图片上传与 `Ctrl+V` 粘贴、**现场录音/选音频发微信原生绿色语音条**、图片全屏预览、语音播放与转文字、全文记录搜索、群成员列表与点选真 `@`、快捷跳转至微信会话。
+- **企微个人 / 企微群聊**：按所属企业分组导入并实时监听企业微信 4.x/5.x；支持与个人微信对等的收发文字/图片/搜索/气泡复制/真 `@`/群自动回复开关，并内置**多企业 OCR 自动切换**（发送或定位前自动点击企微左下角「我的企业」切换至目标企业，也可右键企业分组手动切换）。
 
-### 2. 双端实时监听与新好友自动通过
+### 2. 内置虚拟声卡与微信 4.x 原生语音条发送
+- **开箱内置驱动**：随包内置微软签名 `Assets\Drivers\VBCABLE_Driver_Pack45.zip`，启动自动加载并立即保持用户原有扬声器与麦克风不变；可在 **设置 → 通用** 随时选择设备或一键检测。
+- **自动切麦与全格式灌流**：发送语音前自动将默认录音设备临时切换为虚拟麦（`CABLE Output`），点击微信 4.x 声波图标 → 视觉校验绿色 `↑` 发送圆钮 → 静音 1:1 灌流（支持 `WAV / MP3 / M4A / SILK / OGG` 解码、防吞字与 54 秒自动分段）→ 点击绿色 `↑` 发送 → 完成后立即切回原默认麦克风；未加载虚拟声卡或企微端自动降级为音频文件发送。
+
+### 3. 双端实时监听与新好友自动通过
 - **双端监听 (`WeChatSyncPage`)**：并列监控本地 `Weixin.exe` 与 `WXWork.exe` 运行状态、账号信息与增量同步；非注入/非 Hook，仅只读解密本地数据库与 WAL 增量帧。
 - **OCR 自动通过好友**：支持按备注前缀、标签、关键词过滤与闲时触发，借助内置 **RapidOCR PP-OCRv5 离线模型**定位并自动处理个人微信好友申请。
 
-### 3. 群 `@` AI 自动回复（直连大模型）
-- 在 **设置 → 大模型** 中配置任意 OpenAI 兼容接口（Base URL、DPAPI 加密 API Key、模型名称、系统提示词）并一键测试连通。
-- 在 **自动回复 (`AutoReplyPage`)** 中按群开启 AI 自动回复，支持群聊上下文、图片理解、话术示例与自定义约束；触发后自动通过 RPA 定位微信/企微对应群并回复。
+### 4. 双端多模态 AI 自动回复 Agent（独立 API 可配）
+- **主对话模型**：在 **设置 → 大模型** 配置任意 OpenAI 兼容接口（密钥经 Windows DPAPI 加密）。
+- **本地自动回复 Agent (`AutoReplyPage`)**：同时托管**个人微信群**与**企业微信群**，支持「智能多模态 / 仅文字 / 优先语音」三种模式；除主对话模型外，可独立配置 **图片生成 API**（`/images/generations`）与 **语音合成引擎**（Windows 本地离线语音免 API，或独立 OpenAI 兼容 `/audio/speech` API），实现按需自动回复文字、AI 图片与语音。
 
-### 4. 智美 IM 连接器与双端口接口服务
-- **智美 IM 直连 (`ConnectorBridgePage`)**：支持机构级 `org_preset.json` + 员工账号级 `config.json`（`connector_key`）二级授权、账号绑定校验、WebSocket 心跳保活与断线重连、文件上传/下行收发、后台托盘静默运行与 Windows 锁屏/RDP 断连保护。
-- **本地兼容桥接**：可选开启本地 HTTP 回调桥接（默认 `8990` 个人微信 / `8989` 企业微信）与内置协议验证台。
+### 5. 智美 IM 连接器与统一外发管线
+- **唯一 OCR/RPA 外发入口 (`ImOutboundService`)**：智美 IM WebSocket 下行、本地 8990/8989 桥接、双端自动回复与 4 个聊天页全部经由统一调度中心与全局唯一桌面互斥锁执行，彻底消除多套适配逻辑与并发抢鼠键冲突。
+- **智美 IM 直连 (`ConnectorBridgePage`)**：支持机构级 `org_preset.json` + 员工账号级 `config.json`（`connector_key`）二级授权、账号绑定校验、心跳保活与断线重连、文件上传/下行收发（微信下行 `audio` 自动发原生语音条）、托盘静默运行与 Windows 锁屏/RDP 保护。
 
 ---
 
@@ -87,18 +91,22 @@ python scripts\mock_zhimei_im_server.py --port 18080
 ```text
 weixinORC/
 ├── Client/                          # WinUI 3 (.NET 10 x64) 独立桌面客户端
+│   ├── Assets/Drivers/              # 内置微软签名 VB-CABLE 虚拟声卡驱动包
 │   ├── Assets/OcrModels/            # RapidOCR PP-OCRv5 离线中文识别模型与字典
 │   ├── Controls/                    # 自定义控件（分隔条、富文本消息气泡视图等）
-│   ├── Dialogs/                     # 设置、历史记录搜索、好友/群聊导入、图片预览弹窗
-│   ├── Models/                      # 本地工作台与双端监听数据模型
+│   ├── Dialogs/                     # 设置（含虚拟声卡检测）、历史搜索、导入与图片预览弹窗
+│   ├── Models/                      # 本地工作台、双端监听与自动回复数据模型
 │   ├── Pages/                       # 工作台壳、微信/企微四视图、双端监听、自动回复、接口服务
 │   └── Services/
-│       ├── WeChat4Db/               # 微信 4.x SQLCipher4 只读解密、WAL 合并与媒体解码
+│       ├── WeChat4Db/               # 微信 4.x SQLCipher4 只读解密、WAL 合并与媒体/SILK 解码
 │       ├── WeComDb/                 # 企业微信 4.x/5.x 多企业只读解密与会话解析
 │       ├── ZhimeiConnector/         # 智美 IM WS 协议、二级配置与联调验证服务
+│       ├── ImOutboundService.cs     # 全局唯一 OCR/RPA 下行与外发调度中心（单互斥锁）
+│       ├── AutoReplyAgentService.cs # 本地多模态自动回复 Agent（独立生图/TTS/离线语音）
+│       ├── VirtualAudioVoiceService.cs # 内置声卡加载、默认麦自动切回、灌流与麦克风录音
 │       ├── LocalWorkbenchStore.cs   # 本地 SQLite 工作台存储（workbench.db + media）
-│       ├── LocalDirectAiService.cs  # OpenAI 兼容大模型直连与语音转写服务
-│       ├── WeChatAutoReplyExecutor.cs / WeComAutoReplyExecutor.cs  # OCR + RPA 自动操作引擎
+│       ├── LocalDirectAiService.cs  # OpenAI 兼容主大模型直连与语音转写服务
+│       ├── WeChatAutoReplyExecutor.cs / WeComAutoReplyExecutor.cs  # 双端 OCR + RPA 执行器
 │       └── RapidOcrEngine.cs / WindowsSessionGuard.cs / SystemTrayService.cs
 ├── doc/                             # 技术文档
 │   ├── 系统架构与使用说明.md          # 整体架构、本地存储、OCR/RPA 与连接器部署说明
@@ -118,7 +126,9 @@ weixinORC/
 | :--- | :--- |
 | `%LOCALAPPDATA%\weixinORC\workbench.db` | 本地 SQLite 数据库（客户、群聊、消息、去重索引、自动回复配置） |
 | `%LOCALAPPDATA%\weixinORC\media\` | 本地缓存头像、压缩图片、音频 WAV |
-| `%LOCALAPPDATA%\weixinORC\settings.json` | 主题配色、监听开关、自动通过策略、大模型配置（API Key 经 DPAPI 加密） |
+| `%LOCALAPPDATA%\weixinORC\settings.json` | 主题配色、监听开关、自动通过策略、虚拟声卡启动加载开关 |
+| `%LOCALAPPDATA%\weixinORC\ai_settings.json` | 主对话大模型配置（API Key 经 Windows DPAPI 加密） |
+| `%LOCALAPPDATA%\weixinORC\agent_providers.json` | 自动回复 Agent 多模态配置（独立生图/TTS 密钥 DPAPI 加密、虚拟声卡偏好） |
 | `%LOCALAPPDATA%\weixinORC\config.json` | 连接器本机账号配置（若同目录存在便携 `./config.json` 则优先读取） |
 | `<Client.exe 同目录>\org_preset.json` | 机构专属版预置配置（打包脚本生成） |
 | `%LOCALAPPDATA%\weixinORC\logs\` | 按日滚动的运行日志（敏感凭据自动脱敏） |

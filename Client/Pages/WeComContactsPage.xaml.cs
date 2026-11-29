@@ -306,8 +306,7 @@ namespace Client.Pages
         {
             if ((sender as FrameworkElement)?.DataContext is not WeComSidebarRow row || !row.IsCorpHeader) return;
             WorkbenchPage.Current?.ShowToast($"正在切换企业微信至「{row.CorpName}」...");
-            var exec = new WeComAutoReplyExecutor();
-            var (ok, msg) = await exec.SwitchEnterpriseAsync(row.CorpName);
+            var (ok, msg) = await AppServices.ImOutbound.SwitchWeComEnterpriseAsync(row.CorpName);
             WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
             if (ok)
             {
@@ -532,8 +531,8 @@ namespace Client.Pages
             OpenInWeComButton.IsEnabled = false;
             try
             {
-                var exec = new WeComAutoReplyExecutor();
-                var (ok, msg) = await exec.OpenConversationAsync(
+                var (ok, msg) = await AppServices.ImOutbound.OpenConversationAsync(
+                    platform: ImPlatform.WeCom,
                     searchKey: !string.IsNullOrWhiteSpace(_selectedUser.Remark) ? _selectedUser.Remark : _selectedUser.DisplayName,
                     expectedDisplayName: _selectedUser.DisplayName,
                     isGroup: false,
@@ -706,15 +705,23 @@ namespace Client.Pages
                     ? _selectedUser.ConversationId
                     : reader?.BuildSingleConversationId(_selectedUser.UserId) ?? string.Empty;
 
-                var executor = new WeComAutoReplyExecutor();
-                var (ok, _, msg) = await executor.SendMessageAsync(
-                    searchKey: !string.IsNullOrWhiteSpace(_selectedUser.Remark) ? _selectedUser.Remark : _selectedUser.DisplayName,
-                    expectedDisplayName: _selectedUser.DisplayName,
-                    isGroup: false,
-                    text: text,
-                    filePath: tempFilePath,
-                    verifyConversationId: convId,
-                    targetCorpName: _selectedUser.OwnerCorpName);
+                var sendRes = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
+                {
+                    Platform = ImPlatform.WeCom,
+                    IsGroup = false,
+                    TargetId = !string.IsNullOrWhiteSpace(convId) ? convId : _selectedUser.UserId,
+                    SearchKey = !string.IsNullOrWhiteSpace(_selectedUser.Remark) ? _selectedUser.Remark : _selectedUser.DisplayName,
+                    DisplayName = _selectedUser.DisplayName,
+                    AccountId = _selectedUser.OwnerAccountId,
+                    CorpName = _selectedUser.OwnerCorpName,
+                    Text = text,
+                    FilePaths = !string.IsNullOrWhiteSpace(tempFilePath) ? [tempFilePath] : [],
+                    AutoSend = true,
+                    VerifyWal = true,
+                    CallerTag = "UI-WECOM"
+                });
+                bool ok = sendRes.Success;
+                string msg = sendRes.Message;
 
                 SendStatusText.Text = ok ? string.Empty : msg;
                 WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);

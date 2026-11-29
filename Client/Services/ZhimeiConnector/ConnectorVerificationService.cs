@@ -221,16 +221,22 @@ namespace Client.Services.ZhimeiConnector
                 }
             }
 
-            var executor = new WeChatAutoReplyExecutor();
-            var (ok, walConfirmed, detail) = await executor.SendBridgeMessageAsync(
-                searchKey: targetName,
-                expectedDisplayName: targetName,
-                isGroup: true,
-                text: cleanText,
-                filePath: null,
-                atDisplayNames: atNames,
-                verifySessionKey: verifyKey,
-                ct: ct);
+            var sendRes = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
+            {
+                Platform = ImPlatform.WeChat,
+                IsGroup = true,
+                TargetId = verifyKey,
+                SearchKey = targetName,
+                DisplayName = targetName,
+                Text = cleanText,
+                AtTargets = atNames ?? [],
+                AutoSend = true,
+                VerifyWal = true,
+                CallerTag = "VERIFY-B"
+            }, ct);
+            bool ok = sendRes.Success;
+            bool walConfirmed = sendRes.VerifiedWal;
+            string detail = sendRes.Message;
 
             sw.Stop();
             string stage;

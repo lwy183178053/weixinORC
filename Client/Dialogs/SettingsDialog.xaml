@@ -273,6 +273,86 @@
                                 </Grid>
                             </StackPanel>
                         </Border>
+
+                        <!-- Built-in Virtual Sound Card (WeChat 4.x Native Voice) -->
+                        <Border
+                            Padding="16"
+                            Background="{StaticResource AppSurfaceBrush}"
+                            BorderBrush="{StaticResource AppBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="10">
+                                    <StackPanel VerticalAlignment="Center" Spacing="2">
+                                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="微信原生语音（内置虚拟声卡）" />
+                                            <Border x:Name="VCardStatusPill" Padding="7,1.5" Background="{StaticResource WarningBgBrush}" CornerRadius="8">
+                                                <TextBlock x:Name="VCardStatusPillText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource WarningTextBrush}" Text="检测中" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock x:Name="VCardSummaryText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="正在检测内置虚拟声卡设备..." TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox
+                                        x:Name="SettingsVCardDeviceCombo"
+                                        Grid.Column="0"
+                                        HorizontalAlignment="Stretch"
+                                        SelectionChanged="SettingsVCardDeviceCombo_SelectionChanged" />
+                                    <Button Grid.Column="1" Height="32" Padding="10,0" Click="RefreshVCardDevices_Click" Content="刷新" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                </Grid>
+
+                                <StackPanel Spacing="4">
+                                    <CheckBox
+                                        x:Name="AutoSwitchDefaultMicCheck"
+                                        Checked="VCardOptionCheck_Changed"
+                                        Content="发送微信语音前自动切为默认麦克风，发完立即切回原麦克风"
+                                        FontSize="12"
+                                        Unchecked="VCardOptionCheck_Changed" />
+                                    <CheckBox
+                                        x:Name="AutoBootstrapVCardCheck"
+                                        Checked="VCardOptionCheck_Changed"
+                                        Content="启动客户端时自动加载内置虚拟声卡（保持原扬声器与麦克风不变）"
+                                        FontSize="12"
+                                        Unchecked="VCardOptionCheck_Changed" />
+                                </StackPanel>
+
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button
+                                        x:Name="InstallVCardButton"
+                                        Height="32"
+                                        Padding="12,0"
+                                        Click="InstallVCardButton_Click"
+                                        Content="加载内置声卡"
+                                        FontSize="12"
+                                        Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                    <Button
+                                        x:Name="TestVCardButton"
+                                        Height="32"
+                                        Padding="14,0"
+                                        Click="TestVCardButton_Click"
+                                        Content="一键检测"
+                                        FontSize="12"
+                                        Style="{StaticResource PrimaryVioletButtonStyle}" />
+                                </StackPanel>
+
+                                <Border
+                                    x:Name="VCardCheckBanner"
+                                    Padding="10,7"
+                                    Background="{StaticResource AppCanvasBgBrush}"
+                                    BorderBrush="{StaticResource AppBorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="7"
+                                    Visibility="Collapsed">
+                                    <TextBlock x:Name="VCardCheckText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                                </Border>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </ScrollViewer>
 

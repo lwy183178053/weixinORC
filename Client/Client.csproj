@@ -30,6 +30,7 @@
     <Content Include="Assets\AppIcon.png" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\Wide310x150Logo.scale-200.png" />
     <Content Include="Assets\OcrModels\*.*" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\Drivers\*.*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

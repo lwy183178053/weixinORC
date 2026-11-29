@@ -45,6 +45,7 @@ namespace Client.Dialogs
         private readonly string _initialCategory;
         private string _activeSection = "general";
         private bool _logsSubscribed;
+        private bool _isLoadingVCardUi;
 
         public SettingsDialog(string initialCategory = "general")
         {
@@ -64,8 +65,9 @@ namespace Client.Dialogs
         {
             AppServices.Settings.ThemeChanged += Settings_ThemeChanged;
 
-            // Load general operator name
+            // Load general operator name & built-in virtual sound card status
             LocalOperatorNameBox.Text = AppServices.Settings.Current.LocalOperatorName;
+            RefreshVirtualAudioCardUi();
 
             // Load direct LLM settings
             var ai = AppServices.Backend.DirectAi;
@@ -127,6 +129,145 @@ namespace Client.Dialogs
             AppServices.Settings.Save();
             AppServices.Backend.RefreshLocalIdentity(name);
             AppServices.Logs.Success("SYS", $"已更新本地工作台昵称为「{name}」。");
+        }
+
+        // ==================== Built-in Virtual Sound Card (Settings -> General) ====================
+
+        private void RefreshVirtualAudioCardUi()
+        {
+            _isLoadingVCardUi = true;
+            try
+            {
+                var ag = AppServices.AutoReplyAgent.Config;
+                AutoSwitchDefaultMicCheck.IsChecked = ag.AutoSwitchDefaultMicOnVoiceSend;
+                AutoBootstrapVCardCheck.IsChecked = AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup;
+
+                SettingsVCardDeviceCombo.Items.Clear();
+                SettingsVCardDeviceCombo.Items.Add(new ComboBoxItem
+                {
+                    Content = "自动选择虚拟声卡（优先 CABLE Input）",
+                    Tag = string.Empty
+                });
+                foreach (var d in AppServices.VirtualAudio.ListPlaybackDevices())
+                {
+                    SettingsVCardDeviceCombo.Items.Add(new ComboBoxItem
+                    {
+                        Content = d.DisplayLabel,
+                        Tag = d.Name
+                    });
+                }
+
+                int selectedIdx = 0;
+                for (int i = 0; i < SettingsVCardDeviceCombo.Items.Count; i++)
+                {
+                    if (SettingsVCardDeviceCombo.Items[i] is ComboBoxItem ci &&
+                        string.Equals(ci.Tag as string, ag.VirtualAudioDeviceName ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedIdx = i;
+                        break;
+                    }
+                }
+                SettingsVCardDeviceCombo.SelectedIndex = selectedIdx;
+
+                bool pairReady = AppServices.VirtualAudio.IsVirtualCablePairReady(ag.VirtualAudioDeviceName);
+                VCardStatusPill.Background = (Brush)Application.Current.Resources[pairReady ? "SuccessBgBrush" : "WarningBgBrush"];
+                VCardStatusPillText.Foreground = (Brush)Application.Current.Resources[pairReady ? "SuccessTextBrush" : "WarningTextBrush"];
+                VCardStatusPillText.Text = pairReady ? "已就绪" : "未加载";
+                VCardSummaryText.Text = AppServices.VirtualAudio.GetStatusSummary(ag.VirtualAudioDeviceName);
+                InstallVCardButton.Content = pairReady ? "重新校验声卡" : "加载内置声卡";
+            }
+            finally
+            {
+                _isLoadingVCardUi = false;
+            }
+        }
+
+        private void SettingsVCardDeviceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isLoadingVCardUi) return;
+            string selected = ((SettingsVCardDeviceCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? string.Empty;
+            var ag = AppServices.AutoReplyAgent.Config;
+            ag.VirtualAudioDeviceName = selected;
+            AppServices.AutoReplyAgent.SaveConfig(ag);
+            RefreshVirtualAudioCardUi();
+        }
+
+        private void VCardOptionCheck_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingVCardUi) return;
+            var ag = AppServices.AutoReplyAgent.Config;
+            ag.AutoSwitchDefaultMicOnVoiceSend = AutoSwitchDefaultMicCheck.IsChecked == true;
+            AppServices.AutoReplyAgent.SaveConfig(ag);
+
+            AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup = AutoBootstrapVCardCheck.IsChecked == true;
+            AppServices.Settings.Save();
+        }
+
+        private void RefreshVCardDevices_Click(object sender, RoutedEventArgs e)
+        {
+            RefreshVirtualAudioCardUi();
+            ShowVCardBanner($"已刷新本机音频设备（共检测到 {AppServices.VirtualAudio.ListPlaybackDevices().Count} 个播放端）。", isSuccess: true);
+        }
+
+        private async void InstallVCardButton_Click(object sender, RoutedEventArgs e)
+        {
+            InstallVCardButton.IsEnabled = false;
+            TestVCardButton.IsEnabled = false;
+            InstallVCardButton.Content = "加载中...";
+            ShowVCardBanner("正在提取并加载内置虚拟声卡驱动（如弹出管理员授权提示请点「是」），完成后将自动保持您原有扬声器/麦克风不变...", isSuccess: null);
+            try
+            {
+                var (ok, _, msg) = await AppServices.VirtualAudio.EnsureVirtualCableLoadedAsync(isStartupAuto: false);
+                RefreshVirtualAudioCardUi();
+                ShowVCardBanner(msg, isSuccess: ok);
+            }
+            finally
+            {
+                InstallVCardButton.IsEnabled = true;
+                TestVCardButton.IsEnabled = true;
+                RefreshVirtualAudioCardUi();
+            }
+        }
+
+        private async void TestVCardButton_Click(object sender, RoutedEventArgs e)
+        {
+            TestVCardButton.IsEnabled = false;
+            InstallVCardButton.IsEnabled = false;
+            TestVCardButton.Content = "检测中...";
+            ShowVCardBanner("正在检测灌流端 / 虚拟麦配对、默认麦自动切回与静音灌流...", isSuccess: null);
+            try
+            {
+                var (ok, msg) = await AppServices.VirtualAudio.RunFullDiagnosticCheckAsync(
+                    AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName);
+                RefreshVirtualAudioCardUi();
+                ShowVCardBanner(msg, isSuccess: ok);
+            }
+            finally
+            {
+                TestVCardButton.IsEnabled = true;
+                InstallVCardButton.IsEnabled = true;
+                TestVCardButton.Content = "一键检测";
+            }
+        }
+
+        private void ShowVCardBanner(string text, bool? isSuccess)
+        {
+            VCardCheckBanner.Visibility = Visibility.Visible;
+            VCardCheckText.Text = text;
+            string bgKey = isSuccess switch
+            {
+                true => "SuccessBgBrush",
+                false => "DangerBgBrush",
+                _ => "AppCanvasBgBrush"
+            };
+            string fgKey = isSuccess switch
+            {
+                true => "SuccessTextBrush",
+                false => "DangerTextBrush",
+                _ => "TextSecondaryBrush"
+            };
+            VCardCheckBanner.Background = (Brush)Application.Current.Resources[bgKey];
+            VCardCheckText.Foreground = (Brush)Application.Current.Resources[fgKey];
         }
 
         private void UpdateAppearanceControls()

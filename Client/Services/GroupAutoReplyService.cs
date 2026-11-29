@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using Client.Models;
 using Client.Services.WeChat4Db;
+using Client.Services.WeComDb;
 
 namespace Client.Services
 {
@@ -42,9 +43,15 @@ namespace Client.Services
         private sealed class QueuedAutoReplyItem
         {
             public long SeqId { get; init; }
+            public string Platform { get; init; } = "wechat"; // "wechat" | "wecom"
             public long GroupId { get; init; }
             public string GroupKey { get; init; } = string.Empty;
             public string GroupName { get; init; } = string.Empty;
+            public string WeComAccountId { get; init; } = string.Empty;
+            public string WeComCorpName { get; init; } = string.Empty;
+            public string WeComConversationId { get; init; } = string.Empty;
+            public WeComGroup? WeComGroupObj { get; init; }
+            public WeComMessage? WeComTriggerMsg { get; init; }
             public string SenderName { get; init; } = string.Empty;
             public string CooldownKey { get; init; } = string.Empty;
             public string TriggerMessage { get; init; } = string.Empty;
@@ -60,7 +67,7 @@ namespace Client.Services
             public Stopwatch TotalStopwatch { get; } = Stopwatch.StartNew();
             public CancellationTokenSource? LinkedCts { get; init; }
             public CancellationToken CancellationToken { get; init; }
-            public Task<(bool Ok, string Reply, string SourceMode, string Error)> GenerationTask { get; set; } = null!;
+            public Task<AutoReplyAgentPlan> GenerationTask { get; set; } = null!;
             public TaskCompletionSource<AutoReplyExecutionRecord>? ManualTcs { get; init; }
             public bool PreOpenAttempted { get; set; }
 
@@ -104,6 +111,7 @@ namespace Client.Services
         public event Action? StateChanged;
         public event Action<AutoReplyExecutionRecord>? ExecutionRecorded;
         public event Action<long, bool>? GroupAutoReplyToggled;
+        public event Action<string, bool>? WeComGroupAutoReplyToggled;
 
         public GroupAutoReplyService()
         {
@@ -128,8 +136,14 @@ namespace Client.Services
             }
             AppServices.WeChat4Sync.GroupNewMessagesSynced -= OnGroupNewMessagesSynced;
             AppServices.WeChat4Sync.GroupNewMessagesSynced += OnGroupNewMessagesSynced;
+            AppServices.WeComSync.EventDetected -= OnWeComEventDetected;
+            AppServices.WeComSync.EventDetected += OnWeComEventDetected;
+            if (Config.GlobalEnabled && Config.EnabledWeComGroupKeys.Count > 0 && !AppServices.WeComSync.IsWatcherRunning)
+            {
+                AppServices.WeComSync.StartWatching();
+            }
             AppServices.Logs.Info("REPLY",
-                $"群自动回复并发队列引擎已就绪：全局开关={(Config.GlobalEnabled ? "开启" : "暂停")}，问答示例 {Config.Examples.Count(e => e.Enabled)}/{Config.Examples.Count} 条，自动发送={(Config.AutoSendAfterPaste ? "开" : "仅粘贴")}，并行预开={(Config.PreOpenGroupWhileGenerating ? "开" : "关")}。");
+                $"双端群自动回复 Agent 引擎已就绪（个微 + 企微）：全局开关={(Config.GlobalEnabled ? "开启" : "暂停")}，问答示例 {Config.Examples.Count(e => e.Enabled)}/{Config.Examples.Count} 条，企微已托管 {Config.EnabledWeComGroupKeys.Count} 群，自动发送={(Config.AutoSendAfterPaste ? "开" : "仅粘贴")}。");
         }
 
         public void ResetRuntimeStateForLogout()
@@ -195,6 +209,7 @@ namespace Client.Services
                 }
 
                 Config.Examples ??= [];
+                Config.EnabledWeComGroupKeys ??= [];
                 Config.ExtraTriggerNames ??= string.Empty;
                 Config.CustomSystemPrompt ??= string.Empty;
                 Config.FallbackReply ??= string.Empty;
@@ -266,16 +281,63 @@ namespace Client.Services
             StateChanged?.Invoke();
         }
 
-        public int GetEnabledGroupCount()
+        public int GetEnabledGroupCount() => GetEnabledGroupCounts().Total;
+
+        public (int WeChatCount, int WeComCount, int Total) GetEnabledGroupCounts()
         {
             string activeWxid = AppServices.WeChat4Sync.ActiveOwnerWxid;
+            int wxCount;
             lock (_stateLock)
             {
-                return _groupsById.Values.Count(g =>
+                wxCount = _groupsById.Values.Count(g =>
                     g.AutoReplyEnabled &&
                     (string.IsNullOrWhiteSpace(activeWxid) ||
                      string.IsNullOrWhiteSpace(g.OwnerWxid) ||
                      string.Equals(g.OwnerWxid, activeWxid, StringComparison.OrdinalIgnoreCase)));
+            }
+            int wwCount;
+            lock (_configLock)
+            {
+                wwCount = Config.EnabledWeComGroupKeys.Count(k => !string.IsNullOrWhiteSpace(k));
+            }
+            return (wxCount, wwCount, wxCount + wwCount);
+        }
+
+        public bool IsWeComGroupEnabled(string? accountId, string? conversationId)
+        {
+            string key = WeComSyncService.MakeGroupKey(accountId, conversationId);
+            if (string.IsNullOrWhiteSpace(key) || key == "|") return false;
+            lock (_configLock)
+            {
+                return Config.EnabledWeComGroupKeys.Contains(key, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        public void SetWeComGroupAutoReply(string accountId, string conversationId, string groupName, bool enabled)
+        {
+            string key = WeComSyncService.MakeGroupKey(accountId, conversationId);
+            if (string.IsNullOrWhiteSpace(key) || key == "|") return;
+
+            bool changed = false;
+            lock (_configLock)
+            {
+                var set = new HashSet<string>(Config.EnabledWeComGroupKeys, StringComparer.OrdinalIgnoreCase);
+                changed = enabled ? set.Add(key) : set.Remove(key);
+                if (changed)
+                {
+                    Config.EnabledWeComGroupKeys = set.ToList();
+                }
+            }
+
+            if (changed)
+            {
+                SaveConfig();
+                if (enabled && Config.GlobalEnabled && !AppServices.WeComSync.IsWatcherRunning)
+                {
+                    AppServices.WeComSync.StartWatching();
+                }
+                AppServices.Logs.Info("REPLY", $"企微群「{groupName}」({conversationId}) AI 自动回复已设为：{(enabled ? "开启" : "关闭")}");
+                WeComGroupAutoReplyToggled?.Invoke(key, enabled);
             }
         }
 
@@ -492,6 +554,202 @@ namespace Client.Services
             }
         }
 
+        // ---- Enterprise WeChat (WeCom 4.x/5.x) Real-Time Group @ Mention Listener ----
+
+        private void OnWeComEventDetected(WeComEvent evt)
+        {
+            if (evt.EventKind != "message" || evt.Message is null) return;
+            if (!Config.GlobalEnabled) return;
+
+            var m = evt.Message;
+            if (!m.IsGroup || m.IsOutgoing) return;
+            if (m.Kind is not ("text" or "quote") || string.IsNullOrWhiteSpace(m.Content)) return;
+
+            var reader = AppServices.WeComSync.ActiveReader;
+            if (reader is null) return;
+
+            string accountId = reader.AccountId;
+            string convId = m.ConversationId;
+            if (!IsWeComGroupEnabled(accountId, convId)) return;
+
+            string extId = $"wecom:{accountId}:{m.MessageId}";
+            if (IsAlreadyProcessed(extId)) return;
+
+            var nowUtc = DateTimeOffset.UtcNow;
+            if (m.SentAtUtc < _listeningStartedUtc.AddSeconds(-10))
+            {
+                MarkProcessed(extId);
+                return;
+            }
+            double ageSec = (nowUtc - m.SentAtUtc).TotalSeconds;
+            if (ageSec > Config.MaxMessageAgeSeconds)
+            {
+                MarkProcessed(extId);
+                return;
+            }
+
+            var grp = reader.FindGroup(convId);
+            if (grp is null) return;
+
+            if (!TryMatchWeComMentionSelf(m, reader, grp, out string matchedBy)) return;
+            MarkProcessed(extId);
+
+            string groupName = grp.DisplayName;
+            string corpName = !string.IsNullOrWhiteSpace(grp.OwnerCorpName) ? grp.OwnerCorpName : reader.SelfCorpName;
+            string senderName = string.IsNullOrWhiteSpace(m.SenderName) ? "群成员" : m.SenderName.Trim();
+            string cleanedQuestion = StripLeadingMention(m.Content);
+
+            string? hitBlocked = FindBlockedKeyword(m.Content, Config.BlockedKeywords);
+            if (!string.IsNullOrEmpty(hitBlocked))
+            {
+                AppServices.Logs.Warn("REPLY", $"企微群「{groupName}」成员「{senderName}」消息命中敏感词黑名单「{hitBlocked}」，已跳过。");
+                RecordExecution(new AutoReplyExecutionRecord
+                {
+                    Platform = "wecom",
+                    CorpName = corpName,
+                    GroupName = groupName,
+                    SenderName = senderName,
+                    TriggerMessage = m.Content,
+                    SourceMode = matchedBy,
+                    StatusLabel = "已跳过",
+                    IsSkipped = true,
+                    Detail = $"命中敏感词黑名单「{hitBlocked}」，交由人工处理。"
+                });
+                return;
+            }
+
+            string cooldownKey = $"wecom|{convId}|{senderName.ToLowerInvariant()}";
+            int cdSec = Config.CooldownSecondsPerGroup;
+            if (cdSec > 0)
+            {
+                bool coolingDown = false;
+                double remainingSec = 0;
+                lock (_stateLock)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    if (_lastReplyAtByGroupSender.TryGetValue(cooldownKey, out var lastAt))
+                    {
+                        double elapsed = (now - lastAt).TotalSeconds;
+                        if (elapsed < cdSec)
+                        {
+                            coolingDown = true;
+                            remainingSec = cdSec - elapsed;
+                        }
+                    }
+                    if (!coolingDown) _lastReplyAtByGroupSender[cooldownKey] = now;
+                }
+
+                if (coolingDown)
+                {
+                    AppServices.Logs.Info("REPLY", $"企微群「{groupName}」成员「{senderName}」冷却中（剩余 {remainingSec:F0}s），跳过重复触发。");
+                    RecordExecution(new AutoReplyExecutionRecord
+                    {
+                        Platform = "wecom",
+                        CorpName = corpName,
+                        GroupName = groupName,
+                        SenderName = senderName,
+                        TriggerMessage = m.Content,
+                        SourceMode = matchedBy,
+                        StatusLabel = "冷却跳过",
+                        IsSkipped = true,
+                        Detail = $"同一群友 {cdSec} 秒内防刷屏冷却中。"
+                    });
+                    return;
+                }
+            }
+
+            AppServices.Logs.Info("REPLY",
+                $"检测到企微群「{groupName}」（{corpName}）被 @（{matchedBy}），发言人={senderName}，内容=「{Truncate(m.Content, 80)}」-> 已加入 Agent 回复队列");
+
+            EnqueueItem(new QueuedAutoReplyItem
+            {
+                SeqId = Interlocked.Increment(ref _nextSeqId),
+                Platform = "wecom",
+                GroupId = 0,
+                GroupKey = convId,
+                GroupName = groupName,
+                WeComAccountId = accountId,
+                WeComCorpName = corpName,
+                WeComConversationId = convId,
+                WeComGroupObj = grp,
+                WeComTriggerMsg = m,
+                SenderName = senderName,
+                CooldownKey = cooldownKey,
+                TriggerMessage = m.Content,
+                CleanedQuestion = cleanedQuestion,
+                MatchedBy = matchedBy,
+                IsManualTest = false,
+                OverrideAutoSend = null,
+                PrefixMention = Config.PrefixMentionSender,
+                CancellationToken = _sessionCts.Token
+            });
+        }
+
+        private bool TryMatchWeComMentionSelf(WeComMessage msg, WeComReader reader, WeComGroup grp, out string reason)
+        {
+            reason = string.Empty;
+            string content = msg.Content;
+            string selfId = reader.SelfUser?.UserId ?? reader.AccountId;
+
+            bool looksLikeAtAll = msg.AtUserIds.Any(id => string.Equals(id, "notify@all", StringComparison.OrdinalIgnoreCase)) ||
+                                  content.Contains("@所有人", StringComparison.OrdinalIgnoreCase) ||
+                                  content.Contains("@All", StringComparison.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrWhiteSpace(selfId) &&
+                msg.AtUserIds.Any(id => string.Equals(id, selfId, StringComparison.OrdinalIgnoreCase)))
+            {
+                reason = "企微原生 @提及";
+                return true;
+            }
+
+            var candidates = new List<string>(8);
+            void AddCand(string? s)
+            {
+                string t = (s ?? string.Empty).Trim();
+                if (t.Length >= 1 && !candidates.Contains(t, StringComparer.OrdinalIgnoreCase)) candidates.Add(t);
+            }
+
+            var selfMember = grp.Members.FirstOrDefault(mm => string.Equals(mm.UserId, selfId, StringComparison.OrdinalIgnoreCase));
+            AddCand(selfMember?.GroupNickname);
+            AddCand(selfMember?.DisplayName);
+            AddCand(reader.SelfUser?.DisplayName);
+            AddCand(reader.SelfUser?.Name);
+            AddCand(reader.SelfUser?.RealName);
+            AddCand(reader.SelfUser?.EnglishName);
+
+            if (!string.IsNullOrWhiteSpace(Config.ExtraTriggerNames))
+            {
+                foreach (string extra in Config.ExtraTriggerNames.Split(NameSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    AddCand(extra);
+                }
+            }
+
+            foreach (string name in candidates)
+            {
+                string token = "@" + name;
+                int idx = content.IndexOf(token, StringComparison.OrdinalIgnoreCase);
+                while (idx >= 0)
+                {
+                    int after = idx + token.Length;
+                    bool boundaryOk = after >= content.Length || MentionBoundaries.Contains(content[after]);
+                    if (boundaryOk)
+                    {
+                        reason = $"企微文本匹配 @{name}";
+                        return true;
+                    }
+                    idx = content.IndexOf(token, idx + 1, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            if (looksLikeAtAll && !Config.IgnoreAtAll)
+            {
+                reason = "企微 @所有人";
+                return true;
+            }
+            return false;
+        }
+
         private void ScheduleCoalescedWelcome(
             long groupId,
             string groupKey,
@@ -630,6 +888,7 @@ namespace Client.Services
             EnqueueItem(new QueuedAutoReplyItem
             {
                 SeqId = Interlocked.Increment(ref _nextSeqId),
+                Platform = "wechat",
                 GroupId = targetGroup.Id,
                 GroupKey = targetGroup.GroupKey,
                 GroupName = targetGroup.DisplayName,
@@ -638,6 +897,49 @@ namespace Client.Services
                 TriggerMessage = question,
                 CleanedQuestion = question,
                 MatchedBy = "手动测试",
+                IsManualTest = true,
+                OverrideAutoSend = sendImmediately,
+                PrefixMention = false,
+                LinkedCts = linkedCts,
+                CancellationToken = linkedCts?.Token ?? _sessionCts.Token,
+                ManualTcs = tcs
+            });
+
+            return tcs.Task;
+        }
+
+        public Task<AutoReplyExecutionRecord> RunManualWeComTestAsync(
+            WeComAccountSnapshot account,
+            WeComGroup targetGroup,
+            string simulatedQuestion,
+            bool sendImmediately,
+            CancellationToken ct = default)
+        {
+            string question = string.IsNullOrWhiteSpace(simulatedQuestion) ? "您好，请问工作时间是几点？" : simulatedQuestion.Trim();
+            AppServices.Logs.Info("REPLY",
+                $"开始手动测试企微自动回复：群「{targetGroup.DisplayName}」（{account.CorpName}），问题=「{Truncate(question, 80)}」，自动发送={(sendImmediately ? "是" : "否(仅粘贴)")}");
+
+            var tcs = new TaskCompletionSource<AutoReplyExecutionRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var linkedCts = ct.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token, ct)
+                : null;
+
+            EnqueueItem(new QueuedAutoReplyItem
+            {
+                SeqId = Interlocked.Increment(ref _nextSeqId),
+                Platform = "wecom",
+                GroupId = 0,
+                GroupKey = targetGroup.ConversationId,
+                GroupName = targetGroup.DisplayName,
+                WeComAccountId = account.AccountId,
+                WeComCorpName = !string.IsNullOrWhiteSpace(targetGroup.OwnerCorpName) ? targetGroup.OwnerCorpName : account.CorpName,
+                WeComConversationId = targetGroup.ConversationId,
+                WeComGroupObj = targetGroup,
+                SenderName = "手动测试",
+                CooldownKey = string.Empty,
+                TriggerMessage = question,
+                CleanedQuestion = question,
+                MatchedBy = "企微手动测试",
                 IsManualTest = true,
                 OverrideAutoSend = sendImmediately,
                 PrefixMention = false,
@@ -683,41 +985,151 @@ namespace Client.Services
             }
         }
 
-        private async Task<(bool Ok, string Reply, string SourceMode, string Error)> GenerateReplyParallelAsync(QueuedAutoReplyItem item)
+        private async Task<AutoReplyAgentPlan> GenerateReplyParallelAsync(QueuedAutoReplyItem item)
         {
             if (!string.IsNullOrWhiteSpace(item.FixedReplyText))
             {
-                return (true, item.FixedReplyText.Trim(), item.IsWelcome ? "新人欢迎模板" : "固定模板", string.Empty);
+                return new AutoReplyAgentPlan
+                {
+                    Success = true,
+                    ReplyText = item.FixedReplyText.Trim(),
+                    SourceMode = item.IsWelcome ? "新人欢迎模板" : "固定模板",
+                    MediaSummary = "文本"
+                };
             }
 
             await _aiConcurrencyGate.WaitAsync(item.CancellationToken);
             try
             {
-                List<string>? attachedImages = null;
-                if (item.TriggerMessageObj is not null && !string.IsNullOrWhiteSpace(item.GroupKey))
+                var recentContext = new List<AutoReplyAgentContextMessage>();
+                var attachedImages = new List<string>();
+                string announcement = string.Empty;
+                string note = string.Empty;
+
+                if (item.Platform == "wecom")
                 {
-                    var imgs = await AppServices.WeChat4Sync.ResolveGroupAutoReplyImagesAsync(
-                        item.GroupKey,
-                        item.TriggerMessageObj,
-                        item.RecentSessionMessages,
-                        item.CancellationToken);
-                    if (imgs.Count > 0)
+                    announcement = item.WeComGroupObj?.Announcement ?? string.Empty;
+                    var reader = AppServices.WeComSync.GetReaderForAccount(item.WeComAccountId);
+                    if (reader is not null && !string.IsNullOrWhiteSpace(item.WeComConversationId))
                     {
-                        attachedImages = imgs;
-                        AppServices.Logs.Info("AI", $"群「{item.GroupName}」自动回复已附带 {imgs.Count} 张引用/近期图片进入多模态识别。");
+                        var wwMsgs = reader.ReadConversationMessages(item.WeComConversationId, 28);
+                        foreach (var wm in wwMsgs)
+                        {
+                            if (!string.IsNullOrWhiteSpace(wm.Content))
+                            {
+                                recentContext.Add(new AutoReplyAgentContextMessage
+                                {
+                                    SenderName = wm.SenderName,
+                                    IsOutgoing = wm.IsOutgoing,
+                                    Content = wm.Content
+                                });
+                            }
+                        }
+
+                        // Attach recent image from triggering/recent WeCom message if cached locally
+                        var recentImg = wwMsgs.LastOrDefault(x =>
+                            x.Kind == "image" && !string.IsNullOrWhiteSpace(x.LocalFilePath) && File.Exists(x.LocalFilePath));
+                        if (recentImg is not null && (DateTimeOffset.UtcNow - recentImg.SentAtUtc).TotalMinutes <= 5)
+                        {
+                            try
+                            {
+                                byte[] bytes = await File.ReadAllBytesAsync(recentImg.LocalFilePath, item.CancellationToken);
+                                if (bytes.Length is > 0 and <= 4 * 1024 * 1024)
+                                {
+                                    string mime = recentImg.LocalFilePath.EndsWith(".png", StringComparison.OrdinalIgnoreCase)
+                                        ? "image/png" : "image/jpeg";
+                                    attachedImages.Add($"data:{mime};base64,{Convert.ToBase64String(bytes)}");
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                else
+                {
+                    var grp = item.GroupId > 0 ? AppServices.Backend.Store.GetGroup(item.GroupId) : null;
+                    if (grp is not null)
+                    {
+                        announcement = grp.Announcement;
+                        note = grp.Note;
+                        var msgs = AppServices.Backend.Store.ListGroupMessages(item.GroupId, limit: 28).Items;
+                        msgs.Reverse();
+                        foreach (var gm in msgs)
+                        {
+                            recentContext.Add(new AutoReplyAgentContextMessage
+                            {
+                                SenderName = gm.SenderName,
+                                IsOutgoing = gm.IsOutgoing,
+                                Content = gm.Content
+                            });
+                        }
+                    }
+
+                    if (item.TriggerMessageObj is not null && !string.IsNullOrWhiteSpace(item.GroupKey))
+                    {
+                        var imgs = await AppServices.WeChat4Sync.ResolveGroupAutoReplyImagesAsync(
+                            item.GroupKey,
+                            item.TriggerMessageObj,
+                            item.RecentSessionMessages,
+                            item.CancellationToken);
+                        if (imgs.Count > 0)
+                        {
+                            attachedImages.AddRange(imgs);
+                            AppServices.Logs.Info("AI", $"群「{item.GroupName}」自动回复已附带 {imgs.Count} 张图片进入多模态识别。");
+                        }
                     }
                 }
 
-                string senderForAi = item.IsManualTest ? "测试群友" : item.SenderName;
-                return await GenerateReplyTextAsync(item.GroupId, senderForAi, item.CleanedQuestion, attachedImages, item.CancellationToken);
+                List<AutoReplyExampleItem> examplesSnapshot;
+                string customPrompt;
+                int maxChars;
+                string fallbackReply;
+                lock (_configLock)
+                {
+                    examplesSnapshot = [.. Config.Examples];
+                    customPrompt = Config.CustomSystemPrompt;
+                    maxChars = Config.MaxReplyChars;
+                    fallbackReply = Config.FallbackReply;
+                }
+
+                var req = new AutoReplyAgentRequest
+                {
+                    Platform = item.Platform,
+                    CorpName = item.WeComCorpName,
+                    GroupName = item.GroupName,
+                    GroupAnnouncement = announcement,
+                    GroupNote = note,
+                    SenderName = item.IsManualTest ? "测试群友" : item.SenderName,
+                    TriggerQuestion = item.CleanedQuestion,
+                    CustomSystemPrompt = customPrompt,
+                    MaxReplyChars = maxChars,
+                    Examples = examplesSnapshot,
+                    RecentMessages = recentContext,
+                    AttachedVisionImages = attachedImages
+                };
+
+                var plan = await AppServices.AutoReplyAgent.RunAutoReplyAgentAsync(req, item.CancellationToken);
+                if (!plan.Success && !string.IsNullOrWhiteSpace(fallbackReply))
+                {
+                    AppServices.Logs.Warn("REPLY", $"Agent 生成失败（{plan.ErrorMessage}），已启用兜底回复话术。");
+                    return new AutoReplyAgentPlan
+                    {
+                        Success = true,
+                        ReplyText = fallbackReply.Trim(),
+                        SourceMode = "兜底话术",
+                        MediaSummary = "文本",
+                        LatencyMs = plan.LatencyMs
+                    };
+                }
+                return plan;
             }
             catch (OperationCanceledException)
             {
-                return (false, string.Empty, "已取消", "请求已取消");
+                return new AutoReplyAgentPlan { Success = false, SourceMode = "已取消", ErrorMessage = "请求已取消" };
             }
             catch (Exception ex)
             {
-                return (false, string.Empty, "AI 生成", ex.Message);
+                return new AutoReplyAgentPlan { Success = false, SourceMode = "Agent 异常", ErrorMessage = ex.Message };
             }
             finally
             {
@@ -735,8 +1147,6 @@ namespace Client.Services
         /// </summary>
         private async Task RunUiDispatcherLoopAsync()
         {
-            var executor = new WeChatAutoReplyExecutor();
-
             while (true)
             {
                 List<QueuedAutoReplyItem> snapshot;
@@ -751,7 +1161,10 @@ namespace Client.Services
                         _isExecuting = false;
                         _preparedSession = null;
                         Volatile.Write(ref _pendingQueueCount, 0);
-                        UpdateLiveStatus(Config.GlobalEnabled ? $"监听中（已启用 {GetEnabledGroupCount()} 个群）" : "全局已暂停");
+                        var (wxCnt, wwCnt, totalCnt) = GetEnabledGroupCounts();
+                        UpdateLiveStatus(Config.GlobalEnabled
+                            ? (totalCnt > 0 ? $"监听中 · 个微 {wxCnt} / 企微 {wwCnt} 群" : "已开启 · 尚未托管群组")
+                            : "全局已暂停");
                         return;
                     }
 
@@ -762,7 +1175,7 @@ namespace Client.Services
                     _isExecuting = true;
                 }
 
-                // 1. Check if any queued task has ALREADY completed AI generation
+                // 1. Check if any queued task has ALREADY completed Agent planning
                 var readyItems = snapshot.Where(x => x.GenerationTask.IsCompleted).ToList();
                 if (readyItems.Count > 0)
                 {
@@ -775,26 +1188,28 @@ namespace Client.Services
                         Volatile.Write(ref _pendingQueueCount, remainingAfter);
                     }
 
-                    await ExecuteDeliveryForItemAsync(executor, chosen, remainingAfter);
+                    await ExecuteDeliveryForItemAsync(chosen, remainingAfter);
                     continue;
                 }
 
-                // 2. No AI reply is ready yet -> Speculatively PRE-OPEN the head task's target group while LLM is still thinking!
+                // 2. Speculative PRE-OPEN for personal WeChat groups while Agent is generating
                 QueuedAutoReplyItem head = snapshot.FirstOrDefault(x => x.IsManualTest) ?? snapshot[0];
-                bool alreadyPreparedForHead = currentPrepared is { Success: true } &&
+                bool alreadyPreparedForHead = head.Platform == "wechat" &&
+                                              currentPrepared is { Success: true } &&
                                               string.Equals(currentPrepared.GroupName, head.GroupName, StringComparison.OrdinalIgnoreCase);
 
-                if (Config.PreOpenGroupWhileGenerating &&
+                if (head.Platform == "wechat" &&
+                    Config.PreOpenGroupWhileGenerating &&
                     (head.IsManualTest || Config.GlobalEnabled) &&
                     !alreadyPreparedForHead &&
                     !head.PreOpenAttempted)
                 {
                     head.PreOpenAttempted = true;
                     string qSuffix = snapshot.Count > 1 ? $" · 排队 {snapshot.Count} 条" : string.Empty;
-                    UpdateLiveStatus($"AI 生成中 · 预开「{head.GroupName}」{qSuffix}");
-                    AppServices.Logs.Info("AUTO", $"AI 请求进行中，同步提前打开并定位目标群「{head.GroupName}」...");
+                    UpdateLiveStatus($"Agent 生成中 · 预开「{head.GroupName}」{qSuffix}");
+                    AppServices.Logs.Info("AUTO", $"Agent 请求进行中，同步提前打开并定位微信群「{head.GroupName}」...");
 
-                    var prep = await executor.PrepareGroupChatAsync(head.GroupName, Config, head.CancellationToken);
+                    var prep = await AppServices.ImOutbound.PrepareWeChatGroupAsync(head.GroupName, Config, head.CancellationToken);
                     if (prep.WasCancelledByEsc)
                     {
                         bool removed;
@@ -819,16 +1234,15 @@ namespace Client.Services
                             _preparedSession = prep;
                         }
                         AppServices.Logs.Info("AUTO",
-                            $"目标群「{head.GroupName}」已预开就绪（{(prep.UsedFastPathAlreadyInGroup ? "免搜索直达" : "已切群")}，耗时 {prep.ElapsedMs} ms），静候 AI 回复后即刻粘贴发送。");
+                            $"目标群「{head.GroupName}」已预开就绪（{(prep.UsedFastPathAlreadyInGroup ? "免搜索直达" : "已切群")}，耗时 {prep.ElapsedMs} ms）。");
                     }
 
-                    // Re-check immediately in case an AI reply finished while we were pre-opening!
                     continue;
                 }
 
-                // 3. Wait until ANY queued AI generation completes OR a new item arrives in the queue
-                string waitSuffix = snapshot.Count > 1 ? $"（{snapshot.Count} 条并行生成中）" : "（AI 生成中）";
-                string preTag = alreadyPreparedForHead ? $"已预开「{head.GroupName}」" : $"等待「{head.GroupName}」";
+                // 3. Wait until ANY queued Agent generation completes OR a new item arrives in the queue
+                string waitSuffix = snapshot.Count > 1 ? $"（{snapshot.Count} 条并行生成中）" : "（Agent 生成中）";
+                string preTag = alreadyPreparedForHead ? $"已预开「{head.GroupName}」" : $"处理「{head.GroupName}」";
                 UpdateLiveStatus($"{preTag} {waitSuffix}");
 
                 var waitTasks = new List<Task>(snapshot.Count + 1) { signalTask };
@@ -837,52 +1251,45 @@ namespace Client.Services
                     waitTasks.Add(item.GenerationTask);
                 }
 
-                try
-                {
-                    await Task.WhenAny(waitTasks);
-                }
-                catch
-                {
-                }
+                try { await Task.WhenAny(waitTasks); }
+                catch { }
             }
         }
 
         private static QueuedAutoReplyItem SelectNextReadyItem(List<QueuedAutoReplyItem> readyItems, string? openGroupName)
         {
-            // Manual tests always get first priority once ready
             var manual = readyItems.FirstOrDefault(x => x.IsManualTest);
             if (manual is not null) return manual;
 
-            // Group-affinity optimization: if WeChat is already open on group X and a reply for group X is ready,
-            // send it immediately (~0.5s, zero group switching!) before switching to another group
             if (!string.IsNullOrWhiteSpace(openGroupName))
             {
                 var sameGroup = readyItems
-                    .Where(x => string.Equals(x.GroupName, openGroupName, StringComparison.OrdinalIgnoreCase))
+                    .Where(x => x.Platform == "wechat" && string.Equals(x.GroupName, openGroupName, StringComparison.OrdinalIgnoreCase))
                     .OrderBy(x => x.SeqId)
                     .FirstOrDefault();
                 if (sameGroup is not null) return sameGroup;
             }
 
-            // Strict FIFO arrival order otherwise
             return readyItems.OrderBy(x => x.SeqId).First();
         }
 
         private async Task ExecuteDeliveryForItemAsync(
-            WeChatAutoReplyExecutor executor,
             QueuedAutoReplyItem item,
             int remainingInQueue)
         {
             string sourcePrefix = item.IsManualTest ? "测试·" : string.Empty;
+            AutoReplyAgentPlan? plan = null;
             try
             {
                 if (!item.IsManualTest && !Config.GlobalEnabled)
                 {
                     item.TotalStopwatch.Stop();
                     ClearCooldownOnFailure(item);
-                    AppServices.Logs.Info("REPLY", $"全局自动回复已暂停，跳过发送排队中的群「{item.GroupName}」（{item.SenderName}）回复。");
+                    AppServices.Logs.Info("REPLY", $"全局自动回复已暂停，跳过发送群「{item.GroupName}」（{item.SenderName}）。");
                     RecordExecution(new AutoReplyExecutionRecord
                     {
+                        Platform = item.Platform,
+                        CorpName = item.WeComCorpName,
                         GroupId = item.GroupId,
                         GroupName = item.GroupName,
                         SenderName = item.SenderName,
@@ -890,27 +1297,29 @@ namespace Client.Services
                         SourceMode = item.MatchedBy,
                         StatusLabel = "已暂停跳过",
                         IsSkipped = true,
-                        Detail = "AI 生成期间用户关闭了全局自动回复开关，已安全取消发送。",
+                        Detail = "生成期间关闭了全局自动回复开关，已安全取消发送。",
                         ElapsedMs = item.TotalStopwatch.ElapsedMilliseconds
                     });
                     return;
                 }
 
-                var (okGen, replyBody, sourceMode, genError) = await item.GenerationTask;
-                if (!okGen || string.IsNullOrWhiteSpace(replyBody))
+                plan = await item.GenerationTask;
+                if (!plan.Success || (!plan.HasText && !plan.HasImage && !plan.HasAudio))
                 {
                     item.TotalStopwatch.Stop();
                     ClearCooldownOnFailure(item);
-                    AppServices.Logs.Error("REPLY", $"群「{item.GroupName}」（{item.SenderName}）生成回复失败：{genError}");
+                    AppServices.Logs.Error("REPLY", $"群「{item.GroupName}」（{item.SenderName}）生成回复失败：{plan.ErrorMessage}");
                     var failRec = new AutoReplyExecutionRecord
                     {
+                        Platform = item.Platform,
+                        CorpName = item.WeComCorpName,
                         GroupId = item.GroupId,
                         GroupName = item.GroupName,
                         SenderName = item.SenderName,
                         TriggerMessage = item.TriggerMessage,
-                        SourceMode = sourcePrefix + sourceMode,
+                        SourceMode = sourcePrefix + plan.SourceMode,
                         StatusLabel = "生成失败",
-                        Detail = genError,
+                        Detail = plan.ErrorMessage,
                         ElapsedMs = item.TotalStopwatch.ElapsedMilliseconds
                     };
                     RecordExecution(failRec);
@@ -918,111 +1327,109 @@ namespace Client.Services
                     return;
                 }
 
-                string finalReply = FormatFinalReply(replyBody, item.SenderName, item.PrefixMention);
-                AppServices.Logs.Info("REPLY", $"群「{item.GroupName}」（{item.SenderName}）回复已就绪（{sourceMode}）：「{Truncate(finalReply, 90)}」");
+                bool isWeCom = item.Platform == "wecom";
+                string finalReply = plan.HasText
+                    ? (isWeCom
+                        ? plan.ReplyText.Trim()
+                        : FormatFinalReply(plan.ReplyText, item.SenderName, item.PrefixMention))
+                    : string.Empty;
+
+                string warnSuffix = plan.Warnings.Count > 0 ? $"（注意：{string.Join("；", plan.Warnings)}）" : string.Empty;
+                AppServices.Logs.Info("REPLY",
+                    $"[{item.Platform}] 群「{item.GroupName}」Agent 规划就绪（{plan.SourceMode} / {plan.MediaSummary}）：「{Truncate(finalReply, 80)}」");
 
                 string queueNote = remainingInQueue > 0 ? $" · 排队剩余 {remainingInQueue} 条" : string.Empty;
                 UpdateLiveStatus($"正在回复「{item.GroupName}」{queueNote}");
 
-                PreparedGroupSession? matchingPrepared;
+                bool autoSend = item.OverrideAutoSend ?? Config.AutoSendAfterPaste;
+                PreparedGroupSession? matchingPrepared = null;
                 lock (_queueLock)
                 {
-                    matchingPrepared = _preparedSession is { Success: true } &&
-                                       string.Equals(_preparedSession.GroupName, item.GroupName, StringComparison.OrdinalIgnoreCase)
-                        ? _preparedSession
-                        : null;
+                    if (!isWeCom && _preparedSession is { Success: true } &&
+                        string.Equals(_preparedSession.GroupName, item.GroupName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchingPrepared = _preparedSession;
+                    }
+                    else if (isWeCom)
+                    {
+                        _preparedSession = null;
+                    }
                 }
 
-                DateTimeOffset sendWindowStartUtc = DateTimeOffset.UtcNow;
-                var autoRes = await executor.DeliverPreparedReplyAsync(
-                    matchingPrepared,
-                    item.GroupName,
-                    finalReply,
-                    Config,
-                    overrideAutoSend: item.OverrideAutoSend,
-                    groupKey: item.GroupKey,
-                    ct: item.CancellationToken);
+                var atTargets = new List<string>();
+                if (isWeCom && item.PrefixMention && !item.IsManualTest &&
+                    !string.IsNullOrWhiteSpace(item.SenderName) &&
+                    !item.SenderName.Equals("群成员", StringComparison.Ordinal))
+                {
+                    atTargets.Add(item.SenderName);
+                }
+
+                // Single unified outbound OCR/RPA dispatch for BOTH WeChat & WeCom (shares global desktop RPA lock)
+                var sendRes = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
+                {
+                    Platform = isWeCom ? ImPlatform.WeCom : ImPlatform.WeChat,
+                    IsGroup = true,
+                    TargetId = isWeCom ? item.WeComConversationId : item.GroupKey,
+                    SearchKey = item.GroupName,
+                    DisplayName = item.GroupName,
+                    AccountId = item.WeComAccountId,
+                    CorpName = item.WeComCorpName,
+                    Text = finalReply,
+                    FilePaths = plan.HasImage && !string.IsNullOrWhiteSpace(plan.ImageFilePath) ? [plan.ImageFilePath] : [],
+                    VoiceAudioPath = plan.HasAudio ? plan.AudioFilePath : null,
+                    AtTargets = atTargets,
+                    AutoSend = autoSend,
+                    VerifyWal = true,
+                    PreparedWeChatSession = matchingPrepared,
+                    CallerTag = "REPLY"
+                }, item.CancellationToken);
 
                 item.TotalStopwatch.Stop();
 
                 lock (_queueLock)
                 {
-                    _preparedSession = autoRes.Success ? autoRes.Session : null;
+                    _preparedSession = !isWeCom && sendRes.Success ? sendRes.UpdatedWeChatSession : null;
                 }
 
-                if (autoRes.Success)
+                if (sendRes.Success)
                 {
                     if (!item.IsManualTest && !string.IsNullOrEmpty(item.CooldownKey))
                     {
-                        lock (_stateLock)
-                        {
-                            _lastReplyAtByGroupSender[item.CooldownKey] = DateTimeOffset.UtcNow;
-                        }
+                        lock (_stateLock) { _lastReplyAtByGroupSender[item.CooldownKey] = DateTimeOffset.UtcNow; }
                     }
 
-                    bool deliveryConfirmed = false;
-                    bool verifiedAttempted = false;
-                    string finalDetail = autoRes.Message;
-
-                    if (autoRes.WasSent && !string.IsNullOrWhiteSpace(item.GroupKey))
-                    {
-                        verifiedAttempted = true;
-                        UpdateLiveStatus($"正在落库确权「{item.GroupName}」...");
-                        var (confirmed, confirmDetail) = await AppServices.WeChat4Sync.VerifyGroupOutgoingMessageDeliveredAsync(
-                            item.GroupKey,
-                            finalReply,
-                            sendWindowStartUtc,
-                            item.CancellationToken);
-                        deliveryConfirmed = confirmed;
-                        finalDetail = $"{autoRes.Message} {confirmDetail}";
-                        if (confirmed)
-                        {
-                            AppServices.Logs.Success("REPLY", $"群「{item.GroupName}」发送确权通过：{confirmDetail}");
-                        }
-                        else
-                        {
-                            AppServices.Logs.Warn("REPLY", $"群「{item.GroupName}」发送未确认落库：{confirmDetail}");
-                        }
-                    }
-
+                    bool verifiedAttempted = sendRes.WasSent && !string.IsNullOrWhiteSpace(finalReply) &&
+                                             !string.IsNullOrWhiteSpace(isWeCom ? item.WeComConversationId : item.GroupKey);
                     string statusLabel;
                     bool recordSuccess = true;
                     bool recordSkipped = false;
-                    if (!autoRes.WasSent)
-                    {
-                        statusLabel = "已粘贴待确认";
-                    }
-                    else if (verifiedAttempted && !deliveryConfirmed)
+
+                    if (!sendRes.WasSent) statusLabel = "已粘贴待确认";
+                    else if (!isWeCom && verifiedAttempted && !sendRes.VerifiedWal)
                     {
                         statusLabel = "未确认送达";
                         recordSuccess = false;
                         recordSkipped = true;
                     }
-                    else if (item.IsWelcome)
-                    {
-                        statusLabel = deliveryConfirmed ? "欢迎已确权" : "欢迎已发送";
-                    }
-                    else if (item.IsManualTest)
-                    {
-                        statusLabel = deliveryConfirmed ? "测试已确权" : "测试已发送";
-                    }
-                    else
-                    {
-                        statusLabel = deliveryConfirmed ? "已发送·已确权" : "已发送";
-                    }
+                    else if (item.IsWelcome) statusLabel = sendRes.VerifiedWal ? "欢迎已确权" : "欢迎已发送";
+                    else if (item.IsManualTest) statusLabel = sendRes.VerifiedWal ? "测试已确权" : "测试已发送";
+                    else statusLabel = sendRes.VerifiedWal ? "已发送·已确权" : "已发送";
 
                     var okRec = new AutoReplyExecutionRecord
                     {
+                        Platform = item.Platform,
+                        CorpName = item.WeComCorpName,
                         GroupId = item.GroupId,
                         GroupName = item.GroupName,
                         SenderName = item.SenderName,
                         TriggerMessage = item.TriggerMessage,
-                        GeneratedReply = finalReply,
-                        SourceMode = sourcePrefix + sourceMode,
+                        GeneratedReply = !string.IsNullOrWhiteSpace(finalReply) ? finalReply : $"[{plan.MediaSummary}]",
+                        MediaSummary = plan.MediaSummary,
+                        SourceMode = sourcePrefix + plan.SourceMode,
                         StatusLabel = statusLabel,
                         IsSuccess = recordSuccess,
                         IsSkipped = recordSkipped,
-                        Detail = finalDetail,
+                        Detail = sendRes.Message + warnSuffix,
                         ElapsedMs = item.TotalStopwatch.ElapsedMilliseconds
                     };
                     RecordExecution(okRec);
@@ -1033,17 +1440,20 @@ namespace Client.Services
                     ClearCooldownOnFailure(item);
                     var errRec = new AutoReplyExecutionRecord
                     {
+                        Platform = item.Platform,
+                        CorpName = item.WeComCorpName,
                         GroupId = item.GroupId,
                         GroupName = item.GroupName,
                         SenderName = item.SenderName,
                         TriggerMessage = item.TriggerMessage,
-                        GeneratedReply = finalReply,
-                        SourceMode = sourcePrefix + sourceMode,
-                        StatusLabel = autoRes.WasSkippedByDraft
+                        GeneratedReply = !string.IsNullOrWhiteSpace(finalReply) ? finalReply : $"[{plan.MediaSummary}]",
+                        MediaSummary = plan.MediaSummary,
+                        SourceMode = sourcePrefix + plan.SourceMode,
+                        StatusLabel = sendRes.WasSkippedByDraft
                             ? "草稿避让"
-                            : (autoRes.WasCancelledByEsc ? "已中止" : (item.IsManualTest ? "测试失败" : "操控失败")),
-                        IsSkipped = autoRes.WasCancelledByEsc || autoRes.WasSkippedByDraft,
-                        Detail = autoRes.Message,
+                            : (sendRes.WasCancelledByEsc ? "已中止" : (item.IsManualTest ? "测试失败" : (isWeCom ? "企微操控失败" : "操控失败"))),
+                        IsSkipped = sendRes.WasCancelledByEsc || sendRes.WasSkippedByDraft,
+                        Detail = sendRes.Message + warnSuffix,
                         ElapsedMs = item.TotalStopwatch.ElapsedMilliseconds
                     };
                     RecordExecution(errRec);
@@ -1057,6 +1467,8 @@ namespace Client.Services
                 AppServices.Logs.Error("REPLY", $"处理群「{item.GroupName}」（{item.SenderName}）自动回复异常：{ex.Message}");
                 var exRec = new AutoReplyExecutionRecord
                 {
+                    Platform = item.Platform,
+                    CorpName = item.WeComCorpName,
                     GroupId = item.GroupId,
                     GroupName = item.GroupName,
                     SenderName = item.SenderName,
@@ -1072,6 +1484,11 @@ namespace Client.Services
             finally
             {
                 item.DisposeResources();
+                if (plan is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(plan.ImageFilePath)) try { File.Delete(plan.ImageFilePath); } catch { }
+                    if (!string.IsNullOrWhiteSpace(plan.AudioFilePath)) try { File.Delete(plan.AudioFilePath); } catch { }
+                }
             }
         }
 
@@ -1113,100 +1530,6 @@ namespace Client.Services
 
         private static string BuildCooldownKey(long groupId, string senderName) =>
             $"{groupId}|{(senderName ?? string.Empty).Trim().ToLowerInvariant()}";
-
-        private async Task<(bool Ok, string Reply, string SourceMode, string Error)> GenerateReplyTextAsync(
-            long groupId,
-            string senderName,
-            string cleanedQuestion,
-            List<string>? attachedImages,
-            CancellationToken ct)
-        {
-            List<AutoReplyExampleItem> enabledExamples;
-            lock (_configLock)
-            {
-                enabledExamples = Config.Examples
-                    .Where(e => e.Enabled && !string.IsNullOrWhiteSpace(e.QuestionPattern) && !string.IsNullOrWhiteSpace(e.AnswerExample))
-                    .ToList();
-            }
-
-            // 1. Check DirectMatch examples first (instant 0ms!) — skip direct-match when images are attached so vision AI inspects them
-            if (attachedImages is not { Count: > 0 })
-            {
-                foreach (var ex in enabledExamples.Where(e => e.DirectMatch))
-                {
-                    var keywords = ex.QuestionPattern
-                        .Split(NameSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                        .Where(k => k.Length >= 2)
-                        .ToList();
-                    if (keywords.Any(k => cleanedQuestion.Contains(k, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        AppServices.Logs.Info("REPLY", $"命中「关键词直出」示例（分类：{ex.CategoryDisplay}）");
-                        return (true, ex.AnswerExample.Trim(), "关键词直出", string.Empty);
-                    }
-                }
-            }
-
-            // 2. Call local direct LLM with Q&A few-shot examples + compact group context + optional multimodal images
-            var payloads = enabledExamples.Select(e => new AutoReplyExamplePayload
-            {
-                Category = e.Category,
-                QuestionPattern = e.QuestionPattern,
-                AnswerExample = e.AnswerExample
-            }).ToList();
-
-            ApiResult<AiChatResponse> aiRes = ApiResult<AiChatResponse>.Fail("未发起 AI 请求");
-            for (int attempt = 1; attempt <= 2; attempt++)
-            {
-                aiRes = await AppServices.Backend.GenerateGroupAutoReplyAsync(
-                    groupId,
-                    senderName,
-                    cleanedQuestion,
-                    Config.CustomSystemPrompt,
-                    Config.MaxReplyChars,
-                    payloads,
-                    attachedImages,
-                    ct);
-
-                if (aiRes.IsSuccess && !string.IsNullOrWhiteSpace(aiRes.Data?.Reply))
-                {
-                    break;
-                }
-
-                // Retry once on transient network / 5xx / timeout glitches before falling back to canned reply
-                bool transient = aiRes.StatusCode == 0 || (int)aiRes.StatusCode >= 500 || (int)aiRes.StatusCode == 429 ||
-                                 (aiRes.ErrorMessage?.Contains("超时", StringComparison.OrdinalIgnoreCase) == true) ||
-                                 (aiRes.ErrorMessage?.Contains("timeout", StringComparison.OrdinalIgnoreCase) == true) ||
-                                 (aiRes.ErrorMessage?.Contains("502", StringComparison.Ordinal) == true) ||
-                                 (aiRes.ErrorMessage?.Contains("503", StringComparison.Ordinal) == true) ||
-                                 (aiRes.ErrorMessage?.Contains("504", StringComparison.Ordinal) == true);
-                if (!transient || attempt == 2 || ct.IsCancellationRequested)
-                {
-                    break;
-                }
-
-                AppServices.Logs.Warn("REPLY", $"群自动回复第 1 次 AI 生成失败（{aiRes.ErrorMessage}），1.5 秒后自动重试一次...");
-                try { await Task.Delay(1500, ct); } catch (OperationCanceledException) { break; }
-            }
-
-            if (aiRes.IsSuccess && !string.IsNullOrWhiteSpace(aiRes.Data?.Reply))
-            {
-                string modeLabel = attachedImages is { Count: > 0 }
-                    ? "多模态 AI 生成"
-                    : (payloads.Count > 0 ? "AI 示例生成" : "AI 生成");
-                AppServices.Logs.Info("AI",
-                    $"群自动回复生成成功：model={aiRes.Data.Model}, latency={aiRes.Data.LatencyMs} ms, chars={aiRes.Data.Reply.Length}, imgs={attachedImages?.Count ?? 0}");
-                return (true, aiRes.Data.Reply.Trim(), modeLabel, string.Empty);
-            }
-
-            // 3. Optional fallback reply
-            if (!string.IsNullOrWhiteSpace(Config.FallbackReply))
-            {
-                AppServices.Logs.Warn("REPLY", $"AI 生成重试后仍失败（HTTP {(int)aiRes.StatusCode}：{aiRes.ErrorMessage}），已启用兜底回复话术。");
-                return (true, Config.FallbackReply.Trim(), "兜底话术", aiRes.ErrorMessage ?? string.Empty);
-            }
-
-            return (false, string.Empty, "AI 生成", string.IsNullOrWhiteSpace(aiRes.ErrorMessage) ? "AI 服务未返回内容" : aiRes.ErrorMessage);
-        }
 
         private bool TryMatchMentionSelf(
             WeChat4Message msg,

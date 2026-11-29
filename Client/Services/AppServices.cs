@@ -19,6 +19,9 @@ namespace Client.Services
         public static ZhimeiImConnectorService ZhimeiConnector { get; } = new();
         public static SystemTrayService Tray { get; } = new();
         public static GroupAutoReplyService GroupAutoReply { get; } = new();
+        public static AutoReplyAgentService AutoReplyAgent { get; } = new();
+        public static VirtualAudioVoiceService VirtualAudio { get; } = new();
+        public static ImOutboundService ImOutbound { get; } = new();
         public static WeChatFriendAutoAcceptService FriendAutoAccept { get; } = new();
         public static OcrService Ocr => LazyOcr.Value;
         public static nint MainWindowHandle { get; set; }

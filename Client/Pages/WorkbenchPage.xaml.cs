@@ -42,6 +42,26 @@ namespace Client.Pages
             AppServices.GroupAutoReply.EnsureInitialized();
             AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
             AppServices.FriendAutoAccept.StartIfConfigured();
+            if (AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup &&
+                !AppServices.VirtualAudio.IsVirtualCablePairReady(AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName))
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(1500);
+                        var (ok, already, msg) = await AppServices.VirtualAudio.EnsureVirtualCableLoadedAsync(isStartupAuto: true);
+                        if (ok && !already)
+                        {
+                            ShowToast("✓ 内置虚拟声卡已自动加载就绪（已保持原扬声器/麦克风不变）");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppServices.Logs.Warn("VOICE", $"启动自动加载内置虚拟声卡异常：{ex.Message}");
+                    }
+                });
+            }
             string initialSection = AppSettingsService.NormalizeWorkbenchSection(AppServices.Settings.Current.LastWorkbenchSection);
             SwitchSection(initialSection, persist: false);
         }

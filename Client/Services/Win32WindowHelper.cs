@@ -205,6 +205,12 @@ namespace Client.Services
                 "图片文件 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0所有文件 (*.*)\0*.*\0\0",
                 "选择需要识别的图片");
 
+        internal static string? PickAudioFilePath(nint ownerHwnd) =>
+            PickFilePath(
+                ownerHwnd,
+                "音频文件 (*.wav;*.mp3;*.m4a;*.silk;*.amr;*.ogg;*.aac;*.wma)\0*.wav;*.mp3;*.m4a;*.silk;*.amr;*.ogg;*.aac;*.wma\0所有文件 (*.*)\0*.*\0\0",
+                "选择要发送为微信语音的音频文件");
+
         internal static string? PickExecutableFilePath(nint ownerHwnd) =>
             PickFilePath(
                 ownerHwnd,
@@ -1296,6 +1302,60 @@ namespace Client.Services
                 _ = BitBlt(memDc, 0, 0, width, height, screenDc, left, top, SRCCOPY | CAPTUREBLT);
                 Marshal.Copy(bitsPtr, pixels, 0, pixels.Length);
             });
+        }
+
+        /// <summary>
+        /// Fast top-down BGRA8 screen-rect capture for lightweight visual state checks
+        /// (e.g., verifying WeChat 4.x voice-record green send button without full OCR overhead).
+        /// </summary>
+        internal static byte[]? CaptureScreenRectBgra(int left, int top, int width, int height)
+        {
+            if (width <= 0 || height <= 0) return null;
+            nint screenDc = GetDC(nint.Zero);
+            if (screenDc == nint.Zero) return null;
+
+            nint memDc = nint.Zero;
+            nint dib = nint.Zero;
+            nint oldObj = nint.Zero;
+            try
+            {
+                memDc = CreateCompatibleDC(screenDc);
+                if (memDc == nint.Zero) return null;
+
+                var bmi = new BITMAPINFO
+                {
+                    bmiHeader = new BITMAPINFOHEADER
+                    {
+                        biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                        biWidth = width,
+                        biHeight = -height,
+                        biPlanes = 1,
+                        biBitCount = 32,
+                        biCompression = BI_RGB
+                    }
+                };
+
+                dib = CreateDIBSection(memDc, ref bmi, DIB_RGB_COLORS, out nint bitsPtr, nint.Zero, 0);
+                if (dib == nint.Zero || bitsPtr == nint.Zero) return null;
+
+                oldObj = SelectObject(memDc, dib);
+                _ = BitBlt(memDc, 0, 0, width, height, screenDc, left, top, SRCCOPY | CAPTUREBLT);
+
+                byte[] pixels = new byte[checked(width * height * 4)];
+                Marshal.Copy(bitsPtr, pixels, 0, pixels.Length);
+                return pixels;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (oldObj != nint.Zero && memDc != nint.Zero) _ = SelectObject(memDc, oldObj);
+                if (dib != nint.Zero) _ = DeleteObject(dib);
+                if (memDc != nint.Zero) _ = DeleteDC(memDc);
+                _ = ReleaseDC(nint.Zero, screenDc);
+            }
         }
 
         private static SoftwareBitmap CaptureDibToSoftwareBitmap(

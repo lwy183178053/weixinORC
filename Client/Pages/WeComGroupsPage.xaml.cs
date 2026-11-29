@@ -31,6 +31,7 @@ namespace Client.Pages
         private PendingChatImage? _pendingChatImage;
         private bool _isMultiSelectMode;
         private bool _isLoading;
+        private bool _updatingAutoReplyToggle;
 
         public WeComGroupsPage()
         {
@@ -57,9 +58,11 @@ namespace Client.Pages
             AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated -= OnWeComAccountsUpdated;
             AppServices.WeComSync.ImportedSelectionChanged -= OnImportedSelectionChanged;
+            AppServices.GroupAutoReply.WeComGroupAutoReplyToggled -= OnWeComAutoReplyToggled;
             AppServices.Settings.ThemeChanged += OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated += OnWeComAccountsUpdated;
             AppServices.WeComSync.ImportedSelectionChanged += OnImportedSelectionChanged;
+            AppServices.GroupAutoReply.WeComGroupAutoReplyToggled += OnWeComAutoReplyToggled;
 
             if (_accounts.Count == 0)
             {
@@ -76,6 +79,7 @@ namespace Client.Pages
             AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated -= OnWeComAccountsUpdated;
             AppServices.WeComSync.ImportedSelectionChanged -= OnImportedSelectionChanged;
+            AppServices.GroupAutoReply.WeComGroupAutoReplyToggled -= OnWeComAutoReplyToggled;
         }
 
         private void OnThemeChanged(bool _)
@@ -258,8 +262,7 @@ namespace Client.Pages
         {
             if ((sender as FrameworkElement)?.DataContext is not WeComSidebarRow row || !row.IsCorpHeader) return;
             WorkbenchPage.Current?.ShowToast($"正在切换企业微信至「{row.CorpName}」...");
-            var exec = new WeComAutoReplyExecutor();
-            var (ok, msg) = await exec.SwitchEnterpriseAsync(row.CorpName);
+            var (ok, msg) = await AppServices.ImOutbound.SwitchWeComEnterpriseAsync(row.CorpName);
             WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
             if (ok)
             {
@@ -405,8 +408,49 @@ namespace Client.Pages
                 AnnouncementCard.Visibility = Visibility.Collapsed;
             }
 
+            SyncSelectedGroupAutoReplyToggle();
             RebuildMembersList();
             LoadGroupMessages(g);
+        }
+
+        private void SyncSelectedGroupAutoReplyToggle()
+        {
+            if (_selectedGroup is null) return;
+            bool enabled = AppServices.GroupAutoReply.IsWeComGroupEnabled(_selectedGroup.OwnerAccountId, _selectedGroup.ConversationId);
+            _updatingAutoReplyToggle = true;
+            try
+            {
+                WeComGroupAutoReplyToggle.IsOn = enabled;
+                WeComAutoReplyHintText.Text = enabled
+                    ? "已开启：本群有人 @我 时将自动切换企业并回复"
+                    : "开启后有人 @我 时由本地 Agent 自动回复";
+            }
+            finally
+            {
+                _updatingAutoReplyToggle = false;
+            }
+        }
+
+        private void OnWeComAutoReplyToggled(string key, bool enabled)
+        {
+            DispatcherQueue.TryEnqueue(SyncSelectedGroupAutoReplyToggle);
+        }
+
+        private void WeComGroupAutoReplyToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_updatingAutoReplyToggle || _selectedGroup is null) return;
+            bool target = WeComGroupAutoReplyToggle.IsOn;
+            AppServices.GroupAutoReply.SetWeComGroupAutoReply(
+                _selectedGroup.OwnerAccountId,
+                _selectedGroup.ConversationId,
+                _selectedGroup.DisplayName,
+                target);
+            WeComAutoReplyHintText.Text = target
+                ? "已开启：本群有人 @我 时将自动切换企业并回复"
+                : "开启后有人 @我 时由本地 Agent 自动回复";
+            WorkbenchPage.Current?.ShowToast(target
+                ? $"✓ 已为企微群「{_selectedGroup.DisplayName}」开启 AI 自动回复"
+                : $"已关闭企微群「{_selectedGroup.DisplayName}」AI 自动回复");
         }
 
         private void RebuildMembersList()
@@ -532,8 +576,8 @@ namespace Client.Pages
             OpenInWeComButton.IsEnabled = false;
             try
             {
-                var exec = new WeComAutoReplyExecutor();
-                var (ok, msg) = await exec.OpenConversationAsync(
+                var (ok, msg) = await AppServices.ImOutbound.OpenConversationAsync(
+                    platform: ImPlatform.WeCom,
                     searchKey: _selectedGroup.DisplayName,
                     expectedDisplayName: _selectedGroup.DisplayName,
                     isGroup: true,
@@ -698,17 +742,25 @@ namespace Client.Pages
                     await File.WriteAllBytesAsync(tempFilePath, pendingImg.Bytes);
                 }
 
-                var atList = _pendingAtNames.Count > 0 ? _pendingAtNames.ToList() : null;
-                var executor = new WeComAutoReplyExecutor();
-                var (ok, _, msg) = await executor.SendMessageAsync(
-                    searchKey: _selectedGroup.DisplayName,
-                    expectedDisplayName: _selectedGroup.DisplayName,
-                    isGroup: true,
-                    text: text,
-                    filePath: tempFilePath,
-                    atDisplayNames: atList,
-                    verifyConversationId: _selectedGroup.ConversationId,
-                    targetCorpName: _selectedGroup.OwnerCorpName);
+                var atList = _pendingAtNames.Count > 0 ? _pendingAtNames.ToList() : [];
+                var sendRes = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
+                {
+                    Platform = ImPlatform.WeCom,
+                    IsGroup = true,
+                    TargetId = _selectedGroup.ConversationId,
+                    SearchKey = _selectedGroup.DisplayName,
+                    DisplayName = _selectedGroup.DisplayName,
+                    AccountId = _selectedGroup.OwnerAccountId,
+                    CorpName = _selectedGroup.OwnerCorpName,
+                    Text = text,
+                    FilePaths = !string.IsNullOrWhiteSpace(tempFilePath) ? [tempFilePath] : [],
+                    AtTargets = atList,
+                    AutoSend = true,
+                    VerifyWal = true,
+                    CallerTag = "UI-WECOM"
+                });
+                bool ok = sendRes.Success;
+                string msg = sendRes.Message;
 
                 SendStatusText.Text = ok ? string.Empty : msg;
                 WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);

@@ -96,6 +96,7 @@ namespace Client.Pages
             _memberAvatarHydrationCts?.Cancel();
             _memberAvatarHydrationCts?.Dispose();
             _memberAvatarHydrationCts = null;
+            StopLocalVoiceRecordingUi(cancelAudio: true);
         }
 
         private void OnExternalGroupAutoReplyToggled(long groupId, bool enabled)
@@ -139,8 +140,8 @@ namespace Client.Pages
             try
             {
                 ShowDetailStatus($"正在电脑微信中定位并打开群聊「{target.DisplayName}」...");
-                var executor = new WeChatAutoReplyExecutor();
-                var (ok, msg) = await executor.OpenChatSessionInWeChatAsync(target.DisplayName, target.DisplayName, isGroup: true);
+                var (ok, msg) = await AppServices.ImOutbound.OpenConversationAsync(
+                    ImPlatform.WeChat, target.DisplayName, target.DisplayName, isGroup: true);
                 ShowDetailStatus(ok ? $"✓ {msg}" : msg, isError: !ok);
             }
             catch (Exception ex)
@@ -538,6 +539,7 @@ namespace Client.Pages
 
             SendMessageButton.IsEnabled = hasGroup;
             UploadChatImageButton.IsEnabled = hasGroup;
+            SendVoiceButton.IsEnabled = hasGroup;
             OpenGroupInWeChatButton.IsEnabled = hasGroup;
             SearchMessagesButton.IsEnabled = hasGroup;
             AutoReplyToggleButton.IsEnabled = hasGroup;
@@ -1936,6 +1938,125 @@ namespace Client.Pages
             catch (Exception ex)
             {
                 ComposerHintText.Text = $"加载图片异常：{ex.Message}";
+            }
+        }
+
+        // ---- Native WeChat 4.x Voice Message Sending (Live Mic Record / Audio File) ----
+
+        private DispatcherTimer? _voiceRecordTimer;
+
+        private void StartMicVoiceRecordMenuItem_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedGroup is null) return;
+            var (ok, err) = AppServices.VirtualAudio.StartMicRecording();
+            if (!ok)
+            {
+                WorkbenchPage.Current?.ShowToast(err, isError: true);
+                return;
+            }
+
+            VoiceRecordingTimerText.Text = "正在录音 00:00（点击右侧发送原生语音条）";
+            VoiceRecordingBar.Visibility = Visibility.Visible;
+            _voiceRecordTimer?.Stop();
+            _voiceRecordTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            _voiceRecordTimer.Tick += (_, _) =>
+            {
+                if (!AppServices.VirtualAudio.IsRecordingMic)
+                {
+                    StopLocalVoiceRecordingUi(cancelAudio: false);
+                    return;
+                }
+                var elapsed = AppServices.VirtualAudio.CurrentRecordingDuration;
+                VoiceRecordingTimerText.Text = $"正在录音 {elapsed:mm\\:ss}（最长 55 秒）";
+                if (elapsed.TotalSeconds >= 55)
+                {
+                    FinishVoiceRecordButton_Click(this, new RoutedEventArgs());
+                }
+            };
+            _voiceRecordTimer.Start();
+        }
+
+        private void CancelVoiceRecordButton_Click(object sender, RoutedEventArgs e)
+        {
+            StopLocalVoiceRecordingUi(cancelAudio: true);
+            ComposerHintText.Text = "已取消录音";
+        }
+
+        private async void FinishVoiceRecordButton_Click(object sender, RoutedEventArgs e)
+        {
+            var target = _selectedGroup;
+            StopLocalVoiceRecordingUi(cancelAudio: false);
+            var (ok, wavPath, durSec, err) = await AppServices.VirtualAudio.StopMicRecordingToTempWavAsync();
+            if (!ok || string.IsNullOrWhiteSpace(wavPath) || target is null)
+            {
+                WorkbenchPage.Current?.ShowToast(string.IsNullOrWhiteSpace(err) ? "录音失败" : err, isError: true);
+                return;
+            }
+
+            try
+            {
+                await SendVoiceToGroupAsync(target, wavPath, $"录音 {durSec:F1}s");
+            }
+            finally
+            {
+                try { File.Delete(wavPath); } catch { }
+            }
+        }
+
+        private async void SendAudioFileVoiceMenuItem_Click(object sender, RoutedEventArgs e)
+        {
+            var target = _selectedGroup;
+            if (target is null) return;
+            string? path = Win32WindowHelper.PickAudioFilePath(AppServices.MainWindowHandle);
+            if (string.IsNullOrWhiteSpace(path)) return;
+            await SendVoiceToGroupAsync(target, path, Path.GetFileName(path));
+        }
+
+        private async Task SendVoiceToGroupAsync(GroupDto target, string audioPath, string label)
+        {
+            SendVoiceButton.IsEnabled = false;
+            SendMessageButton.IsEnabled = false;
+            ComposerHintText.Text = $"正在向群「{target.DisplayName}」发送微信语音（{label}）...";
+            WorkbenchPage.Current?.ShowToast($"正在通过虚拟声卡向群「{target.DisplayName}」发送语音...");
+            try
+            {
+                var res = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
+                {
+                    Platform = ImPlatform.WeChat,
+                    IsGroup = true,
+                    TargetId = target.GroupKey,
+                    SearchKey = target.DisplayName,
+                    DisplayName = target.DisplayName,
+                    VoiceAudioPath = audioPath,
+                    AutoSend = true,
+                    VerifyWal = false,
+                    CallerTag = "UI-VOICE"
+                });
+
+                ComposerHintText.Text = res.Success ? string.Empty : res.Message;
+                WorkbenchPage.Current?.ShowToast(res.Success ? $"✓ {res.Message}" : res.Message, isError: !res.Success);
+            }
+            catch (Exception ex)
+            {
+                ComposerHintText.Text = $"语音发送异常：{ex.Message}";
+                WorkbenchPage.Current?.ShowToast($"语音发送异常：{ex.Message}", isError: true);
+            }
+            finally
+            {
+                bool hasGrp = _selectedGroup is not null;
+                SendVoiceButton.IsEnabled = hasGrp;
+                SendMessageButton.IsEnabled = hasGrp;
+            }
+        }
+
+        private void StopLocalVoiceRecordingUi(bool cancelAudio)
+        {
+            _voiceRecordTimer?.Stop();
+            _voiceRecordTimer = null;
+            VoiceRecordingBar.Visibility = Visibility.Collapsed;
+            if (cancelAudio && AppServices.VirtualAudio.IsRecordingMic)
+            {
+                AppServices.VirtualAudio.CancelMicRecording();
             }
         }
 

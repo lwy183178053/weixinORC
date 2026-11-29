@@ -59,7 +59,6 @@ namespace Client.Services.ZhimeiConnector
         private readonly object _logLock = new();
         private readonly LinkedList<ConnectorLogEntry> _logs = new();
         private readonly SemaphoreSlim _wsSendLock = new(1, 1);
-        private readonly SemaphoreSlim _rpaSendGate = new(1, 1);
 
         // Deduplication caches
         private readonly ConcurrentDictionary<string, DateTimeOffset> _processedDownlinkIds = new(StringComparer.OrdinalIgnoreCase);
@@ -1701,7 +1700,12 @@ namespace Client.Services.ZhimeiConnector
                     tempFile = dl.LocalPath;
                     if (msg.ContentType == "audio")
                     {
-                        AddLog("WARN", "DOWN", "无 Hook PC 微信/企微不支持直接发送原生绿色语音条，将按音频文件方式发送。");
+                        bool canNativeVoice = BoundPlatform != "wechat_work" &&
+                            AppServices.AutoReplyAgent.Config.PreferNativeWeChatVoiceBubble &&
+                            AppServices.VirtualAudio.HasVirtualCableInstalled(AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName);
+                        AddLog("INFO", "DOWN", canNativeVoice
+                            ? "检测到虚拟声卡就绪，将通过微信 4.x 原生语音条发送下行音频。"
+                            : "当前未配置虚拟声卡或处于企微端，将按音频文件方式发送下行音频。");
                     }
                 }
 
@@ -1710,94 +1714,37 @@ namespace Client.Services.ZhimeiConnector
                                WeChat4Reader.IsGroupUsername(msg.ExternalId) ||
                                msg.ExternalId.StartsWith("R:", StringComparison.OrdinalIgnoreCase);
 
-                await _rpaSendGate.WaitAsync(ct);
-                try
+                bool isWeCom = BoundPlatform == "wechat_work";
+                string echoPlatform = isWeCom ? "wechat_work" : "wechat";
+                string echoContent = !string.IsNullOrWhiteSpace(textToSend) ? textToSend : Path.GetFileName(tempFile ?? string.Empty);
+
+                // Record echo fingerprint before sending so the WAL listener does not loop this outbound message back upstream
+                string echoTargetId = msg.ExternalId;
+                if (isWeCom)
                 {
-                    if (BoundPlatform == "wechat_work")
-                    {
-                        var reader = AppServices.WeComSync.ActiveReader;
-                        string searchKey = msg.ExternalId;
-                        string displayName = msg.ExternalId;
-                        string verifyConvId = msg.ExternalId;
-                        var atNames = new List<string>();
-
-                        if (isGroup)
-                        {
-                            var grp = reader?.FindGroup(msg.ExternalId);
-                            displayName = grp?.DisplayName ?? msg.ExternalId;
-                            searchKey = displayName;
-                            verifyConvId = grp?.ConversationId ?? msg.ExternalId;
-                            foreach (string aid in msg.AtList)
-                            {
-                                if (aid.Equals("notify@all", StringComparison.OrdinalIgnoreCase)) atNames.Add("notify@all");
-                                else atNames.Add(grp?.Members.FirstOrDefault(m => string.Equals(m.UserId, aid, StringComparison.OrdinalIgnoreCase))?.DisplayName ?? aid);
-                            }
-                        }
-                        else
-                        {
-                            var user = reader?.FindUser(msg.ExternalId);
-                            displayName = user?.DisplayName ?? msg.ExternalId;
-                            searchKey = !string.IsNullOrWhiteSpace(user?.Remark) ? user.Remark : displayName;
-                            verifyConvId = user?.ConversationId ?? string.Empty;
-                        }
-
-                        RecordOutboundEcho("wechat_work", verifyConvId, !string.IsNullOrWhiteSpace(textToSend) ? textToSend : Path.GetFileName(tempFile ?? string.Empty));
-                        var exec = new WeComAutoReplyExecutor();
-                        var (ok, _, detail) = await exec.SendMessageAsync(
-                            searchKey: searchKey,
-                            expectedDisplayName: displayName,
-                            isGroup: isGroup,
-                            text: textToSend,
-                            filePath: tempFile,
-                            atDisplayNames: atNames,
-                            verifyConversationId: verifyConvId,
-                            targetCorpName: reader?.SelfCorpName,
-                            ct: ct);
-                        return (ok, ok ? string.Empty : detail);
-                    }
-                    else
-                    {
-                        var reader = AppServices.WeChat4Sync.ActiveReader;
-                        string searchKey = msg.ExternalId;
-                        string displayName = msg.ExternalId;
-                        var atNames = new List<string>();
-
-                        if (isGroup)
-                        {
-                            var grp = reader?.Groups.FirstOrDefault(g => string.Equals(g.Username, msg.ExternalId, StringComparison.OrdinalIgnoreCase));
-                            displayName = grp?.GroupName ?? msg.ExternalId;
-                            searchKey = displayName;
-                            foreach (string aid in msg.AtList)
-                            {
-                                if (aid.Equals("notify@all", StringComparison.OrdinalIgnoreCase)) atNames.Add("notify@all");
-                                else atNames.Add(grp?.Members.FirstOrDefault(m => string.Equals(m.Username, aid, StringComparison.OrdinalIgnoreCase))?.DisplayName ?? aid);
-                            }
-                        }
-                        else
-                        {
-                            var friend = reader?.FindContact(msg.ExternalId);
-                            displayName = friend?.DisplayName ?? msg.ExternalId;
-                            searchKey = !string.IsNullOrWhiteSpace(friend?.Alias) ? friend.Alias : displayName;
-                        }
-
-                        RecordOutboundEcho("wechat", msg.ExternalId, !string.IsNullOrWhiteSpace(textToSend) ? textToSend : Path.GetFileName(tempFile ?? string.Empty));
-                        var exec = new WeChatAutoReplyExecutor();
-                        var (ok, _, detail) = await exec.SendBridgeMessageAsync(
-                            searchKey: searchKey,
-                            expectedDisplayName: displayName,
-                            isGroup: isGroup,
-                            text: textToSend,
-                            filePath: tempFile,
-                            atDisplayNames: atNames,
-                            verifySessionKey: msg.ExternalId,
-                            ct: ct);
-                        return (ok, ok ? string.Empty : detail);
-                    }
+                    var wwReader = AppServices.WeComSync.ActiveReader;
+                    echoTargetId = isGroup
+                        ? (wwReader?.FindGroup(msg.ExternalId)?.ConversationId ?? msg.ExternalId)
+                        : (wwReader?.FindUser(msg.ExternalId)?.ConversationId ?? msg.ExternalId);
                 }
-                finally
+                RecordOutboundEcho(echoPlatform, echoTargetId, echoContent);
+
+                bool isVoiceAudio = msg.ContentType == "audio" && !string.IsNullOrWhiteSpace(tempFile);
+                var result = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
                 {
-                    _rpaSendGate.Release();
-                }
+                    Platform = isWeCom ? ImPlatform.WeCom : ImPlatform.WeChat,
+                    IsGroup = isGroup,
+                    TargetId = msg.ExternalId,
+                    Text = textToSend,
+                    FilePaths = !isVoiceAudio && !string.IsNullOrWhiteSpace(tempFile) ? [tempFile] : [],
+                    VoiceAudioPath = isVoiceAudio ? tempFile : null,
+                    AtTargets = msg.AtList,
+                    AutoSend = true,
+                    VerifyWal = true,
+                    CallerTag = "IM-DOWN"
+                }, ct);
+
+                return (result.Success, result.Success ? string.Empty : result.Message);
             }
             catch (Exception ex)
             {
@@ -2048,7 +1995,6 @@ namespace Client.Services.ZhimeiConnector
             _disposed = true;
             Stop("app_exit");
             _wsSendLock.Dispose();
-            _rpaSendGate.Dispose();
         }
     }
 }

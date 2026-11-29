@@ -135,18 +135,69 @@ namespace Client.Models
             "你是智美公司专业、亲切的群内产品顾问与客服助理。简单寒暄自然简短回应；遇到产品特点、适用人群、项目流程、注意事项或专业问题时，结合群聊前后语境、群公告和参考话术有条理地详细讲透，让客户一次看明白。";
         public string FallbackReply { get; set; } = string.Empty;
         public string BlockedKeywords { get; set; } = "转账,汇款,验证码,密码,银行卡";
+        public List<string> EnabledWeComGroupKeys { get; set; } = [];
         public List<AutoReplyExampleItem> Examples { get; set; } = [];
+    }
+
+    public sealed class ManagedAutoReplyGroupRow : INotifyPropertyChanged
+    {
+        private bool _isEnabled;
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public string Platform { get; init; } = "wechat"; // "wechat" | "wecom"
+        public string UniqueKey { get; init; } = string.Empty;
+        public long WeChatGroupId { get; init; }
+        public GroupDto? WeChatGroup { get; init; }
+        public string WeComAccountId { get; init; } = string.Empty;
+        public string WeComConversationId { get; init; } = string.Empty;
+        public string CorpName { get; init; } = string.Empty;
+        public string GroupName { get; init; } = string.Empty;
+        public int MemberCount { get; init; }
+
+        public bool IsEnabled
+        {
+            get => _isEnabled;
+            set
+            {
+                if (_isEnabled != value)
+                {
+                    _isEnabled = value;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsEnabled)));
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(StatusLabel)));
+                }
+            }
+        }
+
+        public bool IsWeCom => Platform == "wecom";
+        public string PlatformTag => IsWeCom
+            ? (string.IsNullOrWhiteSpace(CorpName) ? "企微" : $"企微 · {CorpName}")
+            : "个人微信";
+        public string Subtitle => MemberCount > 0 ? $"{MemberCount} 人" : (IsWeCom ? WeComConversationId : "微信群聊");
+        public string StatusLabel => IsEnabled ? "已托管" : "未开启";
+
+        public Brush PlatformBgBrush => (Brush)Application.Current.Resources[IsWeCom ? "InfoBgBrush" : "SuccessBgBrush"];
+        public Brush PlatformFgBrush => (Brush)Application.Current.Resources[IsWeCom ? "InfoTextBrush" : "SuccessTextBrush"];
+
+        public void NotifyVisualsChanged()
+        {
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(PlatformBgBrush)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(PlatformFgBrush)));
+        }
     }
 
     public sealed class AutoReplyExecutionRecord
     {
         public DateTime Timestamp { get; init; } = DateTime.Now;
+        public string Platform { get; init; } = "wechat"; // "wechat" | "wecom"
+        public string CorpName { get; init; } = string.Empty;
         public long GroupId { get; init; }
         public string GroupName { get; init; } = string.Empty;
         public string SenderName { get; init; } = string.Empty;
         public string TriggerMessage { get; init; } = string.Empty;
         public string GeneratedReply { get; init; } = string.Empty;
-        public string SourceMode { get; init; } = "AI 示例生成";
+        public string MediaSummary { get; init; } = string.Empty;
+        public string SourceMode { get; init; } = "Agent 回复";
         public string StatusLabel { get; init; } = "已发送";
         public bool IsSuccess { get; init; }
         public bool IsSkipped { get; init; }
@@ -154,10 +205,17 @@ namespace Client.Models
         public long ElapsedMs { get; init; }
 
         public string TimeLabel => Timestamp.ToString("HH:mm:ss");
+        public string PlatformLabel => Platform == "wecom"
+            ? (string.IsNullOrWhiteSpace(CorpName) ? "企微" : $"企微·{CorpName}")
+            : "个微";
         public string HeaderLine => $"{GroupName} · {SenderName}";
         public string MetaLine => ElapsedMs > 0 ? $"{SourceMode} · {ElapsedMs} ms" : SourceMode;
         public Visibility ReplyVisibility => string.IsNullOrWhiteSpace(GeneratedReply) ? Visibility.Collapsed : Visibility.Visible;
+        public Visibility MediaVisibility => string.IsNullOrWhiteSpace(MediaSummary) ? Visibility.Collapsed : Visibility.Visible;
         public Visibility DetailVisibility => string.IsNullOrWhiteSpace(Detail) ? Visibility.Collapsed : Visibility.Visible;
+
+        public Brush PlatformBgBrush => (Brush)Application.Current.Resources[Platform == "wecom" ? "InfoBgBrush" : "SuccessBgBrush"];
+        public Brush PlatformFgBrush => (Brush)Application.Current.Resources[Platform == "wecom" ? "InfoTextBrush" : "SuccessTextBrush"];
 
         public Brush StatusBgBrush => (Brush)Application.Current.Resources[
             IsSuccess ? "SuccessBgBrush" : (IsSkipped ? "WarningBgBrush" : "DangerBgBrush")];

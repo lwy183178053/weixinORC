@@ -40,6 +40,7 @@ namespace Client.Services
         public bool AutoAcceptShowClickOverlay { get; set; } = true;
         public bool AutoAcceptIncludeExpired { get; set; } = false;
         public int AutoAcceptTotalAcceptedCount { get; set; } = 0;
+        public bool AutoBootstrapVirtualCableOnStartup { get; set; } = true;
     }
 
     public sealed class AppSettingsService

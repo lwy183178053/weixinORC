@@ -670,6 +670,32 @@
                             </StackPanel>
                         </Border>
 
+                        <!-- Per-Group AI Auto-Reply Toggle Card -->
+                        <Border
+                            Padding="12,10"
+                            Background="{StaticResource AppSurfaceAltBrush}"
+                            BorderBrush="{StaticResource AppBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10">
+                            <Grid ColumnSpacing="8">
+                                <StackPanel VerticalAlignment="Center" Spacing="2">
+                                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                        <FontIcon FontSize="12.5" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE97A;" />
+                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="本群 @ AI 自动回复" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="WeComAutoReplyHintText" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="开启后有人 @我 时由本地 Agent 自动回复" />
+                                </StackPanel>
+                                <ToggleSwitch
+                                    x:Name="WeComGroupAutoReplyToggle"
+                                    MinWidth="0"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center"
+                                    OffContent=""
+                                    OnContent=""
+                                    Toggled="WeComGroupAutoReplyToggle_Toggled" />
+                            </Grid>
+                        </Border>
+
                         <!-- Bottom Tinted Metadata Card (Matches GroupsPage bottom card) -->
                         <Border Padding="13" Background="{StaticResource BrandCardTintBrush}" BorderBrush="{StaticResource BrandSoftBorderBrush}" BorderThickness="1" CornerRadius="10">
                             <StackPanel Spacing="6">

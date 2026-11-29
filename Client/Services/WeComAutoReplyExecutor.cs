@@ -160,16 +160,31 @@ namespace Client.Services
             IReadOnlyList<string>? atDisplayNames = null,
             string? verifyConversationId = null,
             string? targetCorpName = null,
+            IReadOnlyList<string>? extraFilePaths = null,
+            bool autoSend = true,
             CancellationToken ct = default)
         {
             var sw = Stopwatch.StartNew();
             string cleanKey = (searchKey ?? string.Empty).Trim();
             string cleanTitle = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
             string cleanText = (text ?? string.Empty).Trim();
-            bool hasFile = !string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath);
+
+            var allFiles = new List<string>(2);
+            if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath)) allFiles.Add(filePath);
+            if (extraFilePaths is not null)
+            {
+                foreach (var fp in extraFilePaths)
+                {
+                    if (!string.IsNullOrWhiteSpace(fp) && File.Exists(fp) && !allFiles.Contains(fp, StringComparer.OrdinalIgnoreCase))
+                    {
+                        allFiles.Add(fp);
+                    }
+                }
+            }
+            bool hasFiles = allFiles.Count > 0;
 
             if (string.IsNullOrWhiteSpace(cleanKey)) return (false, false, "缺少目标联系人或群名称。");
-            if (string.IsNullOrWhiteSpace(cleanText) && !hasFile) return (false, false, "发送内容为空。");
+            if (string.IsNullOrWhiteSpace(cleanText) && !hasFiles) return (false, false, "发送内容为空。");
             if (!AppServices.Ocr.RapidEngine.IsAvailable) return (false, false, $"OCR 不可用：{AppServices.Ocr.RapidEngine.AvailabilityNote}");
 
             var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
@@ -226,24 +241,30 @@ namespace Client.Services
 
                 DateTimeOffset sentWindowStartUtc = DateTimeOffset.UtcNow;
 
-                // Step 4A: Send file/image/video via CF_HDROP paste
-                if (hasFile && filePath is not null)
+                // Step 4A: Send image/audio/video/file attachments via CF_HDROP paste
+                if (hasFiles)
                 {
-                    touchedClipboard = true;
-                    if (!Win32WindowHelper.SetClipboardFileDropList(filePath))
+                    foreach (string fp in allFiles)
                     {
-                        return (false, false, $"将文件写入剪贴板失败：{filePath}");
-                    }
-                    await Task.Delay(60, ct);
-                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                    await Task.Delay(420 + slowPad, ct);
+                        touchedClipboard = true;
+                        if (!Win32WindowHelper.SetClipboardFileDropList(fp))
+                        {
+                            return (false, false, $"将文件写入剪贴板失败：{fp}");
+                        }
+                        await Task.Delay(60, ct);
+                        Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+                        await Task.Delay(420 + slowPad, ct);
 
-                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                    await Task.Delay(260 + slowPad, ct);
-                    if (hasSendBtn)
-                    {
-                        Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "点击企微发送(媒体)", skipReactivate: true);
-                        await Task.Delay(180 + slowPad, ct);
+                        if (autoSend)
+                        {
+                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                            await Task.Delay(260 + slowPad, ct);
+                            if (hasSendBtn)
+                            {
+                                Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "点击企微发送(媒体)", skipReactivate: true);
+                                await Task.Delay(200 + slowPad, ct);
+                            }
+                        }
                     }
                 }
 
@@ -272,19 +293,29 @@ namespace Client.Services
                     }
                     await Task.Delay(180 + slowPad, ct);
 
-                    if (hasSendBtn)
+                    if (autoSend)
                     {
-                        Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "点击企微发送", skipReactivate: true);
+                        if (hasSendBtn)
+                        {
+                            Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "点击企微发送", skipReactivate: true);
+                        }
+                        else
+                        {
+                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                        }
                     }
-                    else
-                    {
-                        Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                    }
+                }
+
+                if (!autoSend)
+                {
+                    sw.Stop();
+                    AppServices.Logs.Success("WECOM-RPA", $"企微内容已粘贴至「{cleanTitle}」（人工确认模式，未自动发送，耗时 {sw.ElapsedMilliseconds} ms）。");
+                    return (true, false, $"已打开企微群「{cleanTitle}」并粘贴至输入框（未自动发送，等待确认）。");
                 }
 
                 // Step 5: Post-send WAL confirmation in WeCom message.db
                 bool walConfirmed = false;
-                if (!string.IsNullOrWhiteSpace(verifyConversationId))
+                if (!string.IsNullOrWhiteSpace(verifyConversationId) && !string.IsNullOrWhiteSpace(cleanText))
                 {
                     walConfirmed = await AppServices.WeComSync.VerifyOutgoingMessageDeliveredAsync(
                         verifyConversationId,

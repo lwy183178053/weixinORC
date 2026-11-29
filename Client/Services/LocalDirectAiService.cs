@@ -261,6 +261,44 @@ namespace Client.Services
             });
         }
 
+        /// <summary>
+        /// Platform-neutral direct chat completion entry point used by AutoReplyAgentService
+        /// (supports both Personal WeChat and Enterprise WeChat groups with optional vision images).
+        /// </summary>
+        public async Task<ApiResult<AiChatResponse>> CompleteChatAsync(
+            string systemPrompt,
+            string userPrompt,
+            int maxTokens = 2048,
+            IEnumerable<string>? images = null,
+            CancellationToken ct = default)
+        {
+            if (!TryValidateConfig(out var cfg, out var err)) return ApiResult<AiChatResponse>.Fail(err);
+
+            var sw = Stopwatch.StartNew();
+            var cleanImages = CleanDataImages(images);
+            var msgs = new List<LlmMsg>
+            {
+                new("system", systemPrompt ?? string.Empty),
+                new("user", userPrompt ?? string.Empty, Images: cleanImages)
+            };
+
+            var res = await CallChatCompletionWithRetryAsync(cfg, msgs, Math.Clamp(maxTokens, 256, 8192), cfg.TimeoutSec, ct);
+            if (!res.Success && cleanImages.Count > 0 && LooksLikeVisionUnsupported(res.Error))
+            {
+                msgs[^1] = new LlmMsg("user", userPrompt ?? string.Empty);
+                res = await CallChatCompletionWithRetryAsync(cfg, msgs, Math.Clamp(maxTokens, 256, 8192), cfg.TimeoutSec, ct);
+            }
+
+            sw.Stop();
+            if (!res.Success) return ApiResult<AiChatResponse>.Fail(res.Error, res.StatusCode);
+            return ApiResult<AiChatResponse>.Ok(new AiChatResponse
+            {
+                Reply = CleanModelText(res.Content),
+                Model = cfg.Model,
+                LatencyMs = sw.ElapsedMilliseconds
+            });
+        }
+
         public async Task<ApiResult<AiTranscribeResponse>> TranscribeAudioAsync(string audioUrl, CancellationToken ct)
         {
             if (!TryValidateConfig(out var cfg, out var err)) return ApiResult<AiTranscribeResponse>.Fail(err);

@@ -37,8 +37,6 @@ namespace Client.Services
         private readonly object _lifecycleLock = new();
         private readonly object _trafficLock = new();
         private readonly LinkedList<BridgeTrafficEntry> _recentTraffic = new();
-        private readonly SemaphoreSlim _wechatSendGate = new(1, 1);
-        private readonly SemaphoreSlim _wecomSendGate = new(1, 1);
 
         // Short-term outbound send fingerprints (60s) to deduplicate echoed messages back from WAL
         private readonly ConcurrentDictionary<string, DateTimeOffset> _recentOutboundFingerprints = new(StringComparer.OrdinalIgnoreCase);
@@ -622,79 +620,43 @@ namespace Client.Services
                            targetId.StartsWith("R:", StringComparison.OrdinalIgnoreCase) ||
                            reader.FindGroup(targetId) is not null;
 
-            string searchKey;
-            string expectedName;
-            string verifyConvId;
-            var atDisplayNames = new List<string>();
+            string verifyConvId = isGroup
+                ? (reader.FindGroup(targetId)?.ConversationId ?? (targetId.StartsWith("R:", StringComparison.OrdinalIgnoreCase) ? targetId : "R:" + targetId))
+                : reader.BuildSingleConversationId(targetId);
 
-            if (isGroup)
-            {
-                var grp = reader.FindGroup(targetId);
-                expectedName = grp?.DisplayName ?? targetId;
-                searchKey = expectedName;
-                verifyConvId = grp?.ConversationId ?? (targetId.StartsWith("R:", StringComparison.OrdinalIgnoreCase) ? targetId : "R:" + targetId);
+            RecordOutboundFingerprint("wecom", verifyConvId, !string.IsNullOrWhiteSpace(msg) ? msg : Path.GetFileName(filePath));
 
-                foreach (string aid in atIds)
-                {
-                    if (aid.Equals("notify@all", StringComparison.OrdinalIgnoreCase))
-                    {
-                        atDisplayNames.Add("所有人");
-                    }
-                    else
-                    {
-                        var mem = grp?.Members.FirstOrDefault(m => string.Equals(m.UserId, aid, StringComparison.OrdinalIgnoreCase));
-                        string disp = mem?.DisplayName ?? reader.FindUser(aid)?.DisplayName ?? aid;
-                        atDisplayNames.Add(disp);
-                    }
-                }
-            }
-            else
+            var res = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
             {
-                var user = reader.FindUser(targetId);
-                expectedName = user?.DisplayName ?? targetId;
-                searchKey = !string.IsNullOrWhiteSpace(user?.Remark) ? user.Remark : expectedName;
-                verifyConvId = reader.BuildSingleConversationId(targetId);
+                Platform = ImPlatform.WeCom,
+                IsGroup = isGroup,
+                TargetId = targetId,
+                Text = msg,
+                FilePaths = !string.IsNullOrWhiteSpace(filePath) ? [filePath] : [],
+                AtTargets = atIds,
+                AutoSend = true,
+                VerifyWal = true,
+                CallerTag = "BRIDGE-WW"
+            }, ct);
+
+            if (!res.Success)
+            {
+                return (500, BuildSimpleErrorJson(true, 500, res.Message));
             }
 
-            await _wecomSendGate.WaitAsync(ct);
-            try
+            return (200, WriteJson(w =>
             {
-                RecordOutboundFingerprint("wecom", verifyConvId, !string.IsNullOrWhiteSpace(msg) ? msg : Path.GetFileName(filePath));
-                var executor = new WeComAutoReplyExecutor();
-                var (sentOk, verifiedWal, detail) = await executor.SendMessageAsync(
-                    searchKey: searchKey,
-                    expectedDisplayName: expectedName,
-                    isGroup: isGroup,
-                    text: msg,
-                    filePath: filePath,
-                    atDisplayNames: atDisplayNames,
-                    verifyConversationId: verifyConvId,
-                    targetCorpName: reader.SelfCorpName,
-                    ct: ct);
-
-                if (!sentOk)
-                {
-                    return (500, BuildSimpleErrorJson(true, 500, detail));
-                }
-
-                return (200, WriteJson(w =>
-                {
-                    w.WriteStartObject();
-                    w.WriteNumber("code", 0);
-                    w.WriteString("msg", "OK");
-                    w.WritePropertyName("data");
-                    w.WriteStartObject();
-                    w.WriteBoolean("sent", true);
-                    w.WriteBoolean("wal_verified", verifiedWal);
-                    w.WriteString("detail", detail);
-                    w.WriteEndObject();
-                    w.WriteEndObject();
-                }));
-            }
-            finally
-            {
-                _wecomSendGate.Release();
-            }
+                w.WriteStartObject();
+                w.WriteNumber("code", 0);
+                w.WriteString("msg", "OK");
+                w.WritePropertyName("data");
+                w.WriteStartObject();
+                w.WriteBoolean("sent", true);
+                w.WriteBoolean("wal_verified", res.VerifiedWal);
+                w.WriteString("detail", res.Message);
+                w.WriteEndObject();
+                w.WriteEndObject();
+            }));
         }
 
         private async Task<(int Status, byte[] Body)> HandleWeComDownloadAsync(int type, JsonElement req, CancellationToken ct)
@@ -1019,69 +981,37 @@ namespace Client.Services
             }
 
             bool isGroup = type is 13 or 14 || WeChat4Reader.IsGroupUsername(targetId);
-            string searchKey;
-            string displayName;
-            var atNames = new List<string>();
+            RecordOutboundFingerprint("wechat", targetId, !string.IsNullOrWhiteSpace(msg) ? msg : Path.GetFileName(filePath));
 
-            if (isGroup)
+            bool isVoiceType = type == 55 && !string.IsNullOrWhiteSpace(filePath);
+            var res = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
             {
-                var grp = reader.Groups.FirstOrDefault(g => string.Equals(g.Username, targetId, StringComparison.OrdinalIgnoreCase));
-                displayName = grp?.GroupName ?? targetId;
-                searchKey = displayName;
-                foreach (string aid in atIds)
+                Platform = ImPlatform.WeChat,
+                IsGroup = isGroup,
+                TargetId = targetId,
+                Text = msg,
+                FilePaths = !isVoiceType && !string.IsNullOrWhiteSpace(filePath) ? [filePath] : [],
+                VoiceAudioPath = isVoiceType ? filePath : null,
+                AtTargets = atIds,
+                AutoSend = true,
+                VerifyWal = true,
+                CallerTag = "BRIDGE-WX"
+            }, ct);
+
+            if (!res.Success) return (200, WritePersonalErr(500, res.Message));
+
+            return (200, WritePersonalOk(w =>
+            {
+                w.WriteStartObject();
+                w.WriteBoolean("sent", true);
+                w.WriteBoolean("wal_verified", res.VerifiedWal);
+                w.WriteString("detail", res.Message);
+                if (isVoiceType)
                 {
-                    if (aid.Equals("notify@all", StringComparison.OrdinalIgnoreCase))
-                    {
-                        atNames.Add("notify@all");
-                    }
-                    else
-                    {
-                        var mem = grp?.Members.FirstOrDefault(m => string.Equals(m.Username, aid, StringComparison.OrdinalIgnoreCase));
-                        atNames.Add(mem?.DisplayName ?? aid);
-                    }
+                    w.WriteBoolean("native_voice_bubble", res.UsedNativeVoiceBubble);
                 }
-            }
-            else
-            {
-                var friend = reader.Friends.FirstOrDefault(f => string.Equals(f.Username, targetId, StringComparison.OrdinalIgnoreCase));
-                displayName = friend?.DisplayName ?? targetId;
-                searchKey = !string.IsNullOrWhiteSpace(friend?.Alias) ? friend.Alias : displayName;
-            }
-
-            await _wechatSendGate.WaitAsync(ct);
-            try
-            {
-                RecordOutboundFingerprint("wechat", targetId, !string.IsNullOrWhiteSpace(msg) ? msg : Path.GetFileName(filePath));
-                var executor = new WeChatAutoReplyExecutor();
-                var (ok, walConfirmed, detail) = await executor.SendBridgeMessageAsync(
-                    searchKey: searchKey,
-                    expectedDisplayName: displayName,
-                    isGroup: isGroup,
-                    text: msg,
-                    filePath: filePath,
-                    atDisplayNames: atNames,
-                    verifySessionKey: targetId,
-                    ct: ct);
-
-                if (!ok) return (200, WritePersonalErr(500, detail));
-
-                return (200, WritePersonalOk(w =>
-                {
-                    w.WriteStartObject();
-                    w.WriteBoolean("sent", true);
-                    w.WriteBoolean("wal_verified", walConfirmed);
-                    w.WriteString("detail", detail);
-                    if (type == 55)
-                    {
-                        w.WriteString("note", "PC 微信原生 UI 不支持导入语音条，已降级通过剪贴板发送音频文件");
-                    }
-                    w.WriteEndObject();
-                }));
-            }
-            finally
-            {
-                _wechatSendGate.Release();
-            }
+                w.WriteEndObject();
+            }));
         }
 
         private async Task<(int Status, byte[] Body)> HandlePersonalWeChatDownloadAsync(int type, JsonElement req, CancellationToken ct)
@@ -1753,8 +1683,6 @@ namespace Client.Services
             if (_disposed) return;
             _disposed = true;
             Stop();
-            _wechatSendGate.Dispose();
-            _wecomSendGate.Dispose();
         }
     }
 }

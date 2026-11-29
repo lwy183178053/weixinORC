@@ -8,6 +8,8 @@ namespace Client.Services
     {
         public bool Success { get; init; }
         public bool WasSent { get; init; }
+        public bool VerifiedWal { get; init; }
+        public bool UsedNativeVoiceBubble { get; init; }
         public bool WasCancelledByEsc { get; init; }
         public bool WasSkippedByDraft { get; init; }
         public string Message { get; init; } = string.Empty;
@@ -410,43 +412,61 @@ namespace Client.Services
         }
 
         /// <summary>
-        /// Phase 2: Pastes and optionally sends the reply text into an already-prepared WeChat group session
-        /// (with an ultra-fast ~100ms safety re-check that WeChat is still on the target group; if the user switched
-        /// chats while AI was generating, seamlessly re-prepares before pasting!).
+        /// Single canonical outbound OCR+RPA delivery pipeline for personal WeChat (4.x &amp; 3.x).
+        /// Handles private chats &amp; groups, pre-opened session fast-path, draft guard, files/images (CF_HDROP),
+        /// real OCR-verified @mentions, text paste &amp; send, WeChat 4.x native voice bubbles via virtual sound card
+        /// (with automatic audio-file fallback), ESC abort, clipboard restoration, and WAL delivery confirmation.
+        /// Used uniformly by Zhimei IM downlink, legacy bridge, auto-reply, and workbench UI via ImOutboundService.
         /// </summary>
-        public async Task<AutoReplyAutomationResult> DeliverPreparedReplyAsync(
-            PreparedGroupSession? prepared,
-            string groupName,
-            string replyText,
-            AutoReplyConfigData config,
-            bool? overrideAutoSend = null,
-            string? groupKey = null,
+        public async Task<AutoReplyAutomationResult> SendMessageAsync(
+            string searchKey,
+            string expectedDisplayName,
+            bool isGroup,
+            string? text = null,
+            IReadOnlyList<string>? filePaths = null,
+            string? voiceAudioPath = null,
+            IReadOnlyList<string>? atDisplayNames = null,
+            string? verifySessionKey = null,
+            PreparedGroupSession? preparedSession = null,
+            bool autoSend = true,
+            bool verifyWal = true,
             CancellationToken ct = default)
         {
             var sw = Stopwatch.StartNew();
-            string cleanGroup = (groupName ?? string.Empty).Trim();
-            string cleanReply = (replyText ?? string.Empty).Trim();
+            var config = AppServices.GroupAutoReply.Config;
+            string cleanKey = (searchKey ?? string.Empty).Trim();
+            string cleanTarget = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
+            string cleanReply = (text ?? string.Empty).Trim();
 
-            if (string.IsNullOrWhiteSpace(cleanGroup))
+            var validFiles = (filePaths ?? [])
+                .Where(fp => !string.IsNullOrWhiteSpace(fp) && File.Exists(fp))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            bool hasAudio = !string.IsNullOrWhiteSpace(voiceAudioPath) && File.Exists(voiceAudioPath);
+
+            if (string.IsNullOrWhiteSpace(cleanKey))
             {
-                return Fail("群名称为空，无法定位微信群聊。", sw);
+                return Fail("目标联系人或群名称为空，无法定位微信会话。", sw);
             }
-            if (string.IsNullOrWhiteSpace(cleanReply))
+            if (string.IsNullOrWhiteSpace(cleanReply) && validFiles.Count == 0 && !hasAudio)
             {
-                return Fail("回复内容为空，取消发送。", sw);
+                return Fail("待发送的文本、文件与语音内容均为空。", sw);
             }
 
-            bool autoSend = overrideAutoSend ?? config.AutoSendAfterPaste;
-
-            // Draft collision guard: if the employee currently has an unsent draft in WeChat's SessionTable
-            // for this target group, never overwrite or accidentally send their half-typed text!
-            if (!string.IsNullOrWhiteSpace(groupKey))
+            var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
+            if (!deskStatus.IsInteractive)
             {
-                string liveDraft = AppServices.WeChat4Sync.GetSessionDraft(null, groupKey);
+                return Fail(deskStatus.Message, sw);
+            }
+
+            // Draft collision guard: never overwrite an employee's unsent draft
+            if (!string.IsNullOrWhiteSpace(verifySessionKey))
+            {
+                string liveDraft = AppServices.WeChat4Sync.GetSessionDraft(null, verifySessionKey);
                 if (!string.IsNullOrWhiteSpace(liveDraft))
                 {
                     sw.Stop();
-                    string msg = $"检测到你在微信群「{cleanGroup}」输入框中存在未发送草稿，为防覆盖/误发已安全跳过本次自动写入。";
+                    string msg = $"检测到微信会话「{cleanTarget}」输入框存在未发送草稿，为防覆盖/误发已安全跳过。";
                     AppServices.Logs.Warn("AUTO", msg);
                     return new AutoReplyAutomationResult
                     {
@@ -458,187 +478,326 @@ namespace Client.Services
                     };
                 }
             }
-            int slowPad = config.SlowStableMode ? 260 : 0;
+
+            int slowPad = config.SlowStableMode ? 250 : 0;
             bool prevOverlayEnabled = ClickVisualOverlay.IsEnabled;
             ClickVisualOverlay.IsEnabled = config.ShowClickOverlay;
             string? savedClipboardText = config.RestoreClipboardAfterSend
                 ? Win32WindowHelper.TryGetClipboardUnicodeText()
                 : null;
+            bool touchedClipboard = false;
 
             AppServices.Logs.Info("AUTO",
-                $"开始写入微信回复：群「{cleanGroup}」，预开复用={(prepared?.Success == true ? "是" : "否")}，模式={(autoSend ? "粘贴并自动发送" : "仅粘贴待确认")}，长度={cleanReply.Length} 字");
+                $"开始执行微信统一发送：目标=「{cleanTarget}」({(isGroup ? "群聊" : "私聊")})，预开复用={(preparedSession?.Success == true ? "是" : "否")}，文本={cleanReply.Length}字，文件={validFiles.Count}，语音={(hasAudio ? "有" : "无")}，自动发送={(autoSend ? "是" : "仅粘贴")}");
 
             try
             {
                 if (CheckEscAborted(out var escRes, sw)) return escRes;
 
-                PreparedGroupSession? session = prepared;
+                PreparedGroupSession? session = null;
 
-                // Validate pre-opened session (ensure window still exists, foreground, and still on target group!)
-                if (session is { Success: true } &&
-                    string.Equals(session.GroupName, cleanGroup, StringComparison.OrdinalIgnoreCase) &&
-                    session.Hwnd != nint.Zero &&
-                    Win32WindowHelper.IsWindow(session.Hwnd))
+                if (isGroup)
                 {
-                    bool alreadyFg = Win32WindowHelper.GetForegroundWindow() == session.Hwnd;
-                    if (!alreadyFg)
+                    // Reuse pre-opened group session if valid & still on target group
+                    if (preparedSession is { Success: true } &&
+                        string.Equals(preparedSession.GroupName, cleanTarget, StringComparison.OrdinalIgnoreCase) &&
+                        preparedSession.Hwnd != nint.Zero &&
+                        Win32WindowHelper.IsWindow(preparedSession.Hwnd))
                     {
-                        _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
-                        await Task.Delay(140 + slowPad, ct);
-                    }
-
-                    if (!Win32WindowHelper.GetWindowRect(session.Hwnd, out var curRect) || curRect.Width < 300 || curRect.Height < 250)
-                    {
-                        session = null;
-                    }
-                    else
-                    {
-                        bool moved = Math.Abs(curRect.Left - session.WindowLeft) > 4 ||
-                                     Math.Abs(curRect.Top - session.WindowTop) > 4 ||
-                                     Math.Abs(curRect.Width - session.WindowWidth) > 4 ||
-                                     Math.Abs(curRect.Height - session.WindowHeight) > 4;
-
-                        if (config.VerifyGroupTitleBeforePaste)
+                        bool alreadyFg = Win32WindowHelper.GetForegroundWindow() == preparedSession.Hwnd;
+                        if (!alreadyFg)
                         {
-                            var topCheck = await CaptureTopBarRoiAsync(session.Hwnd, curRect, "发送前复核群标题", ct);
-                            bool stillTarget = topCheck is not null &&
-                                               VerifyOpenedChatTitle(topCheck.Value.Ocr, cleanGroup).Ok &&
-                                               HasIdleSearchPlaceholder(topCheck.Value.Ocr);
-                            if (!stillTarget)
-                            {
-                                AppServices.Logs.Warn("AUTO", $"等待 AI 期间微信窗口会话可能已变动，重新定位目标群「{cleanGroup}」...");
-                                session = null;
-                            }
+                            _ = Win32WindowHelper.EnsureWindowTrulyActive(preparedSession.Hwnd);
+                            await Task.Delay(140 + slowPad, ct);
                         }
 
-                        if (session is not null && moved)
+                        if (Win32WindowHelper.GetWindowRect(preparedSession.Hwnd, out var curRect) &&
+                            curRect.Width >= 300 && curRect.Height >= 250)
                         {
-                            uint dpi = Win32WindowHelper.GetDpiForWindow(session.Hwnd);
-                            double scale = dpi > 0 ? dpi / 96.0 : 1.0;
-                            var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(session.Hwnd, curRect, scale, ct);
-                            session = new PreparedGroupSession
+                            bool stillTarget = true;
+                            if (config.VerifyGroupTitleBeforePaste)
                             {
-                                Success = true,
-                                GroupName = cleanGroup,
-                                DetectedHeader = session.DetectedHeader,
-                                Hwnd = session.Hwnd,
-                                WindowLeft = curRect.Left,
-                                WindowTop = curRect.Top,
-                                WindowWidth = curRect.Width,
-                                WindowHeight = curRect.Height,
-                                InputX = inX,
-                                InputY = inY,
-                                SendX = sX,
-                                SendY = sY,
-                                HasSendButton = hasSend
+                                var topCheck = await CaptureTopBarRoiAsync(preparedSession.Hwnd, curRect, "发送前复核群标题", ct);
+                                stillTarget = topCheck is not null &&
+                                              VerifyOpenedChatTitle(topCheck.Value.Ocr, cleanTarget).Ok &&
+                                              HasIdleSearchPlaceholder(topCheck.Value.Ocr);
+                            }
+
+                            if (stillTarget)
+                            {
+                                bool moved = Math.Abs(curRect.Left - preparedSession.WindowLeft) > 4 ||
+                                             Math.Abs(curRect.Top - preparedSession.WindowTop) > 4 ||
+                                             Math.Abs(curRect.Width - preparedSession.WindowWidth) > 4 ||
+                                             Math.Abs(curRect.Height - preparedSession.WindowHeight) > 4;
+                                if (moved)
+                                {
+                                    uint dpiM = Win32WindowHelper.GetDpiForWindow(preparedSession.Hwnd);
+                                    double scaleM = dpiM > 0 ? dpiM / 96.0 : 1.0;
+                                    var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(preparedSession.Hwnd, curRect, scaleM, ct);
+                                    session = new PreparedGroupSession
+                                    {
+                                        Success = true,
+                                        GroupName = cleanTarget,
+                                        DetectedHeader = preparedSession.DetectedHeader,
+                                        Hwnd = preparedSession.Hwnd,
+                                        WindowLeft = curRect.Left,
+                                        WindowTop = curRect.Top,
+                                        WindowWidth = curRect.Width,
+                                        WindowHeight = curRect.Height,
+                                        InputX = inX,
+                                        InputY = inY,
+                                        SendX = sX,
+                                        SendY = sY,
+                                        HasSendButton = hasSend
+                                    };
+                                }
+                                else
+                                {
+                                    session = preparedSession;
+                                }
+                            }
+                            else
+                            {
+                                AppServices.Logs.Warn("AUTO", $"等待期间微信会话已变动，重新定位群「{cleanTarget}」...");
+                            }
+                        }
+                    }
+
+                    if (session is null)
+                    {
+                        session = await PrepareGroupChatAsync(cleanTarget, config, ct);
+                        if (session.WasCancelledByEsc)
+                        {
+                            sw.Stop();
+                            return new AutoReplyAutomationResult
+                            {
+                                Success = false,
+                                WasCancelledByEsc = true,
+                                Message = session.Message,
+                                ElapsedMs = sw.ElapsedMilliseconds
                             };
+                        }
+                        if (!session.Success)
+                        {
+                            return Fail(session.Message, sw);
                         }
                     }
                 }
                 else
                 {
-                    session = null;
-                }
+                    var (openOk, openMsg) = await OpenChatSessionInWeChatAsync(cleanKey, cleanTarget, isGroup: false, ct);
+                    if (!openOk) return Fail(openMsg, sw);
 
-                // If not prepared or user switched away during AI wait, run full PrepareGroupChatAsync now
-                if (session is null)
-                {
-                    session = await PrepareGroupChatAsync(cleanGroup, config, ct);
-                    if (session.WasCancelledByEsc)
-                    {
-                        sw.Stop();
-                        return new AutoReplyAutomationResult
-                        {
-                            Success = false,
-                            WasCancelledByEsc = true,
-                            Message = session.Message,
-                            ElapsedMs = sw.ElapsedMilliseconds
-                        };
-                    }
-                    if (!session.Success)
-                    {
-                        return Fail(session.Message, sw);
-                    }
-                }
+                    var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeChatWindowReadyAsync(slowPad, ct);
+                    if (!readyOk) return Fail(readyErr, sw);
 
-                if (CheckEscAborted(out escRes, sw)) return escRes;
-
-                // Click input box -> paste AI reply -> optionally click Send
-                Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "点击微信消息输入框");
-                await Task.Delay(130 + slowPad, ct);
-
-                if (CheckEscAborted(out escRes, sw)) return escRes;
-
-                if (!Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
-                {
-                    return Fail("无法将 AI 回复写入系统剪贴板，请检查是否有其他软件锁定剪贴板。", sw);
-                }
-
-                await Task.Delay(45, ct);
-                Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                AppServices.Logs.Info("AUTO", $"已将 AI 回复粘贴至群「{cleanGroup}」输入框（{cleanReply.Length} 字）。");
-                await Task.Delay(160 + slowPad, ct);
-
-                if (!autoSend)
-                {
-                    sw.Stop();
-                    AppServices.Logs.Success("AUTO", $"自动回复完成（人工确认模式）：已进入群「{cleanGroup}」并粘贴到输入框（操控耗时 {sw.ElapsedMilliseconds} ms）。");
-                    return new AutoReplyAutomationResult
+                    var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(hwnd, rawRect, scale, ct);
+                    session = new PreparedGroupSession
                     {
                         Success = true,
-                        WasSent = false,
-                        Message = $"已打开群「{cleanGroup}」并将 AI 回复粘贴到输入框（未自动发送，等待确认）。",
-                        ElapsedMs = sw.ElapsedMilliseconds,
-                        Session = session
+                        GroupName = cleanTarget,
+                        Hwnd = hwnd,
+                        WindowLeft = rawRect.Left,
+                        WindowTop = rawRect.Top,
+                        WindowWidth = rawRect.Width,
+                        WindowHeight = rawRect.Height,
+                        InputX = inX,
+                        InputY = inY,
+                        SendX = sX,
+                        SendY = sY,
+                        HasSendButton = hasSend
                     };
                 }
 
                 if (CheckEscAborted(out escRes, sw)) return escRes;
 
-                if (session.HasSendButton)
+                uint winDpi = Win32WindowHelper.GetDpiForWindow(session.Hwnd);
+                double winScale = winDpi > 0 ? winDpi / 96.0 : 1.0;
+                var sessionRect = new Win32WindowHelper.RECT
                 {
-                    Win32WindowHelper.LeftClickAt(session.SendX, session.SendY, session.Hwnd, "点击微信发送按钮");
-                }
-                else
+                    Left = session.WindowLeft,
+                    Top = session.WindowTop,
+                    Right = session.WindowLeft + session.WindowWidth,
+                    Bottom = session.WindowTop + session.WindowHeight
+                };
+
+                DateTimeOffset sentWindowStartUtc = DateTimeOffset.UtcNow;
+                var deliveredNotes = new List<string>(4);
+                bool usedNativeVoice = false;
+
+                // Step A: Files / images / videos via CF_HDROP paste
+                if (validFiles.Count > 0)
                 {
-                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                    AppServices.Logs.Info("AUTO", "已发送回车键提交群回复。");
+                    foreach (string fp in validFiles)
+                    {
+                        Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "点击微信输入框(媒体)", skipReactivate: true);
+                        await Task.Delay(120 + slowPad, ct);
+                        if (CheckEscAborted(out escRes, sw)) return escRes;
+
+                        touchedClipboard = true;
+                        if (!Win32WindowHelper.SetClipboardFileDropList(fp))
+                        {
+                            return Fail($"将文件写入剪贴板失败：{fp}", sw);
+                        }
+                        await Task.Delay(60, ct);
+                        Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+                        await Task.Delay(420 + slowPad, ct);
+
+                        if (autoSend)
+                        {
+                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                            await Task.Delay(240 + slowPad, ct);
+                            if (session.HasSendButton)
+                            {
+                                Win32WindowHelper.LeftClickAt(session.SendX, session.SendY, session.Hwnd, "点击微信发送(媒体)", skipReactivate: true);
+                                await Task.Delay(180 + slowPad, ct);
+                            }
+                            deliveredNotes.Add("媒体已发送");
+                        }
+                        else
+                        {
+                            deliveredNotes.Add("媒体已粘贴待确认");
+                        }
+                    }
                 }
 
-                await Task.Delay(150, ct);
+                // Step B: Text (with optional real OCR-verified @mentions in group)
+                if (!string.IsNullOrWhiteSpace(cleanReply))
+                {
+                    Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "点击微信消息输入框", skipReactivate: true);
+                    await Task.Delay(130 + slowPad, ct);
+                    if (CheckEscAborted(out escRes, sw)) return escRes;
+
+                    if (isGroup && atDisplayNames is { Count: > 0 })
+                    {
+                        foreach (string rawAt in atDisplayNames)
+                        {
+                            string atName = (rawAt ?? string.Empty).Trim();
+                            if (string.IsNullOrWhiteSpace(atName)) continue;
+                            await TypeVerifiedAtMentionAsync(session.Hwnd, sessionRect, session.InputX, session.InputY, atName, slowPad, ct);
+                        }
+                    }
+
+                    touchedClipboard = true;
+                    if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
+                    {
+                        await Task.Delay(45, ct);
+                        Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+                    }
+                    else
+                    {
+                        Win32WindowHelper.SendUnicodeText(cleanReply);
+                    }
+                    await Task.Delay(160 + slowPad, ct);
+
+                    if (autoSend)
+                    {
+                        if (CheckEscAborted(out escRes, sw)) return escRes;
+                        if (session.HasSendButton)
+                        {
+                            Win32WindowHelper.LeftClickAt(session.SendX, session.SendY, session.Hwnd, "点击微信发送按钮", skipReactivate: true);
+                        }
+                        else
+                        {
+                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                        }
+                        await Task.Delay(180 + slowPad, ct);
+                        deliveredNotes.Add("文本已发送");
+                    }
+                    else
+                    {
+                        deliveredNotes.Add("文本已粘贴待确认");
+                    }
+                }
+
+                // Step C: Voice (WeChat 4.x native green voice bubble via virtual cable, or file fallback)
+                if (hasAudio && voiceAudioPath is not null)
+                {
+                    if (!autoSend)
+                    {
+                        deliveredNotes.Add("语音已就绪（仅粘贴模式未触发录音发送）");
+                    }
+                    else
+                    {
+                        if (CheckEscAborted(out escRes, sw)) return escRes;
+                        var voiceRes = await SendVoiceInCurrentWindowAsync(
+                            session.Hwnd, sessionRect, winScale,
+                            session.InputX, session.InputY, session.SendX, session.SendY, session.HasSendButton,
+                            voiceAudioPath, slowPad, ct);
+                        if (voiceRes.Ok)
+                        {
+                            usedNativeVoice = voiceRes.UsedNativeBubble;
+                            deliveredNotes.Add(voiceRes.UsedNativeBubble ? "原生语音条已发送" : "语音文件已发送");
+                        }
+                        else
+                        {
+                            AppServices.Logs.Warn("VOICE", $"会话「{cleanTarget}」语音发送失败：{voiceRes.Message}");
+                            if (deliveredNotes.Count == 0) return Fail(voiceRes.Message, sw);
+                            deliveredNotes.Add($"语音失败({voiceRes.Message})");
+                        }
+                    }
+                }
+
+                // Step D: Post-send WAL verification
+                bool walConfirmed = false;
+                string walNote = string.Empty;
+                if (autoSend && verifyWal && !string.IsNullOrWhiteSpace(verifySessionKey) && !string.IsNullOrWhiteSpace(cleanReply))
+                {
+                    var (okWal, detailWal) = await AppServices.WeChat4Sync.VerifyGroupOutgoingMessageDeliveredAsync(
+                        verifySessionKey, cleanReply, sentWindowStartUtc, ct);
+                    walConfirmed = okWal;
+                    if (!string.IsNullOrWhiteSpace(detailWal)) walNote = " " + detailWal;
+                }
+
                 sw.Stop();
-                AppServices.Logs.Success("AUTO", $"已成功在群「{cleanGroup}」发送 AI 自动回复（操控耗时 {sw.ElapsedMilliseconds} ms）。");
+                string summary = deliveredNotes.Count > 0 ? string.Join("，", deliveredNotes) : (autoSend ? "已发送" : "已粘贴待确认");
+                if (!autoSend)
+                {
+                    AppServices.Logs.Success("AUTO", $"微信内容已粘贴至「{cleanTarget}」（{summary}，耗时 {sw.ElapsedMilliseconds} ms）。");
+                    return new AutoReplyAutomationResult
+                    {
+                        Success = true,
+                        WasSent = false,
+                        Message = $"已打开「{cleanTarget}」（{summary}）。",
+                        ElapsedMs = sw.ElapsedMilliseconds,
+                        Session = isGroup ? session : null
+                    };
+                }
+
+                AppServices.Logs.Success("AUTO", $"微信发送完成：目标=「{cleanTarget}」，{summary}，耗时 {sw.ElapsedMilliseconds} ms，WAL={(walConfirmed ? "已确权" : "已触发")}。");
                 return new AutoReplyAutomationResult
                 {
                     Success = true,
                     WasSent = true,
-                    Message = $"已在群「{cleanGroup}」自动发送回复。",
+                    VerifiedWal = walConfirmed,
+                    UsedNativeVoiceBubble = usedNativeVoice,
+                    Message = $"已向「{cleanTarget}」完成发送（{summary}）。{walNote}".Trim(),
                     ElapsedMs = sw.ElapsedMilliseconds,
-                    Session = session
+                    Session = isGroup ? session : null
                 };
             }
             catch (OperationCanceledException)
             {
                 sw.Stop();
-                AppServices.Logs.Warn("AUTO", $"群「{cleanGroup}」自动回复流程被取消（耗时 {sw.ElapsedMilliseconds} ms）。");
+                AppServices.Logs.Warn("AUTO", $"「{cleanTarget}」微信发送流程被取消（耗时 {sw.ElapsedMilliseconds} ms）。");
                 return new AutoReplyAutomationResult
                 {
                     Success = false,
                     WasCancelledByEsc = true,
-                    Message = "自动回复操作已取消。",
+                    Message = "微信发送操作已取消。",
                     ElapsedMs = sw.ElapsedMilliseconds
                 };
             }
             catch (Exception ex)
             {
                 sw.Stop();
-                AppServices.Logs.Error("AUTO", $"群「{cleanGroup}」微信界面自动操控异常：{ex.Message}");
+                AppServices.Logs.Error("AUTO", $"「{cleanTarget}」微信界面自动操控异常：{ex.Message}");
                 return Fail($"微信自动操作异常：{ex.Message}", sw);
             }
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlayEnabled;
-                if (config.RestoreClipboardAfterSend && savedClipboardText is not null)
+                if (touchedClipboard && config.RestoreClipboardAfterSend && savedClipboardText is not null)
                 {
                     try
                     {
@@ -651,170 +810,256 @@ namespace Client.Services
         }
 
         /// <summary>
-        /// Convenience single-shot wrapper (Prepares &amp; Delivers in one call).
+        /// Sends an audio clip inside the currently opened WeChat 4.x conversation window:
+        /// 1. Checks virtual sound card availability (CABLE Input / VB-Audio / user-selected device)
+        /// 2. Pre-decodes &amp; pads/chunks PCM (&gt;=1.35s, &lt;=54s per chunk)
+        /// 3. For each chunk: clicks the circular voice icon left of「发送」, verifies the green「↑」record-send circle
+        ///    via fast BGRA pixel detection, streams 1:1 PCM into the virtual sound card, then clicks the green「↑」circle!
+        /// 4. If virtual sound card is disabled/absent or voice icon cannot activate, transparently falls back to file paste.
         /// </summary>
-        public Task<AutoReplyAutomationResult> SendReplyToGroupAsync(
-            string groupName,
-            string replyText,
-            AutoReplyConfigData config,
-            bool? overrideAutoSend = null,
-            string? groupKey = null,
-            CancellationToken ct = default) =>
-            DeliverPreparedReplyAsync(null, groupName, replyText, config, overrideAutoSend, groupKey, ct);
+        private async Task<(bool Ok, bool UsedNativeBubble, string Message)> SendVoiceInCurrentWindowAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            double scale,
+            int inputX,
+            int inputY,
+            int sendX,
+            int sendY,
+            bool hasSendBtn,
+            string audioFilePath,
+            int slowPad,
+            CancellationToken ct)
+        {
+            var agentCfg = AppServices.AutoReplyAgent.Config;
+            var virtualDev = agentCfg.PreferNativeWeChatVoiceBubble
+                ? AppServices.VirtualAudio.ResolveTargetDevice(agentCfg.VirtualAudioDeviceName)
+                : null;
+
+            if (virtualDev is not null && hasSendBtn)
+            {
+                var (prepOk, chunks, prepErr) = await AppServices.VirtualAudio.PrepareAudioChunksForWeChatAsync(audioFilePath, 54.0, ct);
+                if (!prepOk || chunks.Count == 0)
+                {
+                    AppServices.Logs.Warn("VOICE", $"音频预处理失败，降级为文件发送：{prepErr}");
+                }
+                else
+                {
+                    // Switch system default microphone to paired virtual mic (CABLE Output) right before clicking WeChat's voice button,
+                    // and GUARANTEE restoring the user's original microphone immediately when done or aborted!
+                    using var micScope = agentCfg.AutoSwitchDefaultMicOnVoiceSend
+                        ? AppServices.VirtualAudio.BeginTemporaryDefaultCaptureScope(virtualDev.Name)
+                        : null;
+                    if (micScope is { Switched: true })
+                    {
+                        await Task.Delay(160, ct);
+                    }
+
+                    int sentChunks = 0;
+                    for (int ci = 0; ci < chunks.Count; ci++)
+                    {
+                        var chunk = chunks[ci];
+                        if (Win32WindowHelper.IsEscapePressed() || ct.IsCancellationRequested)
+                        {
+                            return (false, false, "用户按下 ESC 中止了语音发送。");
+                        }
+
+                        if (Win32WindowHelper.GetWindowRect(hwnd, out var latestRect) && latestRect.Width >= 300 && latestRect.Height >= 250)
+                        {
+                            rawRect = latestRect;
+                        }
+
+                        // Click the circular voice wave icon directly left of WeChat 4.x's「发送」button and confirm green「↑」appeared
+                        var (recActive, greenX, greenY, cancelX, cancelY) = await TryActivateWeChatVoiceRecorderAsync(
+                            hwnd, rawRect, scale, sendX, sendY, slowPad, ct);
+
+                        if (!recActive)
+                        {
+                            if (sentChunks > 0)
+                            {
+                                return (true, true, $"已发送 {sentChunks}/{chunks.Count} 段原生语音。");
+                            }
+                            AppServices.Logs.Warn("VOICE", "未检测到微信 4.x 底部录音绿色发送按钮（可能为旧版微信或输入框非空），自动降级为音频文件发送。");
+                            break;
+                        }
+
+                        AppServices.Logs.Info("VOICE",
+                            $"微信录音已就绪（绿钮=({greenX},{greenY})），正通过「{virtualDev.Name}」灌流第 {ci + 1}/{chunks.Count} 段语音（{chunk.DurationSeconds:F1} 秒）...");
+
+                        var (streamOk, streamErr) = await AppServices.VirtualAudio.StreamChunkToDeviceAsync(virtualDev.DeviceId, chunk, ct);
+                        if (!streamOk)
+                        {
+                            // Safely cancel recording via × button (or ESC) so partial noise is never sent
+                            if (cancelX > 0 && cancelY > 0)
+                            {
+                                Win32WindowHelper.LeftClickAt(cancelX, cancelY, hwnd, "取消微信语音录制", skipReactivate: true);
+                            }
+                            else
+                            {
+                                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
+                            }
+                            return (false, false, $"虚拟声卡灌流中止：{streamErr}");
+                        }
+
+                        await Task.Delay(120 + slowPad / 2, ct);
+                        Win32WindowHelper.LeftClickAt(greenX, greenY, hwnd, "点击微信绿色发送语音按钮", skipReactivate: true);
+                        sentChunks++;
+                        await Task.Delay(380 + slowPad, ct);
+                    }
+
+                    if (sentChunks == chunks.Count)
+                    {
+                        AppServices.Logs.Success("VOICE", $"原生绿色语音条发送成功（共 {sentChunks} 段，设备=「{virtualDev.Name}」）。");
+                        return (true, true, $"已通过虚拟声卡发出 {sentChunks} 条原生语音。");
+                    }
+                }
+            }
+            else if (agentCfg.PreferNativeWeChatVoiceBubble && virtualDev is null)
+            {
+                AppServices.Logs.Info("VOICE", "未检测到虚拟声卡播放设备（如 VB-CABLE Input），自动降级为发送音频文件。");
+            }
+
+            // Fallback: send synthesized audio as file attachment via CF_HDROP
+            Win32WindowHelper.LeftClickAt(inputX, inputY, hwnd, "点击微信输入框(音频文件)", skipReactivate: true);
+            await Task.Delay(120 + slowPad, ct);
+            if (!Win32WindowHelper.SetClipboardFileDropList(audioFilePath))
+            {
+                return (false, false, $"音频文件写入剪贴板失败：{audioFilePath}");
+            }
+            await Task.Delay(60, ct);
+            Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+            await Task.Delay(420 + slowPad, ct);
+            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+            await Task.Delay(220 + slowPad, ct);
+            if (hasSendBtn)
+            {
+                Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "点击微信发送(音频文件)", skipReactivate: true);
+                await Task.Delay(180 + slowPad, ct);
+            }
+            return (true, false, "已以音频文件方式发送。");
+        }
 
         /// <summary>
-        /// Bridge-level outbound RPA delivery for personal WeChat (supports private &amp; group text,
-        /// group @mentions, and image/video/file sending via CF_HDROP paste) with draft guard &amp; WAL confirmation.
+        /// Clicks the voice wave icon immediately left of「发送」in WeChat 4.x and verifies recording started
+        /// by locating the bright WeChat-green「↑」circle (#07C160) in the bottom-right composer strip.
         /// </summary>
-        public async Task<(bool Success, bool VerifiedWal, string Message)> SendBridgeMessageAsync(
-            string searchKey,
-            string expectedDisplayName,
-            bool isGroup,
-            string? text = null,
-            string? filePath = null,
-            IReadOnlyList<string>? atDisplayNames = null,
-            string? verifySessionKey = null,
-            CancellationToken ct = default)
+        private static async Task<(bool Active, int GreenX, int GreenY, int CancelX, int CancelY)> TryActivateWeChatVoiceRecorderAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            double scale,
+            int sendX,
+            int sendY,
+            int slowPad,
+            CancellationToken ct)
         {
-            var sw = Stopwatch.StartNew();
-            string cleanText = (text ?? string.Empty).Trim();
-            bool hasFile = !string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath);
-            if (string.IsNullOrWhiteSpace(cleanText) && !hasFile)
+            // Offsets from「发送」text center to the circular voice icon to its left
+            int[] leftOffsets = [(int)Math.Round(72 * scale), (int)Math.Round(86 * scale), (int)Math.Round(58 * scale)];
+
+            foreach (int dx in leftOffsets)
             {
-                return (false, false, "待发送的文本和文件均为空。");
-            }
+                int vx = sendX - dx;
+                int vy = sendY;
+                if (vx <= rawRect.Left + rawRect.Width * 0.35) continue;
 
-            var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
-            if (!deskStatus.IsInteractive)
-            {
-                return (false, false, deskStatus.Message);
-            }
+                ClickVisualOverlay.HideImmediately();
+                Win32WindowHelper.LeftClickAt(vx, vy, hwnd, "点击微信4.x语音录制按钮", skipReactivate: true);
+                await Task.Delay(280 + slowPad, ct);
 
-            var cfg = AppServices.GroupAutoReply.Config;
-            int slowPad = cfg.SlowStableMode ? 240 : 0;
-            bool prevOverlay = ClickVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = cfg.ShowClickOverlay;
-            string? savedClipboard = cfg.RestoreClipboardAfterSend
-                ? Win32WindowHelper.TryGetClipboardUnicodeText()
-                : null;
-            bool touchedClipboard = false;
-
-            try
-            {
-                // Draft collision guard (avoid overwriting employee's unsent draft)
-                if (!string.IsNullOrWhiteSpace(verifySessionKey))
+                var (found, gx, gy, cx, cy) = DetectWeChatRecordingGreenSendCircle(rawRect, sendX, sendY, scale);
+                if (found)
                 {
-                    string draft = AppServices.WeChat4Sync.GetSessionDraft(null, verifySessionKey);
-                    if (!string.IsNullOrWhiteSpace(draft))
-                    {
-                        return (false, false, $"目标会话输入框存在员工未发草稿，已自动避让以防覆盖。");
-                    }
-                }
-
-                // Step 1: Switch WeChat window to target private chat or group
-                var (openOk, openMsg) = await OpenChatSessionInWeChatAsync(searchKey, expectedDisplayName, isGroup, ct);
-                if (!openOk)
-                {
-                    return (false, false, openMsg);
-                }
-
-                var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeChatWindowReadyAsync(slowPad, ct);
-                if (!readyOk) return (false, false, readyErr);
-
-                // Step 2: Locate input box & Send button
-                var (inputX, inputY, sendX, sendY, hasSendBtn) = await LocateInputAndSendBoxAsync(hwnd, rawRect, scale, ct);
-                Win32WindowHelper.LeftClickAt(inputX, inputY, hwnd, "点击微信输入框(桥接发送)", skipReactivate: true);
-                await Task.Delay(120 + slowPad, ct);
-
-                DateTimeOffset sentWindowStartUtc = DateTimeOffset.UtcNow;
-
-                // Step 3A: Send image/video/file via CF_HDROP clipboard paste
-                if (hasFile && filePath is not null)
-                {
-                    touchedClipboard = true;
-                    if (!Win32WindowHelper.SetClipboardFileDropList(filePath))
-                    {
-                        return (false, false, $"将文件写入剪贴板失败：{filePath}");
-                    }
-                    await Task.Delay(60, ct);
-                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                    await Task.Delay(420 + slowPad, ct);
-
-                    // Confirm file send (WeChat 4.x pastes file/image into input box or send preview; Enter sends)
-                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                    await Task.Delay(250 + slowPad, ct);
-                    if (hasSendBtn)
-                    {
-                        Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "点击微信发送按钮(媒体)", skipReactivate: true);
-                        await Task.Delay(180 + slowPad, ct);
-                    }
-                }
-
-                // Step 3B: Send text (with optional OCR-verified @mentions in group)
-                if (!string.IsNullOrWhiteSpace(cleanText))
-                {
-                    if (isGroup && atDisplayNames is { Count: > 0 })
-                    {
-                        foreach (string rawAt in atDisplayNames)
-                        {
-                            string atName = (rawAt ?? string.Empty).Trim();
-                            if (string.IsNullOrWhiteSpace(atName)) continue;
-                            await TypeVerifiedAtMentionAsync(hwnd, rawRect, inputX, inputY, atName, slowPad, ct);
-                        }
-                    }
-
-                    touchedClipboard = true;
-                    if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
-                    {
-                        await Task.Delay(50, ct);
-                        Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                    }
-                    else
-                    {
-                        Win32WindowHelper.SendUnicodeText(cleanText);
-                    }
-                    await Task.Delay(180 + slowPad, ct);
-
-                    if (hasSendBtn)
-                    {
-                        Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "点击微信发送按钮(桥接)", skipReactivate: true);
-                    }
-                    else
-                    {
-                        Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                    }
-                }
-
-                // Step 4: Post-send WAL verification
-                bool walConfirmed = false;
-                if (!string.IsNullOrWhiteSpace(verifySessionKey) && !string.IsNullOrWhiteSpace(cleanText))
-                {
-                    var (okWal, _) = await AppServices.WeChat4Sync.VerifyGroupOutgoingMessageDeliveredAsync(
-                        verifySessionKey, cleanText, sentWindowStartUtc, ct);
-                    walConfirmed = okWal;
-                }
-
-                sw.Stop();
-                AppServices.Logs.Success("BRIDGE-WX",
-                    $"个人微信消息发送完成（目标=「{expectedDisplayName}」，耗时 {sw.ElapsedMilliseconds} ms，WAL确权={(walConfirmed ? "已确认" : "已触发")}）。");
-                return (true, walConfirmed, $"已向「{expectedDisplayName}」发送完成（{sw.ElapsedMilliseconds} ms）。");
-            }
-            catch (OperationCanceledException)
-            {
-                return (false, false, "个人微信发送已取消。");
-            }
-            catch (Exception ex)
-            {
-                return (false, false, $"个人微信发送异常：{ex.Message}");
-            }
-            finally
-            {
-                ClickVisualOverlay.IsEnabled = prevOverlay;
-                if (touchedClipboard && cfg.RestoreClipboardAfterSend && savedClipboard is not null)
-                {
-                    try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
+                    return (true, gx, gy, cx, cy);
                 }
             }
+
+            return (false, 0, 0, 0, 0);
+        }
+
+        private static (bool Found, int GreenX, int GreenY, int CancelX, int CancelY) DetectWeChatRecordingGreenSendCircle(
+            Win32WindowHelper.RECT rawRect,
+            int sendX,
+            int sendY,
+            double scale)
+        {
+            int stripW = Math.Clamp((int)Math.Round(300 * scale), 180, Math.Max(180, rawRect.Width / 2));
+            int stripH = Math.Clamp((int)Math.Round(68 * scale), 44, 120);
+            int left = Math.Max(rawRect.Left + 8, Math.Min(sendX + (int)Math.Round(68 * scale), rawRect.Right - 4) - stripW);
+            int top = Math.Max(rawRect.Top + 8, sendY - stripH / 2);
+            if (left + stripW > rawRect.Right) stripW = rawRect.Right - left;
+            if (top + stripH > rawRect.Bottom) stripH = rawRect.Bottom - top;
+            if (stripW < 80 || stripH < 30) return (false, 0, 0, 0, 0);
+
+            byte[]? bgra = Win32WindowHelper.CaptureScreenRectBgra(left, top, stripW, stripH);
+            if (bgra is null || bgra.Length < stripW * stripH * 4) return (false, 0, 0, 0, 0);
+
+            // 1. Scan rightmost ~90*scale px for the bright WeChat-green「↑」circle (#07C160: R≈7, G≈193, B≈96)
+            int rightZoneStart = Math.Max(0, stripW - (int)Math.Round(96 * scale));
+            long sumX = 0, sumY = 0;
+            int minGx = int.MaxValue, maxGx = int.MinValue, minGy = int.MaxValue, maxGy = int.MinValue;
+            int greenCount = 0;
+
+            for (int y = 0; y < stripH; y++)
+            {
+                int rowOff = y * stripW * 4;
+                for (int x = rightZoneStart; x < stripW; x++)
+                {
+                    int off = rowOff + x * 4;
+                    byte b = bgra[off];
+                    byte g = bgra[off + 1];
+                    byte r = bgra[off + 2];
+                    if (g >= 145 && (g - r) >= 55 && (g - b) >= 35)
+                    {
+                        sumX += x;
+                        sumY += y;
+                        greenCount++;
+                        if (x < minGx) minGx = x;
+                        if (x > maxGx) maxGx = x;
+                        if (y < minGy) minGy = y;
+                        if (y > maxGy) maxGy = y;
+                    }
+                }
+            }
+
+            int minPixels = (int)Math.Round(160 * scale * scale);
+            if (greenCount < minPixels) return (false, 0, 0, 0, 0);
+
+            int clusterW = maxGx - minGx + 1;
+            int clusterH = maxGy - minGy + 1;
+            // The green ↑ button is roughly circular (aspect ratio ~0.65..1.55, not a wide rectangular Send button!)
+            double aspect = clusterH > 0 ? (double)clusterW / clusterH : 9.9;
+            if (clusterW < 18 * scale || clusterH < 18 * scale || aspect > 1.65)
+            {
+                return (false, 0, 0, 0, 0);
+            }
+
+            // 2. Also confirm recording green waveform dots appear inside the pill to the left of the green circle
+            int dotsLeft = Math.Max(0, minGx - (int)Math.Round(175 * scale));
+            int dotsRight = Math.Max(dotsLeft, minGx - (int)Math.Round(14 * scale));
+            int dotGreenCount = 0;
+            for (int y = Math.Max(0, minGy); y <= Math.Min(stripH - 1, maxGy); y++)
+            {
+                int rowOff = y * stripW * 4;
+                for (int x = dotsLeft; x < dotsRight; x++)
+                {
+                    int off = rowOff + x * 4;
+                    byte b = bgra[off];
+                    byte g = bgra[off + 1];
+                    byte r = bgra[off + 2];
+                    if (g >= 140 && (g - r) >= 50 && (g - b) >= 30)
+                    {
+                        dotGreenCount++;
+                    }
+                }
+            }
+
+            if (dotGreenCount < (int)Math.Round(12 * scale))
+            {
+                return (false, 0, 0, 0, 0);
+            }
+
+            int gxScreen = left + (int)Math.Round((double)sumX / greenCount);
+            int gyScreen = top + (int)Math.Round((double)sumY / greenCount);
+            int cancelX = Math.Max(rawRect.Left + 24, gxScreen - (int)Math.Round(218 * scale));
+            return (true, gxScreen, gyScreen, cancelX, gyScreen);
         }
 
         /// <summary>

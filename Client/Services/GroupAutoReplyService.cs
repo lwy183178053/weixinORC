@@ -281,6 +281,20 @@ namespace Client.Services
             StateChanged?.Invoke();
         }
 
+        public bool TryGetWeChatGroupAutoReplyState(long groupId, out bool enabled)
+        {
+            lock (_stateLock)
+            {
+                if (_groupsById.TryGetValue(groupId, out var g))
+                {
+                    enabled = g.AutoReplyEnabled;
+                    return true;
+                }
+            }
+            enabled = false;
+            return false;
+        }
+
         public int GetEnabledGroupCount() => GetEnabledGroupCounts().Total;
 
         public (int WeChatCount, int WeComCount, int Total) GetEnabledGroupCounts()
@@ -295,10 +309,13 @@ namespace Client.Services
                      string.IsNullOrWhiteSpace(g.OwnerWxid) ||
                      string.Equals(g.OwnerWxid, activeWxid, StringComparison.OrdinalIgnoreCase)));
             }
+            var importedWeComKeys = AppServices.WeComSync.GetImportedGroupKeys();
             int wwCount;
             lock (_configLock)
             {
-                wwCount = Config.EnabledWeComGroupKeys.Count(k => !string.IsNullOrWhiteSpace(k));
+                wwCount = Config.EnabledWeComGroupKeys.Count(k =>
+                    !string.IsNullOrWhiteSpace(k) &&
+                    importedWeComKeys.Contains(k));
             }
             return (wxCount, wwCount, wxCount + wwCount);
         }
@@ -338,6 +355,35 @@ namespace Client.Services
                 }
                 AppServices.Logs.Info("REPLY", $"企微群「{groupName}」({conversationId}) AI 自动回复已设为：{(enabled ? "开启" : "关闭")}");
                 WeComGroupAutoReplyToggled?.Invoke(key, enabled);
+            }
+        }
+
+        public void RemoveWeComGroupAutoReplyKeys(IEnumerable<string> keys)
+        {
+            var removed = new List<string>();
+            lock (_configLock)
+            {
+                var set = new HashSet<string>(Config.EnabledWeComGroupKeys, StringComparer.OrdinalIgnoreCase);
+                foreach (var k in keys)
+                {
+                    if (!string.IsNullOrWhiteSpace(k) && set.Remove(k.Trim()))
+                    {
+                        removed.Add(k.Trim());
+                    }
+                }
+                if (removed.Count > 0)
+                {
+                    Config.EnabledWeComGroupKeys = set.ToList();
+                }
+            }
+
+            if (removed.Count > 0)
+            {
+                SaveConfig();
+                foreach (var k in removed)
+                {
+                    WeComGroupAutoReplyToggled?.Invoke(k, false);
+                }
             }
         }
 

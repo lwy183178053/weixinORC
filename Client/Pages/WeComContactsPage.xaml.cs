@@ -23,6 +23,7 @@ namespace Client.Pages
         private readonly ObservableCollection<ChatBubbleItem> _messages = [];
         private readonly HashSet<string> _collapsedCorps = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _checkedItemKeys = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ImageSource> _contactAvatarCache = new(StringComparer.OrdinalIgnoreCase);
 
         private List<WeComAccountSnapshot> _accounts = [];
         private WeComUser? _selectedUser;
@@ -171,6 +172,7 @@ namespace Client.Pages
                     bool isSelected = _selectedUser is not null &&
                                       string.Equals(_selectedUser.OwnerAccountId, u.OwnerAccountId, StringComparison.OrdinalIgnoreCase) &&
                                       string.Equals(_selectedUser.UserId, u.UserId, StringComparison.OrdinalIgnoreCase);
+                    _contactAvatarCache.TryGetValue(itemKey, out var cachedAvatar);
                     var row = new WeComSidebarRow
                     {
                         IsCorpHeader = false,
@@ -180,16 +182,27 @@ namespace Client.Pages
                         User = u,
                         IsActive = isSelected,
                         IsMultiSelectMode = _isMultiSelectMode,
-                        IsChecked = _checkedItemKeys.Contains(itemKey)
+                        IsChecked = _checkedItemKeys.Contains(itemKey),
+                        AvatarImage = cachedAvatar
                     };
                     if (isSelected) activeRow = row;
                     _rows.Add(row);
                 }
             }
 
-            EmptySidebarText.Text = !string.IsNullOrEmpty(q)
-                ? $"未找到「{q}」"
-                : "点上方「+」导入";
+            if (_rows.Count == 0)
+            {
+                if (!string.IsNullOrEmpty(q))
+                {
+                    EmptySidebarTitleText.Text = "未找到匹配联系人";
+                    EmptySidebarText.Text = $"没有与「{q}」相关的联系人或企业，请更换关键词重试";
+                }
+                else
+                {
+                    EmptySidebarTitleText.Text = "暂无已导入企微联系人";
+                    EmptySidebarText.Text = "点击上方「+」按企业勾选导入联系人，导入后即可同步与发送消息";
+                }
+            }
             EmptySidebarHint.Visibility = _rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
             if (_selectedUser is not null)
@@ -239,39 +252,59 @@ namespace Client.Pages
             var cts = new CancellationTokenSource();
             _avatarCts = cts;
 
-            var targets = _rows.Where(r => !r.IsCorpHeader && !string.IsNullOrWhiteSpace(r.AvatarUrl) && r.AvatarImage is null).Take(45).ToList();
+            var targets = _rows.Where(r => !r.IsCorpHeader && r.User is not null && r.AvatarImage is null).ToList();
             if (targets.Count == 0) return;
 
             _ = Task.Run(async () =>
             {
-                using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-                foreach (var row in targets)
+                using var gate = new SemaphoreSlim(4, 4);
+                var tasks = targets.Select(async row =>
                 {
-                    if (cts.IsCancellationRequested) break;
+                    await gate.WaitAsync(cts.Token);
                     try
                     {
-                        byte[] bytes = await http.GetByteArrayAsync(row.AvatarUrl, cts.Token);
-                        if (bytes.Length == 0) continue;
+                        if (cts.IsCancellationRequested || row.User is null) return;
+                        var reader = AppServices.WeComSync.GetReaderForAccount(row.User.OwnerAccountId);
+                        if (reader is null) return;
+
+                        byte[]? bytes = await reader.TryGetUserAvatarBytesAsync(
+                            row.User.UserId, row.User.AvatarUrl, row.User.ConversationId, cts.Token);
+                        if (bytes is null || bytes.Length == 0 || cts.IsCancellationRequested) return;
+
                         DispatcherQueue.TryEnqueue(async () =>
                         {
+                            if (cts.IsCancellationRequested || row.User is null) return;
                             try
                             {
                                 var bmp = await AvatarImageService.BytesToBitmapImageAsync(bytes);
-                                if (bmp is null) return;
+                                if (bmp is null || cts.IsCancellationRequested) return;
+                                _contactAvatarCache[row.ItemKey] = bmp;
                                 row.AvatarImage = bmp;
-                                if (_selectedUser is not null && row.User is not null &&
+                                if (_selectedUser is not null &&
+                                    string.Equals(_selectedUser.OwnerAccountId, row.User.OwnerAccountId, StringComparison.OrdinalIgnoreCase) &&
                                     string.Equals(_selectedUser.UserId, row.User.UserId, StringComparison.OrdinalIgnoreCase))
                                 {
                                     ProfileAvatarImage.Source = bmp;
                                     ProfileAvatarImage.Visibility = Visibility.Visible;
                                     ProfileAvatarInitial.Visibility = Visibility.Collapsed;
+                                    foreach (var b in _messages)
+                                    {
+                                        if (!b.IsOutgoing && b.SenderAvatar is null) b.SenderAvatar = bmp;
+                                    }
                                 }
                             }
                             catch { }
                         });
                     }
                     catch { }
-                }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                });
+
+                try { await Task.WhenAll(tasks); }
+                catch { }
             }, cts.Token);
         }
 
@@ -487,6 +520,9 @@ namespace Client.Pages
                 ? u.ConversationId
                 : reader.BuildSingleConversationId(u.UserId);
 
+            string contactKey = WeComSyncService.MakeContactKey(u.OwnerAccountId, u.UserId);
+            _contactAvatarCache.TryGetValue(contactKey, out var contactAvatar);
+
             var msgs = reader.ReadConversationMessages(convId, 200);
             foreach (var m in msgs)
             {
@@ -496,6 +532,7 @@ namespace Client.Pages
                     IsOutgoing = m.IsOutgoing,
                     SenderName = m.IsOutgoing ? "我" : u.DisplayName,
                     SenderInitial = u.DisplayName.Length > 0 ? u.DisplayName[..1].ToUpperInvariant() : "客",
+                    SenderAvatar = m.IsOutgoing ? null : contactAvatar,
                     Content = m.Content,
                     TimeLabel = m.SendTime > 0
                         ? DateTimeOffset.FromUnixTimeSeconds(m.SendTime).ToLocalTime().ToString("MM-dd HH:mm")
@@ -618,18 +655,25 @@ namespace Client.Pages
         private async void UploadChatImageButton_Click(object sender, RoutedEventArgs e)
         {
             if (_selectedUser is null) return;
-            var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.PicturesLibrary };
-            picker.FileTypeFilter.Add(".png");
-            picker.FileTypeFilter.Add(".jpg");
-            picker.FileTypeFilter.Add(".jpeg");
-            picker.FileTypeFilter.Add(".webp");
-            picker.FileTypeFilter.Add(".bmp");
-            WinRT.Interop.InitializeWithWindow.Initialize(picker, AppServices.MainWindowHandle);
-
-            var file = await picker.PickSingleFileAsync();
-            if (file is null) return;
-            var img = await ChatImageHelper.TryLoadFromFileAsync(file.Path);
-            if (img is not null) SetPendingChatImage(img);
+            string? path = Win32WindowHelper.PickImageFilePath(AppServices.MainWindowHandle);
+            if (string.IsNullOrWhiteSpace(path)) return;
+            try
+            {
+                var img = await ChatImageHelper.TryLoadFromFileAsync(path);
+                if (img is not null)
+                {
+                    SetPendingChatImage(img);
+                    SendStatusText.Text = $"已附加图片「{img.DisplayName}」，按 Enter 或点发送将自动发送到企业微信。";
+                }
+                else
+                {
+                    SendStatusText.Text = "读取图片失败，请选择 PNG / JPG / WebP 格式。";
+                }
+            }
+            catch (Exception ex)
+            {
+                SendStatusText.Text = $"加载图片异常：{ex.Message}";
+            }
         }
 
         private async void SendInputBox_Paste(object sender, TextControlPasteEventArgs e)
@@ -677,13 +721,15 @@ namespace Client.Pages
 
         private async Task SendCurrentDraftAsync()
         {
-            if (_selectedUser is null) return;
+            var target = _selectedUser;
+            if (target is null) return;
             string text = SendInputBox.Text.Trim();
             var pendingImg = _pendingChatImage;
             if (string.IsNullOrWhiteSpace(text) && pendingImg is null) return;
 
             SendMessageButton.IsEnabled = false;
-            SendStatusText.Text = "正在发送...";
+            UploadChatImageButton.IsEnabled = false;
+            SendStatusText.Text = $"正在通过 OCR 发送至企业微信「{target.DisplayName}」...";
             string? tempFilePath = null;
             try
             {
@@ -700,20 +746,20 @@ namespace Client.Pages
                     await File.WriteAllBytesAsync(tempFilePath, pendingImg.Bytes);
                 }
 
-                var reader = AppServices.WeComSync.GetReaderForAccount(_selectedUser.OwnerAccountId);
-                string convId = !string.IsNullOrWhiteSpace(_selectedUser.ConversationId)
-                    ? _selectedUser.ConversationId
-                    : reader?.BuildSingleConversationId(_selectedUser.UserId) ?? string.Empty;
+                var reader = AppServices.WeComSync.GetReaderForAccount(target.OwnerAccountId);
+                string convId = !string.IsNullOrWhiteSpace(target.ConversationId)
+                    ? target.ConversationId
+                    : reader?.BuildSingleConversationId(target.UserId) ?? string.Empty;
 
                 var sendRes = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
                 {
                     Platform = ImPlatform.WeCom,
                     IsGroup = false,
-                    TargetId = !string.IsNullOrWhiteSpace(convId) ? convId : _selectedUser.UserId,
-                    SearchKey = !string.IsNullOrWhiteSpace(_selectedUser.Remark) ? _selectedUser.Remark : _selectedUser.DisplayName,
-                    DisplayName = _selectedUser.DisplayName,
-                    AccountId = _selectedUser.OwnerAccountId,
-                    CorpName = _selectedUser.OwnerCorpName,
+                    TargetId = !string.IsNullOrWhiteSpace(convId) ? convId : target.UserId,
+                    SearchKey = !string.IsNullOrWhiteSpace(target.Remark) ? target.Remark : target.DisplayName,
+                    DisplayName = target.DisplayName,
+                    AccountId = target.OwnerAccountId,
+                    CorpName = target.OwnerCorpName,
                     Text = text,
                     FilePaths = !string.IsNullOrWhiteSpace(tempFilePath) ? [tempFilePath] : [],
                     AutoSend = true,
@@ -723,14 +769,20 @@ namespace Client.Pages
                 bool ok = sendRes.Success;
                 string msg = sendRes.Message;
 
-                SendStatusText.Text = ok ? string.Empty : msg;
                 WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
                 if (ok)
                 {
                     SendInputBox.Text = string.Empty;
                     ClearPendingChatImage();
+                    SendStatusText.Text = "已发送到企业微信，正在同步消息...";
+                    await Task.Delay(!string.IsNullOrWhiteSpace(tempFilePath) ? 800 : 350);
                     await LoadAllAccountsAsync(forceRefresh: true);
                     if (_selectedUser is not null) LoadConversationMessages(_selectedUser);
+                    SendStatusText.Text = string.Empty;
+                }
+                else
+                {
+                    SendStatusText.Text = msg;
                 }
             }
             catch (Exception ex)
@@ -744,7 +796,9 @@ namespace Client.Pages
                 {
                     try { File.Delete(tempFilePath); } catch { }
                 }
-                SendMessageButton.IsEnabled = _selectedUser is not null;
+                bool hasUser = _selectedUser is not null;
+                SendMessageButton.IsEnabled = hasUser;
+                UploadChatImageButton.IsEnabled = hasUser;
             }
         }
     }

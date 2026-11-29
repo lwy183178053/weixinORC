@@ -25,6 +25,7 @@ namespace Client.Pages
         private readonly HashSet<long> _selectedGroupIds = [];
         private readonly ObservableCollection<ChatBubbleItem> _currentMessages = [];
         private readonly ObservableCollection<GroupMemberDto> _currentMembers = [];
+        private readonly List<GroupMemberDto> _allCurrentMembers = [];
         private readonly HashSet<long> _locallyDeletedMessageIds = [];
         private PendingChatImage? _pendingChatImage;
         private CancellationTokenSource? _chatImageHydrationCts;
@@ -37,8 +38,6 @@ namespace Client.Pages
         private bool _isMultiSelectMode;
         private long _nextOlderMessageCursor;
         private bool _isLoadingOlderMessages;
-        private bool _isEditing;
-        private bool _isIncomingDirection;
 
         public GroupsPage()
         {
@@ -71,8 +70,8 @@ namespace Client.Pages
             AppServices.WeChat4Sync.AccountsUpdated += OnWeChatAccountsUpdated;
             AppServices.WeChat4Sync.SessionStatesUpdated += OnWeChatSessionStatesUpdated;
             AppServices.GroupAutoReply.GroupAutoReplyToggled += OnExternalGroupAutoReplyToggled;
-            UpdateDirectionToggleVisuals();
             ApplyLiveSessionStatesToGroups();
+            SyncAutoReplyStatesFromService();
             if (AppServices.WeChat4Sync.KnownAccounts.Count == 0 && AppServices.Backend.IsAuthenticated)
             {
                 _ = AppServices.WeChat4Sync.RefreshMonitoredCountsAsync();
@@ -97,6 +96,22 @@ namespace Client.Pages
             _memberAvatarHydrationCts?.Dispose();
             _memberAvatarHydrationCts = null;
             StopLocalVoiceRecordingUi(cancelAudio: true);
+        }
+
+        private void SyncAutoReplyStatesFromService()
+        {
+            foreach (var g in _allGroups)
+            {
+                if (AppServices.GroupAutoReply.TryGetWeChatGroupAutoReplyState(g.Id, out bool enabled))
+                {
+                    g.AutoReplyEnabled = enabled;
+                }
+            }
+            if (_selectedGroup is not null && AppServices.GroupAutoReply.TryGetWeChatGroupAutoReplyState(_selectedGroup.Id, out bool selEnabled))
+            {
+                _selectedGroup.AutoReplyEnabled = selEnabled;
+            }
+            UpdateAutoReplyToggleVisual(_selectedGroup?.AutoReplyEnabled == true);
         }
 
         private void OnExternalGroupAutoReplyToggled(long groupId, bool enabled)
@@ -224,7 +239,6 @@ namespace Client.Pages
 
         private void OnSettingsThemeChanged(bool _)
         {
-            UpdateDirectionToggleVisuals();
             UpdateAutoReplyToggleVisual(_selectedGroup?.AutoReplyEnabled == true);
             ApplyLiveSessionStatesToGroups();
             if (_selectedGroup is not null) UpdateGroupWelcomeSummaryUi(_selectedGroup);
@@ -252,6 +266,7 @@ namespace Client.Pages
                 }
                 else
                 {
+                    SyncAutoReplyStatesFromService();
                     StartGroupAvatarHydration(_allGroups);
                 }
             }
@@ -380,6 +395,19 @@ namespace Client.Pages
             SyncGroupRowStates();
             GroupsListView.ItemsSource = _filteredGroups;
             GroupsListView.Visibility = _filteredGroups.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (_filteredGroups.Count == 0)
+            {
+                if (!string.IsNullOrEmpty(q))
+                {
+                    EmptyListTitleText.Text = "未找到匹配群聊";
+                    EmptyListSubText.Text = $"没有与「{q}」相关的群聊，请更换关键词重试";
+                }
+                else
+                {
+                    EmptyListTitleText.Text = "暂无已导入群聊";
+                    EmptyListSubText.Text = "点击上方「+」从本地微信导入群聊，支持消息同步与 AI 自动回复";
+                }
+            }
             EmptyListHint.Visibility = _filteredGroups.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             UpdateGroupMultiSelectSummary();
 
@@ -427,9 +455,12 @@ namespace Client.Pages
         private async Task ActivateSelectedGroupAsync(GroupDto? selected)
         {
             SetMultiSelectMode(false);
-            SetEditMode(false);
             ClearPendingChatImage();
             ClearNewMessagesJumpHint();
+            if (MemberSearchBox is not null && !string.IsNullOrEmpty(MemberSearchBox.Text))
+            {
+                MemberSearchBox.Text = string.Empty;
+            }
             UpdateSelectedGroupUi();
 
             if (selected is not null)
@@ -448,6 +479,7 @@ namespace Client.Pages
             }
             else
             {
+                _allCurrentMembers.Clear();
                 _currentMembers.Clear();
                 _currentMessages.Clear();
                 _nextOlderMessageCursor = 0;
@@ -543,8 +575,8 @@ namespace Client.Pages
             OpenGroupInWeChatButton.IsEnabled = hasGroup;
             SearchMessagesButton.IsEnabled = hasGroup;
             AutoReplyToggleButton.IsEnabled = hasGroup;
-            EditGroupButton.IsEnabled = hasGroup;
             DeleteGroupButton.IsEnabled = hasGroup;
+            GroupHeaderActionsBar.Visibility = hasGroup ? Visibility.Visible : Visibility.Collapsed;
             EmptyDetailHint.Visibility = hasGroup ? Visibility.Collapsed : Visibility.Visible;
             ProfileTabContainer.Visibility = hasGroup ? Visibility.Visible : Visibility.Collapsed;
             UpdateAutoReplyToggleVisual(g?.AutoReplyEnabled == true);
@@ -598,18 +630,17 @@ namespace Client.Pages
 
             UpdateGroupWelcomeSummaryUi(g);
 
+            DetailGroupKeyMetaText.Text = $"group_key: {(string.IsNullOrWhiteSpace(g.GroupKey) ? $"#{g.Id}" : g.GroupKey)}";
             if (string.IsNullOrWhiteSpace(g.Note))
             {
-                ViewGroupNoteText.Text = "暂无员工群备注，点击上方编辑图标即可补充群属性与跟进计划。";
-                ViewGroupNoteText.Foreground = (Brush)Application.Current.Resources["TextMutedBrush"];
+                ViewGroupNoteText.Text = string.Empty;
+                ViewGroupNoteText.Visibility = Visibility.Collapsed;
             }
             else
             {
-                ViewGroupNoteText.Text = g.Note;
-                ViewGroupNoteText.Foreground = (Brush)Application.Current.Resources["TextPrimaryBrush"];
+                ViewGroupNoteText.Text = $"备注：{g.Note}";
+                ViewGroupNoteText.Visibility = Visibility.Visible;
             }
-
-            PopulateEditBoxes(g);
         }
 
         private void UpdateAutoReplyToggleVisual(bool enabled)
@@ -632,8 +663,8 @@ namespace Client.Pages
                 AutoReplyToggleDot.Fill = (Brush)Application.Current.Resources["TextMutedBrush"];
                 AutoReplyToggleText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
                 AutoReplyToggleText.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
-                AutoReplyToggleText.Text = "AI回复";
-                ToolTipService.SetToolTip(AutoReplyToggleButton, "点击开启：开启后，群内有人 @我 时将自动生成 AI 回复并写入微信");
+                AutoReplyToggleText.Text = "AI回复 关";
+                ToolTipService.SetToolTip(AutoReplyToggleButton, "点击开启：开启后，群内有人 @我 时将自动生成 AI 回复并发送");
             }
         }
 
@@ -655,6 +686,9 @@ namespace Client.Pages
                 target.AutoReplyEnabled = res.Data.AutoReplyEnabled;
                 UpdateAutoReplyToggleVisual(target.AutoReplyEnabled);
                 AppServices.GroupAutoReply.NotifyGroupAutoReplyChanged(target);
+                WorkbenchPage.Current?.ShowToast(target.AutoReplyEnabled
+                    ? $"✓ 已开启微信群「{target.DisplayName}」AI 自动回复"
+                    : $"已关闭微信群「{target.DisplayName}」AI 自动回复");
             }
             catch (Exception ex)
             {
@@ -679,10 +713,6 @@ namespace Client.Pages
                 ViewWelcomeStatusPill.Background = (Brush)Application.Current.Resources["SuccessBgBrush"];
                 ViewWelcomePreviewText.Text = effectiveTpl;
                 ViewWelcomePreviewText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
-
-                EditWelcomeStatusText.Text = "（已开启）";
-                EditWelcomeStatusText.Foreground = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                EditWelcomePreviewText.Text = $"模板：{effectiveTpl}";
             }
             else
             {
@@ -693,12 +723,6 @@ namespace Client.Pages
                     ? "未开启本群新人自动欢迎，点击「配置欢迎语」弹窗设置。"
                     : $"未开启（已存模板：{g.WelcomeTemplate.Trim()}）";
                 ViewWelcomePreviewText.Foreground = (Brush)Application.Current.Resources["TextMutedBrush"];
-
-                EditWelcomeStatusText.Text = "（未开启）";
-                EditWelcomeStatusText.Foreground = (Brush)Application.Current.Resources["TextMutedBrush"];
-                EditWelcomePreviewText.Text = string.IsNullOrWhiteSpace(g.WelcomeTemplate)
-                    ? "点击右侧按钮在弹窗中配置是否开启本群新人自动欢迎及固定欢迎语内容。"
-                    : $"未开启（已存模板：{g.WelcomeTemplate.Trim()}）";
             }
         }
 
@@ -881,83 +905,6 @@ namespace Client.Pages
             }
         }
 
-        private void PopulateEditBoxes(GroupDto g)
-        {
-            EditGroupNameBox.Text = g.GroupName;
-            EditMyNicknameBox.Text = g.MyNickname;
-            EditGroupKeyBox.Text = g.GroupKey;
-            EditMemberCountBox.Text = g.MemberCount > 0 ? g.MemberCount.ToString() : string.Empty;
-            EditMembersTextBox.Text = g.MembersText;
-            EditGroupNoteBox.Text = g.Note;
-        }
-
-        private void SetEditMode(bool editing)
-        {
-            _isEditing = editing;
-            ViewActionsBar.Visibility = editing ? Visibility.Collapsed : Visibility.Visible;
-            EditActionsBar.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
-            DetailViewModePanel.Visibility = editing ? Visibility.Collapsed : Visibility.Visible;
-            DetailEditModePanel.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        private void EditGroupButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_selectedGroup is null) return;
-            PopulateEditBoxes(_selectedGroup);
-            SetEditMode(true);
-        }
-
-        private void CancelEditButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_selectedGroup is not null)
-            {
-                PopulateEditBoxes(_selectedGroup);
-            }
-            SetEditMode(false);
-        }
-
-        private async void SaveGroupButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_selectedGroup is null) return;
-            string name = EditGroupNameBox.Text.Trim();
-            if (string.IsNullOrEmpty(name))
-            {
-                ShowDetailStatus("群组名称不能为空。", isError: true);
-                return;
-            }
-
-            _ = int.TryParse(EditMemberCountBox.Text.Trim(), out int count);
-            SaveGroupButton.IsEnabled = false;
-            try
-            {
-                var res = await AppServices.Backend.UpdateGroupAsync(_selectedGroup.Id, new CreateGroupRequest
-                {
-                    GroupName = name,
-                    GroupKey = EditGroupKeyBox.Text.Trim(),
-                    MyNickname = EditMyNicknameBox.Text.Trim(),
-                    MemberCount = Math.Max(0, count),
-                    MembersText = EditMembersTextBox.Text.Trim(),
-                    Note = EditGroupNoteBox.Text.Trim()
-                });
-
-                if (res.IsSuccess && res.Data is not null)
-                {
-                    long id = res.Data.Id;
-                    SetEditMode(false);
-                    await LoadGroupsAsync(id);
-                    ShowDetailStatus("✓ 群组信息与员工备注已保存。");
-                }
-                else
-                {
-                    ShowDetailStatus($"保存失败：{res.ErrorMessage}", isError: true);
-                }
-            }
-            finally
-            {
-                SaveGroupButton.IsEnabled = true;
-            }
-        }
-
         private async void DeleteGroupButton_Click(object sender, RoutedEventArgs e)
         {
             if (_selectedGroup is null) return;
@@ -1018,7 +965,6 @@ namespace Client.Pages
                     ? _selectedGroup.Id
                     : null;
 
-                SetEditMode(false);
                 await LoadGroupsAsync(keepId);
 
                 if (_selectedGroup is not null)
@@ -1080,14 +1026,14 @@ namespace Client.Pages
 
         private async Task LoadGroupMembersAsync(GroupDto group)
         {
-            var prevAvatars = _currentMembers
+            var prevAvatars = _allCurrentMembers
                 .Where(m => m.GroupId == group.Id && m.AvatarImage is not null && !string.IsNullOrWhiteSpace(m.AvatarUrl))
                 .ToDictionary(m => m.Id, m => (m.AvatarUrl, m.AvatarImage!));
 
             var members = await AppServices.Backend.ListAllGroupMembersAsync(group.Id);
             if (_selectedGroup?.Id != group.Id) return;
 
-            _currentMembers.Clear();
+            _allCurrentMembers.Clear();
             foreach (var m in members.AsEnumerable().Reverse())
             {
                 if (prevAvatars.TryGetValue(m.Id, out var cached) &&
@@ -1095,17 +1041,53 @@ namespace Client.Pages
                 {
                     m.AvatarImage = cached.Item2;
                 }
+                _allCurrentMembers.Add(m);
+            }
+
+            ApplyMembersFilter();
+            if (_allCurrentMembers.Count > 0)
+            {
+                StartMemberAvatarHydration(_allCurrentMembers.ToList());
+            }
+        }
+
+        private void MemberSearchBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyMembersFilter();
+
+        private void ApplyMembersFilter()
+        {
+            _currentMembers.Clear();
+            string q = MemberSearchBox?.Text.Trim() ?? string.Empty;
+            IEnumerable<GroupMemberDto> list = _allCurrentMembers;
+            if (!string.IsNullOrEmpty(q))
+            {
+                list = list.Where(m =>
+                    m.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    m.GroupNickname.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    m.WechatRemark.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    m.WechatName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    m.WechatAccount.Contains(q, StringComparison.OrdinalIgnoreCase));
+            }
+
+            foreach (var m in list)
+            {
                 _currentMembers.Add(m);
             }
 
-            bool hasStructured = _currentMembers.Count > 0;
-            StructuredMembersHeaderText.Text = $"已建档群成员 ({_currentMembers.Count})";
-            GroupMembersListView.Visibility = hasStructured ? Visibility.Visible : Visibility.Collapsed;
-            MembersTextFallbackCard.Visibility = hasStructured ? Visibility.Collapsed : Visibility.Visible;
-
-            if (hasStructured)
+            bool hasAny = _allCurrentMembers.Count > 0;
+            StructuredMembersHeaderText.Text = string.IsNullOrEmpty(q)
+                ? $"群成员 ({_allCurrentMembers.Count})"
+                : $"群成员 ({_currentMembers.Count}/{_allCurrentMembers.Count})";
+            GroupMembersListView.Visibility = _currentMembers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            MembersTextFallbackCard.Visibility = _currentMembers.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (hasAny && _currentMembers.Count == 0 && !string.IsNullOrEmpty(q))
             {
-                StartMemberAvatarHydration(_currentMembers.ToList());
+                ViewMembersText.Text = $"未找到包含「{q}」的群成员。";
+            }
+            else if (!hasAny && _selectedGroup is not null)
+            {
+                ViewMembersText.Text = string.IsNullOrWhiteSpace(_selectedGroup.MembersText)
+                    ? "暂无已建档成员，点击顶部「刷新同步」即可拉取群成员。"
+                    : _selectedGroup.MembersText;
             }
         }
 
@@ -1144,11 +1126,11 @@ namespace Client.Pages
 
         private GroupMemberDto? MatchGroupMember(string senderName)
         {
-            if (string.IsNullOrWhiteSpace(senderName) || _currentMembers.Count == 0) return null;
+            if (string.IsNullOrWhiteSpace(senderName) || _allCurrentMembers.Count == 0) return null;
             string s = senderName.Trim();
 
             // 1. Exact match
-            foreach (var m in _currentMembers)
+            foreach (var m in _allCurrentMembers)
             {
                 if ((!string.IsNullOrWhiteSpace(m.GroupNickname) && m.GroupNickname.Equals(s, StringComparison.OrdinalIgnoreCase)) ||
                     (!string.IsNullOrWhiteSpace(m.WechatRemark) && m.WechatRemark.Equals(s, StringComparison.OrdinalIgnoreCase)) ||
@@ -1159,7 +1141,7 @@ namespace Client.Pages
             }
 
             // 2. Normalized / fuzzy prefix match (handles OCR punctuation & truncated ellipsis names)
-            foreach (var m in _currentMembers)
+            foreach (var m in _allCurrentMembers)
             {
                 if (IsMemberMatchingSender(m, s)) return m;
             }
@@ -1847,33 +1829,6 @@ namespace Client.Pages
             ComposerHintText.Text = $"已移除 {targets.Count} 条群聊记录（待接入服务端删除接口后同步持久化）。";
         }
 
-        private void DirToggleBtn_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button btn && btn.Tag is string tag)
-            {
-                _isIncomingDirection = string.Equals(tag, "incoming", StringComparison.OrdinalIgnoreCase);
-                UpdateDirectionToggleVisuals();
-            }
-        }
-
-        private void UpdateDirectionToggleVisuals()
-        {
-            var activeBg = (Brush)Application.Current.Resources["BrandSoftBgBrush"];
-            var activeFg = (Brush)Application.Current.Resources["BrandPrimaryBrush"];
-            var inactiveBg = new SolidColorBrush(Colors.Transparent);
-            var inactiveFg = (Brush)Application.Current.Resources["TextSecondaryBrush"];
-
-            DirOutgoingBtn.Background = !_isIncomingDirection ? activeBg : inactiveBg;
-            DirOutgoingBtn.Foreground = !_isIncomingDirection ? activeFg : inactiveFg;
-            DirOutgoingBtn.FontWeight = !_isIncomingDirection ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-
-            DirIncomingBtn.Background = _isIncomingDirection ? activeBg : inactiveBg;
-            DirIncomingBtn.Foreground = _isIncomingDirection ? activeFg : inactiveFg;
-            DirIncomingBtn.FontWeight = _isIncomingDirection ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-
-            SenderNameBox.Visibility = _isIncomingDirection ? Visibility.Visible : Visibility.Collapsed;
-        }
-
         private async void MessageInputBox_KeyDown(object sender, KeyRoutedEventArgs e)
         {
             if (e.Key != VirtualKey.Enter) return;
@@ -1928,7 +1883,7 @@ namespace Client.Pages
                 if (loaded is not null)
                 {
                     SetPendingChatImage(loaded);
-                    ComposerHintText.Text = $"已附加图片「{loaded.DisplayName}」，按 Enter 或点发送即可插入。";
+                    ComposerHintText.Text = $"已附加图片「{loaded.DisplayName}」，按 Enter 或点发送将自动发送到微信群。";
                 }
                 else
                 {
@@ -2015,6 +1970,7 @@ namespace Client.Pages
         private async Task SendVoiceToGroupAsync(GroupDto target, string audioPath, string label)
         {
             SendVoiceButton.IsEnabled = false;
+            UploadChatImageButton.IsEnabled = false;
             SendMessageButton.IsEnabled = false;
             ComposerHintText.Text = $"正在向群「{target.DisplayName}」发送微信语音（{label}）...";
             WorkbenchPage.Current?.ShowToast($"正在通过虚拟声卡向群「{target.DisplayName}」发送语音...");
@@ -2033,8 +1989,12 @@ namespace Client.Pages
                     CallerTag = "UI-VOICE"
                 });
 
-                ComposerHintText.Text = res.Success ? string.Empty : res.Message;
+                ComposerHintText.Text = res.Success ? "语音已发送，正在同步群消息..." : res.Message;
                 WorkbenchPage.Current?.ShowToast(res.Success ? $"✓ {res.Message}" : res.Message, isError: !res.Success);
+                if (res.Success)
+                {
+                    _ = SyncWeChatGroupAfterSendAsync(target.Id, isMediaOrVoice: true);
+                }
             }
             catch (Exception ex)
             {
@@ -2045,6 +2005,7 @@ namespace Client.Pages
             {
                 bool hasGrp = _selectedGroup is not null;
                 SendVoiceButton.IsEnabled = hasGrp;
+                UploadChatImageButton.IsEnabled = hasGrp;
                 SendMessageButton.IsEnabled = hasGrp;
             }
         }
@@ -2073,7 +2034,7 @@ namespace Client.Pages
                     if (loaded is not null)
                     {
                         SetPendingChatImage(loaded);
-                        ComposerHintText.Text = "已从剪贴板附加图片，发送即可插入群聊记录。";
+                        ComposerHintText.Text = "已从剪贴板附加图片，按 Enter 或点发送将自动发送到微信群。";
                     }
                 }
             }
@@ -2090,49 +2051,100 @@ namespace Client.Pages
             var pendingImage = _pendingChatImage;
             if (string.IsNullOrEmpty(content) && pendingImage is null) return;
 
-            bool isIncoming = _isIncomingDirection;
-            string direction = isIncoming ? "incoming" : "outgoing";
-            string senderName = isIncoming
-                ? (string.IsNullOrWhiteSpace(SenderNameBox.Text) ? "群成员" : SenderNameBox.Text.Trim())
-                : (AppServices.Backend.CurrentEmployee?.DisplayName ?? "我");
-
             SendMessageButton.IsEnabled = false;
+            UploadChatImageButton.IsEnabled = false;
+            SendVoiceButton.IsEnabled = false;
+            ComposerHintText.Text = $"正在通过 OCR 发送至微信群「{target.DisplayName}」...";
+            string? tempFilePath = null;
             try
             {
-                string imageUrl = string.Empty;
-                if (pendingImage is not null)
+                if (pendingImage is { Bytes.Length: > 0 })
                 {
-                    ComposerHintText.Text = "正在上传图片...";
-                    var upRes = await AppServices.Backend.UploadChatImageAsync(pendingImage.Bytes);
-                    if (!upRes.IsSuccess || upRes.Data is null || string.IsNullOrWhiteSpace(upRes.Data.ImageUrl))
+                    string ext = ChatImageHelper.DetectMimeType(pendingImage.Bytes) switch
                     {
-                        ComposerHintText.Text = $"上传图片失败：{upRes.ErrorMessage}";
-                        return;
-                    }
-                    imageUrl = upRes.Data.ImageUrl;
+                        "image/png" => ".png",
+                        "image/gif" => ".gif",
+                        "image/webp" => ".webp",
+                        _ => ".jpg"
+                    };
+                    tempFilePath = Path.Combine(Path.GetTempPath(), $"wechat_send_{Guid.NewGuid():N}{ext}");
+                    await File.WriteAllBytesAsync(tempFilePath, pendingImage.Bytes);
                 }
 
-                var res = await AppServices.Backend.CreateGroupMessageAsync(target.Id, senderName, direction, content, imageUrl);
-                if (res.IsSuccess)
+                var sendRes = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
+                {
+                    Platform = ImPlatform.WeChat,
+                    IsGroup = true,
+                    TargetId = target.GroupKey,
+                    SearchKey = target.DisplayName,
+                    DisplayName = target.DisplayName,
+                    Text = content,
+                    FilePaths = !string.IsNullOrWhiteSpace(tempFilePath) ? [tempFilePath] : [],
+                    AutoSend = true,
+                    VerifyWal = true,
+                    CallerTag = "UI-WX-GROUP"
+                });
+
+                WorkbenchPage.Current?.ShowToast(sendRes.Success ? $"✓ {sendRes.Message}" : sendRes.Message, isError: !sendRes.Success);
+                if (sendRes.Success)
                 {
                     MessageInputBox.Text = string.Empty;
                     ClearPendingChatImage();
-                    ComposerHintText.Text = string.Empty;
-                    await RefreshGroupMessagesIncrementallyAsync(target);
-                    await LoadGroupsAsync(target.Id, preserveCurrentDetail: true);
+                    ComposerHintText.Text = "已发送到微信群，正在同步群消息...";
+                    _ = SyncWeChatGroupAfterSendAsync(target.Id, isMediaOrVoice: !string.IsNullOrWhiteSpace(tempFilePath));
                 }
                 else
                 {
-                    ComposerHintText.Text = $"发送失败：{res.ErrorMessage}";
+                    ComposerHintText.Text = sendRes.Message;
                 }
             }
             catch (Exception ex)
             {
                 ComposerHintText.Text = $"发送异常：{ex.Message}";
+                WorkbenchPage.Current?.ShowToast($"发送异常：{ex.Message}", isError: true);
             }
             finally
             {
-                SendMessageButton.IsEnabled = _selectedGroup is not null;
+                if (tempFilePath is not null)
+                {
+                    try { File.Delete(tempFilePath); } catch { }
+                }
+                bool hasGrp = _selectedGroup is not null;
+                SendMessageButton.IsEnabled = hasGrp;
+                UploadChatImageButton.IsEnabled = hasGrp;
+                SendVoiceButton.IsEnabled = hasGrp;
+            }
+        }
+
+        private async Task SyncWeChatGroupAfterSendAsync(long targetGroupId, bool isMediaOrVoice)
+        {
+            try
+            {
+                await Task.Delay(isMediaOrVoice ? 900 : 450);
+                var (ok, _, report) = await AppServices.WeChat4Sync.SyncImportedTargetsAsync(
+                    syncCustomers: false,
+                    syncGroups: true,
+                    isBackgroundAuto: true);
+                if (!ok || (report is not null && report.GroupMessagesInserted == 0))
+                {
+                    await Task.Delay(1500);
+                    await AppServices.WeChat4Sync.SyncImportedTargetsAsync(
+                        syncCustomers: false,
+                        syncGroups: true,
+                        isBackgroundAuto: true);
+                }
+
+                await RefreshAfterSyncAsync();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (_selectedGroup?.Id == targetGroupId)
+                {
+                    ComposerHintText.Text = string.Empty;
+                }
             }
         }
 

@@ -47,6 +47,8 @@ namespace Client.Controls
             _splitter.PointerCanceled += OnPointerCaptureLost;
             _splitter.PointerCaptureLost += OnPointerCaptureLost;
             _stageGrid.SizeChanged += OnStageSizeChanged;
+            _stageGrid.Loaded += (_, _) => ClampComposerHeight();
+            _stageGrid.Unloaded += (_, _) => _isDragging = false;
         }
 
         public static ComposerResizeController Attach(
@@ -92,12 +94,20 @@ namespace Client.Controls
             _isDragging = false;
         }
 
-        private void OnStageSizeChanged(object sender, SizeChangedEventArgs e)
+        private void OnStageSizeChanged(object sender, SizeChangedEventArgs e) => ClampComposerHeight();
+
+        private void ClampComposerHeight()
         {
-            double maxAllowed = Math.Min(_maxHeight, Math.Max(_minHeight, _stageGrid.ActualHeight - _minChatHeight));
-            if (_composerRow.Height.IsAbsolute && _composerRow.Height.Value > maxAllowed)
+            double stageH = _stageGrid.ActualHeight;
+            if (double.IsNaN(stageH) || stageH <= 0) return;
+            double maxAllowed = Math.Min(_maxHeight, Math.Max(_minHeight, stageH - _minChatHeight));
+            if (_composerRow.Height.IsAbsolute)
             {
-                _composerRow.Height = new GridLength(Math.Max(_minHeight, maxAllowed));
+                double clamped = Math.Clamp(_composerRow.Height.Value, _minHeight, Math.Max(_minHeight, maxAllowed));
+                if (Math.Abs(_composerRow.Height.Value - clamped) >= 1)
+                {
+                    _composerRow.Height = new GridLength(Math.Round(clamped));
+                }
             }
         }
     }

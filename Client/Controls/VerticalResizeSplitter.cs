@@ -65,7 +65,9 @@ namespace Client.Controls
         {
             bool active = _isDragging || _isHovering;
             _indicatorLine.Width = active ? 2 : 1;
-            _indicatorLine.Background = active ? _activeLineBrush : _restLineBrush;
+            var rest = Application.Current?.Resources["AppBorderBrush"] as Brush ?? _restLineBrush;
+            var highlight = Application.Current?.Resources["BrandPrimaryBrush"] as Brush ?? _activeLineBrush;
+            _indicatorLine.Background = active ? highlight : rest;
             Background = active ? _hoverBgBrush : _transparentBrush;
         }
     }
@@ -138,6 +140,14 @@ namespace Client.Controls
             WireSplitter(_leftSplitter, isLeft: true);
             WireSplitter(_rightSplitter, isLeft: false);
             _rootGrid.SizeChanged += (_, _) => ClampColumnsToAvailableWidth();
+            _rootGrid.Loaded += (_, _) => ClampColumnsToAvailableWidth();
+            _rootGrid.Unloaded += (_, _) =>
+            {
+                _draggingLeft = false;
+                _draggingRight = false;
+                _leftSplitter.SetDragging(false);
+                _rightSplitter.SetDragging(false);
+            };
         }
 
         public static ThreePaneResizeController Attach(
@@ -246,20 +256,39 @@ namespace Client.Controls
         private void ClampColumnsToAvailableWidth()
         {
             double available = GetAvailablePaneWidth();
-            if (available <= 0) return;
+            if (double.IsNaN(available) || available < 120) return;
+
+            double minSum = _leftMin + _centerMin + _rightMin;
+            double effLeftMin = _leftMin;
+            double effCenterMin = _centerMin;
+            double effRightMin = _rightMin;
+
+            // On unusually small displays or high DPI where available width dips below nominal minimum sum,
+            // soften column MinWidths proportionally so the right pane never overflows or clips off-screen.
+            if (available < minSum)
+            {
+                double ratio = available / minSum;
+                effLeftMin = Math.Max(140, Math.Floor(_leftMin * ratio));
+                effRightMin = Math.Max(180, Math.Floor(_rightMin * ratio));
+                effCenterMin = Math.Max(220, Math.Floor(available - effLeftMin - effRightMin));
+            }
+
+            if (Math.Abs(_leftCol.MinWidth - effLeftMin) >= 1) _leftCol.MinWidth = effLeftMin;
+            if (Math.Abs(_centerCol.MinWidth - effCenterMin) >= 1) _centerCol.MinWidth = effCenterMin;
+            if (Math.Abs(_rightCol.MinWidth - effRightMin) >= 1) _rightCol.MinWidth = effRightMin;
 
             double leftW = _leftCol.Width.IsAbsolute ? _leftCol.Width.Value : _leftDefault;
             double rightW = _rightCol.Width.IsAbsolute ? _rightCol.Width.Value : _rightDefault;
 
-            leftW = Math.Clamp(leftW, _leftMin, _leftMax);
-            rightW = Math.Clamp(rightW, _rightMin, _rightMax);
+            leftW = Math.Clamp(leftW, effLeftMin, _leftMax);
+            rightW = Math.Clamp(rightW, effRightMin, _rightMax);
 
-            double maxSideTotal = available - _centerMin;
+            double maxSideTotal = Math.Max(effLeftMin + effRightMin, available - effCenterMin);
             if (leftW + rightW > maxSideTotal)
             {
                 double excess = (leftW + rightW) - maxSideTotal;
-                double leftSlack = Math.Max(0, leftW - _leftMin);
-                double rightSlack = Math.Max(0, rightW - _rightMin);
+                double leftSlack = Math.Max(0, leftW - effLeftMin);
+                double rightSlack = Math.Max(0, rightW - effRightMin);
                 double totalSlack = leftSlack + rightSlack;
 
                 if (totalSlack > 0.5)
@@ -267,13 +296,13 @@ namespace Client.Controls
                     double trim = Math.Min(excess, totalSlack);
                     double leftTrim = trim * (leftSlack / totalSlack);
                     double rightTrim = trim - leftTrim;
-                    leftW = Math.Max(_leftMin, leftW - leftTrim);
-                    rightW = Math.Max(_rightMin, rightW - rightTrim);
+                    leftW = Math.Max(effLeftMin, leftW - leftTrim);
+                    rightW = Math.Max(effRightMin, rightW - rightTrim);
                 }
                 else
                 {
-                    leftW = _leftMin;
-                    rightW = _rightMin;
+                    leftW = effLeftMin;
+                    rightW = effRightMin;
                 }
             }
 

@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Net.Http;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 
 namespace Client.Services.WeComDb
@@ -27,8 +30,26 @@ namespace Client.Services.WeComDb
         private readonly Dictionary<string, WeComGroup> _groupsByConvId = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, WeComGroup> _groupsByRoomId = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _singleConvByPeerId = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, byte[]> _conversationAvatarBlobs = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _localAvatorFilesByUrlKey = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte[]?> _avatarBytesCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly HttpClient AvatarHttpClient = CreateAvatarHttpClient();
         private SqliteConnection? _msgConn;
         private bool _disposed;
+
+        private static HttpClient CreateAvatarHttpClient()
+        {
+            var handler = new HttpClientHandler
+            {
+                AllowAutoRedirect = true,
+                AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate
+            };
+            var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(6) };
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
+            client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+            return client;
+        }
 
         public WeComReader(string decryptedDir, string accountId, string accountPath)
         {
@@ -75,6 +96,7 @@ namespace Client.Services.WeComDb
             ResolveSelfCorpIdentity();
             AnnotateSessionMessageStats();
             ApplyOwnerCorpMetadata();
+            LoadLocalAvatarCaches();
         }
 
         private void LoadCompanies(string companyDbPath)
@@ -1177,6 +1199,441 @@ namespace Client.Services.WeComDb
                 if (!char.IsWhiteSpace(c)) sb.Append(char.ToLowerInvariant(c));
             }
             return sb.ToString();
+        }
+
+        // =========================================================================
+        // Local Avatar Cache (avatar_store_v3.db + Avator\*.db) + Smart HTTP + 9-Grid Collage
+        // =========================================================================
+
+        private void LoadLocalAvatarCaches()
+        {
+            if (string.IsNullOrWhiteSpace(AccountPath) || !Directory.Exists(AccountPath)) return;
+
+            // 1. Load pre-rendered conversation avatars from Data\avatar_store_v3.db (unencrypted SQLite)
+            string avatarStorePath = Path.Combine(AccountPath, "Data", "avatar_store_v3.db");
+            if (File.Exists(avatarStorePath))
+            {
+                ReadUnencryptedLiveSqliteReadOnly(avatarStorePath, conn =>
+                {
+                    var tables = ListTables(conn);
+                    if (!tables.Contains("conversation_avatar_table")) return;
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "SELECT conversation_id, buffer FROM conversation_avatar_table";
+                    using var r = cmd.ExecuteReader();
+                    while (r.Read())
+                    {
+                        string cid = ReadSafeString(r, 0);
+                        byte[] buf = ReadSafeBytes(r, 1);
+                        if (!string.IsNullOrWhiteSpace(cid) && IsValidImageBytes(buf))
+                        {
+                            _conversationAvatarBlobs[cid] = buf;
+                        }
+                    }
+                });
+            }
+
+            // 2. Load URL -> local cached image file mappings from Avator\*.db (unencrypted SQLite)
+            string avatorDir = Path.Combine(AccountPath, "Avator");
+            if (Directory.Exists(avatorDir))
+            {
+                try
+                {
+                    foreach (string dbFile in Directory.EnumerateFiles(avatorDir, "*.db"))
+                    {
+                        ReadUnencryptedLiveSqliteReadOnly(dbFile, conn =>
+                        {
+                            var tables = ListTables(conn);
+                            if (!tables.Contains("mapping")) return;
+                            using var cmd = conn.CreateCommand();
+                            cmd.CommandText = "SELECT key, file_name FROM mapping";
+                            using var r = cmd.ExecuteReader();
+                            while (r.Read())
+                            {
+                                string urlKey = ReadSafeString(r, 0);
+                                string relFile = ReadSafeString(r, 1);
+                                if (string.IsNullOrWhiteSpace(urlKey) || string.IsNullOrWhiteSpace(relFile)) continue;
+
+                                string fullPath = Path.Combine(avatorDir, relFile.Replace('/', Path.DirectorySeparatorChar));
+                                if (!File.Exists(fullPath)) continue;
+
+                                _localAvatorFilesByUrlKey[urlKey.Trim()] = fullPath;
+                                string normKey = NormalizeAvatarUrlKey(urlKey);
+                                if (!string.IsNullOrEmpty(normKey))
+                                {
+                                    _localAvatorFilesByUrlKey[normKey] = fullPath;
+                                }
+                            }
+                        });
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void ReadUnencryptedLiveSqliteReadOnly(string srcDbPath, Action<SqliteConnection> readAction)
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "weixinORC_wecom_av", Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpDir);
+                string dstDb = Path.Combine(tmpDir, Path.GetFileName(srcDbPath));
+                CopyFileAllowShared(srcDbPath, dstDb);
+                if (File.Exists(srcDbPath + "-wal")) CopyFileAllowShared(srcDbPath + "-wal", dstDb + "-wal");
+                if (File.Exists(srcDbPath + "-shm")) CopyFileAllowShared(srcDbPath + "-shm", dstDb + "-shm");
+
+                using var conn = OpenReadOnly(dstDb);
+                if (conn is not null)
+                {
+                    readAction(conn);
+                }
+            }
+            catch { }
+            finally
+            {
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true); } catch { }
+            }
+        }
+
+        private static void CopyFileAllowShared(string src, string dst)
+        {
+            using var input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var output = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None);
+            input.CopyTo(output);
+        }
+
+        /// <summary>
+        /// Resolves a WeCom user/contact/member avatar using a fast 3-tier cascade:
+        /// 1. Local Avator\*.db file cache (exact or normalized URL ignoring size suffix / scheme)
+        /// 2. Local Data\avatar_store_v3.db conversation PNG blob (S:&lt;id1&gt;_&lt;id2&gt;)
+        /// 3. Smart HTTPS download with Tencent CDN size-suffix fallbacks (/132, /60, /0) &amp; image header validation.
+        /// </summary>
+        public async Task<byte[]?> TryGetUserAvatarBytesAsync(
+            string? userId,
+            string? avatarUrl = null,
+            string? singleConvId = null,
+            CancellationToken ct = default)
+        {
+            string uid = (userId ?? string.Empty).Trim();
+            WeComUser? user = !string.IsNullOrEmpty(uid) ? FindUser(uid) : null;
+            string url = !string.IsNullOrWhiteSpace(avatarUrl) ? avatarUrl.Trim() : (user?.AvatarUrl?.Trim() ?? string.Empty);
+            string convId = !string.IsNullOrWhiteSpace(singleConvId)
+                ? singleConvId.Trim()
+                : (!string.IsNullOrWhiteSpace(user?.ConversationId)
+                    ? user.ConversationId.Trim()
+                    : (!string.IsNullOrEmpty(uid) ? BuildSingleConversationId(uid) : string.Empty));
+
+            string cacheKey = !string.IsNullOrEmpty(uid)
+                ? "u:" + uid
+                : (!string.IsNullOrEmpty(url) ? "url:" + url : "c:" + convId);
+            if (string.IsNullOrEmpty(cacheKey) || cacheKey.EndsWith(':')) return null;
+
+            if (_avatarBytesCache.TryGetValue(cacheKey, out var cached))
+            {
+                return cached;
+            }
+
+            // Tier 1: Local Avator\*.db cached file
+            byte[]? localUrlBytes = TryReadLocalAvatorFileByUrl(url);
+            if (localUrlBytes is not null)
+            {
+                _avatarBytesCache[cacheKey] = localUrlBytes;
+                return localUrlBytes;
+            }
+
+            // Tier 2: Local avatar_store_v3.db single conversation blob
+            if (TryGetConversationBlob(convId, uid, out var convBlob))
+            {
+                _avatarBytesCache[cacheKey] = convBlob;
+                return convBlob;
+            }
+
+            // Tier 3: Smart network download with scheme upgrade & size-suffix fallbacks
+            if (!string.IsNullOrWhiteSpace(url))
+            {
+                byte[]? netBytes = await TryDownloadAvatarUrlWithFallbacksAsync(url, ct);
+                if (netBytes is not null)
+                {
+                    _avatarBytesCache[cacheKey] = netBytes;
+                    return netBytes;
+                }
+            }
+
+            _avatarBytesCache[cacheKey] = null;
+            return null;
+        }
+
+        /// <summary>
+        /// Resolves a WeCom group avatar on par with personal WeChat:
+        /// 1. Explicit custom group avatar URL if configured
+        /// 2. Crisp 192x192 9-grid / 4-grid collage composed from up to 9 group members (identical to WeChat 4.x)
+        /// 3. Pre-rendered group PNG stored in local Data\avatar_store_v3.db (R:&lt;room_id&gt;)
+        /// 4. Single available member avatar fallback.
+        /// </summary>
+        public async Task<byte[]?> TryGetGroupAvatarOrCollageBytesAsync(WeComGroup group, CancellationToken ct = default)
+        {
+            if (group is null || string.IsNullOrWhiteSpace(group.ConversationId)) return null;
+            string cacheKey = "g:" + group.ConversationId;
+            if (_avatarBytesCache.TryGetValue(cacheKey, out var cached))
+            {
+                return cached;
+            }
+
+            // 1. Custom group avatar URL if set
+            if (!string.IsNullOrWhiteSpace(group.AvatarUrl))
+            {
+                byte[]? custom = TryReadLocalAvatorFileByUrl(group.AvatarUrl)
+                    ?? await TryDownloadAvatarUrlWithFallbacksAsync(group.AvatarUrl, ct);
+                if (custom is not null)
+                {
+                    _avatarBytesCache[cacheKey] = custom;
+                    return custom;
+                }
+            }
+
+            // 2. Collect up to 9 member avatars (prioritize members with URL or local cache) and compose crisp 192x192 9-grid collage
+            var candidateMembers = group.Members
+                .OrderByDescending(m => !string.IsNullOrWhiteSpace(m.AvatarUrl) || HasLocalUserAvatar(m.UserId, m.AvatarUrl))
+                .Take(16)
+                .ToList();
+
+            var memberBytes = new List<byte[]>(9);
+            if (candidateMembers.Count > 0)
+            {
+                using var gate = new SemaphoreSlim(4, 4);
+                var fetched = new byte[]?[candidateMembers.Count];
+                var tasks = new List<Task>(candidateMembers.Count);
+                for (int i = 0; i < candidateMembers.Count; i++)
+                {
+                    int idx = i;
+                    var member = candidateMembers[idx];
+                    tasks.Add(Task.Run(async () =>
+                    {
+                        await gate.WaitAsync(ct);
+                        try
+                        {
+                            fetched[idx] = await TryGetUserAvatarBytesAsync(member.UserId, member.AvatarUrl, null, ct);
+                        }
+                        catch { }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    }, ct));
+                }
+
+                try { await Task.WhenAll(tasks); }
+                catch { }
+
+                foreach (var b in fetched)
+                {
+                    if (b is not null && IsValidImageBytes(b))
+                    {
+                        memberBytes.Add(b);
+                        if (memberBytes.Count >= 9) break;
+                    }
+                }
+            }
+
+            if (memberBytes.Count >= 2 || (group.Members.Count <= 1 && memberBytes.Count == 1))
+            {
+                byte[]? collage = await AvatarImageService.BuildWeChatGroupCollagePngAsync(memberBytes, canvasSize: 192);
+                if (collage is not null)
+                {
+                    _avatarBytesCache[cacheKey] = collage;
+                    return collage;
+                }
+            }
+
+            // 3. Fallback to official WeCom pre-rendered group avatar PNG in Data\avatar_store_v3.db
+            if (_conversationAvatarBlobs.TryGetValue(group.ConversationId, out var storePng) && IsValidImageBytes(storePng))
+            {
+                _avatarBytesCache[cacheKey] = storePng;
+                return storePng;
+            }
+
+            // 4. Single member fallback if only 1 member avatar could be resolved
+            if (memberBytes.Count == 1)
+            {
+                _avatarBytesCache[cacheKey] = memberBytes[0];
+                return memberBytes[0];
+            }
+
+            _avatarBytesCache[cacheKey] = null;
+            return null;
+        }
+
+        private bool HasLocalUserAvatar(string? userId, string? avatarUrl)
+        {
+            if (!string.IsNullOrWhiteSpace(avatarUrl))
+            {
+                string trimmed = avatarUrl.Trim();
+                if (_localAvatorFilesByUrlKey.ContainsKey(trimmed)) return true;
+                string norm = NormalizeAvatarUrlKey(trimmed);
+                if (!string.IsNullOrEmpty(norm) && _localAvatorFilesByUrlKey.ContainsKey(norm)) return true;
+            }
+            if (!string.IsNullOrWhiteSpace(userId))
+            {
+                string conv = BuildSingleConversationId(userId.Trim());
+                if (!string.IsNullOrEmpty(conv) && _conversationAvatarBlobs.ContainsKey(conv)) return true;
+            }
+            return false;
+        }
+
+        private byte[]? TryReadLocalAvatorFileByUrl(string? avatarUrl)
+        {
+            if (string.IsNullOrWhiteSpace(avatarUrl)) return null;
+            string trimmed = avatarUrl.Trim();
+            string? filePath = null;
+            if (!_localAvatorFilesByUrlKey.TryGetValue(trimmed, out filePath))
+            {
+                string norm = NormalizeAvatarUrlKey(trimmed);
+                if (!string.IsNullOrEmpty(norm))
+                {
+                    _localAvatorFilesByUrlKey.TryGetValue(norm, out filePath);
+                }
+            }
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return null;
+
+            try
+            {
+                using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length < 64 || fs.Length > 8 * 1024 * 1024) return null;
+                byte[] bytes = new byte[fs.Length];
+                fs.ReadExactly(bytes);
+                return IsValidImageBytes(bytes) ? bytes : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private bool TryGetConversationBlob(string convId, string peerUserId, out byte[] blob)
+        {
+            if (!string.IsNullOrWhiteSpace(convId) && _conversationAvatarBlobs.TryGetValue(convId, out var b1) && IsValidImageBytes(b1))
+            {
+                blob = b1;
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(peerUserId) && !string.IsNullOrWhiteSpace(AccountId))
+            {
+                string alt1 = $"S:{peerUserId}_{AccountId}";
+                string alt2 = $"S:{AccountId}_{peerUserId}";
+                if (_conversationAvatarBlobs.TryGetValue(alt1, out var b2) && IsValidImageBytes(b2))
+                {
+                    blob = b2;
+                    return true;
+                }
+                if (_conversationAvatarBlobs.TryGetValue(alt2, out var b3) && IsValidImageBytes(b3))
+                {
+                    blob = b3;
+                    return true;
+                }
+            }
+            blob = [];
+            return false;
+        }
+
+        private static async Task<byte[]?> TryDownloadAvatarUrlWithFallbacksAsync(string rawUrl, CancellationToken ct)
+        {
+            foreach (string candidate in BuildAvatarUrlCandidates(rawUrl))
+            {
+                if (ct.IsCancellationRequested) return null;
+                try
+                {
+                    using var resp = await AvatarHttpClient.GetAsync(candidate, ct);
+                    if (!resp.IsSuccessStatusCode) continue;
+                    byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct);
+                    if (IsValidImageBytes(bytes))
+                    {
+                        return bytes;
+                    }
+                }
+                catch
+                {
+                    if (ct.IsCancellationRequested) return null;
+                }
+            }
+            return null;
+        }
+
+        private static IEnumerable<string> BuildAvatarUrlCandidates(string rawUrl)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<string>(6);
+            void Add(string u)
+            {
+                if (!string.IsNullOrWhiteSpace(u) &&
+                    (u.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || u.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) &&
+                    seen.Add(u))
+                {
+                    list.Add(u);
+                }
+            }
+
+            string clean = rawUrl.Trim();
+            string httpsUrl = clean.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                ? "https://" + clean[7..]
+                : clean;
+
+            Add(httpsUrl);
+            Add(clean);
+
+            // Tencent / WeCom CDN URLs (wework.qpic.cn, p.qlogo.cn, shp.qpic.cn, wx.qlogo.cn) often respond
+            // more reliably with explicit /132 or /60 size suffixes than /0 or bare paths.
+            if (Uri.TryCreate(httpsUrl, UriKind.Absolute, out var uri) &&
+                (uri.Host.EndsWith("qpic.cn", StringComparison.OrdinalIgnoreCase) ||
+                 uri.Host.EndsWith("qlogo.cn", StringComparison.OrdinalIgnoreCase)))
+            {
+                string withoutQuery = httpsUrl.Split('?')[0].TrimEnd('/');
+                var match = Regex.Match(withoutQuery, @"^(.*)/(0|46|60|64|96|132)$");
+                if (match.Success)
+                {
+                    string prefix = match.Groups[1].Value;
+                    Add(prefix + "/132");
+                    Add(prefix + "/60");
+                    Add(prefix + "/0");
+                }
+                else if (!Regex.IsMatch(withoutQuery, @"\.(png|jpg|jpeg|webp|gif)$", RegexOptions.IgnoreCase))
+                {
+                    Add(withoutQuery + "/132");
+                    Add(withoutQuery + "/60");
+                    Add(withoutQuery + "/0");
+                }
+            }
+
+            return list;
+        }
+
+        private static string NormalizeAvatarUrlKey(string? rawUrl)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl)) return string.Empty;
+            string s = rawUrl.Trim();
+            if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s[8..];
+            else if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) s = s[7..];
+            int qIdx = s.IndexOf('?');
+            if (qIdx >= 0) s = s[..qIdx];
+            s = s.TrimEnd('/');
+            s = Regex.Replace(s, @"/(0|46|60|64|96|132)$", string.Empty);
+            return s;
+        }
+
+        private static bool IsValidImageBytes(byte[]? bytes)
+        {
+            if (bytes is null || bytes.Length < 32) return false;
+            // PNG: 89 50 4E 47
+            if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return true;
+            // JPEG: FF D8 FF
+            if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) return true;
+            // GIF: 47 49 46 38
+            if (bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38) return true;
+            // WEBP: RIFF....WEBP
+            if (bytes.Length >= 12 &&
+                bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+                bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50) return true;
+            // BMP: 42 4D
+            if (bytes[0] == 0x42 && bytes[1] == 0x4D) return true;
+            return false;
         }
 
         private static SqliteConnection? OpenReadOnly(string path)

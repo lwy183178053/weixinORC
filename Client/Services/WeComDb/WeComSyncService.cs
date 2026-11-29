@@ -134,22 +134,30 @@ namespace Client.Services.WeComDb
 
         public int RemoveImportedGroupKeys(IEnumerable<string> keys)
         {
-            int removed = 0;
+            var removedKeys = new List<string>();
             lock (_watchLock)
             {
                 var set = new HashSet<string>(AppServices.Settings.Current.ImportedWeComGroupKeys, StringComparer.OrdinalIgnoreCase);
                 foreach (var k in keys)
                 {
-                    if (!string.IsNullOrWhiteSpace(k) && set.Remove(k.Trim())) removed++;
+                    string trimmed = k?.Trim() ?? string.Empty;
+                    if (!string.IsNullOrWhiteSpace(trimmed) && set.Remove(trimmed))
+                    {
+                        removedKeys.Add(trimmed);
+                    }
                 }
-                if (removed > 0)
+                if (removedKeys.Count > 0)
                 {
                     AppServices.Settings.Current.ImportedWeComGroupKeys = set.ToList();
                     AppServices.Settings.Save();
                 }
             }
-            if (removed > 0) ImportedSelectionChanged?.Invoke();
-            return removed;
+            if (removedKeys.Count > 0)
+            {
+                AppServices.GroupAutoReply.RemoveWeComGroupAutoReplyKeys(removedKeys);
+                ImportedSelectionChanged?.Invoke();
+            }
+            return removedKeys.Count;
         }
 
         public WeComReader? GetReaderForAccount(string? accountId)

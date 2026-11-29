@@ -19,6 +19,7 @@ namespace Client.Models
         private bool _isActive;
         private bool _isMultiSelectMode;
         private bool _isChecked;
+        private bool _autoReplyEnabled;
         private ImageSource? _avatarImage;
 
         public event PropertyChangedEventHandler? PropertyChanged;
@@ -128,6 +129,11 @@ namespace Client.Models
             ? User.DisplayName
             : Group?.DisplayName ?? string.Empty;
 
+        public string DisplayTitleWithCount =>
+            Group is not null && Group.Members.Count > 0
+                ? $"{Group.DisplayName} ({Group.Members.Count})"
+                : DisplayName;
+
         public string AvatarInitial
         {
             get
@@ -197,6 +203,23 @@ namespace Client.Models
 
         public Visibility PinnedVisibility =>
             Group is not null && Group.IsPinned ? Visibility.Visible : Visibility.Collapsed;
+
+        public bool AutoReplyEnabled
+        {
+            get => _autoReplyEnabled;
+            set
+            {
+                if (_autoReplyEnabled != value)
+                {
+                    _autoReplyEnabled = value;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(AutoReplyBadgeVisibility));
+                }
+            }
+        }
+
+        public Visibility AutoReplyBadgeVisibility =>
+            !IsCorpHeader && Group is not null && _autoReplyEnabled ? Visibility.Visible : Visibility.Collapsed;
 
         public void NotifyVisualsChanged()
         {

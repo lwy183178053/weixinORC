@@ -17,6 +17,7 @@ namespace Client.Dialogs
 
         private List<WeComGroupPickItem> _allGroups = [];
         private WeComCorpFilterOption? _activeCorp;
+        private CancellationTokenSource? _avatarCts;
         private bool _isBusy;
 
         public int ImportedAddedCount { get; private set; }
@@ -29,6 +30,12 @@ namespace Client.Dialogs
             CorpsListView.ItemsSource = _corpOptions;
             GroupsListView.ItemsSource = _visibleGroups;
             Loaded += ImportWeComGroupsDialog_Loaded;
+            Closed += (_, _) =>
+            {
+                _avatarCts?.Cancel();
+                _avatarCts?.Dispose();
+                _avatarCts = null;
+            };
         }
 
         private async void ImportWeComGroupsDialog_Loaded(object sender, RoutedEventArgs e)
@@ -141,6 +148,54 @@ namespace Client.Dialogs
                 item.IsSelected = _selectedKeys.Contains(item.Key);
                 _visibleGroups.Add(item);
             }
+
+            StartGroupAvatarHydration(_visibleGroups.Take(50).ToList());
+        }
+
+        private void StartGroupAvatarHydration(List<WeComGroupPickItem> batch)
+        {
+            _avatarCts?.Cancel();
+            _avatarCts?.Dispose();
+            var cts = new CancellationTokenSource();
+            _avatarCts = cts;
+
+            var targets = batch.Where(i => i.AvatarImage is null).ToList();
+            if (targets.Count == 0) return;
+
+            _ = Task.Run(async () =>
+            {
+                using var gate = new SemaphoreSlim(4, 4);
+                var tasks = targets.Select(async item =>
+                {
+                    await gate.WaitAsync(cts.Token);
+                    try
+                    {
+                        if (cts.IsCancellationRequested) return;
+                        var reader = AppServices.WeComSync.GetReaderForAccount(item.Group.OwnerAccountId);
+                        if (reader is null) return;
+                        byte[]? bytes = await reader.TryGetGroupAvatarOrCollageBytesAsync(item.Group, cts.Token);
+                        if (bytes is null || bytes.Length == 0 || cts.IsCancellationRequested) return;
+                        DispatcherQueue.TryEnqueue(async () =>
+                        {
+                            if (cts.IsCancellationRequested) return;
+                            try
+                            {
+                                var img = await AvatarImageService.BytesToBitmapImageAsync(bytes);
+                                if (img is not null && !cts.IsCancellationRequested) item.AvatarImage = img;
+                            }
+                            catch { }
+                        });
+                    }
+                    catch { }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                });
+
+                try { await Task.WhenAll(tasks); }
+                catch { }
+            }, cts.Token);
         }
 
         private void CorpsListView_SelectionChanged(object sender, SelectionChangedEventArgs e)

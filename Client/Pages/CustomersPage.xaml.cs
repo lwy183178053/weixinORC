@@ -54,7 +54,6 @@ namespace Client.Pages
         private bool _isMultiSelectMode;
         private long _nextOlderMessageCursor;
         private bool _isLoadingOlderMessages;
-        private bool _isIncomingDirection;
 
         public CustomersPage()
         {
@@ -89,7 +88,6 @@ namespace Client.Pages
             AppServices.WeChat4Sync.SyncCompleted += OnWeChatSyncCompleted;
             AppServices.WeChat4Sync.AccountsUpdated += OnWeChatAccountsUpdated;
             AppServices.WeChat4Sync.SessionStatesUpdated += OnWeChatSessionStatesUpdated;
-            UpdateDirectionToggleVisuals();
             ApplyLiveSessionStatesToCustomers();
             if (AppServices.WeChat4Sync.KnownAccounts.Count == 0 && AppServices.Backend.IsAuthenticated)
             {
@@ -232,7 +230,6 @@ namespace Client.Pages
 
         private void OnSettingsThemeChanged(bool _)
         {
-            UpdateDirectionToggleVisuals();
             ApplyLiveSessionStatesToCustomers();
         }
 
@@ -402,6 +399,19 @@ namespace Client.Pages
 
             RebuildCustomerRows(expandAllForSearch: !string.IsNullOrEmpty(q));
             CustomersListView.Visibility = _filteredCustomers.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (_filteredCustomers.Count == 0)
+            {
+                if (!string.IsNullOrEmpty(q))
+                {
+                    EmptyListTitleText.Text = "未找到匹配客户";
+                    EmptyListSubText.Text = $"没有与「{q}」相关的客户或标签，请更换关键词重试";
+                }
+                else
+                {
+                    EmptyListTitleText.Text = "暂无已导入客户";
+                    EmptyListSubText.Text = "点击上方「+」从本地微信导入客户，导入后自动同步聊天记录";
+                }
+            }
             EmptyListHint.Visibility = _filteredCustomers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             UpdateCustomerMultiSelectSummary();
 
@@ -1668,31 +1678,6 @@ namespace Client.Pages
             ComposerHintText.Text = $"已移除 {targets.Count} 条聊天记录。";
         }
 
-        private void DirToggleBtn_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button btn && btn.Tag is string tag)
-            {
-                _isIncomingDirection = string.Equals(tag, "incoming", StringComparison.OrdinalIgnoreCase);
-                UpdateDirectionToggleVisuals();
-            }
-        }
-
-        private void UpdateDirectionToggleVisuals()
-        {
-            var activeBg = (Brush)Application.Current.Resources["BrandSoftBgBrush"];
-            var activeFg = (Brush)Application.Current.Resources["BrandPrimaryBrush"];
-            var inactiveBg = new SolidColorBrush(Colors.Transparent);
-            var inactiveFg = (Brush)Application.Current.Resources["TextSecondaryBrush"];
-
-            DirOutgoingBtn.Background = !_isIncomingDirection ? activeBg : inactiveBg;
-            DirOutgoingBtn.Foreground = !_isIncomingDirection ? activeFg : inactiveFg;
-            DirOutgoingBtn.FontWeight = !_isIncomingDirection ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-
-            DirIncomingBtn.Background = _isIncomingDirection ? activeBg : inactiveBg;
-            DirIncomingBtn.Foreground = _isIncomingDirection ? activeFg : inactiveFg;
-            DirIncomingBtn.FontWeight = _isIncomingDirection ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-        }
-
         private async void MessageInputBox_KeyDown(object sender, KeyRoutedEventArgs e)
         {
             if (e.Key != VirtualKey.Enter) return;
@@ -1747,7 +1732,7 @@ namespace Client.Pages
                 if (loaded is not null)
                 {
                     SetPendingChatImage(loaded);
-                    ComposerHintText.Text = $"已附加图片「{loaded.DisplayName}」，按 Enter 或点发送即可插入。";
+                    ComposerHintText.Text = $"已附加图片「{loaded.DisplayName}」，按 Enter 或点发送将自动发送到微信。";
                 }
                 else
                 {
@@ -1834,6 +1819,7 @@ namespace Client.Pages
         private async Task SendVoiceToCustomerAsync(CustomerDto target, string audioPath, string label)
         {
             SendVoiceButton.IsEnabled = false;
+            UploadChatImageButton.IsEnabled = false;
             SendMessageButton.IsEnabled = false;
             ComposerHintText.Text = $"正在向「{target.DisplayName}」发送微信语音（{label}）...";
             WorkbenchPage.Current?.ShowToast($"正在通过虚拟声卡向「{target.DisplayName}」发送语音...");
@@ -1856,8 +1842,12 @@ namespace Client.Pages
                     CallerTag = "UI-VOICE"
                 });
 
-                ComposerHintText.Text = res.Success ? string.Empty : res.Message;
+                ComposerHintText.Text = res.Success ? "语音已发送，正在同步消息..." : res.Message;
                 WorkbenchPage.Current?.ShowToast(res.Success ? $"✓ {res.Message}" : res.Message, isError: !res.Success);
+                if (res.Success)
+                {
+                    _ = SyncWeChatCustomerAfterSendAsync(target.Id, isMediaOrVoice: true);
+                }
             }
             catch (Exception ex)
             {
@@ -1868,6 +1858,7 @@ namespace Client.Pages
             {
                 bool hasCust = _selectedCustomer is not null;
                 SendVoiceButton.IsEnabled = hasCust;
+                UploadChatImageButton.IsEnabled = hasCust;
                 SendMessageButton.IsEnabled = hasCust;
             }
         }
@@ -1896,7 +1887,7 @@ namespace Client.Pages
                     if (loaded is not null)
                     {
                         SetPendingChatImage(loaded);
-                        ComposerHintText.Text = "已从剪贴板附加图片，发送即可插入聊天记录。";
+                        ComposerHintText.Text = "已从剪贴板附加图片，按 Enter 或点发送将自动发送到微信。";
                     }
                 }
             }
@@ -1913,44 +1904,104 @@ namespace Client.Pages
             var pendingImage = _pendingChatImage;
             if (string.IsNullOrEmpty(content) && pendingImage is null) return;
 
-            string direction = _isIncomingDirection ? "incoming" : "outgoing";
             SendMessageButton.IsEnabled = false;
+            UploadChatImageButton.IsEnabled = false;
+            SendVoiceButton.IsEnabled = false;
+            ComposerHintText.Text = $"正在通过 OCR 发送至微信「{target.DisplayName}」...";
+            string? tempFilePath = null;
             try
             {
-                string imageUrl = string.Empty;
-                if (pendingImage is not null)
+                if (pendingImage is { Bytes.Length: > 0 })
                 {
-                    ComposerHintText.Text = "正在上传图片...";
-                    var upRes = await AppServices.Backend.UploadChatImageAsync(pendingImage.Bytes);
-                    if (!upRes.IsSuccess || upRes.Data is null || string.IsNullOrWhiteSpace(upRes.Data.ImageUrl))
+                    string ext = ChatImageHelper.DetectMimeType(pendingImage.Bytes) switch
                     {
-                        ComposerHintText.Text = $"上传图片失败：{upRes.ErrorMessage}";
-                        return;
-                    }
-                    imageUrl = upRes.Data.ImageUrl;
+                        "image/png" => ".png",
+                        "image/gif" => ".gif",
+                        "image/webp" => ".webp",
+                        _ => ".jpg"
+                    };
+                    tempFilePath = Path.Combine(Path.GetTempPath(), $"wechat_send_{Guid.NewGuid():N}{ext}");
+                    await File.WriteAllBytesAsync(tempFilePath, pendingImage.Bytes);
                 }
 
-                var res = await AppServices.Backend.CreateCustomerMessageAsync(target.Id, direction, content, imageUrl);
-                if (res.IsSuccess)
+                string searchKey = !string.IsNullOrWhiteSpace(target.WechatAccount)
+                    ? target.WechatAccount.Trim()
+                    : target.DisplayName;
+
+                var sendRes = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
+                {
+                    Platform = ImPlatform.WeChat,
+                    IsGroup = false,
+                    TargetId = target.NativeId,
+                    SearchKey = searchKey,
+                    DisplayName = target.DisplayName,
+                    Text = content,
+                    FilePaths = !string.IsNullOrWhiteSpace(tempFilePath) ? [tempFilePath] : [],
+                    AutoSend = true,
+                    VerifyWal = true,
+                    CallerTag = "UI-WX-DM"
+                });
+
+                WorkbenchPage.Current?.ShowToast(sendRes.Success ? $"✓ {sendRes.Message}" : sendRes.Message, isError: !sendRes.Success);
+                if (sendRes.Success)
                 {
                     MessageInputBox.Text = string.Empty;
                     ClearPendingChatImage();
-                    ComposerHintText.Text = string.Empty;
-                    await RefreshCustomerMessagesIncrementallyAsync(target);
-                    await LoadCustomersAsync(target.Id, preserveCurrentDetail: true);
+                    ComposerHintText.Text = "已发送到微信，正在同步消息...";
+                    _ = SyncWeChatCustomerAfterSendAsync(target.Id, isMediaOrVoice: !string.IsNullOrWhiteSpace(tempFilePath));
                 }
                 else
                 {
-                    ComposerHintText.Text = $"发送失败：{res.ErrorMessage}";
+                    ComposerHintText.Text = sendRes.Message;
                 }
             }
             catch (Exception ex)
             {
                 ComposerHintText.Text = $"发送异常：{ex.Message}";
+                WorkbenchPage.Current?.ShowToast($"发送异常：{ex.Message}", isError: true);
             }
             finally
             {
-                SendMessageButton.IsEnabled = _selectedCustomer is not null;
+                if (tempFilePath is not null)
+                {
+                    try { File.Delete(tempFilePath); } catch { }
+                }
+                bool hasCust = _selectedCustomer is not null;
+                SendMessageButton.IsEnabled = hasCust;
+                UploadChatImageButton.IsEnabled = hasCust;
+                SendVoiceButton.IsEnabled = hasCust;
+            }
+        }
+
+        private async Task SyncWeChatCustomerAfterSendAsync(long targetCustomerId, bool isMediaOrVoice)
+        {
+            try
+            {
+                await Task.Delay(isMediaOrVoice ? 900 : 450);
+                var (ok, _, report) = await AppServices.WeChat4Sync.SyncImportedTargetsAsync(
+                    syncCustomers: true,
+                    syncGroups: false,
+                    isBackgroundAuto: true);
+                if (!ok || (report is not null && report.CustomerMessagesInserted == 0))
+                {
+                    await Task.Delay(1500);
+                    await AppServices.WeChat4Sync.SyncImportedTargetsAsync(
+                        syncCustomers: true,
+                        syncGroups: false,
+                        isBackgroundAuto: true);
+                }
+
+                await RefreshAfterSyncAsync();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (_selectedCustomer?.Id == targetCustomerId)
+                {
+                    ComposerHintText.Text = string.Empty;
+                }
             }
         }
 

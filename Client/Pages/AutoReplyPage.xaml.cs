@@ -25,7 +25,6 @@ namespace Client.Pages
         private string _activeSubTab = "groups";
         private string? _editingExampleId;
         private bool _isInitializingUi = true;
-        private bool _isUpdatingManagedToggles;
         private bool _isTesting;
 
         public AutoReplyPage()
@@ -133,35 +132,43 @@ namespace Client.Pages
 
         private void OnWeChatGroupAutoReplyToggled(long groupId, bool enabled)
         {
-            DispatcherQueue.TryEnqueue(() =>
+            DispatcherQueue.TryEnqueue(async () =>
             {
                 var found = _activeWeChatGroups.FirstOrDefault(g => g.Id == groupId);
                 if (found is not null) found.AutoReplyEnabled = enabled;
                 var row = _allManagedGroups.FirstOrDefault(r => !r.IsWeCom && r.WeChatGroupId == groupId);
                 if (row is not null)
                 {
-                    _isUpdatingManagedToggles = true;
-                    try { row.IsEnabled = enabled; }
-                    finally { _isUpdatingManagedToggles = false; }
+                    row.IsEnabled = enabled;
+                    ApplyManagedGroupFilter();
+                    RebuildTestGroupCombo();
+                    UpdateHeaderAndCapabilityPills();
                 }
-                UpdateManagedGroupsSummary();
-                UpdateHeaderAndCapabilityPills();
+                else
+                {
+                    await RefreshManagedGroupsAsync();
+                    UpdateHeaderAndCapabilityPills();
+                }
             });
         }
 
         private void OnWeComGroupAutoReplyToggled(string key, bool enabled)
         {
-            DispatcherQueue.TryEnqueue(() =>
+            DispatcherQueue.TryEnqueue(async () =>
             {
                 var row = _allManagedGroups.FirstOrDefault(r => r.IsWeCom && string.Equals(r.UniqueKey, "wecom:" + key, StringComparison.OrdinalIgnoreCase));
                 if (row is not null)
                 {
-                    _isUpdatingManagedToggles = true;
-                    try { row.IsEnabled = enabled; }
-                    finally { _isUpdatingManagedToggles = false; }
+                    row.IsEnabled = enabled;
+                    ApplyManagedGroupFilter();
+                    RebuildTestGroupCombo();
+                    UpdateHeaderAndCapabilityPills();
                 }
-                UpdateManagedGroupsSummary();
-                UpdateHeaderAndCapabilityPills();
+                else
+                {
+                    await RefreshManagedGroupsAsync();
+                    UpdateHeaderAndCapabilityPills();
+                }
             });
         }
 
@@ -450,9 +457,7 @@ namespace Client.Pages
                     foreach (var wg in acc.Reader.Groups)
                     {
                         string key = WeComSyncService.MakeGroupKey(acc.AccountId, wg.ConversationId);
-                        bool imported = importedWeComKeys.Count == 0 || importedWeComKeys.Contains(key) ||
-                                        AppServices.GroupAutoReply.IsWeComGroupEnabled(acc.AccountId, wg.ConversationId);
-                        if (imported)
+                        if (importedWeComKeys.Contains(key))
                         {
                             _activeWeComGroups.Add((acc, wg));
                         }
@@ -505,10 +510,10 @@ namespace Client.Pages
             string filter = ((GroupPlatformFilterCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "all";
             string q = GroupSearchBox.Text.Trim();
 
-            IEnumerable<ManagedAutoReplyGroupRow> query = _allManagedGroups;
+            // Display ONLY groups currently enabled for AI auto-reply (toggled from each group's right panel)
+            IEnumerable<ManagedAutoReplyGroupRow> query = _allManagedGroups.Where(r => r.IsEnabled);
             if (filter == "wechat") query = query.Where(r => !r.IsWeCom);
             else if (filter == "wecom") query = query.Where(r => r.IsWeCom);
-            else if (filter == "enabled") query = query.Where(r => r.IsEnabled);
 
             if (!string.IsNullOrWhiteSpace(q))
             {
@@ -517,18 +522,27 @@ namespace Client.Pages
                     r.CorpName.Contains(q, StringComparison.OrdinalIgnoreCase));
             }
 
-            _isUpdatingManagedToggles = true;
-            try
+            _managedGroups.Clear();
+            foreach (var row in query.OrderBy(r => r.IsWeCom).ThenBy(r => r.GroupName))
             {
-                _managedGroups.Clear();
-                foreach (var row in query.OrderByDescending(r => r.IsEnabled).ThenBy(r => r.IsWeCom).ThenBy(r => r.GroupName))
-                {
-                    _managedGroups.Add(row);
-                }
+                _managedGroups.Add(row);
             }
-            finally
+
+            int totalEnabled = _allManagedGroups.Count(r => r.IsEnabled);
+            if (_managedGroups.Count == 0)
             {
-                _isUpdatingManagedToggles = false;
+                if (totalEnabled == 0)
+                {
+                    EmptyManagedGroupsTitle.Text = "暂未开启任何托管群聊";
+                    EmptyManagedGroupsSubText.Text = "请前往「微信群聊」或「企微群聊」选择目标群，在右侧顶部点击「AI回复」开启。";
+                }
+                else
+                {
+                    EmptyManagedGroupsTitle.Text = "当前筛选下暂无托管群聊";
+                    EmptyManagedGroupsSubText.Text = !string.IsNullOrWhiteSpace(q)
+                        ? $"未找到与「{q}」匹配的已托管群聊。"
+                        : "当前平台分类下暂无已开启自动回复的群聊。";
+                }
             }
 
             ManagedGroupsListView.Visibility = _managedGroups.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -539,7 +553,7 @@ namespace Client.Pages
         private void UpdateManagedGroupsSummary()
         {
             int enabled = _allManagedGroups.Count(r => r.IsEnabled);
-            ManagedGroupsCountText.Text = $"已开启 {enabled} / {_allManagedGroups.Count}";
+            ManagedGroupsCountText.Text = $"已开启 {enabled} 群";
         }
 
         private void GroupFilter_Changed(object sender, SelectionChangedEventArgs e)
@@ -556,50 +570,7 @@ namespace Client.Pages
         {
             await RefreshManagedGroupsAsync();
             UpdateHeaderAndCapabilityPills();
-            ShowBanner("✓ 已刷新双端群聊列表", isError: false);
-        }
-
-        private async void ManagedGroupRowToggle_Toggled(object sender, RoutedEventArgs e)
-        {
-            if (_isUpdatingManagedToggles || _isInitializingUi) return;
-            if (sender is not ToggleSwitch sw || sw.Tag is not string uKey) return;
-
-            var row = _allManagedGroups.FirstOrDefault(r => string.Equals(r.UniqueKey, uKey, StringComparison.OrdinalIgnoreCase));
-            if (row is null) return;
-
-            bool target = sw.IsOn;
-            row.IsEnabled = target;
-
-            if (row.IsWeCom)
-            {
-                AppServices.GroupAutoReply.SetWeComGroupAutoReply(row.WeComAccountId, row.WeComConversationId, row.GroupName, target);
-                UpdateManagedGroupsSummary();
-                UpdateHeaderAndCapabilityPills();
-                ShowBanner(target ? $"✓ 已开启企微群「{row.GroupName}」自动回复" : $"已关闭企微群「{row.GroupName}」自动回复", isError: false);
-            }
-            else if (row.WeChatGroup is not null)
-            {
-                var res = await AppServices.Backend.SetGroupAutoReplyAsync(row.WeChatGroupId, target);
-                if (res.IsSuccess && res.Data is not null)
-                {
-                    row.WeChatGroup.AutoReplyEnabled = target;
-                    AppServices.GroupAutoReply.NotifyGroupAutoReplyChanged(res.Data);
-                    UpdateManagedGroupsSummary();
-                    UpdateHeaderAndCapabilityPills();
-                    ShowBanner(target ? $"✓ 已开启微信群「{row.GroupName}」自动回复" : $"已关闭微信群「{row.GroupName}」自动回复", isError: false);
-                }
-                else
-                {
-                    _isUpdatingManagedToggles = true;
-                    try
-                    {
-                        row.IsEnabled = !target;
-                        sw.IsOn = !target;
-                    }
-                    finally { _isUpdatingManagedToggles = false; }
-                    ShowBanner($"更新失败：{res.ErrorMessage}", isError: true);
-                }
-            }
+            ShowBanner("✓ 已刷新双端托管群聊列表", isError: false);
         }
 
         private void RebuildTestGroupCombo()

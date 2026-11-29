@@ -21,11 +21,6 @@ namespace Client.Services
         public string LastWorkbenchSection { get; set; } = "customers";
         public long LastSelectedCustomerId { get; set; }
         public long LastSelectedGroupId { get; set; }
-        public bool LocalBridgeEnabled { get; set; } = true;
-        public int WeChatBridgePort { get; set; } = 8990;
-        public string WeChatPushUrl { get; set; } = "http://127.0.0.1:9001";
-        public int WeComBridgePort { get; set; } = 8989;
-        public string WeComPushUrl { get; set; } = "http://127.0.0.1:9000";
         public string WeComAccountDir { get; set; } = string.Empty;
         public List<string> ImportedWeComContactKeys { get; set; } = [];
         public List<string> ImportedWeComGroupKeys { get; set; } = [];
@@ -58,7 +53,7 @@ namespace Client.Services
 
         private static readonly HashSet<string> ValidWorkbenchSections = new(StringComparer.OrdinalIgnoreCase)
         {
-            "customers", "groups", "ocr", "autoreply", "wecom_contacts", "wecom_groups", "bridge"
+            "customers", "groups", "ocr", "autoreply", "wecom_contacts", "wecom_groups", "bridge", "apidocs"
         };
 
         private readonly object _saveLock = new();
@@ -115,10 +110,6 @@ namespace Client.Services
             }
             Current.CollapsedCustomerTags ??= [];
             Current.LastWorkbenchSection = NormalizeWorkbenchSection(Current.LastWorkbenchSection);
-            if (Current.WeChatBridgePort is <= 0 or > 65535) Current.WeChatBridgePort = 8990;
-            if (Current.WeComBridgePort is <= 0 or > 65535) Current.WeComBridgePort = 8989;
-            if (string.IsNullOrWhiteSpace(Current.WeChatPushUrl)) Current.WeChatPushUrl = "http://127.0.0.1:9001";
-            if (string.IsNullOrWhiteSpace(Current.WeComPushUrl)) Current.WeComPushUrl = "http://127.0.0.1:9000";
             Current.WeComAccountDir ??= string.Empty;
             Current.ImportedWeComContactKeys ??= [];
             Current.ImportedWeComGroupKeys ??= [];

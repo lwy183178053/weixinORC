@@ -243,9 +243,12 @@
                         HorizontalAlignment="Center"
                         VerticalAlignment="Top"
                         Spacing="6"
-                        Visibility="Collapsed">
-                        <TextBlock HorizontalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无企微联系人" />
-                        <TextBlock x:Name="EmptySidebarText" HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="点上方「+」导入" TextAlignment="Center" TextWrapping="Wrap" />
+                        Visibility="Visible">
+                        <Border Width="40" Height="40" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="10">
+                            <FontIcon FontSize="16" Foreground="{StaticResource TextMutedBrush}" Glyph="&#xE77B;" />
+                        </Border>
+                        <TextBlock x:Name="EmptySidebarTitleText" HorizontalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无已导入企微联系人" />
+                        <TextBlock x:Name="EmptySidebarText" HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" LineHeight="17" Text="点击上方「+」按企业勾选导入联系人，导入后即可同步与发送消息" TextAlignment="Center" TextWrapping="Wrap" />
                     </StackPanel>
                 </Grid>
             </Grid>
@@ -333,11 +336,12 @@
 
             <!-- Message Bubbles -->
             <Grid Grid.Row="1">
-                <StackPanel x:Name="EmptyChatHint" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                <StackPanel x:Name="EmptyChatHint" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
                     <Border Width="48" Height="48" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="14">
                         <FontIcon FontSize="20" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE8BD;" />
                     </Border>
                     <TextBlock x:Name="EmptyChatTitle" HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无聊天记录" />
+                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择企微联系人，或点击左上角「+」按企业导入" />
                 </StackPanel>
 
                 <ListView x:Name="MessagesListView" Padding="18,14" IsItemClickEnabled="False" SelectionMode="None">
@@ -476,7 +480,7 @@
                             Foreground="{StaticResource TextPrimaryBrush}"
                             KeyDown="SendInputBox_KeyDown"
                             Paste="SendInputBox_Paste"
-                            PlaceholderText="输入消息，Enter 发送"
+                            PlaceholderText="输入消息，Enter 直接发送到企业微信（Shift+Enter 换行，支持粘贴图片）"
                             TextWrapping="Wrap">
                             <TextBox.Resources>
                                 <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
@@ -537,7 +541,7 @@
                                 CornerRadius="16"
                                 IsEnabled="False"
                                 Style="{StaticResource PrimaryVioletButtonStyle}"
-                                ToolTipService.ToolTip="发送到企业微信 (Enter)">
+                                ToolTipService.ToolTip="通过 OCR 自动发送到企业微信 (Enter)">
                                 <FontIcon FontSize="13" Foreground="#FFFFFF" Glyph="&#xE74A;" />
                             </Button>
                         </Grid>
@@ -569,6 +573,7 @@
                         <FontIcon FontSize="20" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE77B;" />
                     </Border>
                     <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未选择联系人" />
+                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择企微联系人查看归属企业与基础资料" TextAlignment="Center" TextWrapping="Wrap" />
                 </StackPanel>
 
                 <ScrollViewer x:Name="ProfileContentScroll" Grid.Row="1" Padding="16,14" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">

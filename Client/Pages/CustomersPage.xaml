@@ -337,9 +337,12 @@
                         HorizontalAlignment="Center"
                         VerticalAlignment="Top"
                         Spacing="6"
-                        Visibility="Collapsed">
-                        <TextBlock HorizontalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无客户" />
-                        <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="点上方「+」导入" TextAlignment="Center" />
+                        Visibility="Visible">
+                        <Border Width="40" Height="40" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="10">
+                            <FontIcon FontSize="16" Foreground="{StaticResource TextMutedBrush}" Glyph="&#xE77B;" />
+                        </Border>
+                        <TextBlock x:Name="EmptyListTitleText" HorizontalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无已导入客户" />
+                        <TextBlock x:Name="EmptyListSubText" HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" LineHeight="17" Text="点击上方「+」从本地微信导入客户，导入后自动同步聊天记录" TextAlignment="Center" TextWrapping="Wrap" />
                     </StackPanel>
                 </Grid>
             </Grid>
@@ -364,13 +367,17 @@
                 Background="{StaticResource AppSurfaceBrush}"
                 BorderBrush="{StaticResource AppBorderBrush}"
                 BorderThickness="0,0,0,1">
-                <Grid>
-                    <StackPanel VerticalAlignment="Center" Spacing="2">
-                        <TextBlock x:Name="ActiveCustomerTitle" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="未选择客户" />
-                        <TextBlock x:Name="ActiveCustomerMeta" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="" />
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
+                        <TextBlock x:Name="ActiveCustomerTitle" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="未选择客户" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="ActiveCustomerMeta" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="" TextTrimming="CharacterEllipsis" />
                     </StackPanel>
 
-                    <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
+                    <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
                         <Button
                             x:Name="OpenCustomerInWeChatButton"
                             Height="30"
@@ -467,11 +474,12 @@
                     </Grid>
                 </Border>
 
-                <StackPanel x:Name="EmptyChatHint" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                <StackPanel x:Name="EmptyChatHint" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
                     <Border Width="48" Height="48" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="14">
                         <FontIcon FontSize="20" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE8BD;" />
                     </Border>
                     <TextBlock x:Name="EmptyChatTitle" HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无聊天记录" />
+                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择客户，或点击左上角「+」导入微信客户" />
                 </StackPanel>
 
                 <ListView x:Name="MessagesListView" Grid.Row="2" Padding="18,14" IsItemClickEnabled="False" ItemClick="MessagesListView_ItemClick" SelectionMode="None">
@@ -829,7 +837,7 @@
                             Foreground="{StaticResource TextPrimaryBrush}"
                             KeyDown="MessageInputBox_KeyDown"
                             Paste="MessageInputBox_Paste"
-                            PlaceholderText="输入消息，Enter 发送"
+                            PlaceholderText="输入消息，Enter 直接发送到微信（Shift+Enter 换行，支持粘贴图片）"
                             TextWrapping="Wrap">
                             <TextBox.Resources>
                                 <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
@@ -852,37 +860,6 @@
                             </Grid.ColumnDefinitions>
 
                             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                                <!-- Direction Segmented Pill -->
-                                <Border
-                                    Padding="2"
-                                    Background="{StaticResource AppCanvasBgBrush}"
-                                    BorderBrush="{StaticResource AppBorderBrush}"
-                                    BorderThickness="1"
-                                    CornerRadius="15">
-                                    <StackPanel Orientation="Horizontal" Spacing="2">
-                                        <Button
-                                            x:Name="DirOutgoingBtn"
-                                            Height="24"
-                                            Padding="10,0"
-                                            BorderThickness="0"
-                                            Click="DirToggleBtn_Click"
-                                            CornerRadius="12"
-                                            FontSize="11.5"
-                                            Tag="outgoing"
-                                            Content="我方" />
-                                        <Button
-                                            x:Name="DirIncomingBtn"
-                                            Height="24"
-                                            Padding="10,0"
-                                            BorderThickness="0"
-                                            Click="DirToggleBtn_Click"
-                                            CornerRadius="12"
-                                            FontSize="11.5"
-                                            Tag="incoming"
-                                            Content="客户" />
-                                    </StackPanel>
-                                </Border>
-
                                 <!-- Upload Chat Image Icon Button -->
                                 <Button
                                     x:Name="UploadChatImageButton"
@@ -895,7 +872,7 @@
                                     Click="UploadChatImageButton_Click"
                                     CornerRadius="15"
                                     IsEnabled="False"
-                                    ToolTipService.ToolTip="上传图片消息（或聚焦输入框后 Ctrl+V 粘贴图片）">
+                                    ToolTipService.ToolTip="发送图片到微信（支持 Ctrl+V 粘贴）">
                                     <FontIcon FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" Glyph="&#xE91B;" />
                                 </Button>
 
@@ -948,7 +925,7 @@
                                 CornerRadius="16"
                                 IsEnabled="False"
                                 Style="{StaticResource PrimaryVioletButtonStyle}"
-                                ToolTipService.ToolTip="发送记录 (Enter)">
+                                ToolTipService.ToolTip="通过 OCR 自动发送到微信 (Enter)">
                                 <FontIcon FontSize="13" Foreground="#FFFFFF" Glyph="&#xE74A;" />
                             </Button>
                         </Grid>
@@ -988,6 +965,7 @@
                         <FontIcon FontSize="20" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE77B;" />
                     </Border>
                     <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未选择客户" />
+                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择客户查看基础资料与跟进备注" TextAlignment="Center" TextWrapping="Wrap" />
                 </StackPanel>
 
                 <!-- TAB 1: 基本资料 (Clean view card; edit opens modal dialog) -->

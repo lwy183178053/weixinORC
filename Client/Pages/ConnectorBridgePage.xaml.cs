@@ -1,8 +1,11 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Net.Http;
 using Client.Services;
 using Client.Services.WeChat4Db;
 using Client.Services.WeComDb;
 using Client.Services.ZhimeiConnector;
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -12,11 +15,16 @@ namespace Client.Pages
 {
     public sealed partial class ConnectorBridgePage : Page
     {
-        private readonly ObservableCollection<string> _trafficLogs = [];
+        private static readonly HttpClient ProbeHttp = new() { Timeout = TimeSpan.FromSeconds(8) };
+
         private readonly ObservableCollection<string> _imLogs = [];
+        private readonly List<ConnectorLogEntry> _allImLogEntries = [];
         private List<WeComAccountSnapshot> _wecomAccounts = [];
         private List<WeChat4Group> _taskBGroups = [];
         private string _lastTaskAMarkdown = string.Empty;
+        private string _quickDownMediaPath = string.Empty;
+        private bool _quickDownMediaIsAudio;
+        private int _activeTabIndex;
         private bool _isInitializingUi;
         private bool _hasLoadedConfigIntoFields;
 
@@ -24,7 +32,6 @@ namespace Client.Pages
         {
             InitializeComponent();
             NavigationCacheMode = NavigationCacheMode.Required;
-            TrafficLogListView.ItemsSource = _trafficLogs;
             ImLogListView.ItemsSource = _imLogs;
             Loaded += ConnectorBridgePage_Loaded;
             Unloaded += ConnectorBridgePage_Unloaded;
@@ -32,14 +39,12 @@ namespace Client.Pages
 
         private async void ConnectorBridgePage_Loaded(object sender, RoutedEventArgs e)
         {
-            AppServices.LocalBridge.StateChanged -= OnBridgeStateChanged;
-            AppServices.LocalBridge.TrafficLogged -= OnTrafficLogged;
+            AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated -= OnWeComUpdated;
             AppServices.ZhimeiConnector.StateChanged -= OnImStateChanged;
             AppServices.ZhimeiConnector.LogAdded -= OnImLogAdded;
 
-            AppServices.LocalBridge.StateChanged += OnBridgeStateChanged;
-            AppServices.LocalBridge.TrafficLogged += OnTrafficLogged;
+            AppServices.Settings.ThemeChanged += OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated += OnWeComUpdated;
             AppServices.ZhimeiConnector.StateChanged += OnImStateChanged;
             AppServices.ZhimeiConnector.LogAdded += OnImLogAdded;
@@ -51,7 +56,7 @@ namespace Client.Pages
             }
 
             LoadExistingImLogs();
-            LoadExistingTrafficLogs();
+            SwitchTab(_activeTabIndex);
             RefreshUiState();
 
             if (AppServices.WeComSync.LoadedAccounts.Count == 0)
@@ -63,14 +68,18 @@ namespace Client.Pages
 
         private void ConnectorBridgePage_Unloaded(object sender, RoutedEventArgs e)
         {
-            AppServices.LocalBridge.StateChanged -= OnBridgeStateChanged;
-            AppServices.LocalBridge.TrafficLogged -= OnTrafficLogged;
+            AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated -= OnWeComUpdated;
             AppServices.ZhimeiConnector.StateChanged -= OnImStateChanged;
             AppServices.ZhimeiConnector.LogAdded -= OnImLogAdded;
         }
 
-        private void OnBridgeStateChanged() => DispatcherQueue.TryEnqueue(RefreshUiState);
+        private void OnThemeChanged(bool _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            UpdateTabVisuals();
+            RefreshUiState();
+        });
+
         private void OnWeComUpdated() => DispatcherQueue.TryEnqueue(RefreshUiState);
         private void OnImStateChanged() => DispatcherQueue.TryEnqueue(RefreshUiState);
 
@@ -78,52 +87,48 @@ namespace Client.Pages
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (_imLogs.Count == 1 && _imLogs[0].StartsWith("暂无连接器日志", StringComparison.Ordinal))
-                {
-                    _imLogs.Clear();
-                }
-                _imLogs.Insert(0, entry.FormattedLine);
-                while (_imLogs.Count > 240) _imLogs.RemoveAt(_imLogs.Count - 1);
-            });
-        }
-
-        private void OnTrafficLogged(LocalConnectorBridgeService.BridgeTrafficEntry entry)
-        {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (_trafficLogs.Count == 1 && _trafficLogs[0].StartsWith("暂无接口请求", StringComparison.Ordinal))
-                {
-                    _trafficLogs.Clear();
-                }
-                _trafficLogs.Insert(0, entry.FormattedLine);
-                while (_trafficLogs.Count > 120) _trafficLogs.RemoveAt(_trafficLogs.Count - 1);
+                _allImLogEntries.Insert(0, entry);
+                while (_allImLogEntries.Count > 300) _allImLogEntries.RemoveAt(_allImLogEntries.Count - 1);
+                ApplyImLogFilter();
             });
         }
 
         private void LoadExistingImLogs()
         {
-            _imLogs.Clear();
+            _allImLogEntries.Clear();
             foreach (var item in AppServices.ZhimeiConnector.GetRecentLogs())
             {
-                _imLogs.Add(item.FormattedLine);
+                _allImLogEntries.Add(item);
             }
+            ApplyImLogFilter();
+        }
+
+        private void ApplyImLogFilter()
+        {
+            string filter = ((ImLogFilterCombo?.SelectedItem as ComboBoxItem)?.Tag as string) ?? "ALL";
+            _imLogs.Clear();
+
+            foreach (var entry in _allImLogEntries)
+            {
+                if (filter != "ALL" && !string.Equals(entry.Level, filter, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                _imLogs.Add(entry.FormattedLine);
+                if (_imLogs.Count >= 240) break;
+            }
+
             if (_imLogs.Count == 0)
             {
-                _imLogs.Add("暂无连接器日志。填入账号 licence 保存并点击右上角「运行连接器」即可建立智美 IM WebSocket 直连。");
+                _imLogs.Add(filter == "ALL"
+                    ? "暂无连接器日志。填入账号 licence 保存并点击右上角「运行连接器」即可建立智美 IM WebSocket 直连。"
+                    : $"当前筛选（{filter}）下暂无日志记录。");
             }
         }
 
-        private void LoadExistingTrafficLogs()
+        private void ImLogFilterCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            _trafficLogs.Clear();
-            foreach (var item in AppServices.LocalBridge.GetRecentTraffic())
-            {
-                _trafficLogs.Add(item.FormattedLine);
-            }
-            if (_trafficLogs.Count == 0)
-            {
-                _trafficLogs.Add("暂无接口请求记录。点击上方任意自检按钮或由旧版连接器调用 8989/8990 后，此处将实时显示流量日志。");
-            }
+            if (!_isInitializingUi) ApplyImLogFilter();
         }
 
         private void LoadConnectorConfigIntoUi()
@@ -149,8 +154,8 @@ namespace Client.Pages
 
                 OrgPresetStatusText.Text = preset.LoadedFromFile
                     ? $"已预置机构：{(string.IsNullOrWhiteSpace(preset.OrgName) ? "机构版" : preset.OrgName)} ({ConnectorConfigService.MaskSecret(preset.OrgLicence)})"
-                    : "机构预置：未检测到 org_preset.json（支持手动覆盖）";
-                ConfigPathHintText.Text = $"配置文件：{cfgSvc.ConfigFilePath}";
+                    : "机构预置：未检测到 org_preset.json（支持手动填写）";
+                ConfigPathHintText.Text = cfgSvc.ConfigFilePath;
             }
             finally
             {
@@ -166,7 +171,7 @@ namespace Client.Pages
                 var im = AppServices.ZhimeiConnector;
                 var res = Application.Current.Resources;
 
-                // Header & Zhimei IM state
+                // Header status & badges
                 string dotBrushKey = im.State switch
                 {
                     ImConnectorState.Running => "SuccessTextBrush",
@@ -175,9 +180,24 @@ namespace Client.Pages
                     ImConnectorState.CheckingAccount or ImConnectorState.Connecting or ImConnectorState.Authenticating => "BrandPrimaryBrush",
                     _ => "TextMutedBrush"
                 };
+                string badgeBgKey = im.State switch
+                {
+                    ImConnectorState.Running => "SuccessBgBrush",
+                    ImConnectorState.AuthBlocked => "DangerBgBrush",
+                    ImConnectorState.PausedByEnvironment or ImConnectorState.Reconnecting => "WarningBgBrush",
+                    ImConnectorState.CheckingAccount or ImConnectorState.Connecting or ImConnectorState.Authenticating => "BrandSoftBgBrush",
+                    _ => "AppInputBgBrush"
+                };
                 ImStatusDot.Fill = (Brush)res[dotBrushKey];
+                ImStatusBadge.Background = (Brush)res[badgeBgKey];
+                ImStatusBadgeText.Foreground = (Brush)res[dotBrushKey];
                 ImStatusBadgeText.Text = im.StateText;
+
                 ImLatencyBadgeText.Text = im.LastPingRttMs >= 0 ? $"RTT {im.LastPingRttMs}ms" : "RTT --";
+                LastPongTimeText.Text = im.LastPongUtc.HasValue
+                    ? $"心跳：{im.LastPongUtc.Value.ToLocalTime():HH:mm:ss}"
+                    : "心跳：--";
+
                 ImRunStopButton.Content = im.IsRunning ? "■ 停止连接器" : "▶ 运行连接器";
                 ImRunStopButton.Style = (Style)res[im.IsRunning ? "DangerOutlineButtonStyle" : "PrimaryVioletButtonStyle"];
 
@@ -199,7 +219,7 @@ namespace Client.Pages
                     ? im.BoundAccountName
                     : (!string.IsNullOrWhiteSpace(im.Config.Local.LastBoundDisplayName)
                         ? $"{im.Config.Local.LastBoundDisplayName}（上次绑定）"
-                        : "尚未绑定（点击右上角「运行连接器」自动采集并校验）");
+                        : "尚未绑定（点击右上角「运行连接器」自动采集校验）");
                 BoundAccountNameText.Text = dispName;
 
                 string boundId = !string.IsNullOrWhiteSpace(im.BoundAccountId)
@@ -216,10 +236,10 @@ namespace Client.Pages
                     ? im.BoundAccountAvatarUrl
                     : im.Config.Local.LastBoundAvatarUrl;
                 BoundAvatarStatusText.Text = string.IsNullOrWhiteSpace(avatarUrl)
-                    ? "当前账号头像：待运行校验时采集（自动读取本地缓存/CDN）"
+                    ? "当前账号头像：待运行校验时采集（本地缓存 / CDN）"
                     : $"当前账号头像：已就绪（{(avatarUrl.Length > 48 ? avatarUrl[..48] + "..." : avatarUrl)}）";
 
-                ImReadyPillText.Text = im.LastWeChatReady ? "微信已就绪" : "未就绪";
+                ImReadyPillText.Text = im.LastWeChatReady ? "客户端已就绪" : "客户端未就绪";
                 ImReadyPill.Background = (Brush)res[im.LastWeChatReady ? "SuccessBgBrush" : "AppInputBgBrush"];
                 ImReadyPillText.Foreground = (Brush)res[im.LastWeChatReady ? "SuccessTextBrush" : "TextSecondaryBrush"];
 
@@ -227,57 +247,37 @@ namespace Client.Pages
                 MetricDownOkText.Text = im.DownlinkExecutedCount.ToString();
                 MetricDownFailText.Text = im.DownlinkFailedCount.ToString();
 
-                var desk = WindowsSessionGuard.CheckInteractiveStatus();
-                DesktopGuardSummaryText.Text = im.IsRunning
-                    ? $"运行环境：{im.EnvironmentStatusText}"
-                    : $"桌面环境自检：{(desk.IsInteractive ? "正常（可交互）" : desk.Message)}";
-
-                // Legacy 8989/8990 state
-                var cfg = AppServices.Settings.Current;
-                var bridge = AppServices.LocalBridge;
-                BridgeMasterToggle.IsOn = cfg.LocalBridgeEnabled;
-
-                WxEndpointText.Text = $"http://127.0.0.1:{cfg.WeChatBridgePort}/api";
-                WxStatusPillText.Text = bridge.IsWeChatListening ? "监听中" : "未启动";
-                WxStatusPill.Background = (Brush)res[bridge.IsWeChatListening ? "SuccessBgBrush" : "AppInputBgBrush"];
-                WxStatusPillText.Foreground = (Brush)res[bridge.IsWeChatListening ? "SuccessTextBrush" : "TextSecondaryBrush"];
-
+                // Local desktop clients summary
                 var wxProcs = WeChat4Paths.FindWeixinProcesses();
                 var wxReader = AppServices.WeChat4Sync.ActiveReader;
                 string wxId = AppServices.WeChat4Sync.ActiveOwnerWxid;
                 string wxNick = wxReader?.SelfContact?.NickName ?? string.Empty;
-                WxAccountInfoText.Text = wxProcs.Count > 0
-                    ? $"Weixin.exe PID={wxProcs[0].Pid} · 账号：{(string.IsNullOrWhiteSpace(wxNick) ? (string.IsNullOrWhiteSpace(wxId) ? "待首次查询自动加载" : wxId) : $"{wxNick} ({wxId})")}"
-                    : "电脑个人微信未运行（启动登录后自动接入）";
                 int wecomExtGroups = wxReader?.Groups.Count(g => g.IsWeComGroup) ?? 0;
-                WxCountsText.Text = wxReader is not null
-                    ? $"好友 {wxReader.Friends.Count} · 群聊 {wxReader.Groups.Count}（企微外部群 {wecomExtGroups}） · 回调 {cfg.WeChatPushUrl}"
-                    : $"推送目标：{cfg.WeChatPushUrl}";
-
-                WcEndpointText.Text = $"http://127.0.0.1:{cfg.WeComBridgePort}/api";
-                WcStatusPillText.Text = bridge.IsWeComListening ? "监听中" : "未启动";
-                WcStatusPill.Background = (Brush)res[bridge.IsWeComListening ? "SuccessBgBrush" : "AppInputBgBrush"];
-                WcStatusPillText.Foreground = (Brush)res[bridge.IsWeComListening ? "SuccessTextBrush" : "TextSecondaryBrush"];
+                LocalWeChatSummaryText.Text = wxProcs.Count > 0
+                    ? $"个人微信：Weixin.exe (PID {wxProcs[0].Pid}) · {(string.IsNullOrWhiteSpace(wxNick) ? (string.IsNullOrWhiteSpace(wxId) ? "待加载" : wxId) : wxNick)} · 好友 {wxReader?.Friends.Count ?? 0} / 群 {wxReader?.Groups.Count ?? 0}（企微外部群 {wecomExtGroups}）"
+                    : "个人微信：未检测到运行进程（登录电脑微信后自动识别）";
 
                 int wcPid = WeComPaths.GetPrimaryWXWorkPid();
                 var wcReader = AppServices.WeComSync.ActiveReader;
-                WcAccountInfoText.Text = wcReader is not null
-                    ? $"WXWork PID={(wcPid > 0 ? wcPid.ToString() : "离线缓存")} · 当前企业：{wcReader.SelfCorpName} ({wcReader.SelfUser?.DisplayName ?? wcReader.AccountId})"
-                    : (wcPid > 0 ? $"WXWork PID={wcPid} · 点击刷新加载企业数据" : "企业微信未运行");
-                WcCountsText.Text = wcReader is not null
-                    ? $"联系人 {wcReader.Users.Count} · 群聊 {wcReader.Groups.Count}（外部群 {wcReader.Groups.Count(g => g.IsExternalGroup)} / 内部群 {wcReader.Groups.Count(g => !g.IsExternalGroup)}）"
-                    : $"推送目标：{cfg.WeComPushUrl}";
+                LocalWeComSummaryText.Text = wcReader is not null
+                    ? $"企业微信：{(wcPid > 0 ? $"PID {wcPid}" : "离线缓存")} · {wcReader.SelfCorpName} ({wcReader.SelfUser?.DisplayName ?? wcReader.AccountId}) · 联系人 {wcReader.Users.Count} / 群 {wcReader.Groups.Count}"
+                    : (wcPid > 0 ? $"企业微信：PID {wcPid}（点击「刷新状态」加载数据）" : "企业微信：未检测到运行进程");
 
                 _wecomAccounts = AppServices.WeComSync.LoadedAccounts.ToList();
-                WeComAccountCombo.Items.Clear();
+                WeComPrimaryCorpCombo.Items.Clear();
                 int selectedIndex = -1;
                 for (int i = 0; i < _wecomAccounts.Count; i++)
                 {
                     var a = _wecomAccounts[i];
-                    WeComAccountCombo.Items.Add($"{a.CorpName} · {a.SelfUser.DisplayName} ({a.AccountId})");
+                    WeComPrimaryCorpCombo.Items.Add($"{a.CorpName} · {a.SelfUser.DisplayName} ({a.AccountId})");
                     if (a.IsPrimary) selectedIndex = i;
                 }
-                if (selectedIndex >= 0) WeComAccountCombo.SelectedIndex = selectedIndex;
+                if (selectedIndex >= 0) WeComPrimaryCorpCombo.SelectedIndex = selectedIndex;
+
+                var desk = WindowsSessionGuard.CheckInteractiveStatus();
+                DesktopGuardSummaryText.Text = im.IsRunning
+                    ? $"运行环境：{im.EnvironmentStatusText}"
+                    : $"桌面环境自检：{(desk.IsInteractive ? "正常（桌面可交互，支持 OCR 下行）" : desk.Message)}";
             }
             finally
             {
@@ -289,25 +289,41 @@ namespace Client.Pages
 
         private void SwitchTab(int index)
         {
+            _activeTabIndex = index;
             DirectImPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
             VerifyPanel.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
-            LegacyBridgePanel.Visibility = index == 2 ? Visibility.Visible : Visibility.Collapsed;
+            PolicyPanel.Visibility = index == 2 ? Visibility.Visible : Visibility.Collapsed;
 
-            var primary = (Style)Application.Current.Resources["PrimaryVioletButtonStyle"];
-            var secondary = (Style)Application.Current.Resources["SecondaryOutlineButtonStyle"];
-            TabDirectImBtn.Style = index == 0 ? primary : secondary;
-            TabVerifyBtn.Style = index == 1 ? primary : secondary;
-            TabLegacyBridgeBtn.Style = index == 2 ? primary : secondary;
-
+            UpdateTabVisuals();
             if (index == 1 && _taskBGroups.Count == 0)
             {
                 PopulateTaskBGroupsFromActiveReader();
             }
         }
 
+        private void UpdateTabVisuals()
+        {
+            var activeFg = (Brush)Application.Current.Resources["BrandPrimaryBrush"];
+            var inactiveFg = (Brush)Application.Current.Resources["TextSecondaryBrush"];
+            var transparent = new SolidColorBrush(Colors.Transparent);
+
+            SetTabStyle(TabDirectImIcon, TabDirectImText, TabDirectImLine, _activeTabIndex == 0, activeFg, inactiveFg, transparent);
+            SetTabStyle(TabVerifyIcon, TabVerifyText, TabVerifyLine, _activeTabIndex == 1, activeFg, inactiveFg, transparent);
+            SetTabStyle(TabPolicyIcon, TabPolicyText, TabPolicyLine, _activeTabIndex == 2, activeFg, inactiveFg, transparent);
+        }
+
+        private static void SetTabStyle(FontIcon icon, TextBlock text, Border line, bool active, Brush activeFg, Brush inactiveFg, Brush transparent)
+        {
+            icon.Foreground = active ? activeFg : inactiveFg;
+            text.Foreground = active ? activeFg : inactiveFg;
+            text.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+            line.Background = active ? activeFg : transparent;
+        }
+
         private void SwitchTabDirectIm_Click(object sender, RoutedEventArgs e) => SwitchTab(0);
         private void SwitchTabVerify_Click(object sender, RoutedEventArgs e) => SwitchTab(1);
-        private void SwitchTabLegacyBridge_Click(object sender, RoutedEventArgs e) => SwitchTab(2);
+        private void SwitchTabPolicy_Click(object sender, RoutedEventArgs e) => SwitchTab(2);
+        private void OpenApiDocsButton_Click(object sender, RoutedEventArgs e) => WorkbenchPage.Current?.SwitchSection("apidocs");
 
         // ==================== Tab 1: Zhimei IM Connector Actions ====================
 
@@ -337,6 +353,77 @@ namespace Client.Pages
             cfgSvc.Save();
             RefreshUiState();
             WorkbenchPage.Current?.ShowToast($"✓ 已保存连接器配置至 config.json（licence={ConnectorConfigService.MaskSecret(local.ConnectorKey)}）");
+        }
+
+        private void RestoreDefaultEndpoints_Click(object sender, RoutedEventArgs e)
+        {
+            var preset = AppServices.ZhimeiConnector.Config.OrgPreset;
+            ImWsUrlBox.Text = preset.ImWsUrl;
+            ImHttpBaseUrlBox.Text = preset.ImHttpBaseUrl;
+            WorkbenchPage.Current?.ShowToast("已恢复默认服务端点地址，点击「保存配置」生效");
+        }
+
+        private void CopyWsUrlButton_Click(object sender, RoutedEventArgs e)
+        {
+            string url = ImWsUrlBox.Text.Trim();
+            if (!string.IsNullOrEmpty(url) && Win32WindowHelper.SetClipboardUnicodeText(url))
+            {
+                WorkbenchPage.Current?.ShowToast($"已复制：{url}");
+            }
+        }
+
+        private void OpenConfigFolder_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string? dir = Path.GetDirectoryName(AppServices.ZhimeiConnector.Config.ConfigFilePath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                    Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
+                }
+            }
+            catch (Exception ex)
+            {
+                WorkbenchPage.Current?.ShowToast($"打开目录失败：{ex.Message}", isError: true);
+            }
+        }
+
+        private async void ProbeEndpointButton_Click(object sender, RoutedEventArgs e)
+        {
+            string baseUrl = ImHttpBaseUrlBox.Text.Trim().TrimEnd('/');
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                WorkbenchPage.Current?.ShowToast("请先填写文件上传基准地址", isError: true);
+                return;
+            }
+
+            ProbeEndpointButton.IsEnabled = false;
+            EndpointProbeResultText.Visibility = Visibility.Visible;
+            EndpointProbeResultText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
+            EndpointProbeResultText.Text = $"正在检测 {baseUrl} 连通性...";
+
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Head, baseUrl);
+                using var resp = await ProbeHttp.SendAsync(req);
+                sw.Stop();
+                EndpointProbeResultText.Foreground = (Brush)Application.Current.Resources["SuccessTextBrush"];
+                EndpointProbeResultText.Text = $"✓ 服务端点网络可达：HTTP {(int)resp.StatusCode}，耗时 {sw.ElapsedMilliseconds} ms";
+                WorkbenchPage.Current?.ShowToast($"✓ 服务端点可达（{sw.ElapsedMilliseconds} ms）");
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                EndpointProbeResultText.Foreground = (Brush)Application.Current.Resources["DangerTextBrush"];
+                EndpointProbeResultText.Text = $"✕ 连通性检测失败（{sw.ElapsedMilliseconds} ms）：{ex.Message}";
+                WorkbenchPage.Current?.ShowToast($"连通性检测失败：{ex.Message}", isError: true);
+            }
+            finally
+            {
+                ProbeEndpointButton.IsEnabled = true;
+            }
         }
 
         private void ImRunStopButton_Click(object sender, RoutedEventArgs e)
@@ -372,13 +459,134 @@ namespace Client.Pages
             }
         }
 
+        private void CopyImLogsButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_imLogs.Count == 0) return;
+            string joined = string.Join(Environment.NewLine, _imLogs);
+            if (Win32WindowHelper.SetClipboardUnicodeText(joined))
+            {
+                WorkbenchPage.Current?.ShowToast($"✓ 已复制 {_imLogs.Count} 条连接器日志");
+            }
+        }
+
         private void ClearImLogsButton_Click(object sender, RoutedEventArgs e)
         {
             AppServices.ZhimeiConnector.ClearLogs();
             LoadExistingImLogs();
         }
 
-        // ==================== Tab 2: Task A & B Verification Actions ====================
+        private async void WeComPrimaryCorpCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isInitializingUi) return;
+            int idx = WeComPrimaryCorpCombo.SelectedIndex;
+            if (idx < 0 || idx >= _wecomAccounts.Count) return;
+            var target = _wecomAccounts[idx];
+            if (target.IsPrimary) return;
+
+            var (ok, msg) = await AppServices.WeComSync.SwitchPrimaryAccountAsync(target.AccountId);
+            RefreshUiState();
+            WorkbenchPage.Current?.ShowToast(ok ? $"✓ 已将企微主企业切换为「{target.CorpName}」" : msg, isError: !ok);
+        }
+
+        private async void RefreshAllStatusButton_Click(object sender, RoutedEventArgs e)
+        {
+            RefreshAllStatusButton.IsEnabled = false;
+            try
+            {
+                WorkbenchPage.Current?.ShowToast("正在刷新个人微信与企业微信双端只读快照...");
+                await Task.WhenAll(
+                    AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: true),
+                    AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true));
+                PopulateTaskBGroupsFromActiveReader();
+                RefreshUiState();
+                WorkbenchPage.Current?.ShowToast("✓ 双端只读快照已刷新");
+            }
+            finally
+            {
+                RefreshAllStatusButton.IsEnabled = true;
+            }
+        }
+
+        // ==================== Tab 2: Quick Downlink & Task A/B Verification ====================
+
+        private void PickQuickDownImage_Click(object sender, RoutedEventArgs e)
+        {
+            string? path = Win32WindowHelper.PickImageFilePath(AppServices.MainWindowHandle);
+            if (string.IsNullOrWhiteSpace(path)) return;
+            _quickDownMediaPath = path;
+            _quickDownMediaIsAudio = false;
+            QuickDownMediaPathBox.Text = $"[图片] {path}";
+        }
+
+        private void PickQuickDownAudio_Click(object sender, RoutedEventArgs e)
+        {
+            string? path = Win32WindowHelper.PickAudioFilePath(AppServices.MainWindowHandle);
+            if (string.IsNullOrWhiteSpace(path)) return;
+            _quickDownMediaPath = path;
+            _quickDownMediaIsAudio = true;
+            QuickDownMediaPathBox.Text = $"[语音] {path}";
+        }
+
+        private void ClearQuickDownMedia_Click(object sender, RoutedEventArgs e)
+        {
+            _quickDownMediaPath = string.Empty;
+            _quickDownMediaIsAudio = false;
+            QuickDownMediaPathBox.Text = string.Empty;
+        }
+
+        private async void RunQuickDownButton_Click(object sender, RoutedEventArgs e)
+        {
+            string target = QuickDownTargetBox.Text.Trim();
+            string text = QuickDownTextBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                WorkbenchPage.Current?.ShowToast("请先输入目标联系人或群聊名称 / ID", isError: true);
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(text) && string.IsNullOrWhiteSpace(_quickDownMediaPath))
+            {
+                WorkbenchPage.Current?.ShowToast("请填写消息文案或选择一张图片/一段语音", isError: true);
+                return;
+            }
+
+            bool isWeCom = ((QuickDownPlatformCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "wecom";
+            bool isGroup = ((QuickDownTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group";
+
+            RunQuickDownButton.IsEnabled = false;
+            QuickDownStatusText.Text = "正在通过统一 OCR 管线模拟下行发送（按 ESC 中止）...";
+            try
+            {
+                var res = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
+                {
+                    Platform = isWeCom ? ImPlatform.WeCom : ImPlatform.WeChat,
+                    IsGroup = isGroup,
+                    TargetId = target,
+                    SearchKey = target,
+                    DisplayName = target,
+                    CorpName = isWeCom ? (AppServices.WeComSync.ActiveReader?.SelfCorpName ?? string.Empty) : string.Empty,
+                    Text = text,
+                    FilePaths = !_quickDownMediaIsAudio && !string.IsNullOrWhiteSpace(_quickDownMediaPath) ? [_quickDownMediaPath] : [],
+                    VoiceAudioPath = _quickDownMediaIsAudio && !string.IsNullOrWhiteSpace(_quickDownMediaPath) ? _quickDownMediaPath : null,
+                    AutoSend = true,
+                    VerifyWal = true,
+                    CallerTag = "TEST-DOWNLINK"
+                });
+
+                QuickDownStatusText.Text = res.Success
+                    ? $"✓ 发送成功（{res.ElapsedMs} ms）：{res.Message}"
+                    : $"✕ 发送失败：{res.Message}";
+                WorkbenchPage.Current?.ShowToast(res.Success ? $"✓ {res.Message}" : res.Message, isError: !res.Success);
+            }
+            catch (Exception ex)
+            {
+                QuickDownStatusText.Text = $"✕ 异常：{ex.Message}";
+                WorkbenchPage.Current?.ShowToast($"模拟下行异常：{ex.Message}", isError: true);
+            }
+            finally
+            {
+                RunQuickDownButton.IsEnabled = true;
+            }
+        }
 
         private async void RunTaskAButton_Click(object sender, RoutedEventArgs e)
         {
@@ -408,7 +616,7 @@ namespace Client.Pages
         {
             if (string.IsNullOrWhiteSpace(_lastTaskAMarkdown))
             {
-                WorkbenchPage.Current?.ShowToast("请先点击「运行任务 A 核查」生成报告", isError: true);
+                WorkbenchPage.Current?.ShowToast("请先点击「运行核查」生成报告", isError: true);
                 return;
             }
             if (Win32WindowHelper.SetClipboardUnicodeText(_lastTaskAMarkdown))
@@ -485,84 +693,6 @@ namespace Client.Pages
             {
                 RunTaskBProbeButton.IsEnabled = true;
             }
-        }
-
-        // ==================== Tab 3: Legacy 8989/8990 Actions ====================
-
-        private void BridgeMasterToggle_Toggled(object sender, RoutedEventArgs e)
-        {
-            if (_isInitializingUi) return;
-            AppServices.LocalBridge.ConfigureEnabled(BridgeMasterToggle.IsOn);
-            RefreshUiState();
-        }
-
-        private async void RefreshAllStatusButton_Click(object sender, RoutedEventArgs e)
-        {
-            WorkbenchPage.Current?.ShowToast("正在刷新个人微信与企业微信双端只读快照...");
-            await Task.WhenAll(
-                AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: true),
-                AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true));
-            PopulateTaskBGroupsFromActiveReader();
-            RefreshUiState();
-            WorkbenchPage.Current?.ShowToast("✓ 双端只读快照已刷新");
-        }
-
-        private async void WeComAccountCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            if (_isInitializingUi) return;
-            int idx = WeComAccountCombo.SelectedIndex;
-            if (idx < 0 || idx >= _wecomAccounts.Count) return;
-            var target = _wecomAccounts[idx];
-            if (target.IsPrimary) return;
-
-            var (ok, msg) = await AppServices.WeComSync.SwitchPrimaryAccountAsync(target.AccountId);
-            RefreshUiState();
-            WorkbenchPage.Current?.ShowToast(ok ? $"✓ 8989 端口已切换至企业「{target.CorpName}」" : msg, isError: !ok);
-        }
-
-        private async Task ExecuteSelfTestAsync(bool isWeCom, string label, string path, string? jsonBody = null)
-        {
-            TestResultHeaderText.Text = $"正在请求 {label}...";
-            var (code, body) = await AppServices.LocalBridge.RunLocalSelfTestAsync(isWeCom, path, jsonBody);
-            TestResultHeaderText.Text = $"{label} -> HTTP {code} ({DateTime.Now:HH:mm:ss})";
-            TestResponseJsonText.Text = body;
-            RefreshUiState();
-        }
-
-        private async void TestWxHealth_Click(object sender, RoutedEventArgs e) =>
-            await ExecuteSelfTestAsync(false, "个微:8990 GET /health", "/health");
-
-        private async void TestWxProfile_Click(object sender, RoutedEventArgs e) =>
-            await ExecuteSelfTestAsync(false, "个微:8990 POST /api type=3", "/api", "{\"type\":3}");
-
-        private async void TestWxContacts_Click(object sender, RoutedEventArgs e) =>
-            await ExecuteSelfTestAsync(false, "个微:8990 POST /api type=5", "/api", "{\"type\":5,\"pull_type\":1}");
-
-        private async void TestWcHealth_Click(object sender, RoutedEventArgs e) =>
-            await ExecuteSelfTestAsync(true, "企微:8989 GET /health", "/health");
-
-        private async void TestWcProfile_Click(object sender, RoutedEventArgs e) =>
-            await ExecuteSelfTestAsync(true, "企微:8989 POST /api type=1002", "/api", "{\"type\":1002}");
-
-        private async void TestWcGroups_Click(object sender, RoutedEventArgs e) =>
-            await ExecuteSelfTestAsync(true, "企微:8989 POST /api type=2002", "/api", "{\"type\":2002,\"page_num\":1,\"page_size\":20}");
-
-        private void CopyWxEndpoint_Click(object sender, RoutedEventArgs e)
-        {
-            if (Win32WindowHelper.SetClipboardUnicodeText(WxEndpointText.Text))
-                WorkbenchPage.Current?.ShowToast($"已复制：{WxEndpointText.Text}");
-        }
-
-        private void CopyWcEndpoint_Click(object sender, RoutedEventArgs e)
-        {
-            if (Win32WindowHelper.SetClipboardUnicodeText(WcEndpointText.Text))
-                WorkbenchPage.Current?.ShowToast($"已复制：{WcEndpointText.Text}");
-        }
-
-        private void ClearTrafficLogsButton_Click(object sender, RoutedEventArgs e)
-        {
-            AppServices.LocalBridge.ClearTrafficLogs();
-            LoadExistingTrafficLogs();
         }
     }
 }

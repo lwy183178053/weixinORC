@@ -13,10 +13,12 @@ namespace Client
     {
         private const int DefaultLogicalWidth = 1440;
         private const int DefaultLogicalHeight = 900;
-        private const int MinLogicalWidth = 1040;
-        private const int MinLogicalHeight = 640;
+        private const int MinLogicalWidth = 1120;
+        private const int MinLogicalHeight = 680;
 
         private uint _lastAppliedDpi;
+        private int _appliedMinOuterW;
+        private int _appliedMinOuterH;
         private bool _isClosed;
         private bool _forceExit;
         private int _transitionVersion;
@@ -47,7 +49,6 @@ namespace Client
                 AppServices.ZhimeiConnector.StateChanged -= OnConnectorStateChangedForTray;
                 try { AppServices.ZhimeiConnector.Dispose(); } catch { }
                 try { AppServices.Tray.Dispose(); } catch { }
-                try { AppServices.LocalBridge.Dispose(); } catch { }
                 try { AppServices.WeComSync.Dispose(); } catch { }
                 try { VoicePlaybackService.Shared.Dispose(); } catch { }
                 try { AppServices.WeChat4Sync.Dispose(); } catch { }
@@ -61,7 +62,6 @@ namespace Client
             InitializeSystemTray();
             AppServices.Settings.ApplyTheme(AppServices.Settings.IsDarkMode, save: false);
             AppWindow.Changed += AppWindow_Changed;
-            AppServices.LocalBridge.StartIfEnabled();
             AppServices.ZhimeiConnector.StartIfConfigured();
 
             AppServices.Logs.Info("SYS", $"单机免后端模式启动完成，直接进入工作台 ({DefaultLogicalWidth}x{DefaultLogicalHeight})。");
@@ -135,6 +135,7 @@ namespace Client
                         p.Restore();
                     }
                     Activate();
+                    ApplyWindowConstraints();
                     Win32WindowHelper.EnsureWindowTrulyActive(AppServices.MainWindowHandle);
                 }
                 catch { }
@@ -143,12 +144,28 @@ namespace Client
 
         private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
         {
+            if (_isClosed) return;
             if (args.DidPositionChange || args.DidSizeChange)
             {
                 uint dpi = Win32WindowHelper.GetDpiForWindow(AppServices.MainWindowHandle);
                 if (dpi > 0 && dpi != _lastAppliedDpi)
                 {
                     ApplyWindowConstraints();
+                }
+
+                if (args.DidSizeChange &&
+                    AppWindow.Presenter is OverlappedPresenter p &&
+                    p.State == OverlappedPresenterState.Restored &&
+                    _appliedMinOuterW > 0 && _appliedMinOuterH > 0)
+                {
+                    var cur = AppWindow.Size;
+                    if (cur.Width > 0 && cur.Height > 0 &&
+                        (cur.Width < _appliedMinOuterW - 2 || cur.Height < _appliedMinOuterH - 2))
+                    {
+                        AppWindow.Resize(new SizeInt32(
+                            Math.Max(cur.Width, _appliedMinOuterW),
+                            Math.Max(cur.Height, _appliedMinOuterH)));
+                    }
                 }
             }
         }
@@ -167,17 +184,28 @@ namespace Client
             presenter.IsMaximizable = true;
 
             double scale = dpi > 0 ? dpi / 96.0 : 1.0;
-            int minW = (int)Math.Round(MinLogicalWidth * scale);
-            int minH = (int)Math.Round(MinLogicalHeight * scale);
+            var curClient = AppWindow.ClientSize;
+            var curOuter = AppWindow.Size;
+            int borderW = curClient.Width > 0 && curOuter.Width >= curClient.Width
+                ? Math.Clamp(curOuter.Width - curClient.Width, 0, 48)
+                : (int)Math.Round(16 * scale);
+            int borderH = curClient.Height > 0 && curOuter.Height >= curClient.Height
+                ? Math.Clamp(curOuter.Height - curClient.Height, 0, 64)
+                : (int)Math.Round(8 * scale);
+
+            int minW = (int)Math.Round(MinLogicalWidth * scale) + borderW;
+            int minH = (int)Math.Round(MinLogicalHeight * scale) + borderH;
 
             var displayArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
             if (displayArea is not null)
             {
                 var work = displayArea.WorkArea;
-                minW = Math.Min(minW, Math.Max(800, work.Width - 40));
-                minH = Math.Min(minH, Math.Max(560, work.Height - 40));
+                minW = Math.Min(minW, Math.Max(860, work.Width - 24));
+                minH = Math.Min(minH, Math.Max(580, work.Height - 24));
             }
 
+            _appliedMinOuterW = minW;
+            _appliedMinOuterH = minH;
             presenter.PreferredMinimumWidth = minW;
             presenter.PreferredMinimumHeight = minH;
         }

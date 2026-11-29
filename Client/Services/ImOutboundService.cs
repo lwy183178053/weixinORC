@@ -65,11 +65,10 @@ namespace Client.Services
 
     /// <summary>
     /// Single canonical OCR + Win32 RPA outbound/downlink hub for the entire desktop application.
-    /// Unifies ALL four outbound callers into ONE serialized, collision-free pipeline:
+    /// Unifies ALL outbound callers into ONE serialized, collision-free pipeline:
     ///   1. Zhimei IM WebSocket Downlink (ZhimeiImConnectorService)
-    ///   2. Legacy 8990 / 8989 Local HTTP Bridge (LocalConnectorBridgeService)
-    ///   3. Dual-Platform Group @ AI Auto-Reply (GroupAutoReplyService)
-    ///   4. Workbench Chat &amp; Group Pages (CustomersPage / GroupsPage / WeComContactsPage / WeComGroupsPage)
+    ///   2. Dual-Platform Group @ AI Auto-Reply (GroupAutoReplyService)
+    ///   3. Workbench Chat &amp; Group Pages (CustomersPage / GroupsPage / WeComContactsPage / WeComGroupsPage)
     ///
     /// Guarantees:
     /// - ONE global desktop RPA semaphore (mouse/keyboard/clipboard flows never collide across callers)

@@ -168,19 +168,23 @@ namespace Client.Dialogs
             var cts = new CancellationTokenSource();
             _avatarCts = cts;
 
-            var targets = batch.Where(i => !string.IsNullOrWhiteSpace(i.AvatarUrl) && i.AvatarImage is null).ToList();
+            var targets = batch.Where(i => i.AvatarImage is null).ToList();
             if (targets.Count == 0) return;
 
             _ = Task.Run(async () =>
             {
-                using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(4) };
-                foreach (var item in targets)
+                using var gate = new SemaphoreSlim(4, 4);
+                var tasks = targets.Select(async item =>
                 {
-                    if (cts.IsCancellationRequested) return;
+                    await gate.WaitAsync(cts.Token);
                     try
                     {
-                        byte[] bytes = await http.GetByteArrayAsync(item.AvatarUrl, cts.Token);
-                        if (bytes.Length == 0 || cts.IsCancellationRequested) continue;
+                        if (cts.IsCancellationRequested) return;
+                        var reader = AppServices.WeComSync.GetReaderForAccount(item.User.OwnerAccountId);
+                        if (reader is null) return;
+                        byte[]? bytes = await reader.TryGetUserAvatarBytesAsync(
+                            item.User.UserId, item.User.AvatarUrl, item.User.ConversationId, cts.Token);
+                        if (bytes is null || bytes.Length == 0 || cts.IsCancellationRequested) return;
                         DispatcherQueue.TryEnqueue(async () =>
                         {
                             if (cts.IsCancellationRequested) return;
@@ -193,7 +197,14 @@ namespace Client.Dialogs
                         });
                     }
                     catch { }
-                }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                });
+
+                try { await Task.WhenAll(tasks); }
+                catch { }
             }, cts.Token);
         }
 

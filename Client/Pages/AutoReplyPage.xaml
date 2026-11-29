@@ -24,7 +24,11 @@
             BorderBrush="{StaticResource AppBorderBrush}"
             BorderThickness="0,0,0,1">
             <Grid ColumnSpacing="14">
-                <StackPanel VerticalAlignment="Center" Spacing="6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="6">
                     <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
                         <Ellipse x:Name="StatusDot" Width="9" Height="9" Fill="{StaticResource SuccessTextBrush}" />
                         <TextBlock FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="双端 AI 自动回复" />
@@ -97,7 +101,7 @@
                     </StackPanel>
                 </StackPanel>
 
-                <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="10">
+                <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="10">
                     <ToggleSwitch
                         x:Name="GlobalEnabledToggle"
                         MinWidth="0"
@@ -183,7 +187,7 @@
                 <Grid Padding="24,16">
                     <StackPanel MaxWidth="1000" HorizontalAlignment="Stretch" Spacing="14">
 
-                        <!-- Unified WeChat + WeCom Managed Groups Card -->
+                        <!-- Unified WeChat + WeCom Managed Groups Overview Card (Toggled on each Group page's right panel) -->
                         <Border
                             Padding="18,16"
                             Background="{StaticResource AppSurfaceBrush}"
@@ -196,11 +200,14 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <TextBlock FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="双端托管群聊（微信 + 企微）" />
-                                        <Border Padding="8,2" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="8">
-                                            <TextBlock x:Name="ManagedGroupsCountText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="已开启 0 / 0" />
-                                        </Border>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="3">
+                                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <TextBlock FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="已开启托管群聊（微信 + 企微）" />
+                                            <Border Padding="8,2" Background="{StaticResource SuccessBgBrush}" CornerRadius="8">
+                                                <TextBlock x:Name="ManagedGroupsCountText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource SuccessTextBrush}" Text="已开启 0 群" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="单群自动回复开关已统一至「微信群聊」与「企微群聊」右侧面板，切换后此处自动同步。" />
                                     </StackPanel>
 
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
@@ -208,7 +215,6 @@
                                             <ComboBoxItem Content="全部平台" Tag="all" />
                                             <ComboBoxItem Content="个人微信" Tag="wechat" />
                                             <ComboBoxItem Content="企业微信" Tag="wecom" />
-                                            <ComboBoxItem Content="仅已开启" Tag="enabled" />
                                         </ComboBox>
                                         <TextBox
                                             x:Name="GroupSearchBox"
@@ -229,10 +235,10 @@
                                     </StackPanel>
                                 </Grid>
 
-                                <Grid MinHeight="120">
-                                    <StackPanel x:Name="EmptyManagedGroupsHint" Margin="20,28" HorizontalAlignment="Center" Spacing="5">
-                                        <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无可托管群聊" />
-                                        <TextBlock HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="请先在「微信群聊」或「企微群聊」页面导入群聊后返回此处一键开启。" />
+                                <Grid MinHeight="110">
+                                    <StackPanel x:Name="EmptyManagedGroupsHint" Margin="20,24" HorizontalAlignment="Center" Spacing="5">
+                                        <TextBlock x:Name="EmptyManagedGroupsTitle" HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂未开启任何托管群聊" />
+                                        <TextBlock x:Name="EmptyManagedGroupsSubText" HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="请前往「微信群聊」或「企微群聊」选择目标群，在右侧顶部点击「AI回复」开启。" TextAlignment="Center" TextWrapping="Wrap" />
                                     </StackPanel>
 
                                     <ListView
@@ -274,15 +280,12 @@
                                                             <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind Subtitle}" TextTrimming="CharacterEllipsis" />
                                                         </StackPanel>
 
-                                                        <ToggleSwitch
-                                                            Grid.Column="2"
-                                                            MinWidth="0"
-                                                            VerticalAlignment="Center"
-                                                            IsOn="{x:Bind IsEnabled, Mode=OneWay}"
-                                                            OffContent="未开启"
-                                                            OnContent="已托管"
-                                                            Tag="{x:Bind UniqueKey}"
-                                                            Toggled="ManagedGroupRowToggle_Toggled" />
+                                                        <Border Grid.Column="2" Padding="9,3" VerticalAlignment="Center" Background="{StaticResource SuccessBgBrush}" CornerRadius="10">
+                                                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                                                <Ellipse Width="6" Height="6" Fill="{StaticResource SuccessTextBrush}" />
+                                                                <TextBlock FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource SuccessTextBrush}" Text="托管中" />
+                                                            </StackPanel>
+                                                        </Border>
                                                     </Grid>
                                                 </Border>
                                             </DataTemplate>

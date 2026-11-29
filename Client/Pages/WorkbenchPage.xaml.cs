@@ -13,6 +13,7 @@ namespace Client.Pages
         public static WorkbenchPage? Current { get; private set; }
 
         private string _activeTag = "customers";
+        private bool _isNavigating;
         private Storyboard? _tabFadeStoryboard;
         private Storyboard? _toastFadeStoryboard;
         private CancellationTokenSource? _toastDismissCts;
@@ -26,7 +27,7 @@ namespace Client.Pages
             InitializeComponent();
             Current = this;
             WorkspaceFrame.ContentTransitions = [];
-            WorkspaceFrame.CacheSize = 8;
+            WorkspaceFrame.CacheSize = 12;
             Loaded += WorkbenchPage_Loaded;
             Unloaded += WorkbenchPage_Unloaded;
         }
@@ -258,47 +259,60 @@ namespace Client.Pages
 
         public void SwitchSection(string tag, bool persist = true)
         {
-            string normalized = AppSettingsService.NormalizeWorkbenchSection(tag);
-            _activeTag = normalized;
-            UpdateRailVisuals();
-
-            if (persist && !string.Equals(AppServices.Settings.Current.LastWorkbenchSection, normalized, StringComparison.OrdinalIgnoreCase))
+            if (_isNavigating) return;
+            _isNavigating = true;
+            try
             {
-                AppServices.Settings.Current.LastWorkbenchSection = normalized;
-                AppServices.Settings.Save();
-            }
+                string normalized = AppSettingsService.NormalizeWorkbenchSection(tag);
+                _activeTag = normalized;
+                UpdateRailVisuals();
 
-            (Type pageType, string title) = normalized switch
-            {
-                "customers" => (typeof(CustomersPage), "微信 · 微信个人"),
-                "groups" => (typeof(GroupsPage), "微信 · 微信群聊"),
-                "wecom_contacts" => (typeof(WeComContactsPage), "微信 · 企微个人"),
-                "wecom_groups" => (typeof(WeComGroupsPage), "微信 · 企微群聊"),
-                "autoreply" => (typeof(AutoReplyPage), "监控 · 自动回复"),
-                "bridge" => (typeof(ConnectorBridgePage), "接口 · 智美 IM 连接器"),
-                _ => (typeof(WeChatSyncPage), "监控 · 双端实时监听")
-            };
-
-            ActiveTabTitleText.Text = title;
-            if (WorkspaceFrame.CurrentSourcePageType != pageType)
-            {
-                bool hadPage = WorkspaceFrame.CurrentSourcePageType is not null;
-                WorkspaceFrame.Navigate(pageType, null, new SuppressNavigationTransitionInfo());
-                if (hadPage)
+                if (persist && !string.Equals(AppServices.Settings.Current.LastWorkbenchSection, normalized, StringComparison.OrdinalIgnoreCase))
                 {
-                    PlaySubtleTabFade();
+                    AppServices.Settings.Current.LastWorkbenchSection = normalized;
+                    AppServices.Settings.Save();
                 }
+
+                (Type pageType, string title) = normalized switch
+                {
+                    "customers" => (typeof(CustomersPage), "微信 · 微信个人"),
+                    "groups" => (typeof(GroupsPage), "微信 · 微信群聊"),
+                    "wecom_contacts" => (typeof(WeComContactsPage), "微信 · 企微个人"),
+                    "wecom_groups" => (typeof(WeComGroupsPage), "微信 · 企微群聊"),
+                    "autoreply" => (typeof(AutoReplyPage), "监控 · 自动回复"),
+                    "bridge" => (typeof(ConnectorBridgePage), "接口 · 智美 IM 连接器"),
+                    "apidocs" => (typeof(ApiDocsPage), "接口 · 协议接口文档"),
+                    _ => (typeof(WeChatSyncPage), "监控 · 双端实时监听")
+                };
+
+                ActiveTabTitleText.Text = title;
+                if (WorkspaceFrame.CurrentSourcePageType != pageType)
+                {
+                    bool hadPage = WorkspaceFrame.CurrentSourcePageType is not null;
+                    _tabFadeStoryboard?.Stop();
+                    WorkspaceFrame.Opacity = 1.0;
+                    WorkspaceFrame.Navigate(pageType, null, new SuppressNavigationTransitionInfo());
+                    if (hadPage)
+                    {
+                        PlaySubtleTabFade();
+                    }
+                }
+            }
+            finally
+            {
+                _isNavigating = false;
             }
         }
 
         private void PlaySubtleTabFade()
         {
             _tabFadeStoryboard?.Stop();
+            WorkspaceFrame.Opacity = 0.92;
             var anim = new DoubleAnimation
             {
-                From = 0.88,
+                From = 0.92,
                 To = 1.0,
-                Duration = new Duration(TimeSpan.FromMilliseconds(95)),
+                Duration = new Duration(TimeSpan.FromMilliseconds(85)),
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             };
             Storyboard.SetTarget(anim, WorkspaceFrame);
@@ -306,6 +320,7 @@ namespace Client.Pages
 
             var sb = new Storyboard();
             sb.Children.Add(anim);
+            sb.Completed += (_, _) => WorkspaceFrame.Opacity = 1.0;
             _tabFadeStoryboard = sb;
             sb.Begin();
         }
@@ -324,6 +339,7 @@ namespace Client.Pages
             SetRailItemState(RailWeComContactsButton, RailWeComContactsIcon, RailWeComContactsLabel, _activeTag == "wecom_contacts", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailWeComGroupsButton, RailWeComGroupsIcon, RailWeComGroupsLabel, _activeTag == "wecom_groups", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailBridgeButton, RailBridgeIcon, RailBridgeLabel, _activeTag == "bridge", activeBg, activeFg, inactiveBg, inactiveFg);
+            SetRailItemState(RailApiDocsButton, RailApiDocsIcon, RailApiDocsLabel, _activeTag == "apidocs", activeBg, activeFg, inactiveBg, inactiveFg);
         }
 
         private static void SetRailItemState(

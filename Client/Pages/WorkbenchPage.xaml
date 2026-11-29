@@ -177,7 +177,7 @@
                                 </StackPanel>
                             </Button>
 
-                            <!-- Section 3: 甲方接口服务（8990 个微 / 8989 企微） -->
+                            <!-- Section 3: 智美 IM 接口与协议文档 -->
                             <Border Width="28" Height="1" Margin="0,4,0,2" Background="{StaticResource AppBorderBrush}" />
                             <TextBlock
                                 Margin="0,0,0,1"
@@ -192,10 +192,22 @@
                                 Click="RailNav_Click"
                                 Style="{StaticResource RailButtonStyle}"
                                 Tag="bridge"
-                                ToolTipService.ToolTip="甲方双端口接口服务（8990 个人微信 / 8989 企业微信）">
+                                ToolTipService.ToolTip="智美 IM 连接器（WebSocket 直连、授权配置与联调测试）">
                                 <StackPanel HorizontalAlignment="Center" Spacing="2">
                                     <FontIcon x:Name="RailBridgeIcon" FontSize="14.5" Glyph="&#xE968;" />
                                     <TextBlock x:Name="RailBridgeLabel" HorizontalAlignment="Center" FontSize="9.5" Text="接口服务" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button
+                                x:Name="RailApiDocsButton"
+                                Click="RailNav_Click"
+                                Style="{StaticResource RailButtonStyle}"
+                                Tag="apidocs"
+                                ToolTipService.ToolTip="智美 IM 连接器接口协议文档速查">
+                                <StackPanel HorizontalAlignment="Center" Spacing="2">
+                                    <FontIcon x:Name="RailApiDocsIcon" FontSize="14.5" Glyph="&#xE8A5;" />
+                                    <TextBlock x:Name="RailApiDocsLabel" HorizontalAlignment="Center" FontSize="9.5" Text="接口文档" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>
@@ -311,17 +323,27 @@
             Background="{StaticResource AppFooterBgBrush}"
             BorderBrush="{StaticResource AppBorderBrush}"
             BorderThickness="0,1,0,0">
-            <Grid>
-                <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid Grid.Column="0" ColumnSpacing="14" VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                         <Ellipse Width="7" Height="7" Fill="{StaticResource SuccessTextBrush}" />
                         <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="在线" />
                     </StackPanel>
-                    <TextBlock x:Name="FooterEmployeeText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="员工 ID: -" />
-                    <TextBlock x:Name="FooterOcrText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="微信自动监听: 启动中..." />
-                </StackPanel>
+                    <TextBlock x:Name="FooterEmployeeText" Grid.Column="1" VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="员工 ID: -" />
+                    <TextBlock x:Name="FooterOcrText" Grid.Column="2" VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="微信自动监听: 启动中..." TextTrimming="CharacterEllipsis" />
+                </Grid>
 
                 <TextBlock
+                    Grid.Column="1"
                     HorizontalAlignment="Right"
                     VerticalAlignment="Center"
                     FontSize="11.5"

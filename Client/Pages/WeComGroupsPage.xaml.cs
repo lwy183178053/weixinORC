@@ -25,13 +25,16 @@ namespace Client.Pages
         private readonly HashSet<string> _collapsedCorps = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _checkedItemKeys = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<string> _pendingAtNames = [];
+        private readonly Dictionary<string, ImageSource> _groupAvatarCache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ImageSource> _memberAvatarCache = new(StringComparer.OrdinalIgnoreCase);
 
         private List<WeComAccountSnapshot> _accounts = [];
         private WeComGroup? _selectedGroup;
         private PendingChatImage? _pendingChatImage;
+        private CancellationTokenSource? _groupAvatarCts;
+        private CancellationTokenSource? _memberAvatarCts;
         private bool _isMultiSelectMode;
         private bool _isLoading;
-        private bool _updatingAutoReplyToggle;
 
         public WeComGroupsPage()
         {
@@ -71,6 +74,7 @@ namespace Client.Pages
             else
             {
                 RebuildRows();
+                SyncSelectedGroupAutoReplyUi();
             }
         }
 
@@ -80,6 +84,12 @@ namespace Client.Pages
             AppServices.WeComSync.AccountsUpdated -= OnWeComAccountsUpdated;
             AppServices.WeComSync.ImportedSelectionChanged -= OnImportedSelectionChanged;
             AppServices.GroupAutoReply.WeComGroupAutoReplyToggled -= OnWeComAutoReplyToggled;
+            _groupAvatarCts?.Cancel();
+            _groupAvatarCts?.Dispose();
+            _groupAvatarCts = null;
+            _memberAvatarCts?.Cancel();
+            _memberAvatarCts?.Dispose();
+            _memberAvatarCts = null;
         }
 
         private void OnThemeChanged(bool _)
@@ -87,6 +97,7 @@ namespace Client.Pages
             DispatcherQueue.TryEnqueue(() =>
             {
                 foreach (var row in _rows) row.NotifyVisualsChanged();
+                SyncSelectedGroupAutoReplyUi();
             });
         }
 
@@ -172,6 +183,7 @@ namespace Client.Pages
                     bool isSelected = _selectedGroup is not null &&
                                       string.Equals(_selectedGroup.OwnerAccountId, g.OwnerAccountId, StringComparison.OrdinalIgnoreCase) &&
                                       string.Equals(_selectedGroup.ConversationId, g.ConversationId, StringComparison.OrdinalIgnoreCase);
+                    _groupAvatarCache.TryGetValue(itemKey, out var cachedGroupAvatar);
                     var row = new WeComSidebarRow
                     {
                         IsCorpHeader = false,
@@ -181,16 +193,28 @@ namespace Client.Pages
                         Group = g,
                         IsActive = isSelected,
                         IsMultiSelectMode = _isMultiSelectMode,
-                        IsChecked = _checkedItemKeys.Contains(itemKey)
+                        IsChecked = _checkedItemKeys.Contains(itemKey),
+                        AutoReplyEnabled = AppServices.GroupAutoReply.IsWeComGroupEnabled(acc.AccountId, g.ConversationId),
+                        AvatarImage = cachedGroupAvatar
                     };
                     if (isSelected) activeRow = row;
                     _rows.Add(row);
                 }
             }
 
-            EmptySidebarText.Text = !string.IsNullOrEmpty(q)
-                ? $"未找到「{q}」"
-                : "点上方「+」导入";
+            if (_rows.Count == 0)
+            {
+                if (!string.IsNullOrEmpty(q))
+                {
+                    EmptySidebarTitleText.Text = "未找到匹配企微群";
+                    EmptySidebarText.Text = $"没有与「{q}」相关的群聊或企业，请更换关键词重试";
+                }
+                else
+                {
+                    EmptySidebarTitleText.Text = "暂无已导入企微群聊";
+                    EmptySidebarText.Text = "点击上方「+」按企业勾选导入群聊，支持多企业切换与 AI 自动回复";
+                }
+            }
             EmptySidebarHint.Visibility = _rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
             if (_selectedGroup is not null)
@@ -199,6 +223,10 @@ namespace Client.Pages
                 if (!importedKeys.Contains(selKey))
                 {
                     ClearSelectedGroup();
+                }
+                else
+                {
+                    SyncSelectedGroupAutoReplyUi();
                 }
             }
 
@@ -209,6 +237,79 @@ namespace Client.Pages
             }
 
             UpdateMultiSelectBarState();
+            HydrateGroupRowAvatars();
+        }
+
+        private void HydrateGroupRowAvatars()
+        {
+            _groupAvatarCts?.Cancel();
+            _groupAvatarCts?.Dispose();
+            var cts = new CancellationTokenSource();
+            _groupAvatarCts = cts;
+
+            var targets = _rows.Where(r => !r.IsCorpHeader && r.Group is not null && r.AvatarImage is null).ToList();
+            if (targets.Count == 0) return;
+
+            _ = Task.Run(async () =>
+            {
+                using var gate = new SemaphoreSlim(4, 4);
+                var tasks = targets.Select(async row =>
+                {
+                    await gate.WaitAsync(cts.Token);
+                    try
+                    {
+                        if (cts.IsCancellationRequested || row.Group is null) return;
+                        var reader = AppServices.WeComSync.GetReaderForAccount(row.Group.OwnerAccountId);
+                        if (reader is null) return;
+
+                        byte[]? bytes = await reader.TryGetGroupAvatarOrCollageBytesAsync(row.Group, cts.Token);
+                        if (bytes is null || bytes.Length == 0 || cts.IsCancellationRequested) return;
+
+                        DispatcherQueue.TryEnqueue(async () =>
+                        {
+                            if (cts.IsCancellationRequested || row.Group is null) return;
+                            try
+                            {
+                                var bmp = await AvatarImageService.BytesToBitmapImageAsync(bytes);
+                                if (bmp is null || cts.IsCancellationRequested) return;
+                                _groupAvatarCache[row.ItemKey] = bmp;
+                                row.AvatarImage = bmp;
+                                if (_selectedGroup is not null &&
+                                    string.Equals(_selectedGroup.OwnerAccountId, row.Group.OwnerAccountId, StringComparison.OrdinalIgnoreCase) &&
+                                    string.Equals(_selectedGroup.ConversationId, row.Group.ConversationId, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    ApplyDetailGroupAvatarVisual(bmp);
+                                }
+                            }
+                            catch { }
+                        });
+                    }
+                    catch { }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                });
+
+                try { await Task.WhenAll(tasks); }
+                catch { }
+            }, cts.Token);
+        }
+
+        private void ApplyDetailGroupAvatarVisual(ImageSource? avatar)
+        {
+            if (avatar is not null)
+            {
+                DetailAvatarImage.Source = avatar;
+                DetailAvatarImage.Visibility = Visibility.Visible;
+                DetailAvatarText.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                DetailAvatarImage.Source = null;
+                DetailAvatarImage.Visibility = Visibility.Collapsed;
+                DetailAvatarText.Visibility = Visibility.Visible;
+            }
         }
 
         private void ClearSelectedGroup()
@@ -226,6 +327,9 @@ namespace Client.Pages
             UploadChatImageButton.IsEnabled = false;
             OpenInWeComButton.IsEnabled = false;
             SearchMessagesButton.IsEnabled = false;
+            AutoReplyToggleButton.IsEnabled = false;
+            DeleteGroupButton.IsEnabled = false;
+            GroupHeaderActionsBar.Visibility = Visibility.Collapsed;
             EmptyChatHint.Visibility = Visibility.Visible;
             EmptyDetailHint.Visibility = Visibility.Visible;
             DetailContentScroll.Visibility = Visibility.Collapsed;
@@ -388,11 +492,15 @@ namespace Client.Pages
             UploadChatImageButton.IsEnabled = true;
             OpenInWeComButton.IsEnabled = true;
             SearchMessagesButton.IsEnabled = true;
+            AutoReplyToggleButton.IsEnabled = true;
+            DeleteGroupButton.IsEnabled = true;
+            GroupHeaderActionsBar.Visibility = Visibility.Visible;
 
             EmptyDetailHint.Visibility = Visibility.Collapsed;
             DetailContentScroll.Visibility = Visibility.Visible;
 
             DetailAvatarText.Text = g.DisplayName.Length > 0 ? g.DisplayName[..1].ToUpperInvariant() : "群";
+            ApplyDetailGroupAvatarVisual(row.AvatarImage ?? (_groupAvatarCache.TryGetValue(row.ItemKey, out var cachedAv) ? cachedAv : null));
             ProfileGroupNameText.Text = g.DisplayName;
             ProfileOwnerCorpText.Text = $"归属企业：{g.OwnerCorpName}";
             ProfileRoomIdText.Text = $"chat_room_id: {g.ConversationId}";
@@ -408,49 +516,114 @@ namespace Client.Pages
                 AnnouncementCard.Visibility = Visibility.Collapsed;
             }
 
-            SyncSelectedGroupAutoReplyToggle();
+            SyncSelectedGroupAutoReplyUi();
             RebuildMembersList();
             LoadGroupMessages(g);
         }
 
-        private void SyncSelectedGroupAutoReplyToggle()
+        private void SyncSelectedGroupAutoReplyUi()
         {
-            if (_selectedGroup is null) return;
-            bool enabled = AppServices.GroupAutoReply.IsWeComGroupEnabled(_selectedGroup.OwnerAccountId, _selectedGroup.ConversationId);
-            _updatingAutoReplyToggle = true;
-            try
+            foreach (var r in _rows)
             {
-                WeComGroupAutoReplyToggle.IsOn = enabled;
-                WeComAutoReplyHintText.Text = enabled
-                    ? "已开启：本群有人 @我 时将自动切换企业并回复"
-                    : "开启后有人 @我 时由本地 Agent 自动回复";
+                if (!r.IsCorpHeader && r.Group is not null)
+                {
+                    r.AutoReplyEnabled = AppServices.GroupAutoReply.IsWeComGroupEnabled(
+                        r.Group.OwnerAccountId, r.Group.ConversationId);
+                }
             }
-            finally
+
+            if (_selectedGroup is null)
             {
-                _updatingAutoReplyToggle = false;
+                UpdateAutoReplyToggleVisual(false);
+                return;
+            }
+
+            bool enabled = AppServices.GroupAutoReply.IsWeComGroupEnabled(
+                _selectedGroup.OwnerAccountId, _selectedGroup.ConversationId);
+            UpdateAutoReplyToggleVisual(enabled);
+        }
+
+        private void UpdateAutoReplyToggleVisual(bool enabled)
+        {
+            if (AutoReplyToggleButton is null) return;
+            if (enabled)
+            {
+                AutoReplyToggleButton.Background = (Brush)Application.Current.Resources["SuccessBgBrush"];
+                AutoReplyToggleButton.BorderBrush = (Brush)Application.Current.Resources["SuccessTextBrush"];
+                AutoReplyToggleDot.Fill = (Brush)Application.Current.Resources["SuccessTextBrush"];
+                AutoReplyToggleText.Foreground = (Brush)Application.Current.Resources["SuccessTextBrush"];
+                AutoReplyToggleText.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                AutoReplyToggleText.Text = "AI回复 开";
+                ToolTipService.SetToolTip(AutoReplyToggleButton, "已开启本群 @我 AI 自动回复（点击关闭）");
+            }
+            else
+            {
+                AutoReplyToggleButton.Background = (Brush)Application.Current.Resources["ButtonBgBrush"];
+                AutoReplyToggleButton.BorderBrush = (Brush)Application.Current.Resources["ButtonBorderBrush"];
+                AutoReplyToggleDot.Fill = (Brush)Application.Current.Resources["TextMutedBrush"];
+                AutoReplyToggleText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
+                AutoReplyToggleText.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
+                AutoReplyToggleText.Text = "AI回复 关";
+                ToolTipService.SetToolTip(AutoReplyToggleButton, "点击开启：开启后，群内有人 @我 时将自动切换企业并由本地 Agent 回复");
             }
         }
 
         private void OnWeComAutoReplyToggled(string key, bool enabled)
         {
-            DispatcherQueue.TryEnqueue(SyncSelectedGroupAutoReplyToggle);
+            DispatcherQueue.TryEnqueue(SyncSelectedGroupAutoReplyUi);
         }
 
-        private void WeComGroupAutoReplyToggle_Toggled(object sender, RoutedEventArgs e)
+        private void AutoReplyToggleButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_updatingAutoReplyToggle || _selectedGroup is null) return;
-            bool target = WeComGroupAutoReplyToggle.IsOn;
+            if (_selectedGroup is null) return;
+            bool cur = AppServices.GroupAutoReply.IsWeComGroupEnabled(
+                _selectedGroup.OwnerAccountId, _selectedGroup.ConversationId);
+            bool next = !cur;
             AppServices.GroupAutoReply.SetWeComGroupAutoReply(
                 _selectedGroup.OwnerAccountId,
                 _selectedGroup.ConversationId,
                 _selectedGroup.DisplayName,
-                target);
-            WeComAutoReplyHintText.Text = target
-                ? "已开启：本群有人 @我 时将自动切换企业并回复"
-                : "开启后有人 @我 时由本地 Agent 自动回复";
-            WorkbenchPage.Current?.ShowToast(target
-                ? $"✓ 已为企微群「{_selectedGroup.DisplayName}」开启 AI 自动回复"
+                next);
+            SyncSelectedGroupAutoReplyUi();
+            WorkbenchPage.Current?.ShowToast(next
+                ? $"✓ 已开启企微群「{_selectedGroup.DisplayName}」AI 自动回复"
                 : $"已关闭企微群「{_selectedGroup.DisplayName}」AI 自动回复");
+        }
+
+        private async void DeleteGroupButton_Click(object sender, RoutedEventArgs e)
+        {
+            var g = _selectedGroup;
+            if (g is null || !AppServices.TryBeginModalDialog()) return;
+            try
+            {
+                var confirm = new ContentDialog
+                {
+                    XamlRoot = XamlRoot,
+                    RequestedTheme = AppServices.Settings.CurrentElementTheme,
+                    Title = "确认移除企微群",
+                    Content = $"确定要将企微群「{g.DisplayName}」（{g.OwnerCorpName}）从工作台列表移除吗？移除后将同时关闭该群的 AI 自动回复（不会删除企业微信原始数据）。",
+                    PrimaryButtonText = "确认移除",
+                    CloseButtonText = "取消",
+                    DefaultButton = ContentDialogButton.Close,
+                    PrimaryButtonStyle = (Style)Application.Current.Resources["DangerOutlineButtonStyle"]
+                };
+
+                var choice = await confirm.ShowAsync();
+                if (choice != ContentDialogResult.Primary) return;
+
+                string key = WeComSyncService.MakeGroupKey(g.OwnerAccountId, g.ConversationId);
+                AppServices.WeComSync.RemoveImportedGroupKeys(new[] { key });
+                RebuildRows();
+                WorkbenchPage.Current?.ShowToast($"✓ 已移除企微群「{g.DisplayName}」");
+            }
+            catch (Exception ex)
+            {
+                WorkbenchPage.Current?.ShowToast($"移除企微群失败：{ex.Message}", isError: true);
+            }
+            finally
+            {
+                AppServices.EndModalDialog();
+            }
         }
 
         private void RebuildMembersList()
@@ -477,15 +650,86 @@ namespace Client.Pages
             foreach (var m in items)
             {
                 bool isOwner = string.Equals(m.UserId, _selectedGroup.OwnerUserId, StringComparison.OrdinalIgnoreCase);
+                string mCacheKey = $"{_selectedGroup.OwnerAccountId}|{m.UserId}";
+                _memberAvatarCache.TryGetValue(mCacheKey, out var cachedMemberImg);
                 _members.Add(new WeComGroupMemberRow
                 {
                     UserId = m.UserId,
                     DisplayName = m.DisplayName,
                     SubText = m.UserId,
                     RoleText = isOwner ? "群主" : (m.IsAdmin ? "管理员" : string.Empty),
-                    AvatarUrl = m.AvatarUrl
+                    AvatarUrl = m.AvatarUrl,
+                    AvatarImage = cachedMemberImg
                 });
             }
+
+            HydrateMemberAvatars(_selectedGroup);
+        }
+
+        private void HydrateMemberAvatars(WeComGroup group)
+        {
+            _memberAvatarCts?.Cancel();
+            _memberAvatarCts?.Dispose();
+            var cts = new CancellationTokenSource();
+            _memberAvatarCts = cts;
+
+            var reader = AppServices.WeComSync.GetReaderForAccount(group.OwnerAccountId);
+            if (reader is null) return;
+
+            var targets = _members.Where(m => m.AvatarImage is null).ToList();
+            if (targets.Count == 0) return;
+
+            string accountId = group.OwnerAccountId;
+            string convId = group.ConversationId;
+
+            _ = Task.Run(async () =>
+            {
+                using var gate = new SemaphoreSlim(4, 4);
+                var tasks = targets.Select(async member =>
+                {
+                    await gate.WaitAsync(cts.Token);
+                    try
+                    {
+                        if (cts.IsCancellationRequested) return;
+                        byte[]? bytes = await reader.TryGetUserAvatarBytesAsync(member.UserId, member.AvatarUrl, null, cts.Token);
+                        if (bytes is null || bytes.Length == 0 || cts.IsCancellationRequested) return;
+
+                        DispatcherQueue.TryEnqueue(async () =>
+                        {
+                            if (cts.IsCancellationRequested) return;
+                            try
+                            {
+                                var bmp = await AvatarImageService.BytesToBitmapImageAsync(bytes);
+                                if (bmp is null || cts.IsCancellationRequested) return;
+                                _memberAvatarCache[$"{accountId}|{member.UserId}"] = bmp;
+                                member.AvatarImage = bmp;
+
+                                if (_selectedGroup is not null &&
+                                    string.Equals(_selectedGroup.ConversationId, convId, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    foreach (var b in _messages)
+                                    {
+                                        if (!b.IsOutgoing && b.SenderAvatar is null &&
+                                            string.Equals(b.SenderName, member.DisplayName, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            b.SenderAvatar = bmp;
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                        });
+                    }
+                    catch { }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                });
+
+                try { await Task.WhenAll(tasks); }
+                catch { }
+            }, cts.Token);
         }
 
         private void MembersListView_ItemClick(object sender, ItemClickEventArgs e)
@@ -535,12 +779,18 @@ namespace Client.Pages
             foreach (var m in msgs)
             {
                 string sender = string.IsNullOrWhiteSpace(m.SenderName) ? m.SenderId : m.SenderName;
+                ImageSource? senderAvatar = null;
+                if (!m.IsOutgoing && !string.IsNullOrWhiteSpace(m.SenderId))
+                {
+                    _memberAvatarCache.TryGetValue($"{g.OwnerAccountId}|{m.SenderId}", out senderAvatar);
+                }
                 var item = new ChatBubbleItem
                 {
                     Id = m.MessageId,
                     IsOutgoing = m.IsOutgoing,
                     SenderName = sender,
                     SenderInitial = sender.Length > 0 ? sender[..1].ToUpperInvariant() : "员",
+                    SenderAvatar = senderAvatar,
                     Content = m.Content,
                     TimeLabel = m.SendTime > 0
                         ? DateTimeOffset.FromUnixTimeSeconds(m.SendTime).ToLocalTime().ToString("MM-dd HH:mm")
@@ -660,18 +910,25 @@ namespace Client.Pages
         private async void UploadChatImageButton_Click(object sender, RoutedEventArgs e)
         {
             if (_selectedGroup is null) return;
-            var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.PicturesLibrary };
-            picker.FileTypeFilter.Add(".png");
-            picker.FileTypeFilter.Add(".jpg");
-            picker.FileTypeFilter.Add(".jpeg");
-            picker.FileTypeFilter.Add(".webp");
-            picker.FileTypeFilter.Add(".bmp");
-            WinRT.Interop.InitializeWithWindow.Initialize(picker, AppServices.MainWindowHandle);
-
-            var file = await picker.PickSingleFileAsync();
-            if (file is null) return;
-            var img = await ChatImageHelper.TryLoadFromFileAsync(file.Path);
-            if (img is not null) SetPendingChatImage(img);
+            string? path = Win32WindowHelper.PickImageFilePath(AppServices.MainWindowHandle);
+            if (string.IsNullOrWhiteSpace(path)) return;
+            try
+            {
+                var img = await ChatImageHelper.TryLoadFromFileAsync(path);
+                if (img is not null)
+                {
+                    SetPendingChatImage(img);
+                    SendStatusText.Text = $"已附加图片「{img.DisplayName}」，按 Enter 或点发送将自动发送到企微群。";
+                }
+                else
+                {
+                    SendStatusText.Text = "读取图片失败，请选择 PNG / JPG / WebP 格式。";
+                }
+            }
+            catch (Exception ex)
+            {
+                SendStatusText.Text = $"加载图片异常：{ex.Message}";
+            }
         }
 
         private async void SendInputBox_Paste(object sender, TextControlPasteEventArgs e)
@@ -719,13 +976,15 @@ namespace Client.Pages
 
         private async Task SendCurrentDraftAsync()
         {
-            if (_selectedGroup is null) return;
+            var target = _selectedGroup;
+            if (target is null) return;
             string text = SendInputBox.Text.Trim();
             var pendingImg = _pendingChatImage;
             if (string.IsNullOrWhiteSpace(text) && pendingImg is null) return;
 
             SendMessageButton.IsEnabled = false;
-            SendStatusText.Text = "正在发送...";
+            UploadChatImageButton.IsEnabled = false;
+            SendStatusText.Text = $"正在通过 OCR 发送至企微群「{target.DisplayName}」...";
             string? tempFilePath = null;
             try
             {
@@ -747,11 +1006,11 @@ namespace Client.Pages
                 {
                     Platform = ImPlatform.WeCom,
                     IsGroup = true,
-                    TargetId = _selectedGroup.ConversationId,
-                    SearchKey = _selectedGroup.DisplayName,
-                    DisplayName = _selectedGroup.DisplayName,
-                    AccountId = _selectedGroup.OwnerAccountId,
-                    CorpName = _selectedGroup.OwnerCorpName,
+                    TargetId = target.ConversationId,
+                    SearchKey = target.DisplayName,
+                    DisplayName = target.DisplayName,
+                    AccountId = target.OwnerAccountId,
+                    CorpName = target.OwnerCorpName,
                     Text = text,
                     FilePaths = !string.IsNullOrWhiteSpace(tempFilePath) ? [tempFilePath] : [],
                     AtTargets = atList,
@@ -762,15 +1021,21 @@ namespace Client.Pages
                 bool ok = sendRes.Success;
                 string msg = sendRes.Message;
 
-                SendStatusText.Text = ok ? string.Empty : msg;
                 WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
                 if (ok)
                 {
                     SendInputBox.Text = string.Empty;
                     ClearPendingChatImage();
                     ClearPendingAt();
+                    SendStatusText.Text = "已发送到企微群，正在同步群消息...";
+                    await Task.Delay(!string.IsNullOrWhiteSpace(tempFilePath) ? 800 : 350);
                     await LoadAllAccountsAsync(forceRefresh: true);
                     if (_selectedGroup is not null) LoadGroupMessages(_selectedGroup);
+                    SendStatusText.Text = string.Empty;
+                }
+                else
+                {
+                    SendStatusText.Text = msg;
                 }
             }
             catch (Exception ex)
@@ -784,7 +1049,9 @@ namespace Client.Pages
                 {
                     try { File.Delete(tempFilePath); } catch { }
                 }
-                SendMessageButton.IsEnabled = _selectedGroup is not null;
+                bool hasGrp = _selectedGroup is not null;
+                SendMessageButton.IsEnabled = hasGrp;
+                UploadChatImageButton.IsEnabled = hasGrp;
             }
         }
     }

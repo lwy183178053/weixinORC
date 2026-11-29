@@ -1250,7 +1250,9 @@ namespace Client.Services
                         Config.PreOpenGroupWhileGenerating &&
                         (head.IsManualTest || Config.GlobalEnabled) &&
                         !alreadyPreparedForHead &&
-                        !head.PreOpenAttempted)
+                        !head.PreOpenAttempted &&
+                        !AppServices.ImOutbound.HasPendingHighPriority &&
+                        !AppServices.ImOutbound.IsDesktopRpaBusy)
                     {
                         head.PreOpenAttempted = true;
                         string qSuffix = snapshot.Count > 1 ? $" · 排队 {snapshot.Count} 条" : string.Empty;

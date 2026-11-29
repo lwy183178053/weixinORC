@@ -184,6 +184,7 @@ namespace Client.Services
 
                         if (AppServices.GroupAutoReply.IsExecuting ||
                             AppServices.ImOutbound.IsDesktopRpaBusy ||
+                            AppServices.ImOutbound.HasPendingHighPriority ||
                             AppServices.IsModalDialogOpen)
                         {
                             continue;
@@ -660,6 +661,7 @@ namespace Client.Services
                 if (acceptedCount > 0)
                 {
                     _ = AppServices.WeChat4Sync.DetectAndSyncCurrentWeChatAccountAsync(forceReload: false);
+                    AppServices.ZhimeiConnector.WeChat.NotifyFriendsAutoAccepted(acceptedCount);
                 }
 
                 return new FriendAutoAcceptPassResult

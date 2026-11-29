@@ -18,6 +18,9 @@ namespace Client.Pages
         private string _logFilterTag = "all";
         private string _wxUiError = string.Empty;
         private string _wcUiError = string.Empty;
+        private string _selectedWeComAccountId = string.Empty;
+        private string _weComEnterpriseListSig = string.Empty;
+        private bool _isUpdatingWeComCombo;
         private bool _isInitializingUi;
         private bool _isDetecting;
         private bool _wxBusy;
@@ -123,11 +126,15 @@ namespace Client.Pages
             try
             {
                 var im = AppServices.ZhimeiConnector;
+                string preferredWcId = im.Config.Local.WeCom.IsConfigured
+                    ? im.Config.Local.WeCom.BoundAccountId
+                    : _selectedWeComAccountId;
                 var wxTask = im.WeChat.DetectLocalLoginAsync(default, im.Config.Local.WeChat.BoundAccountId, allowHeavyRefresh);
-                var wcTask = im.WeCom.DetectLocalLoginAsync(default, im.Config.Local.WeCom.BoundAccountId, allowHeavyRefresh);
+                var wcTask = im.WeCom.DetectLocalLoginAsync(default, preferredWcId, allowHeavyRefresh);
                 await Task.WhenAll(wxTask, wcTask);
                 _detectedWx = wxTask.Result;
                 _detectedWc = wcTask.Result;
+                RefreshWeComEnterprisePicker();
                 RefreshAllCards();
             }
             catch
@@ -136,6 +143,66 @@ namespace Client.Pages
             finally
             {
                 _isDetecting = false;
+            }
+        }
+
+        private void RefreshWeComEnterprisePicker()
+        {
+            var live = AppServices.WeComSync.LiveLoggedInAccounts;
+            bool configured = AppServices.ZhimeiConnector.Config.Local.WeCom.IsConfigured;
+            if (configured || live.Count <= 1)
+            {
+                WcEnterpriseSelectPanel.Visibility = Visibility.Collapsed;
+                if (!configured)
+                {
+                    _selectedWeComAccountId = live.Count == 1 ? live[0].AccountId : string.Empty;
+                }
+                return;
+            }
+
+            string sig = string.Join("|", live.Select(a => $"{a.AccountId}:{a.CorpName}:{a.SelfUser.DisplayName}"));
+            WcEnterpriseSelectPanel.Visibility = Visibility.Visible;
+            if (sig == _weComEnterpriseListSig && WcEnterpriseComboBox.Items.Count == live.Count)
+            {
+                return;
+            }
+
+            _weComEnterpriseListSig = sig;
+            _isUpdatingWeComCombo = true;
+            try
+            {
+                WcEnterpriseComboBox.Items.Clear();
+                int selectedIdx = 0;
+                for (int i = 0; i < live.Count; i++)
+                {
+                    var a = live[i];
+                    WcEnterpriseComboBox.Items.Add(new ComboBoxItem
+                    {
+                        Content = $"{a.CorpName}（{a.SelfUser.DisplayName}）",
+                        Tag = a.AccountId
+                    });
+                    if (!string.IsNullOrWhiteSpace(_selectedWeComAccountId) &&
+                        string.Equals(a.AccountId, _selectedWeComAccountId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedIdx = i;
+                    }
+                }
+                WcEnterpriseComboBox.SelectedIndex = selectedIdx;
+                _selectedWeComAccountId = live[selectedIdx].AccountId;
+            }
+            finally
+            {
+                _isUpdatingWeComCombo = false;
+            }
+        }
+
+        private async void WcEnterpriseComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isUpdatingWeComCombo) return;
+            if (WcEnterpriseComboBox.SelectedItem is ComboBoxItem item && item.Tag is string accId)
+            {
+                _selectedWeComAccountId = accId;
+                await DetectBothLocalLoginsAsync(allowHeavyRefresh: false);
             }
         }
 
@@ -282,10 +349,20 @@ namespace Client.Pages
                 loginBorder.BorderBrush = (Brush)Application.Current.Resources["SuccessTextBrush"];
                 loginIconBox.Background = (Brush)Application.Current.Resources["AppSurfaceBrush"];
                 loginIcon.Foreground = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                loginTitle.Text = $"已登录：{detected.DisplayName}";
-                loginSub.Text = channel.Platform == "wechat_work"
-                    ? $"已检测到企业微信（共 {Math.Max(1, AppServices.WeComSync.LoadedAccounts.Count)} 个企业空间，可自由切换）"
-                    : "已检测到当前电脑版个人微信，可进行 License 校验与绑定";
+                loginTitle.Text = channel.Platform == "wechat_work" && !string.IsNullOrWhiteSpace(detected.CorpName)
+                    ? $"已登录：{detected.DisplayName} · {detected.CorpName}"
+                    : $"已登录：{detected.DisplayName}";
+                if (channel.Platform == "wechat_work")
+                {
+                    int liveCount = AppServices.WeComSync.LiveLoggedInAccounts.Count;
+                    loginSub.Text = liveCount > 1
+                        ? $"检测到 {liveCount} 个在线企业，请在下方选择要与本 License 绑定的单个企业"
+                        : "已检测到当前电脑版企业微信，该 License 将永久绑定此企业";
+                }
+                else
+                {
+                    loginSub.Text = "已检测到当前电脑版个人微信，可进行 License 校验与绑定";
+                }
             }
             else
             {
@@ -307,6 +384,10 @@ namespace Client.Pages
                 inputBox.IsEnabled = canConfigure;
                 activateButton.IsEnabled = canConfigure;
                 activateButton.Content = isBusy ? "校验中..." : "校验并启用";
+                if (channel.Platform == "wechat_work")
+                {
+                    WcEnterpriseComboBox.IsEnabled = canConfigure;
+                }
             }
             else
             {
@@ -315,6 +396,15 @@ namespace Client.Pages
                     ? channel.BoundAccountName
                     : (!string.IsNullOrWhiteSpace(slot.BoundDisplayName) ? slot.BoundDisplayName : slot.BoundAccountId);
                 boundAccountText.Text = string.IsNullOrWhiteSpace(displayAcct) ? "等待识别" : displayAcct;
+                if (channel.Platform == "wechat_work")
+                {
+                    string corpDisplay = !string.IsNullOrWhiteSpace(channel.BoundCorpName)
+                        ? channel.BoundCorpName
+                        : (!string.IsNullOrWhiteSpace(slot.BoundCorpName)
+                            ? slot.BoundCorpName
+                            : (AppServices.WeComSync.GetExactReaderForAccount(slot.BoundAccountId)?.SelfCorpName ?? "当前绑定企业"));
+                    WcBoundCorpText.Text = corpDisplay;
+                }
 
                 string rtt = channel.LastPingRttMs >= 0 ? $"心跳 {channel.LastPingRttMs}ms" : "等待心跳";
                 metricsText.Text = channel.State == ImConnectorState.Running
@@ -358,7 +448,8 @@ namespace Client.Pages
 
             try
             {
-                var pre = await AppServices.ZhimeiConnector.InspectLicenseForSlotAsync(platform, rawKey);
+                string? preferredWeComId = isWc ? _selectedWeComAccountId : null;
+                var pre = await AppServices.ZhimeiConnector.InspectLicenseForSlotAsync(platform, rawKey, preferredWeComId);
                 if (!pre.Ok)
                 {
                     SetCardValidationError(platform, pre.Message);
@@ -373,6 +464,7 @@ namespace Client.Pages
                     if (isWc) WcLicenseInputBox.Text = string.Empty;
                     else WxLicenseInputBox.Text = string.Empty;
                     WorkbenchPage.Current?.ShowToast(pre.Message);
+                    RefreshWeComEnterprisePicker();
                     RefreshAllCards();
                     return;
                 }
@@ -400,6 +492,7 @@ namespace Client.Pages
                     if (isWc) WcLicenseInputBox.Text = string.Empty;
                     else WxLicenseInputBox.Text = string.Empty;
                     WorkbenchPage.Current?.ShowToast(msg);
+                    RefreshWeComEnterprisePicker();
                     RefreshAllCards();
                 }
             }
@@ -446,6 +539,10 @@ namespace Client.Pages
                 var infoStack = new StackPanel { Spacing = 5 };
                 infoStack.Children.Add(new TextBlock { Text = $"所属机构：{orgLabel}", FontSize = 12.5 });
                 infoStack.Children.Add(new TextBlock { Text = $"绑定平台：{platLabel}", FontSize = 12.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                if (pre.Platform == "wechat_work" && !string.IsNullOrWhiteSpace(id.CorpName))
+                {
+                    infoStack.Children.Add(new TextBlock { Text = $"绑定企业：{id.CorpName}", FontSize = 12.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                }
                 infoStack.Children.Add(new TextBlock { Text = $"目标账号：{id.DisplayName}", FontSize = 12.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
                 infoStack.Children.Add(new TextBlock { Text = $"个人 License：{ConnectorConfigService.MaskSecret(pre.PersonalLicense)}", FontSize = 12, FontFamily = new FontFamily("Consolas") });
                 infoBox.Child = infoStack;
@@ -460,7 +557,9 @@ namespace Client.Pages
                     BorderThickness = new Thickness(1),
                     Child = new TextBlock
                     {
-                        Text = "注意：每个个人 License 仅可唯一绑定一个个人微信或企业微信账号，确认绑定后不可修改或解绑。",
+                        Text = pre.Platform == "wechat_work"
+                            ? "注意：每个企业微信个人 License 仅可唯一绑定 1 个指定企业空间，确认绑定后不可修改或解绑。"
+                            : "注意：每个个人 License 仅可唯一绑定一个个人微信账号，确认绑定后不可修改或解绑。",
                         FontSize = 11.5,
                         Foreground = (Brush)Application.Current.Resources["DangerTextBrush"],
                         TextWrapping = TextWrapping.Wrap
@@ -557,6 +656,7 @@ namespace Client.Pages
                     AppServices.ZhimeiConnector.ClearSlotLicense(platform);
                     ClearCardValidationError(platform);
                     WorkbenchPage.Current?.ShowToast($"已清除本机{platLabel} License 配置，可填入新的个人 License。");
+                    RefreshWeComEnterprisePicker();
                     RefreshAllCards();
                 }
             }
@@ -570,7 +670,11 @@ namespace Client.Pages
 
         private async void RefreshDetectionButton_Click(object sender, RoutedEventArgs e)
         {
-            await DetectBothLocalLoginsAsync();
+            if (Client.Services.WeComDb.WeComPaths.GetPrimaryWXWorkPid() > 0)
+            {
+                await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: true);
+            }
+            await DetectBothLocalLoginsAsync(allowHeavyRefresh: true);
             WorkbenchPage.Current?.ShowToast("已刷新本机微信与企业微信登录状态。");
         }
 

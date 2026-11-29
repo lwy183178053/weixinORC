@@ -34,6 +34,7 @@ namespace Client.Services.WeComDb
         private readonly Dictionary<string, string> _localAvatorFilesByUrlKey = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte[]?> _avatarBytesCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly HttpClient AvatarHttpClient = CreateAvatarHttpClient();
+        private readonly object _msgConnLock = new();
         private SqliteConnection? _msgConn;
         private bool _disposed;
 
@@ -588,104 +589,118 @@ namespace Client.Services.WeComDb
 
         public long GetLatestMessageId()
         {
-            if (_msgConn is null) return 0;
-            try
+            lock (_msgConnLock)
             {
-                using var cmd = _msgConn.CreateCommand();
-                cmd.CommandText = "SELECT IFNULL(MAX(message_id), 0) FROM message_table WHERE conversation_id LIKE 'S:%' OR conversation_id LIKE 'R:%'";
-                return Convert.ToInt64(cmd.ExecuteScalar() ?? 0L);
-            }
-            catch
-            {
-                return 0;
+                if (_disposed || _msgConn is null) return 0;
+                try
+                {
+                    using var cmd = _msgConn.CreateCommand();
+                    cmd.CommandText = "SELECT IFNULL(MAX(message_id), 0) FROM message_table WHERE conversation_id LIKE 'S:%' OR conversation_id LIKE 'R:%'";
+                    return Convert.ToInt64(cmd.ExecuteScalar() ?? 0L);
+                }
+                catch
+                {
+                    return 0;
+                }
             }
         }
 
         public List<WeComMessage> ReadConversationMessages(string conversationId, int limit = 150)
         {
             var list = new List<WeComMessage>();
-            if (_msgConn is null || string.IsNullOrWhiteSpace(conversationId)) return list;
-            try
+            if (string.IsNullOrWhiteSpace(conversationId)) return list;
+            lock (_msgConnLock)
             {
-                using var cmd = _msgConn.CreateCommand();
-                cmd.CommandText = @"
+                if (_disposed || _msgConn is null) return list;
+                try
+                {
+                    using var cmd = _msgConn.CreateCommand();
+                    cmd.CommandText = @"
                     SELECT message_id, server_id, sequence, sender_id, conversation_id, content_type, send_time, content, extra_content
                     FROM message_table
                     WHERE conversation_id = @cid
                     ORDER BY message_id DESC
                     LIMIT @lim";
-                cmd.Parameters.AddWithValue("@cid", conversationId.Trim());
-                cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 1000));
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var msg = ParseMessageRow(r);
-                    if (msg is not null) list.Add(msg);
+                    cmd.Parameters.AddWithValue("@cid", conversationId.Trim());
+                    cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 1000));
+                    using var r = cmd.ExecuteReader();
+                    while (r.Read())
+                    {
+                        var msg = ParseMessageRow(r);
+                        if (msg is not null) list.Add(msg);
+                    }
+                    list.Reverse();
                 }
-                list.Reverse();
+                catch { }
             }
-            catch { }
             return list;
         }
 
         public List<WeComMessage> ReadMessagesAfter(long afterMessageId, int limit = 200)
         {
             var list = new List<WeComMessage>();
-            if (_msgConn is null) return list;
-            try
+            lock (_msgConnLock)
             {
-                using var cmd = _msgConn.CreateCommand();
-                cmd.CommandText = @"
+                if (_disposed || _msgConn is null) return list;
+                try
+                {
+                    using var cmd = _msgConn.CreateCommand();
+                    cmd.CommandText = @"
                     SELECT message_id, server_id, sequence, sender_id, conversation_id, content_type, send_time, content, extra_content
                     FROM message_table
                     WHERE (conversation_id LIKE 'S:%' OR conversation_id LIKE 'R:%')
                       AND message_id > @after
                     ORDER BY message_id ASC
                     LIMIT @lim";
-                cmd.Parameters.AddWithValue("@after", afterMessageId);
-                cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 1000));
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var msg = ParseMessageRow(r);
-                    if (msg is not null) list.Add(msg);
+                    cmd.Parameters.AddWithValue("@after", afterMessageId);
+                    cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 1000));
+                    using var r = cmd.ExecuteReader();
+                    while (r.Read())
+                    {
+                        var msg = ParseMessageRow(r);
+                        if (msg is not null) list.Add(msg);
+                    }
                 }
+                catch { }
             }
-            catch { }
             return list;
         }
 
         public bool HasRecentOutgoingMessageMatching(string conversationId, string expectedText, long minUnixSeconds)
         {
-            if (_msgConn is null || string.IsNullOrWhiteSpace(conversationId)) return false;
+            if (string.IsNullOrWhiteSpace(conversationId)) return false;
             string expectedNorm = NormalizeForMatch(expectedText);
 
-            try
+            lock (_msgConnLock)
             {
-                using var cmd = _msgConn.CreateCommand();
-                cmd.CommandText = @"
+                if (_disposed || _msgConn is null) return false;
+                try
+                {
+                    using var cmd = _msgConn.CreateCommand();
+                    cmd.CommandText = @"
                     SELECT message_id, server_id, sequence, sender_id, conversation_id, content_type, send_time, content, extra_content
                     FROM message_table
                     WHERE conversation_id = @cid AND send_time >= @minTs
                     ORDER BY message_id DESC
                     LIMIT 15";
-                cmd.Parameters.AddWithValue("@cid", conversationId);
-                cmd.Parameters.AddWithValue("@minTs", minUnixSeconds);
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var msg = ParseMessageRow(r);
-                    if (msg is null || !msg.IsOutgoing) continue;
-                    if (string.IsNullOrEmpty(expectedNorm)) return true; // Media / file send check
-                    string actualNorm = NormalizeForMatch(msg.Content);
-                    if (actualNorm.Contains(expectedNorm, StringComparison.OrdinalIgnoreCase) ||
-                        expectedNorm.Contains(actualNorm, StringComparison.OrdinalIgnoreCase))
+                    cmd.Parameters.AddWithValue("@cid", conversationId);
+                    cmd.Parameters.AddWithValue("@minTs", minUnixSeconds);
+                    using var r = cmd.ExecuteReader();
+                    while (r.Read())
                     {
-                        return true;
+                        var msg = ParseMessageRow(r);
+                        if (msg is null || !msg.IsOutgoing) continue;
+                        if (string.IsNullOrEmpty(expectedNorm)) return true; // Media / file send check
+                        string actualNorm = NormalizeForMatch(msg.Content);
+                        if (actualNorm.Contains(expectedNorm, StringComparison.OrdinalIgnoreCase) ||
+                            expectedNorm.Contains(actualNorm, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
                     }
                 }
+                catch { }
             }
-            catch { }
             return false;
         }
 
@@ -696,18 +711,21 @@ namespace Client.Services.WeComDb
             // WeCom S: conversations order the two IDs lexicographically or numerically
             string candidate1 = $"S:{peer}_{AccountId}";
             string candidate2 = $"S:{AccountId}_{peer}";
-            if (_msgConn is not null)
+            lock (_msgConnLock)
             {
-                try
+                if (!_disposed && _msgConn is not null)
                 {
-                    using var cmd = _msgConn.CreateCommand();
-                    cmd.CommandText = "SELECT conversation_id FROM message_table WHERE conversation_id IN (@c1, @c2) LIMIT 1";
-                    cmd.Parameters.AddWithValue("@c1", candidate1);
-                    cmd.Parameters.AddWithValue("@c2", candidate2);
-                    var hit = cmd.ExecuteScalar()?.ToString();
-                    if (!string.IsNullOrWhiteSpace(hit)) return hit;
+                    try
+                    {
+                        using var cmd = _msgConn.CreateCommand();
+                        cmd.CommandText = "SELECT conversation_id FROM message_table WHERE conversation_id IN (@c1, @c2) LIMIT 1";
+                        cmd.Parameters.AddWithValue("@c1", candidate1);
+                        cmd.Parameters.AddWithValue("@c2", candidate2);
+                        var hit = cmd.ExecuteScalar()?.ToString();
+                        if (!string.IsNullOrWhiteSpace(hit)) return hit;
+                    }
+                    catch { }
                 }
-                catch { }
             }
             return string.Compare(peer, AccountId, StringComparison.Ordinal) <= 0 ? candidate1 : candidate2;
         }
@@ -1716,10 +1734,13 @@ namespace Client.Services.WeComDb
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            try { _msgConn?.Dispose(); } catch { }
-            _msgConn = null;
+            lock (_msgConnLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try { _msgConn?.Dispose(); } catch { }
+                _msgConn = null;
+            }
         }
     }
 }

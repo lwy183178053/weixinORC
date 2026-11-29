@@ -95,6 +95,7 @@ namespace Client.Services.ZhimeiConnector
         public async Task<SlotPrecheckResult> InspectLicenseForSlotAsync(
             string platform,
             string rawPersonalLicense,
+            string? preferredWeComAccountId = null,
             CancellationToken ct = default)
         {
             string normPlat = ConnectorConfigService.NormalizePlatform(platform);
@@ -121,7 +122,10 @@ namespace Client.Services.ZhimeiConnector
             var channel = GetChannel(normPlat);
 
             // Must be logged into desktop WeChat / WeCom BEFORE inspecting/binding
-            var local = await channel.DetectLocalLoginAsync(ct);
+            var local = await channel.DetectLocalLoginAsync(
+                ct,
+                preferredAccountId: normPlat == "wechat_work" ? preferredWeComAccountId : null,
+                allowHeavyRefresh: true);
             if (!local.Found)
             {
                 return Fail(normPlat, key, local.Message);
@@ -143,6 +147,9 @@ namespace Client.Services.ZhimeiConnector
             // Case A: Unused new personal license -> ask user for lightweight confirmation before permanent bind
             if (!status.Bound)
             {
+                string targetLabel = normPlat == "wechat_work" && !string.IsNullOrWhiteSpace(local.CorpName)
+                    ? $"{local.CorpName} · {local.DisplayName}"
+                    : local.DisplayName;
                 return new SlotPrecheckResult
                 {
                     Ok = true,
@@ -151,7 +158,7 @@ namespace Client.Services.ZhimeiConnector
                     Platform = normPlat,
                     LocalIdentity = local,
                     ServerStatus = status,
-                    Message = $"该个人 License 尚未使用，确认后将永久绑定到当前{platLabel}账号【{local.DisplayName}】。"
+                    Message = $"该个人 License 尚未使用，确认后将永久绑定到当前{platLabel}【{targetLabel}】。"
                 };
             }
 
@@ -166,13 +173,13 @@ namespace Client.Services.ZhimeiConnector
                 return Fail(normPlat, key, err);
             }
 
-            // Case C: Already bound & same platform -> verify currently logged-in account matches!
-            // For WeCom, check across all logged-in enterprises so multi-corp switching never false-fails
+            // Case C: Already bound & same platform -> verify currently logged-in account/enterprise matches strictly!
+            // For WeCom (1-License = 1-Enterprise), check whether the EXACT bound enterprise is logged into current WXWork.exe
             var effectiveLocal = local;
             bool accountMatches = string.Equals(local.ThirdPartyUserId, status.BoundUserId, StringComparison.OrdinalIgnoreCase);
             if (!accountMatches && normPlat == "wechat_work" && channel.MatchesAnyLoggedInWeComAccount(status.BoundUserId))
             {
-                var matchedLocal = await channel.DetectLocalLoginAsync(ct, preferredAccountId: status.BoundUserId);
+                var matchedLocal = await channel.DetectLocalLoginAsync(ct, preferredAccountId: status.BoundUserId, allowHeavyRefresh: false);
                 if (matchedLocal.Found && string.Equals(matchedLocal.ThirdPartyUserId, status.BoundUserId, StringComparison.OrdinalIgnoreCase))
                 {
                     effectiveLocal = matchedLocal;
@@ -183,7 +190,12 @@ namespace Client.Services.ZhimeiConnector
             if (!accountMatches)
             {
                 string expectedName = string.IsNullOrWhiteSpace(status.BoundDisplayName) ? status.BoundUserId : status.BoundDisplayName;
-                string err = $"该个人 License 已绑定{platLabel}账号【{expectedName}】，与本机当前登录账号【{local.DisplayName}】不一致，请切换账号后再试。";
+                string currentLabel = normPlat == "wechat_work" && !string.IsNullOrWhiteSpace(local.CorpName)
+                    ? $"{local.CorpName} · {local.DisplayName}"
+                    : local.DisplayName;
+                string err = normPlat == "wechat_work"
+                    ? $"该个人 License 已永久绑定企业微信【{expectedName}】，未在当前登录的企微企业中匹配到（当前选择：【{currentLabel}】），请确认已登录对应企业。"
+                    : $"该个人 License 已绑定{platLabel}账号【{expectedName}】，与本机当前登录账号【{currentLabel}】不一致，请切换账号后再试。";
                 AddSystemLog("ERR", "LICENSE", err);
                 return Fail(normPlat, key, err);
             }
@@ -195,13 +207,17 @@ namespace Client.Services.ZhimeiConnector
             slot.ThirdAccountId = status.ThirdAccountId;
             slot.BoundAccountId = effectiveLocal.ThirdPartyUserId;
             slot.BoundDisplayName = effectiveLocal.DisplayName;
+            slot.BoundCorpName = effectiveLocal.CorpName;
             slot.BoundAvatarUrl = !string.IsNullOrWhiteSpace(effectiveLocal.AvatarUrl) ? effectiveLocal.AvatarUrl : status.BoundAvatarUrl;
             slot.AutoStart = true;
             Config.Save();
             channel.SyncBindingSnapshotFromSlot();
             channel.Start();
 
-            AddSystemLog("OK", "LICENSE", $"[{platLabel}] 原绑定 License 校验通过（{effectiveLocal.DisplayName}），通道已自动启动。");
+            string matchedSummary = normPlat == "wechat_work" && !string.IsNullOrWhiteSpace(effectiveLocal.CorpName)
+                ? $"{effectiveLocal.CorpName} · {effectiveLocal.DisplayName}"
+                : effectiveLocal.DisplayName;
+            AddSystemLog("OK", "LICENSE", $"[{platLabel}] 原绑定 License 校验通过（{matchedSummary}），通道已自动启动。");
             return new SlotPrecheckResult
             {
                 Ok = true,
@@ -210,7 +226,7 @@ namespace Client.Services.ZhimeiConnector
                 Platform = normPlat,
                 LocalIdentity = effectiveLocal,
                 ServerStatus = status,
-                Message = $"✓ 校验通过！已匹配原绑定{platLabel}账号【{effectiveLocal.DisplayName}】，通道已启动。"
+                Message = $"✓ 校验通过！已匹配原绑定{platLabel}【{matchedSummary}】，通道已启动。"
             };
         }
 
@@ -230,13 +246,17 @@ namespace Client.Services.ZhimeiConnector
             var channel = GetChannel(normPlat);
 
             string avatarUrl = await channel.UploadSelfAvatarIfNeededAsync(localIdentity, ct);
+            string bindDisplayName = ZhimeiPlatformChannel.FormatServerBindDisplayName(
+                normPlat,
+                localIdentity.DisplayName,
+                localIdentity.CorpName);
             var bindRes = await ZhimeiLicenseClient.BindAsync(
                 Config.ImHttpBaseUrl,
                 Config.OrgLicense,
                 key,
                 normPlat,
                 localIdentity.ThirdPartyUserId,
-                localIdentity.DisplayName,
+                bindDisplayName,
                 avatarUrl,
                 ct);
 
@@ -252,14 +272,18 @@ namespace Client.Services.ZhimeiConnector
             slot.ThirdAccountId = bindRes.ThirdAccountId;
             slot.BoundAccountId = localIdentity.ThirdPartyUserId;
             slot.BoundDisplayName = localIdentity.DisplayName;
+            slot.BoundCorpName = localIdentity.CorpName;
             slot.BoundAvatarUrl = !string.IsNullOrWhiteSpace(avatarUrl) ? avatarUrl : bindRes.BoundAvatarUrl;
             slot.AutoStart = true;
             Config.Save();
             channel.SyncBindingSnapshotFromSlot();
             channel.Start();
 
-            AddSystemLog("OK", "BIND", $"[{platLabel}] 首次永久绑定成功（{localIdentity.DisplayName}），通道已启动。");
-            return (true, $"✓ 首次绑定成功！已永久绑定{platLabel}【{localIdentity.DisplayName}】并启动通道。");
+            string boundSummary = normPlat == "wechat_work" && !string.IsNullOrWhiteSpace(localIdentity.CorpName)
+                ? $"{localIdentity.CorpName} · {localIdentity.DisplayName}"
+                : localIdentity.DisplayName;
+            AddSystemLog("OK", "BIND", $"[{platLabel}] 首次永久绑定成功（{boundSummary}），通道已启动。");
+            return (true, $"✓ 首次绑定成功！已永久绑定{platLabel}【{boundSummary}】并启动通道。");
         }
 
         /// <summary>

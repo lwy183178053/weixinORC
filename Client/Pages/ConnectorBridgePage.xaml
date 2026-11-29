@@ -38,7 +38,7 @@
                         <TextBlock
                             FontSize="12"
                             Foreground="{StaticResource TextMutedBrush}"
-                            Text="每台设备可分别绑定 1 个个人微信 License 与 1 个企业微信 License，绑定后自动保持双通道在线" />
+                            Text="每台设备可绑定 1 个个人微信与 1 个企业微信（指定单个企业）License；与本地自动回复并行时优先执行 IM 下行指令" />
                     </StackPanel>
                 </StackPanel>
 
@@ -338,13 +338,21 @@
                                         </Border>
                                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                                             <TextBlock x:Name="WcLoginTitleText" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="正在检测本机企业微信登录状态..." TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="WcLoginSubText" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="仅校验当前企微账号，不限制企业空间切换" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock x:Name="WcLoginSubText" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="1 个个人 License 绑定 1 个指定企业空间" TextTrimming="CharacterEllipsis" />
                                         </StackPanel>
                                     </Grid>
                                 </Border>
 
                                 <!-- Unconfigured / Input Mode -->
                                 <StackPanel x:Name="WcInputPanel" Spacing="9">
+                                    <!-- Visible only when multiple enterprises are logged into WXWork.exe -->
+                                    <StackPanel x:Name="WcEnterpriseSelectPanel" Spacing="4" Visibility="Collapsed">
+                                        <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="选择要绑定的企业" />
+                                        <ComboBox
+                                            x:Name="WcEnterpriseComboBox"
+                                            HorizontalAlignment="Stretch"
+                                            SelectionChanged="WcEnterpriseComboBox_SelectionChanged" />
+                                    </StackPanel>
                                     <TextBox
                                         x:Name="WcLicenseInputBox"
                                         Header="企业微信 License"
@@ -355,7 +363,7 @@
                                             VerticalAlignment="Center"
                                             FontSize="11"
                                             Foreground="{StaticResource TextMutedBrush}"
-                                            Text="未登录企业微信时禁止配置；多企业自由切换不受限"
+                                            Text="未登录企业微信时禁止配置；1 个 License 永久绑定 1 个所选企业"
                                             TextWrapping="Wrap" />
                                         <Button
                                             x:Name="WcActivateButton"
@@ -382,6 +390,10 @@
                                             <Grid>
                                                 <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="已绑定个人 License" />
                                                 <TextBlock x:Name="WcBoundKeyText" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
+                                            </Grid>
+                                            <Grid>
+                                                <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="绑定企业" />
+                                                <TextBlock x:Name="WcBoundCorpText" HorizontalAlignment="Right" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
                                             </Grid>
                                             <Grid>
                                                 <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="绑定企微账号" />

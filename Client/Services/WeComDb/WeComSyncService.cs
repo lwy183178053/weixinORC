@@ -16,8 +16,10 @@ namespace Client.Services.WeComDb
         private readonly Dictionary<string, WeComAccountSnapshot> _loadedSnapshots = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, long> _lastObservedMessageIdByAccount = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Dictionary<string, (string Name, HashSet<string> Members)>> _lastGroupSnapshotsByAccount = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _liveProcessAccountIds = new(StringComparer.OrdinalIgnoreCase);
+        private int _lastLiveScanPid;
 
-        private FileSystemWatcher? _watcher;
+        private readonly Dictionary<string, FileSystemWatcher> _watchersByAccount = new(StringComparer.OrdinalIgnoreCase);
         private CancellationTokenSource? _watchCts;
         private CancellationTokenSource? _debounceCts;
         private bool _wasProcessRunning;
@@ -35,6 +37,31 @@ namespace Client.Services.WeComDb
                         .OrderByDescending(a => a.IsPrimary)
                         .ThenByDescending(a => a.LastModified)
                         .ToList();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Returns ONLY enterprises genuinely loaded in the currently running WXWork.exe process memory,
+        /// excluding stale historical folders left over in wecom_keys_cache.json from previously logged-out users.
+        /// </summary>
+        public IReadOnlyList<WeComAccountSnapshot> LiveLoggedInAccounts
+        {
+            get
+            {
+                if (WeComPaths.GetPrimaryWXWorkPid() <= 0) return Array.Empty<WeComAccountSnapshot>();
+                lock (_watchLock)
+                {
+                    var ordered = _loadedSnapshots.Values
+                        .OrderByDescending(a => a.IsPrimary)
+                        .ThenByDescending(a => a.LastModified)
+                        .ToList();
+                    if (_liveProcessAccountIds.Count > 0)
+                    {
+                        var liveOnly = ordered.Where(a => _liveProcessAccountIds.Contains(a.AccountId)).ToList();
+                        if (liveOnly.Count > 0) return liveOnly;
+                    }
+                    return ordered;
                 }
             }
         }
@@ -168,6 +195,15 @@ namespace Client.Services.WeComDb
                 if (_loadedSnapshots.TryGetValue(accountId.Trim(), out var snap)) return snap.Reader;
             }
             return _activeReader;
+        }
+
+        public WeComReader? GetExactReaderForAccount(string? accountId)
+        {
+            if (string.IsNullOrWhiteSpace(accountId)) return null;
+            lock (_watchLock)
+            {
+                return _loadedSnapshots.TryGetValue(accountId.Trim(), out var snap) ? snap.Reader : null;
+            }
         }
 
         public bool IsSameLoggedInPersonAs(string? accountIdA, string? accountIdB)
@@ -342,11 +378,14 @@ namespace Client.Services.WeComDb
                 if (!await _gate.WaitAsync(TimeSpan.FromSeconds(3), ct)) continue;
                 try
                 {
-                    var (ok, _) = await RefreshUnlockedAsync(forceRefresh: true, emitEvents: false, ct);
-                    if (ok && _activeReader is not null &&
-                        _activeReader.HasRecentOutgoingMessageMatching(conversationId, expectedText, minUnix))
+                    await RefreshUnlockedAsync(forceRefresh: true, emitEvents: false, ct);
+                    await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
+                    foreach (var snap in LoadedAccounts)
                     {
-                        return true;
+                        if (snap.Reader.HasRecentOutgoingMessageMatching(conversationId, expectedText, minUnix))
+                        {
+                            return true;
+                        }
                     }
                 }
                 finally
@@ -381,6 +420,11 @@ namespace Client.Services.WeComDb
                         if (_wasProcessRunning && !runningNow)
                         {
                             _wasProcessRunning = false;
+                            lock (_watchLock)
+                            {
+                                _liveProcessAccountIds.Clear();
+                                _lastLiveScanPid = 0;
+                            }
                             UpdateStatus("企业微信进程已退出（离线缓存可用）");
                             EventDetected?.Invoke(new WeComEvent
                             {
@@ -423,6 +467,7 @@ namespace Client.Services.WeComDb
                                 cts.Token);
                             if (justRestarted || extraUpdated)
                             {
+                                AttachFileWatcher();
                                 AccountsUpdated?.Invoke();
                             }
                         }
@@ -457,41 +502,73 @@ namespace Client.Services.WeComDb
         {
             lock (_watchLock)
             {
-                DetachFileWatcher();
-                if (_activeAccount is null || !Directory.Exists(_activeAccount.DataPath)) return;
-                try
+                var desiredPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (_activeAccount is not null && Directory.Exists(_activeAccount.DataPath))
                 {
-                    var fsw = new FileSystemWatcher(_activeAccount.DataPath)
-                    {
-                        IncludeSubdirectories = false,
-                        NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
-                        Filter = "*.db*",
-                        EnableRaisingEvents = true
-                    };
-                    fsw.Changed += OnDataFileChanged;
-                    fsw.Created += OnDataFileChanged;
-                    fsw.Renamed += OnDataFileChanged;
-                    _watcher = fsw;
+                    desiredPaths[_activeAccount.AccountId] = _activeAccount.DataPath;
                 }
-                catch { }
+                foreach (var snap in _loadedSnapshots.Values)
+                {
+                    string dataDir = Path.Combine(snap.AccountPath, "Data");
+                    if (Directory.Exists(dataDir))
+                    {
+                        desiredPaths[snap.AccountId] = dataDir;
+                    }
+                }
+
+                // Remove obsolete watchers
+                foreach (string existingKey in _watchersByAccount.Keys.ToList())
+                {
+                    if (!desiredPaths.ContainsKey(existingKey))
+                    {
+                        DisposeSingleWatcher(_watchersByAccount[existingKey]);
+                        _watchersByAccount.Remove(existingKey);
+                    }
+                }
+
+                // Add watchers for every loaded enterprise Data dir so bound non-primary enterprises stay real-time!
+                foreach (var (accId, dataPath) in desiredPaths)
+                {
+                    if (_watchersByAccount.ContainsKey(accId)) continue;
+                    try
+                    {
+                        var fsw = new FileSystemWatcher(dataPath)
+                        {
+                            IncludeSubdirectories = false,
+                            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
+                            Filter = "*.db*",
+                            EnableRaisingEvents = true
+                        };
+                        fsw.Changed += OnDataFileChanged;
+                        fsw.Created += OnDataFileChanged;
+                        fsw.Renamed += OnDataFileChanged;
+                        _watchersByAccount[accId] = fsw;
+                    }
+                    catch { }
+                }
             }
         }
 
         private void DetachFileWatcher()
         {
-            if (_watcher is not null)
+            foreach (var fsw in _watchersByAccount.Values)
             {
-                try
-                {
-                    _watcher.EnableRaisingEvents = false;
-                    _watcher.Changed -= OnDataFileChanged;
-                    _watcher.Created -= OnDataFileChanged;
-                    _watcher.Renamed -= OnDataFileChanged;
-                    _watcher.Dispose();
-                }
-                catch { }
-                _watcher = null;
+                DisposeSingleWatcher(fsw);
             }
+            _watchersByAccount.Clear();
+        }
+
+        private void DisposeSingleWatcher(FileSystemWatcher fsw)
+        {
+            try
+            {
+                fsw.EnableRaisingEvents = false;
+                fsw.Changed -= OnDataFileChanged;
+                fsw.Created -= OnDataFileChanged;
+                fsw.Renamed -= OnDataFileChanged;
+                fsw.Dispose();
+            }
+            catch { }
         }
 
         private void OnDataFileChanged(object sender, FileSystemEventArgs e)
@@ -523,6 +600,7 @@ namespace Client.Services.WeComDb
                     try
                     {
                         await RefreshUnlockedAsync(forceRefresh: false, emitEvents: true, token);
+                        await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: true, token);
                     }
                     finally
                     {
@@ -605,6 +683,10 @@ namespace Client.Services.WeComDb
 
                 var reader = new WeComReader(cacheDir, account.AccountId, account.AccountPath);
                 _activeReader = reader;
+                if (WeComPaths.GetPrimaryWXWorkPid() > 0 && dbChanged)
+                {
+                    lock (_watchLock) _liveProcessAccountIds.Add(account.AccountId);
+                }
                 UpsertSnapshot(account, reader, isPrimary: true);
 
                 EmitIncrementalChangesForReader(account.AccountId, reader, emitEvents);
@@ -654,6 +736,30 @@ namespace Client.Services.WeComDb
                 if (allDirs.Count == 0) return false;
 
                 var extractor = new WeComKeyExtractor();
+                int livePid = WeComPaths.GetPrimaryWXWorkPid();
+                if (livePid > 0 && (livePid != _lastLiveScanPid || forceRefresh))
+                {
+                    // Live process memory scan to identify ONLY enterprises genuinely loaded in running WXWork.exe
+                    var liveKeys = extractor.ExtractForAccounts(allDirs, useCache: false, ct: ct);
+                    lock (_watchLock)
+                    {
+                        if (livePid != _lastLiveScanPid || liveKeys.Count > 0)
+                        {
+                            _liveProcessAccountIds.Clear();
+                            foreach (string k in liveKeys.Keys) _liveProcessAccountIds.Add(k);
+                        }
+                        _lastLiveScanPid = livePid;
+                    }
+                }
+                else if (livePid <= 0)
+                {
+                    lock (_watchLock)
+                    {
+                        _liveProcessAccountIds.Clear();
+                        _lastLiveScanPid = 0;
+                    }
+                }
+
                 var keys = extractor.ExtractForAccounts(allDirs, useCache: true, ct: ct);
 
                 foreach (var dir in allDirs)
@@ -691,6 +797,10 @@ namespace Client.Services.WeComDb
                     if (dec.TotalAvailable == 0) continue;
 
                     var reader = new WeComReader(cacheDir, dir.AccountId, dir.AccountPath);
+                    if (livePid > 0 && existing is not null)
+                    {
+                        lock (_watchLock) _liveProcessAccountIds.Add(dir.AccountId);
+                    }
                     UpsertSnapshot(dir, reader, isPrimary: false);
                     EmitIncrementalChangesForReader(dir.AccountId, reader, emitEvents);
                     anyUpdated = true;

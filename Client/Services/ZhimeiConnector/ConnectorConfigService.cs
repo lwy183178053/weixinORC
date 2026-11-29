@@ -15,6 +15,7 @@ namespace Client.Services.ZhimeiConnector
         public bool AutoStart { get; set; }
         public string BoundAccountId { get; set; } = string.Empty;
         public string BoundDisplayName { get; set; } = string.Empty;
+        public string BoundCorpName { get; set; } = string.Empty;
         public string BoundAvatarUrl { get; set; } = string.Empty;
         public string ConnectorInstanceId { get; set; } = string.Empty;
 
@@ -27,6 +28,7 @@ namespace Client.Services.ZhimeiConnector
             AutoStart = false;
             BoundAccountId = string.Empty;
             BoundDisplayName = string.Empty;
+            BoundCorpName = string.Empty;
             BoundAvatarUrl = string.Empty;
         }
     }
@@ -194,6 +196,7 @@ namespace Client.Services.ZhimeiConnector
             AutoStart = GetBool(el, "auto_start", false),
             BoundAccountId = GetStr(el, "bound_account_id"),
             BoundDisplayName = GetStr(el, "bound_display_name"),
+            BoundCorpName = GetStr(el, "bound_corp_name"),
             BoundAvatarUrl = GetStr(el, "bound_avatar_url"),
             ConnectorInstanceId = GetStr(el, "connector_instance_id")
         };
@@ -238,6 +241,7 @@ namespace Client.Services.ZhimeiConnector
             w.WriteBoolean("auto_start", slot.AutoStart);
             w.WriteString("bound_account_id", slot.BoundAccountId.Trim());
             w.WriteString("bound_display_name", slot.BoundDisplayName.Trim());
+            w.WriteString("bound_corp_name", slot.BoundCorpName.Trim());
             w.WriteString("bound_avatar_url", slot.BoundAvatarUrl.Trim());
             w.WriteString("connector_instance_id", slot.ConnectorInstanceId.Trim());
             w.WriteEndObject();

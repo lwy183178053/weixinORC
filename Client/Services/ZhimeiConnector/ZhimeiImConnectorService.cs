@@ -41,7 +41,8 @@ namespace Client.Services.ZhimeiConnector
         string AvatarUrl,
         byte[]? AvatarBytes,
         int Pid,
-        string Message);
+        string Message,
+        string CorpName = "");
 
     /// <summary>
     /// Single-platform Zhimei IM WebSocket Channel ("wechat" or "wechat_work").
@@ -75,6 +76,7 @@ namespace Client.Services.ZhimeiConnector
         private readonly Dictionary<string, long> _wxSessionWatermark = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _wxReportedExtIds = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (string Name, HashSet<string> Members)> _wxGroupSnapshots = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string> _wxSyncedContactSnapshots = new(StringComparer.OrdinalIgnoreCase);
         private long _wxConnectBaselineUnix;
         private bool _wxBaselineReady;
 
@@ -103,6 +105,7 @@ namespace Client.Services.ZhimeiConnector
             BoundPlatform = Platform;
             BoundAccountId = Slot.BoundAccountId;
             BoundAccountName = Slot.BoundDisplayName;
+            BoundCorpName = Slot.BoundCorpName;
             BoundAccountAvatarUrl = Slot.BoundAvatarUrl;
             ActiveThirdAccountId = Slot.ThirdAccountId;
         }
@@ -114,6 +117,7 @@ namespace Client.Services.ZhimeiConnector
         public string BoundPlatform { get; private set; }
         public string BoundAccountId { get; private set; } = string.Empty;
         public string BoundAccountName { get; private set; } = string.Empty;
+        public string BoundCorpName { get; private set; } = string.Empty;
         public string BoundAccountAvatarUrl { get; private set; } = string.Empty;
         public int TargetProcessPid { get; private set; }
         public long LastPingRttMs { get; private set; } = -1;
@@ -187,6 +191,7 @@ namespace Client.Services.ZhimeiConnector
                 _wxBaselineReady = false;
                 _wxSessionWatermark.Clear();
                 _wxGroupSnapshots.Clear();
+                _wxSyncedContactSnapshots.Clear();
                 _runCts = new CancellationTokenSource();
                 var ct = _runCts.Token;
 
@@ -269,9 +274,37 @@ namespace Client.Services.ZhimeiConnector
         {
             BoundAccountId = Slot.BoundAccountId;
             BoundAccountName = Slot.BoundDisplayName;
+            BoundCorpName = Slot.BoundCorpName;
             BoundAccountAvatarUrl = Slot.BoundAvatarUrl;
             ActiveThirdAccountId = Slot.ThirdAccountId;
             StateChanged?.Invoke();
+        }
+
+        /// <summary>
+        /// Triggered automatically after personal WeChat auto-accepts new friend requests so newly added contacts
+        /// are incrementally pushed to the IM server via contact_update without re-uploading all existing friends.
+        /// </summary>
+        public void NotifyFriendsAutoAccepted(int acceptedCount)
+        {
+            if (Platform != "wechat" || acceptedCount <= 0) return;
+            var ws = _activeSocket;
+            if (ws is null || ws.State != WebSocketState.Open || State != ImConnectorState.Running) return;
+
+            var ct = _runCts?.Token ?? CancellationToken.None;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    // Allow WeChat 4.x contact.db-wal a brief settle window after clicking Confirm
+                    await Task.Delay(1600, ct);
+                    await TriggerIncrementalContactsSyncAsync(ws, ct);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    AddLog("WARN", "SYNC", $"好友自动通过后的联系人增量同步异常：{ex.Message}");
+                }
+            }, ct);
         }
 
         // =========================================================================
@@ -305,8 +338,16 @@ namespace Client.Services.ZhimeiConnector
                     if (!string.IsNullOrWhiteSpace(Slot.BoundAccountId) &&
                         !string.Equals(identity.ThirdPartyUserId, Slot.BoundAccountId, StringComparison.OrdinalIgnoreCase))
                     {
-                        string expected = string.IsNullOrWhiteSpace(Slot.BoundDisplayName) ? Slot.BoundAccountId : Slot.BoundDisplayName;
-                        LastError = $"该 License 已绑定账号【{expected}】，与当前登录账号【{identity.DisplayName}】不一致，请切回原账号（切回后自动恢复）。";
+                        string expectedAcct = string.IsNullOrWhiteSpace(Slot.BoundDisplayName) ? Slot.BoundAccountId : Slot.BoundDisplayName;
+                        string expectedLabel = Platform == "wechat_work" && !string.IsNullOrWhiteSpace(Slot.BoundCorpName)
+                            ? $"{Slot.BoundCorpName} · {expectedAcct}"
+                            : expectedAcct;
+                        string actualLabel = Platform == "wechat_work" && !string.IsNullOrWhiteSpace(identity.CorpName)
+                            ? $"{identity.CorpName} · {identity.DisplayName}"
+                            : identity.DisplayName;
+                        LastError = Platform == "wechat_work"
+                            ? $"该 License 已绑定企业微信【{expectedLabel}】，未检测到该企业在线（当前：【{actualLabel}】），请切回或登录原企业（恢复后自动重连）。"
+                            : $"该 License 已绑定账号【{expectedLabel}】，与当前登录账号【{actualLabel}】不一致，请切回原账号（切回后自动恢复）。";
                         EnvironmentStatusText = LastError;
                         if (State != ImConnectorState.AuthBlocked)
                         {
@@ -320,6 +361,7 @@ namespace Client.Services.ZhimeiConnector
                     BoundPlatform = Platform;
                     BoundAccountId = identity.ThirdPartyUserId;
                     BoundAccountName = identity.DisplayName;
+                    BoundCorpName = identity.CorpName;
                     BoundAccountAvatarUrl = await UploadSelfAvatarIfNeededAsync(identity, ct);
                     TargetProcessPid = identity.Pid;
                     LastError = string.Empty;
@@ -327,13 +369,14 @@ namespace Client.Services.ZhimeiConnector
 
                     // Step 2: Verify/refresh binding with License HTTP adapter before opening WebSocket
                     SetState(ImConnectorState.Authenticating);
+                    string bindLabel = FormatServerBindDisplayName(Platform, BoundAccountName, BoundCorpName);
                     var bindRes = await ZhimeiLicenseClient.BindAsync(
                         Config.ImHttpBaseUrl,
                         Config.OrgLicense,
                         Slot.PersonalLicense,
                         Platform,
                         BoundAccountId,
-                        BoundAccountName,
+                        bindLabel,
                         BoundAccountAvatarUrl,
                         ct);
 
@@ -420,6 +463,7 @@ namespace Client.Services.ZhimeiConnector
                     if (ActiveThirdAccountId > 0) Slot.ThirdAccountId = ActiveThirdAccountId;
                     Slot.BoundAccountId = BoundAccountId;
                     Slot.BoundDisplayName = BoundAccountName;
+                    if (!string.IsNullOrWhiteSpace(BoundCorpName)) Slot.BoundCorpName = BoundCorpName;
                     Slot.BoundAvatarUrl = BoundAccountAvatarUrl;
                     Config.Save();
 
@@ -536,6 +580,18 @@ namespace Client.Services.ZhimeiConnector
         // Account Identity & Avatar Detection (Enforces Login-Before-Bind)
         // =========================================================================
 
+        public static string FormatServerBindDisplayName(string platform, string displayName, string corpName)
+        {
+            string dn = (displayName ?? string.Empty).Trim();
+            string cn = (corpName ?? string.Empty).Trim();
+            if (platform == "wechat_work" && !string.IsNullOrWhiteSpace(cn) &&
+                !dn.Contains(cn, StringComparison.OrdinalIgnoreCase))
+            {
+                return string.IsNullOrWhiteSpace(dn) ? cn : $"{dn}（{cn}）";
+            }
+            return dn;
+        }
+
         public async Task<PlatformIdentity> DetectLocalLoginAsync(
             CancellationToken ct = default,
             string? preferredAccountId = null,
@@ -550,50 +606,51 @@ namespace Client.Services.ZhimeiConnector
                         "未检测到企业微信登录，请先启动并登录电脑版企业微信。");
                 }
 
-                if (allowHeavyRefresh || (AppServices.WeComSync.LoadedAccounts.Count == 0 && AppServices.WeComSync.ActiveReader is null))
+                if (allowHeavyRefresh || (AppServices.WeComSync.LiveLoggedInAccounts.Count == 0 && AppServices.WeComSync.ActiveReader is null))
                 {
                     await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: false, ct: ct);
                 }
 
-                // Multi-corp friendly account matching: if we know the bound account ID, accept it across any logged-in enterprise space
+                var liveAccounts = AppServices.WeComSync.LiveLoggedInAccounts;
+
+                // Strict 1-License-1-Enterprise matching against LIVE logged-in enterprises in WXWork.exe
                 if (!string.IsNullOrWhiteSpace(preferredAccountId))
                 {
-                    var matched = AppServices.WeComSync.LoadedAccounts.FirstOrDefault(a =>
+                    var exact = liveAccounts.FirstOrDefault(a =>
                         string.Equals(a.AccountId, preferredAccountId, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(a.SelfUser.UserId, preferredAccountId, StringComparison.OrdinalIgnoreCase) ||
-                        AppServices.WeComSync.IsSameLoggedInPersonAs(a.AccountId, preferredAccountId));
-                    if (matched is not null)
+                        string.Equals(a.SelfUser.UserId, preferredAccountId, StringComparison.OrdinalIgnoreCase));
+                    if (exact is not null)
                     {
                         return new PlatformIdentity(
                             true,
                             Platform,
-                            preferredAccountId,
-                            matched.SelfUser.DisplayName,
-                            matched.SelfUser.AvatarUrl,
+                            exact.AccountId,
+                            exact.SelfUser.DisplayName,
+                            exact.SelfUser.AvatarUrl,
                             null,
                             pid,
-                            "OK");
+                            "OK",
+                            exact.CorpName);
                     }
                 }
 
-                var primary = AppServices.WeComSync.LoadedAccounts.FirstOrDefault(a => a.IsPrimary)
-                              ?? AppServices.WeComSync.LoadedAccounts.FirstOrDefault();
-                var reader = primary?.Reader ?? AppServices.WeComSync.ActiveReader;
-                if (reader is null || string.IsNullOrWhiteSpace(reader.AccountId))
+                var primary = liveAccounts.FirstOrDefault(a => a.IsPrimary) ?? liveAccounts.FirstOrDefault();
+                if (primary is null)
                 {
                     return new PlatformIdentity(false, Platform, "", "", "", null, pid,
-                        "已检测到企业微信进程，正在等待账号数据加载完成...");
+                        "已检测到企业微信进程，正在等待当前登录企业数据加载完成...");
                 }
 
                 return new PlatformIdentity(
                     true,
                     Platform,
-                    reader.AccountId,
-                    reader.SelfUser?.DisplayName ?? reader.AccountId,
-                    reader.SelfUser?.AvatarUrl ?? string.Empty,
+                    primary.AccountId,
+                    primary.SelfUser.DisplayName,
+                    primary.SelfUser.AvatarUrl,
                     null,
                     pid,
-                    "OK");
+                    "OK",
+                    primary.CorpName);
             }
             else
             {
@@ -661,10 +718,9 @@ namespace Client.Services.ZhimeiConnector
         public bool MatchesAnyLoggedInWeComAccount(string targetAccountId)
         {
             if (Platform != "wechat_work" || string.IsNullOrWhiteSpace(targetAccountId)) return false;
-            return AppServices.WeComSync.LoadedAccounts.Any(a =>
+            return AppServices.WeComSync.LiveLoggedInAccounts.Any(a =>
                 string.Equals(a.AccountId, targetAccountId, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(a.SelfUser.UserId, targetAccountId, StringComparison.OrdinalIgnoreCase) ||
-                AppServices.WeComSync.IsSameLoggedInPersonAs(a.AccountId, targetAccountId));
+                string.Equals(a.SelfUser.UserId, targetAccountId, StringComparison.OrdinalIgnoreCase));
         }
 
         private async Task<ImAuthResult> WaitForAuthResponseAsync(ClientWebSocket ws, CancellationToken ct)
@@ -1047,20 +1103,12 @@ namespace Client.Services.ZhimeiConnector
             if (BoundPlatform == "wechat_work")
             {
                 await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: false, ct: ct);
-                var readers = AppServices.WeComSync.GetReadersForPerson(BoundAccountId);
-                var groups = new List<WeComGroup>();
-                var seenGroupIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var r in readers)
-                {
-                    foreach (var g in r.Groups)
-                    {
-                        if (seenGroupIds.Add(g.ConversationId)) groups.Add(g);
-                    }
-                }
+                var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
+                var groups = reader?.Groups ?? [];
                 byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("group_list_sync_result", BoundAccountId, w =>
                 {
                     w.WriteStartObject();
-                    w.WriteBoolean("success", readers.Count > 0);
+                    w.WriteBoolean("success", reader is not null);
                     w.WritePropertyName("items");
                     w.WriteStartArray();
                     foreach (var g in groups)
@@ -1083,7 +1131,8 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteEndObject();
                 }, ConnectorId, ActiveThirdAccountId);
                 await SendWsFrameSafeAsync(ws, frame, ct);
-                AddLog("OK", "SYNC", $"已上报企微群列表 {groups.Count} 个（覆盖 {readers.Count} 个企业空间）。");
+                string corpNote = !string.IsNullOrWhiteSpace(reader?.SelfCorpName) ? $"（企业：{reader.SelfCorpName}）" : string.Empty;
+                AddLog("OK", "SYNC", $"已上报企微群列表 {groups.Count} 个{corpNote}。");
             }
             else
             {
@@ -1124,7 +1173,7 @@ namespace Client.Services.ZhimeiConnector
             if (string.IsNullOrWhiteSpace(groupExternalId)) return;
             if (BoundPlatform == "wechat_work")
             {
-                var (_, g) = AppServices.WeComSync.FindGroupAcrossAccounts(groupExternalId, BoundAccountId);
+                var g = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId)?.FindGroup(groupExternalId);
                 byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("group_info_result", BoundAccountId, w =>
                 {
                     w.WriteStartObject();
@@ -1184,7 +1233,7 @@ namespace Client.Services.ZhimeiConnector
             if (BoundPlatform == "wechat_work")
             {
                 await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: false, ct: ct);
-                var (_, g) = AppServices.WeComSync.FindGroupAcrossAccounts(groupExternalId, BoundAccountId);
+                var g = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId)?.FindGroup(groupExternalId);
                 byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("group_members_sync_result", BoundAccountId, w =>
                 {
                     w.WriteStartObject();
@@ -1266,7 +1315,7 @@ namespace Client.Services.ZhimeiConnector
 
             if (BoundPlatform == "wechat_work")
             {
-                var (_, g) = AppServices.WeComSync.FindGroupAcrossAccounts(groupExternalId, BoundAccountId);
+                var g = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId)?.FindGroup(groupExternalId);
                 byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("group_member_names_result", BoundAccountId, w =>
                 {
                     w.WriteStartObject();
@@ -1325,40 +1374,36 @@ namespace Client.Services.ZhimeiConnector
             if (BoundPlatform == "wechat_work")
             {
                 await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: false, ct: ct);
-                var readers = AppServices.WeComSync.GetReadersForPerson(BoundAccountId);
-                var seenUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var reader in readers)
+                var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
+                if (reader is null) return;
+                foreach (var u in reader.Users)
                 {
-                    foreach (var u in reader.Users)
-                    {
-                        if (!seenUsers.Add(u.UserId)) continue;
-                        ct.ThrowIfCancellationRequested();
-                        byte[] frame = ZhimeiImProtocol.BuildContactUpdate(
-                            externalId: u.UserId,
-                            name: u.Name,
-                            remarkName: u.Remark,
-                            notes: u.Description,
-                            avatarUrl: u.AvatarUrl,
-                            phone: u.Phone,
-                            wechat: u.Account,
-                            email: u.Email,
-                            gender: u.Gender,
-                            writeAdditionalInfo: w =>
-                            {
-                                w.WriteStartObject();
-                                w.WriteString("contact_category", u.ContactCategory);
-                                w.WriteBoolean("is_external", u.IsExternal);
-                                w.WriteString("company", u.ExternalCorpName);
-                                w.WriteString("owner_corp", u.OwnerCorpName);
-                                w.WriteString("unionid", u.UnionId);
-                                w.WriteEndObject();
-                            },
-                            connectorId: ConnectorId,
-                            thirdAccountId: ActiveThirdAccountId);
-                        if (!await SendWsFrameSafeAsync(ws, frame, ct)) return;
-                        sent++;
-                        if (sent % 50 == 0) await Task.Delay(20, ct);
-                    }
+                    ct.ThrowIfCancellationRequested();
+                    byte[] frame = ZhimeiImProtocol.BuildContactUpdate(
+                        externalId: u.UserId,
+                        name: u.Name,
+                        remarkName: u.Remark,
+                        notes: u.Description,
+                        avatarUrl: u.AvatarUrl,
+                        phone: u.Phone,
+                        wechat: u.Account,
+                        email: u.Email,
+                        gender: u.Gender,
+                        writeAdditionalInfo: w =>
+                        {
+                            w.WriteStartObject();
+                            w.WriteString("contact_category", u.ContactCategory);
+                            w.WriteBoolean("is_external", u.IsExternal);
+                            w.WriteString("company", u.ExternalCorpName);
+                            w.WriteString("owner_corp", u.OwnerCorpName);
+                            w.WriteString("unionid", u.UnionId);
+                            w.WriteEndObject();
+                        },
+                        connectorId: ConnectorId,
+                        thirdAccountId: ActiveThirdAccountId);
+                    if (!await SendWsFrameSafeAsync(ws, frame, ct)) return;
+                    sent++;
+                    if (sent % 50 == 0) await Task.Delay(20, ct);
                 }
             }
             else
@@ -1369,35 +1414,73 @@ namespace Client.Services.ZhimeiConnector
                 foreach (var f in reader.Friends)
                 {
                     ct.ThrowIfCancellationRequested();
-                    int gender = f.Gender == "男" ? 1 : f.Gender == "女" ? 2 : 0;
-                    byte[] frame = ZhimeiImProtocol.BuildContactUpdate(
-                        externalId: f.Username,
-                        name: f.NickName,
-                        remarkName: f.Remark,
-                        notes: f.Description,
-                        avatarUrl: f.AvatarUrl,
-                        phone: f.Phone,
-                        wechat: f.Alias,
-                        email: string.Empty,
-                        gender: gender,
-                        writeAdditionalInfo: w =>
-                        {
-                            w.WriteStartObject();
-                            w.WriteString("contact_category", f.ContactCategory);
-                            w.WriteBoolean("is_wecom_contact", f.IsWeComContact);
-                            w.WriteString("region", f.Region);
-                            w.WriteString("tags", f.Tags);
-                            w.WriteEndObject();
-                        },
-                        connectorId: ConnectorId,
-                        thirdAccountId: ActiveThirdAccountId);
-                    if (!await SendWsFrameSafeAsync(ws, frame, ct)) break;
+                    if (!await SendSingleWeChatContactUpdateAsync(ws, f, ct)) break;
+                    _wxSyncedContactSnapshots[f.Username] = ComputeWeChatContactFingerprint(f);
                     sent++;
                     if (sent % 50 == 0) await Task.Delay(20, ct);
                 }
             }
             AddLog("OK", "SYNC", $"已完成联系人同步上报：{sent} 条 contact_update。");
         }
+
+        private async Task TriggerIncrementalContactsSyncAsync(ClientWebSocket ws, CancellationToken ct)
+        {
+            if (BoundPlatform != "wechat") return;
+            var snap = await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true, ct: ct);
+            var reader = AppServices.WeChat4Sync.ActiveReader;
+            if (!snap.Success || reader is null) return;
+            if (!string.Equals(reader.SelfWxid, BoundAccountId, StringComparison.OrdinalIgnoreCase)) return;
+
+            int sent = 0;
+            foreach (var f in reader.Friends)
+            {
+                ct.ThrowIfCancellationRequested();
+                string fp = ComputeWeChatContactFingerprint(f);
+                if (_wxSyncedContactSnapshots.TryGetValue(f.Username, out string? oldFp) &&
+                    string.Equals(oldFp, fp, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (!await SendSingleWeChatContactUpdateAsync(ws, f, ct)) break;
+                _wxSyncedContactSnapshots[f.Username] = fp;
+                sent++;
+            }
+
+            if (sent > 0)
+            {
+                AddLog("OK", "SYNC", $"自动同意好友后已增量同步 {sent} 位新/变更联系人（contact_update）。");
+            }
+        }
+
+        private async Task<bool> SendSingleWeChatContactUpdateAsync(ClientWebSocket ws, WeChat4Contact f, CancellationToken ct)
+        {
+            int gender = f.Gender == "男" ? 1 : f.Gender == "女" ? 2 : 0;
+            byte[] frame = ZhimeiImProtocol.BuildContactUpdate(
+                externalId: f.Username,
+                name: f.NickName,
+                remarkName: f.Remark,
+                notes: f.Description,
+                avatarUrl: f.AvatarUrl,
+                phone: f.Phone,
+                wechat: f.Alias,
+                email: string.Empty,
+                gender: gender,
+                writeAdditionalInfo: w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteString("contact_category", f.ContactCategory);
+                    w.WriteBoolean("is_wecom_contact", f.IsWeComContact);
+                    w.WriteString("region", f.Region);
+                    w.WriteString("tags", f.Tags);
+                    w.WriteEndObject();
+                },
+                connectorId: ConnectorId,
+                thirdAccountId: ActiveThirdAccountId);
+            return await SendWsFrameSafeAsync(ws, frame, ct);
+        }
+
+        private static string ComputeWeChatContactFingerprint(WeChat4Contact f) =>
+            $"{f.NickName}|{f.Remark}|{f.Description}|{f.Phone}|{f.Alias}|{f.AvatarUrl}|{f.Tags}|{f.Region}";
 
         // =========================================================================
         // Upstream Message Watchers (Personal WeChat WAL + WeCom EventDetected)
@@ -1666,10 +1749,10 @@ namespace Client.Services.ZhimeiConnector
         private void OnWeComEventDetected(WeComEvent ev)
         {
             if (BoundPlatform != "wechat_work") return;
-            if (!string.IsNullOrWhiteSpace(ev.AccountId) &&
-                !string.IsNullOrWhiteSpace(BoundAccountId) &&
-                !string.Equals(ev.AccountId, BoundAccountId, StringComparison.OrdinalIgnoreCase) &&
-                !AppServices.WeComSync.IsSameLoggedInPersonAs(ev.AccountId, BoundAccountId))
+            // Strict 1-License-1-Enterprise isolation: ONLY accept events from the exact bound enterprise!
+            if (string.IsNullOrWhiteSpace(ev.AccountId) ||
+                string.IsNullOrWhiteSpace(BoundAccountId) ||
+                !string.Equals(ev.AccountId, BoundAccountId, StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
@@ -1700,9 +1783,7 @@ namespace Client.Services.ZhimeiConnector
                             return; // Anti-echo
                         }
 
-                        var reader = AppServices.WeComSync.GetReaderForAccount(ev.AccountId)
-                                     ?? AppServices.WeComSync.GetReaderForAccount(BoundAccountId)
-                                     ?? AppServices.WeComSync.ActiveReader;
+                        var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
                         string contentValue = m.Content;
                         ImUploadFileResult? uploaded = null;
                         int durationSeconds = 0;
@@ -1905,19 +1986,18 @@ namespace Client.Services.ZhimeiConnector
                 }
 
                 string textToSend = contentType == "text" ? msg.Content : string.Empty;
-                var (wwGrpReader, wwGrp) = isWeCom
-                    ? AppServices.WeComSync.FindGroupAcrossAccounts(msg.ExternalId, BoundAccountId)
-                    : (null, null);
-                var (wwUserReader, wwUser) = isWeCom
-                    ? AppServices.WeComSync.FindUserAcrossAccounts(msg.ExternalId, BoundAccountId)
-                    : (null, null);
+                var wwReader = isWeCom
+                    ? AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId)
+                    : null;
+                var wwGrp = isWeCom ? wwReader?.FindGroup(msg.ExternalId) : null;
+                var wwUser = isWeCom ? wwReader?.FindUser(msg.ExternalId) : null;
                 bool isGroup = string.Equals(msg.TargetType, "group", StringComparison.OrdinalIgnoreCase) ||
                                WeChat4Reader.IsGroupUsername(msg.ExternalId) ||
                                msg.ExternalId.StartsWith("R:", StringComparison.OrdinalIgnoreCase) ||
                                (isWeCom && wwGrp is not null);
-                string resolvedWeComAccountId = isGroup
-                    ? (wwGrpReader?.AccountId ?? BoundAccountId)
-                    : (wwUserReader?.AccountId ?? BoundAccountId);
+                string resolvedCorpName = isWeCom
+                    ? (!string.IsNullOrWhiteSpace(BoundCorpName) ? BoundCorpName : (wwReader?.SelfCorpName ?? string.Empty))
+                    : string.Empty;
 
                 string echoPlatform = isWeCom ? "wechat_work" : "wechat";
                 var echoTargetIds = new List<string>(2) { msg.ExternalId };
@@ -1945,13 +2025,15 @@ namespace Client.Services.ZhimeiConnector
                     Platform = isWeCom ? ImPlatform.WeCom : ImPlatform.WeChat,
                     IsGroup = isGroup,
                     TargetId = msg.ExternalId,
-                    AccountId = isWeCom ? resolvedWeComAccountId : string.Empty,
+                    AccountId = isWeCom ? BoundAccountId : string.Empty,
+                    CorpName = resolvedCorpName,
                     Text = textToSend,
                     FilePaths = !isVoiceAudio && !string.IsNullOrWhiteSpace(tempFile) ? [tempFile] : [],
                     VoiceAudioPath = isVoiceAudio ? tempFile : null,
                     AtTargets = msg.AtList,
                     AutoSend = true,
                     VerifyWal = true,
+                    Priority = ImOutboundPriority.High,
                     CallerTag = "IM-DOWN"
                 }, ct);
 
@@ -2246,7 +2328,7 @@ namespace Client.Services.ZhimeiConnector
         {
             if (platform == "wechat_work")
             {
-                var (_, peer) = AppServices.WeComSync.FindUserAcrossAccounts(externalId, BoundAccountId);
+                var peer = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId)?.FindUser(externalId);
                 return peer is null ? null : w =>
                 {
                     w.WriteStartObject();

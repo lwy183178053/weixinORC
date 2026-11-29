@@ -11,6 +11,126 @@ namespace Client.Services
         WeCom
     }
 
+    public enum ImOutboundPriority
+    {
+        High = 0,   // IM platform downlink (highest priority, always preempts queued local tasks)
+        Normal = 1, // Manual chat sends & local AI group auto-reply
+        Low = 2     // Speculative pre-open & background maintenance
+    }
+
+    /// <summary>
+    /// Cancellation-safe, strictly-prioritized async mutex for the single Windows desktop RPA surface.
+    /// Ensures IM downlink commands always run ahead of queued local auto-replies and speculative pre-opens.
+    /// </summary>
+    internal sealed class PriorityAsyncGate
+    {
+        private sealed class Waiter
+        {
+            public TaskCompletionSource<bool> Tcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public CancellationTokenRegistration Reg;
+            public bool Completed;
+        }
+
+        private readonly object _lock = new();
+        private readonly LinkedList<Waiter> _high = new();
+        private readonly LinkedList<Waiter> _normal = new();
+        private readonly LinkedList<Waiter> _low = new();
+        private bool _held;
+
+        public bool IsBusy
+        {
+            get { lock (_lock) return _held; }
+        }
+
+        public bool HasPendingHighPriority
+        {
+            get { lock (_lock) return _high.Count > 0; }
+        }
+
+        public bool TryEnterImmediate()
+        {
+            lock (_lock)
+            {
+                if (_held || _high.Count > 0 || _normal.Count > 0) return false;
+                _held = true;
+                return true;
+            }
+        }
+
+        public Task WaitAsync(ImOutboundPriority priority, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) return Task.FromCanceled(ct);
+
+            Waiter waiter;
+            LinkedList<Waiter> queue;
+            LinkedListNode<Waiter> node;
+            lock (_lock)
+            {
+                if (!_held)
+                {
+                    _held = true;
+                    return Task.CompletedTask;
+                }
+
+                waiter = new Waiter();
+                queue = priority switch
+                {
+                    ImOutboundPriority.High => _high,
+                    ImOutboundPriority.Low => _low,
+                    _ => _normal
+                };
+                node = queue.AddLast(waiter);
+            }
+
+            if (ct.CanBeCanceled)
+            {
+                waiter.Reg = ct.Register(() =>
+                {
+                    bool cancelled = false;
+                    lock (_lock)
+                    {
+                        if (!waiter.Completed)
+                        {
+                            waiter.Completed = true;
+                            if (node.List == queue) queue.Remove(node);
+                            cancelled = true;
+                        }
+                    }
+                    if (cancelled) waiter.Tcs.TrySetCanceled(ct);
+                });
+            }
+
+            return waiter.Tcs.Task;
+        }
+
+        public void Release()
+        {
+            Waiter? next = null;
+            lock (_lock)
+            {
+                while (true)
+                {
+                    LinkedList<Waiter>? q = _high.Count > 0 ? _high
+                        : (_normal.Count > 0 ? _normal : (_low.Count > 0 ? _low : null));
+                    if (q is null)
+                    {
+                        _held = false;
+                        return;
+                    }
+                    var cand = q.First!.Value;
+                    q.RemoveFirst();
+                    if (cand.Completed) continue;
+                    cand.Completed = true;
+                    next = cand;
+                    break;
+                }
+            }
+
+            try { next.Reg.Dispose(); } catch { }
+            next.Tcs.TrySetResult(true);
+        }
+    }
+
     public sealed class ImOutboundRequest
     {
         public ImPlatform Platform { get; init; } = ImPlatform.WeChat;
@@ -44,6 +164,7 @@ namespace Client.Services
 
         public bool AutoSend { get; init; } = true;
         public bool VerifyWal { get; init; } = true;
+        public ImOutboundPriority Priority { get; init; } = ImOutboundPriority.Normal;
         public PreparedGroupSession? PreparedWeChatSession { get; init; }
         public string CallerTag { get; init; } = "OUTBOUND";
     }
@@ -77,12 +198,13 @@ namespace Client.Services
     /// </summary>
     public sealed class ImOutboundService
     {
-        private readonly SemaphoreSlim _desktopRpaGate = new(1, 1);
+        private readonly PriorityAsyncGate _desktopRpaGate = new();
         private readonly WeChatAutoReplyExecutor _weChatExecutor = new();
         private readonly WeComAutoReplyExecutor _weComExecutor = new();
         private long _weChatUiMutationEpoch;
 
-        public bool IsDesktopRpaBusy => _desktopRpaGate.CurrentCount == 0;
+        public bool IsDesktopRpaBusy => _desktopRpaGate.IsBusy;
+        public bool HasPendingHighPriority => _desktopRpaGate.HasPendingHighPriority;
         public long CurrentWeChatUiEpoch => Volatile.Read(ref _weChatUiMutationEpoch);
 
         /// <summary>
@@ -95,7 +217,7 @@ namespace Client.Services
             Func<CancellationToken, Task<T>> action,
             CancellationToken ct = default)
         {
-            if (!await _desktopRpaGate.WaitAsync(TimeSpan.Zero, ct))
+            if (ct.IsCancellationRequested || !_desktopRpaGate.TryEnterImmediate())
             {
                 return (false, default);
             }
@@ -144,7 +266,7 @@ namespace Client.Services
                 }
             }
 
-            await _desktopRpaGate.WaitAsync(ct);
+            await _desktopRpaGate.WaitAsync(request.Priority, ct);
             try
             {
                 if (request.Platform == ImPlatform.WeCom)
@@ -186,7 +308,7 @@ namespace Client.Services
             AutoReplyConfigData config,
             CancellationToken ct = default)
         {
-            await _desktopRpaGate.WaitAsync(ct);
+            await _desktopRpaGate.WaitAsync(ImOutboundPriority.Low, ct);
             try
             {
                 var session = await _weChatExecutor.PrepareGroupChatAsync(groupName, config, ct);
@@ -208,7 +330,7 @@ namespace Client.Services
             string? targetCorpName = null,
             CancellationToken ct = default)
         {
-            await _desktopRpaGate.WaitAsync(ct);
+            await _desktopRpaGate.WaitAsync(ImOutboundPriority.Normal, ct);
             try
             {
                 if (platform == ImPlatform.WeCom)
@@ -228,7 +350,7 @@ namespace Client.Services
             string targetCorpName,
             CancellationToken ct = default)
         {
-            await _desktopRpaGate.WaitAsync(ct);
+            await _desktopRpaGate.WaitAsync(ImOutboundPriority.Normal, ct);
             try
             {
                 return await _weComExecutor.SwitchEnterpriseAsync(targetCorpName, ct);
@@ -348,17 +470,27 @@ namespace Client.Services
             Stopwatch totalSw,
             CancellationToken ct)
         {
-            var (groupReader, foundGroup) = !string.IsNullOrWhiteSpace(req.TargetId)
-                ? AppServices.WeComSync.FindGroupAcrossAccounts(req.TargetId, req.AccountId)
-                : (AppServices.WeComSync.GetReaderForAccount(req.AccountId) ?? AppServices.WeComSync.ActiveReader, null);
-            var (userReader, foundUser) = !string.IsNullOrWhiteSpace(req.TargetId)
-                ? AppServices.WeComSync.FindUserAcrossAccounts(req.TargetId, req.AccountId)
-                : (AppServices.WeComSync.GetReaderForAccount(req.AccountId) ?? AppServices.WeComSync.ActiveReader, null);
+            // When AccountId is explicitly bound (e.g. WeCom 1-License-1-Enterprise IM downlink), stay strictly scoped to that enterprise!
+            WeComReader? scopedReader = !string.IsNullOrWhiteSpace(req.AccountId)
+                ? AppServices.WeComSync.GetExactReaderForAccount(req.AccountId)
+                : null;
+
+            WeComReader? groupReader = scopedReader;
+            WeComGroup? foundGroup = !string.IsNullOrWhiteSpace(req.TargetId) ? scopedReader?.FindGroup(req.TargetId) : null;
+            WeComReader? userReader = scopedReader;
+            WeComUser? foundUser = !string.IsNullOrWhiteSpace(req.TargetId) ? scopedReader?.FindUser(req.TargetId) : null;
+
+            if (scopedReader is null && !string.IsNullOrWhiteSpace(req.TargetId))
+            {
+                (groupReader, foundGroup) = AppServices.WeComSync.FindGroupAcrossAccounts(req.TargetId, req.AccountId);
+                (userReader, foundUser) = AppServices.WeComSync.FindUserAcrossAccounts(req.TargetId, req.AccountId);
+            }
 
             bool isGroup = req.IsGroup ||
                            req.TargetId.StartsWith("R:", StringComparison.OrdinalIgnoreCase) ||
                            foundGroup is not null;
-            var reader = (isGroup ? groupReader : userReader)
+            var reader = scopedReader
+                         ?? (isGroup ? groupReader : userReader)
                          ?? AppServices.WeComSync.GetReaderForAccount(req.AccountId)
                          ?? AppServices.WeComSync.ActiveReader;
 

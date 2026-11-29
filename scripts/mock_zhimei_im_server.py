@@ -291,16 +291,30 @@ def handle_connection(sock: socket.socket, state: MockImState):
             if not file_bytes:
                 send_http_json(sock, 400, "Bad Request", {"success": False, "detail": "empty file"})
                 return
+            ext = os.path.splitext(filename)[1].lower()
+            if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
+                file_cat = "image"
+                file_mime = "image/png" if ext == ".png" else ("image/gif" if ext == ".gif" else "image/jpeg")
+            elif ext in (".wav", ".mp3", ".m4a", ".ogg", ".amr", ".aac", ".silk"):
+                file_cat = "audio"
+                file_mime = "audio/wav" if ext == ".wav" else ("audio/mpeg" if ext == ".mp3" else "audio/mp4")
+            elif ext in (".mp4", ".mov", ".avi", ".webm"):
+                file_cat = "video"
+                file_mime = "video/mp4"
+            else:
+                file_cat = "file"
+                file_mime = "application/octet-stream"
+
             with state.lock:
-                state.uploads[filename] = (file_bytes, "application/octet-stream")
+                state.uploads[filename] = (file_bytes, file_mime)
             send_http_json(sock, 200, "OK", {
                 "success": True,
                 "file_id": f"fid_{int(time.time() * 1000)}",
                 "file_url": f"http://127.0.0.1:{state.port}/imfiles/{urllib.parse.quote(filename)}",
                 "original_filename": filename,
                 "file_size": len(file_bytes),
-                "file_category": "image" if filename.lower().endswith((".jpg", ".jpeg", ".png")) else "file",
-                "mime_type": "image/jpeg" if filename.lower().endswith((".jpg", ".jpeg")) else "application/octet-stream",
+                "file_category": file_cat,
+                "mime_type": file_mime,
                 "upload_time": time.strftime("%Y-%m-%dT%H:%M:%S"),
             })
             return

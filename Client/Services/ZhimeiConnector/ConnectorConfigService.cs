@@ -38,7 +38,6 @@ namespace Client.Services.ZhimeiConnector
         public bool AutoStartConnector { get; set; } = false;
         public bool MinimizeToTrayOnClose { get; set; } = false;
         public int MaxUploadFileMb { get; set; } = 10;
-        public bool EnableHistoryBackfill { get; set; } = false;
         public string LastBoundThirdPartyUserId { get; set; } = string.Empty;
         public string LastBoundDisplayName { get; set; } = string.Empty;
         public string LastBoundAvatarUrl { get; set; } = string.Empty;
@@ -202,7 +201,6 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteBoolean("auto_start_connector", Local.AutoStartConnector);
                     w.WriteBoolean("minimize_to_tray_on_close", Local.MinimizeToTrayOnClose);
                     w.WriteNumber("max_upload_file_mb", Local.MaxUploadFileMb);
-                    w.WriteBoolean("enable_history_backfill", Local.EnableHistoryBackfill);
                     w.WriteString("last_bound_third_party_user_id", Local.LastBoundThirdPartyUserId ?? string.Empty);
                     w.WriteString("last_bound_display_name", Local.LastBoundDisplayName ?? string.Empty);
                     w.WriteString("last_bound_avatar_url", Local.LastBoundAvatarUrl ?? string.Empty);
@@ -271,7 +269,6 @@ namespace Client.Services.ZhimeiConnector
                 cfg.MinimizeToTrayOnClose = ReadBool(root, "minimize_to_tray_on_close");
                 int maxMb = ReadInt(root, "max_upload_file_mb");
                 if (maxMb > 0) cfg.MaxUploadFileMb = maxMb;
-                cfg.EnableHistoryBackfill = ReadBool(root, "enable_history_backfill");
                 cfg.LastBoundThirdPartyUserId = ReadStr(root, "last_bound_third_party_user_id");
                 cfg.LastBoundDisplayName = ReadStr(root, "last_bound_display_name");
                 cfg.LastBoundAvatarUrl = ReadStr(root, "last_bound_avatar_url");

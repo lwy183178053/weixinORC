@@ -234,17 +234,29 @@ namespace Client.Services.WeChat4Db
 
         /// <summary>
         /// Post-send WAL verification: polls WeChat's local message shards for up to ~3 seconds to confirm
-        /// that an outgoing reply actually persisted into the target group's Msg_&lt;md5&gt; table.
+        /// that an outgoing text reply actually persisted into the target session's Msg_&lt;md5&gt; table.
         /// </summary>
-        public async Task<(bool Confirmed, string Detail)> VerifyGroupOutgoingMessageDeliveredAsync(
+        public Task<(bool Confirmed, string Detail)> VerifyGroupOutgoingMessageDeliveredAsync(
             string groupKey,
             string expectedReplyText,
             DateTimeOffset sentWindowStartUtc,
+            CancellationToken ct = default) =>
+            VerifyOutgoingMessageDeliveredAsync(groupKey, expectedReplyText, expectedMediaBaseType: 0, sentWindowStartUtc, ct);
+
+        /// <summary>
+        /// Unified post-send WAL verification for WeChat 4.x text, image (3), native voice (34), video (43), and file (49).
+        /// </summary>
+        public async Task<(bool Confirmed, string Detail)> VerifyOutgoingMessageDeliveredAsync(
+            string sessionKey,
+            string? expectedReplyText,
+            int expectedMediaBaseType,
+            DateTimeOffset sentWindowStartUtc,
             CancellationToken ct = default)
         {
-            if (string.IsNullOrWhiteSpace(groupKey) || string.IsNullOrWhiteSpace(expectedReplyText))
+            bool hasText = !string.IsNullOrWhiteSpace(expectedReplyText);
+            if (string.IsNullOrWhiteSpace(sessionKey) || (!hasText && expectedMediaBaseType == 0))
             {
-                return (false, "缺少群标识或发送正文，无法进行落库确权");
+                return (false, "缺少会话标识或核验依据，无法进行落库确权");
             }
 
             long minUnix = Math.Max(0, sentWindowStartUtc.ToUnixTimeSeconds() - 15);
@@ -273,7 +285,7 @@ namespace Client.Services.WeChat4Db
                     var loaded = await LoadSnapshotUnlockedAsync(account, null, null, ct);
                     if (!loaded.Success || _activeReader is null) continue;
 
-                    if (_activeReader.HasRecentOutgoingMessageMatching(groupKey, expectedReplyText, minUnix))
+                    if (_activeReader.HasRecentOutgoingMessageMatching(sessionKey, expectedReplyText, minUnix, expectedMediaBaseType))
                     {
                         return (true, $"已通过微信本地 WAL 落库确权（第 {attempt + 1} 次核验命中）");
                     }

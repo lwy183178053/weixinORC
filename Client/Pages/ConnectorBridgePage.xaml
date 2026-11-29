@@ -503,6 +503,14 @@
                                     </Border>
                                 </Grid>
 
+                                <!-- Platform Capability Alignment Hint Strip -->
+                                <Border Padding="10,7" Background="{StaticResource AppSurfaceAltBrush}" BorderBrush="{StaticResource AppBorderSubtleBrush}" BorderThickness="1" CornerRadius="8">
+                                    <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                                        <FontIcon FontSize="12.5" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE946;" />
+                                        <TextBlock x:Name="SimCapabilityHintText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="能力对齐：个人微信支持 文本 / 图片 / 原生绿色语音条（虚拟声卡）/ 文件 / 群@ · 真实消息自动上行" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Border>
+
                                 <!-- Quick Server Sync Command Strip -->
                                 <Grid ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>
@@ -514,7 +522,8 @@
                                         <Button x:Name="SimCmdProfileBtn" Height="28" Padding="10,0" Click="SimCmdProfile_Click" Content="查账号资料" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                         <Button x:Name="SimCmdGroupsBtn" Height="28" Padding="10,0" Click="SimCmdGroups_Click" Content="同步群列表" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                         <Button x:Name="SimCmdContactsBtn" Height="28" Padding="10,0" Click="SimCmdContacts_Click" Content="同步联系人" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                        <Button x:Name="SimCmdMembersBtn" Height="28" Padding="10,0" Click="SimCmdMembers_Click" Content="拉取所选群成员" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" ToolTipService.ToolTip="对右侧下行或左侧上行选中的群聊下发 sync_group_members 指令" />
+                                        <Button x:Name="SimCmdGroupInfoBtn" Height="28" Padding="10,0" Click="SimCmdGroupInfo_Click" Content="查群资料" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" ToolTipService.ToolTip="对所选群聊下发 get_group_info 指令" />
+                                        <Button x:Name="SimCmdMembersBtn" Height="28" Padding="10,0" Click="SimCmdMembers_Click" Content="拉取群成员" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" ToolTipService.ToolTip="对右侧下行或左侧上行选中的群聊下发 sync_group_members 指令" />
                                     </StackPanel>
                                 </Grid>
                             </StackPanel>
@@ -583,7 +592,14 @@
                                         <Button Grid.Column="1" Height="32" Padding="10,0" Click="ReloadSimTargets_Click" Content="刷新" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                     </Grid>
 
-                                    <TextBox x:Name="SimUpTargetIdBox" FontFamily="Consolas" FontSize="11.5" PlaceholderText="目标 external_id（如 wxid_xxx / xxx@chatroom / user_id）" Style="{StaticResource SoftTextBoxStyle}" />
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition x:Name="SimUpAtCol" Width="0" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="SimUpTargetIdBox" Grid.Column="0" FontFamily="Consolas" FontSize="11.5" PlaceholderText="目标 external_id（如 wxid_xxx / xxx@chatroom / user_id）" Style="{StaticResource SoftTextBoxStyle}" />
+                                        <TextBox x:Name="SimUpAtBox" Grid.Column="1" PlaceholderText="可选 @成员 ID" Style="{StaticResource SoftTextBoxStyle}" Visibility="Collapsed" />
+                                    </Grid>
 
                                     <!-- Text Input (when content_type == text) -->
                                     <TextBox
@@ -595,17 +611,23 @@
                                         Text="你好，我想咨询一下项目报价与预约时间"
                                         TextWrapping="Wrap" />
 
-                                    <!-- Media Picker (when content_type != text) -->
-                                    <Grid x:Name="SimUpMediaRow" ColumnSpacing="6" Visibility="Collapsed">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="SimUpMediaPathBox" Grid.Column="0" IsReadOnly="True" PlaceholderText="选择要上传至 /files/upload 的本地文件..." Style="{StaticResource SoftTextBoxStyle}" />
-                                        <Button Grid.Column="1" Height="32" Padding="10,0" Click="PickSimUpFile_Click" Content="选文件" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                        <Button Grid.Column="2" Height="32" Padding="10,0" Click="ClearSimUpFile_Click" Content="清除" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    </Grid>
+                                    <!-- Media Picker & Quick Generators (when content_type != text) -->
+                                    <StackPanel x:Name="SimUpMediaRow" Spacing="6" Visibility="Collapsed">
+                                        <Grid ColumnSpacing="6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox x:Name="SimUpMediaPathBox" Grid.Column="0" IsReadOnly="True" PlaceholderText="选择或快捷生成要上传至 /files/upload 的测试媒体..." Style="{StaticResource SoftTextBoxStyle}" />
+                                            <Button Grid.Column="1" Height="32" Padding="10,0" Click="PickSimUpFile_Click" Content="选文件" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                            <Button Grid.Column="2" Height="32" Padding="10,0" Click="ClearSimUpFile_Click" Content="清除" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        </Grid>
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <Button x:Name="SimUpQuickGenBtn" Height="28" Padding="10,0" Click="SimUpQuickGen_Click" Content="生成测试图" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" Visibility="Collapsed" />
+                                            <Button x:Name="SimUpMicRecBtn" Height="28" Padding="10,0" Click="SimUpMicRec_Click" Content="🎙 现场录音" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" Visibility="Collapsed" />
+                                        </StackPanel>
+                                    </StackPanel>
 
                                     <Grid ColumnSpacing="10">
                                         <Grid.ColumnDefinitions>
@@ -654,7 +676,7 @@
                                         <ComboBox x:Name="SimDownContentTypeCombo" Grid.Column="1" HorizontalAlignment="Stretch" FontSize="12" Header="下发类型" SelectedIndex="0" SelectionChanged="SimDownContentTypeCombo_SelectionChanged">
                                             <ComboBoxItem Content="文本 (text)" Tag="text" />
                                             <ComboBoxItem Content="图片 (image)" Tag="image" />
-                                            <ComboBoxItem Content="语音 (audio)" Tag="audio" />
+                                            <ComboBoxItem x:Name="SimDownAudioItem" Content="语音 (audio · 原生语音条)" Tag="audio" />
                                             <ComboBoxItem Content="文件 (file)" Tag="file" />
                                         </ComboBox>
                                     </Grid>
@@ -688,17 +710,23 @@
                                         Text="您好，这是模拟智美 IM 服务端下发的测试消息"
                                         TextWrapping="Wrap" />
 
-                                    <!-- Media Picker (when content_type != text) -->
-                                    <Grid x:Name="SimDownMediaRow" ColumnSpacing="6" Visibility="Collapsed">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="SimDownMediaPathBox" Grid.Column="0" IsReadOnly="True" PlaceholderText="选择本地图片/语音/文件（由模拟服务端提供 HTTP 下载链接）" Style="{StaticResource SoftTextBoxStyle}" />
-                                        <Button Grid.Column="1" Height="32" Padding="10,0" Click="PickSimDownFile_Click" Content="选文件" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                        <Button Grid.Column="2" Height="32" Padding="10,0" Click="ClearSimDownFile_Click" Content="清除" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    </Grid>
+                                    <!-- Media Picker & Quick Generators (when content_type != text) -->
+                                    <StackPanel x:Name="SimDownMediaRow" Spacing="6" Visibility="Collapsed">
+                                        <Grid ColumnSpacing="6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox x:Name="SimDownMediaPathBox" Grid.Column="0" IsReadOnly="True" PlaceholderText="选择或快捷生成媒体（由模拟服务端下发 HTTP 链接）" Style="{StaticResource SoftTextBoxStyle}" />
+                                            <Button Grid.Column="1" Height="32" Padding="10,0" Click="PickSimDownFile_Click" Content="选文件" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                            <Button Grid.Column="2" Height="32" Padding="10,0" Click="ClearSimDownFile_Click" Content="清除" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        </Grid>
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <Button x:Name="SimDownQuickGenBtn" Height="28" Padding="10,0" Click="SimDownQuickGen_Click" Content="生成测试图" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" Visibility="Collapsed" />
+                                            <Button x:Name="SimDownMicRecBtn" Height="28" Padding="10,0" Click="SimDownMicRec_Click" Content="🎙 现场录音" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" Visibility="Collapsed" />
+                                        </StackPanel>
+                                    </StackPanel>
 
                                     <Grid ColumnSpacing="10">
                                         <Grid.ColumnDefinitions>

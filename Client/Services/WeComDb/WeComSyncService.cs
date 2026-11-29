@@ -272,7 +272,11 @@ namespace Client.Services.WeComDb
                         {
                             _wasProcessRunning = false;
                             UpdateStatus("企业微信进程已退出（离线缓存可用）");
-                            EventDetected?.Invoke(new WeComEvent { EventKind = "logout" });
+                            EventDetected?.Invoke(new WeComEvent
+                            {
+                                EventKind = "logout",
+                                AccountId = _activeAccount?.AccountId ?? string.Empty
+                            });
                             continue;
                         }
                         bool justRestarted = !_wasProcessRunning && runningNow;
@@ -510,6 +514,7 @@ namespace Client.Services.WeComDb
                             EventDetected?.Invoke(new WeComEvent
                             {
                                 EventKind = "message",
+                                AccountId = account.AccountId,
                                 Message = m,
                                 ConversationId = m.ConversationId,
                                 RoomId = m.IsGroup ? m.PeerId : string.Empty
@@ -618,6 +623,7 @@ namespace Client.Services.WeComDb
                             EventDetected?.Invoke(new WeComEvent
                             {
                                 EventKind = "group_name_changed",
+                                AccountId = reader.AccountId,
                                 ConversationId = grp.ConversationId,
                                 RoomId = grp.RoomId,
                                 OldGroupName = prev.Name,
@@ -631,6 +637,7 @@ namespace Client.Services.WeComDb
                             EventDetected?.Invoke(new WeComEvent
                             {
                                 EventKind = "group_member_joined",
+                                AccountId = reader.AccountId,
                                 ConversationId = grp.ConversationId,
                                 RoomId = grp.RoomId,
                                 MemberIds = joined
@@ -643,6 +650,7 @@ namespace Client.Services.WeComDb
                             EventDetected?.Invoke(new WeComEvent
                             {
                                 EventKind = "group_member_left",
+                                AccountId = reader.AccountId,
                                 ConversationId = grp.ConversationId,
                                 RoomId = grp.RoomId,
                                 MemberIds = left

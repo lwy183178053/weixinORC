@@ -222,6 +222,40 @@ namespace Client.Services.WeChat4Db
             return (coverBytes, bestVideoPath);
         }
 
+        /// <summary>
+        /// Locates a received or sent WeChat 4.x file attachment inside msg/file/&lt;yyyy-MM&gt;/ by exact filename
+        /// (newest month folder first).
+        /// </summary>
+        public string? TryResolveFileAttachmentPath(string? fileName)
+        {
+            if (string.IsNullOrWhiteSpace(_accountDir) || string.IsNullOrWhiteSpace(fileName)) return null;
+            string cleanName = Path.GetFileName(fileName.Trim());
+            if (string.IsNullOrWhiteSpace(cleanName)) return null;
+
+            string fileRoot = Path.Combine(_accountDir, "msg", "file");
+            if (!Directory.Exists(fileRoot)) return null;
+
+            try
+            {
+                var dirs = Directory.GetDirectories(fileRoot)
+                    .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
+                    .Prepend(fileRoot);
+
+                foreach (string dir in dirs)
+                {
+                    string direct = Path.Combine(dir, cleanName);
+                    if (File.Exists(direct))
+                    {
+                        var fi = new FileInfo(direct);
+                        if (fi.Length > 0) return direct;
+                    }
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
         private Dictionary<string, List<string>> GetOrBuildVideoIndex()
         {
             lock (_indexLock)

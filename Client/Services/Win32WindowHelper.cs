@@ -160,7 +160,6 @@ namespace Client.Services
             public uint TokenIsElevated;
         }
 
-        private const uint PW_RENDERFULLCONTENT = 0x00000002;
         private const uint BI_RGB = 0;
         private const uint DIB_RGB_COLORS = 0;
         private const int SRCCOPY = 0x00CC0020;
@@ -1128,89 +1127,6 @@ namespace Client.Services
             return diag;
         }
 
-        internal sealed record AdaptiveClickResult(bool Succeeded, int AttemptsUsed, int LastX, int LastY, int LastPostMessageError);
-
-        private static readonly (int Dx, int Dy)[] DefaultAdaptiveOffsets =
-        [
-            (0, 0),
-            (-18, 0),
-            (20, 0),
-            (0, -6),
-            (0, 7)
-        ];
-
-        /// <summary>
-        /// Adaptive multi-point click with live verification:
-        /// Instead of blindly hammering a single pixel, explores smart DPI-scaled offsets around (baseX, baseY)
-        /// (center -> left/right -> slight vertical adjustments -> direct WM_LBUTTONDOWN/UP fallback),
-        /// stopping IMMEDIATELY the moment verifySucceededAsync() returns true.
-        /// </summary>
-        internal static async Task<AdaptiveClickResult> ClickWithAdaptiveRetryAsync(
-            nint targetHwnd,
-            int baseX,
-            int baseY,
-            double scale,
-            string actionLabel,
-            Func<Task<bool>> verifySucceededAsync,
-            Action<string>? log = null,
-            int waitAfterClickMs = 360,
-            bool allowPostMessageFallback = true,
-            (int Dx, int Dy)[]? customOffsetsLogical = null,
-            Action<int, int>? onCursorMoved = null,
-            CancellationToken ct = default)
-        {
-            var offsets = customOffsetsLogical is { Length: > 0 } ? customOffsetsLogical : DefaultAdaptiveOffsets;
-            int lastX = baseX;
-            int lastY = baseY;
-            int lastPostErr = 0;
-
-            for (int i = 0; i < offsets.Length; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                var (dx, dy) = offsets[i];
-                int cx = baseX + (int)Math.Round(dx * scale);
-                int cy = baseY + (int)Math.Round(dy * scale);
-                lastX = cx;
-                lastY = cy;
-
-                string offsetTag = dx == 0 && dy == 0 ? "中心" : $"偏移({dx:+#;-#;0},{dy:+#;-#;0})";
-                var diag = LeftClickAt(cx, cy, targetHwnd, $"{actionLabel}#{i + 1}[{offsetTag}]");
-                onCursorMoved?.Invoke(cx, cy);
-                log?.Invoke($"🖱 [{actionLabel}] 第 {i + 1}/{offsets.Length} 次尝试 [{offsetTag}] -> {diag.Summary}");
-
-                if (waitAfterClickMs > 0)
-                {
-                    await Task.Delay(waitAfterClickMs, ct);
-                }
-
-                if (await verifySucceededAsync())
-                {
-                    log?.Invoke($"✓ [{actionLabel}] 第 {i + 1} 次尝试成功 [{offsetTag}] ({cx},{cy})");
-                    return new AdaptiveClickResult(true, i + 1, cx, cy, 0);
-                }
-
-                // On first attempt (center) or last attempt, also try direct WM_LBUTTONDOWN/UP if enabled
-                if (allowPostMessageFallback && (i == 0 || i == offsets.Length - 1) && targetHwnd != nint.Zero)
-                {
-                    bool okPost = PostWindowLeftClickAt(targetHwnd, cx, cy, out int postErr);
-                    lastPostErr = postErr;
-                    log?.Invoke($"🖱 [{actionLabel}] 窗口消息补点 ({cx},{cy}) -> ok={okPost}, err={postErr}");
-                    if (postErr == ERROR_ACCESS_DENIED)
-                    {
-                        return new AdaptiveClickResult(false, i + 1, cx, cy, postErr);
-                    }
-                    await Task.Delay(Math.Max(220, waitAfterClickMs - 80), ct);
-                    if (await verifySucceededAsync())
-                    {
-                        log?.Invoke($"✓ [{actionLabel}] 窗口消息补点成功 ({cx},{cy})");
-                        return new AdaptiveClickResult(true, i + 1, cx, cy, 0);
-                    }
-                }
-            }
-
-            return new AdaptiveClickResult(false, offsets.Length, lastX, lastY, lastPostErr);
-        }
-
         internal static void ScrollWheelAt(int screenX, int screenY, int notches)
         {
             MoveCursorAbsolute(screenX, screenY);
@@ -1726,9 +1642,6 @@ namespace Client.Services
         }
 
         [DllImport("user32.dll")]
-        private static extern bool PrintWindow(nint hwnd, nint hdcBlt, uint nFlags);
-
-        [DllImport("user32.dll")]
         private static extern nint GetDC(nint hWnd);
 
         [DllImport("user32.dll")]
@@ -1840,61 +1753,6 @@ namespace Client.Services
             var sb = new StringBuilder(256);
             int len = GetClassName(hWnd, sb, sb.Capacity);
             return len > 0 ? sb.ToString(0, len) : string.Empty;
-        }
-
-        internal static SoftwareBitmap CaptureWindowToSoftwareBitmap(nint hWnd)
-        {
-            if (!IsWindow(hWnd))
-            {
-                throw new InvalidOperationException("目标窗口句柄已失效，请刷新窗口列表。");
-            }
-
-            if (IsIconic(hWnd) || !IsWindowVisible(hWnd))
-            {
-                _ = ForceBringToForeground(hWnd);
-                Thread.Sleep(260);
-            }
-
-            if (IsIconic(hWnd))
-            {
-                throw new InvalidOperationException("目标窗口仍处于最小化状态，无法截取画面。");
-            }
-
-            if (!GetWindowRect(hWnd, out RECT rect) || rect.Width <= 0 || rect.Height <= 0)
-            {
-                throw new InvalidOperationException("无法获取目标窗口的有效尺寸，请确认窗口已正常显示。");
-            }
-
-            return CaptureDibToSoftwareBitmap(rect.Width, rect.Height, (screenDc, memDc, bitsPtr, pixels) =>
-            {
-                bool captured = PrintWindow(hWnd, memDc, PW_RENDERFULLCONTENT);
-                if (captured)
-                {
-                    Marshal.Copy(bitsPtr, pixels, 0, pixels.Length);
-                }
-
-                // Fallback to screen BitBlt if PrintWindow failed or returned an all-zero buffer.
-                if (!captured || IsAllZero(pixels))
-                {
-                    _ = BitBlt(memDc, 0, 0, rect.Width, rect.Height, screenDc, rect.Left, rect.Top, SRCCOPY);
-                    Marshal.Copy(bitsPtr, pixels, 0, pixels.Length);
-                }
-            });
-        }
-
-        private static bool IsAllZero(byte[] data)
-        {
-            // Sample across the image to avoid scanning every byte when non-empty.
-            int step = Math.Max(4, data.Length / 4096);
-            for (int i = 0; i < data.Length; i += step)
-            {
-                if (data[i] != 0)
-                {
-                    return false;
-                }
-            }
-
-            return true;
         }
     }
 }

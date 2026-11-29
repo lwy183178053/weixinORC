@@ -42,8 +42,6 @@ namespace Client.Services
             RefreshLocalIdentity();
         }
 
-        public string BaseUrl => "local://workbench";
-        public string? AccessToken => "local-single-exe";
         public EmployeeIdentity CurrentEmployee { get; private set; } = new()
         {
             EmployeeId = "local",
@@ -51,11 +49,6 @@ namespace Client.Services
             DisplayName = "本地工作台"
         };
         public bool IsAuthenticated => true;
-
-        public void SetBaseUrl(string rawUrl)
-        {
-            // No-op in standalone local mode (kept for backward compatibility)
-        }
 
         public void RefreshLocalIdentity(string? customDisplayName = null)
         {

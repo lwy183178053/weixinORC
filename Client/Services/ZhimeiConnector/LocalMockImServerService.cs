@@ -245,19 +245,16 @@ namespace Client.Services.ZhimeiConnector
             }
 
             string cleanTargetType = string.Equals(targetType, "group", StringComparison.OrdinalIgnoreCase) ? "group" : "person";
-            string cleanContentType = (contentType ?? "text").Trim().ToLowerInvariant();
-            if (cleanContentType is not ("text" or "image" or "audio" or "file" or "video"))
-            {
-                cleanContentType = "text";
-            }
+            string cleanContentType = ZhimeiImProtocol.NormalizeContentType(contentType);
 
             StoredMockFile? stagedMedia = null;
             string mediaUrl = string.Empty;
+            int audioDurationSec = 0;
             if (cleanContentType != "text")
             {
                 if (string.IsNullOrWhiteSpace(localMediaFilePath) || !File.Exists(localMediaFilePath))
                 {
-                    return (false, string.Empty, $"当前下行类型为 {cleanContentType}，请先选择一个本地媒体文件。");
+                    return (false, string.Empty, $"当前下行类型为 {cleanContentType}，请先选择一个本地媒体文件（或点击快捷生成/录音）。");
                 }
                 byte[] bytes = await File.ReadAllBytesAsync(localMediaFilePath, ct);
                 if (bytes.Length == 0)
@@ -265,7 +262,14 @@ namespace Client.Services.ZhimeiConnector
                     return (false, string.Empty, "所选本地文件为空，无法模拟下发。");
                 }
                 string fileName = Path.GetFileName(localMediaFilePath);
-                stagedMedia = StoreMockFile(fileName, GuessMimeType(fileName), cleanContentType, bytes);
+                string mime = ZhimeiImProtocol.GuessMimeType(fileName, bytes);
+                if (cleanContentType == "audio" && bytes.Length >= 44 &&
+                    bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F')
+                {
+                    int byteRate = BitConverter.ToInt32(bytes, 28);
+                    if (byteRate > 0) audioDurationSec = Math.Max(1, (int)Math.Round((bytes.Length - 44.0) / byteRate));
+                }
+                stagedMedia = StoreMockFile(fileName, mime, cleanContentType, bytes);
                 mediaUrl = $"{HttpBaseUrl}/files/{stagedMedia.FileId}/{Uri.EscapeDataString(stagedMedia.FileName)}";
             }
             else if (string.IsNullOrWhiteSpace(textContent))
@@ -296,10 +300,12 @@ namespace Client.Services.ZhimeiConnector
                     w.WritePropertyName("content_attributes");
                     w.WriteStartObject();
                     w.WriteString("file_url", mediaUrl);
+                    w.WriteString("filename", stagedMedia.FileName);
                     w.WriteString("original_filename", stagedMedia.FileName);
                     w.WriteNumber("file_size", stagedMedia.Data.Length);
                     w.WriteString("file_category", stagedMedia.Category);
                     w.WriteString("mime_type", stagedMedia.MimeType);
+                    if (audioDurationSec > 0) w.WriteNumber("duration", audioDurationSec);
                     w.WriteEndObject();
                 }
                 w.WritePropertyName("at_list");
@@ -813,8 +819,10 @@ namespace Client.Services.ZhimeiConnector
                 return;
             }
 
-            string mime = string.IsNullOrWhiteSpace(partMime) ? GuessMimeType(fileName) : partMime;
-            string category = GuessFileCategory(fileName, mime);
+            string mime = string.IsNullOrWhiteSpace(partMime) || partMime.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase)
+                ? ZhimeiImProtocol.GuessMimeType(fileName, fileBytes)
+                : partMime;
+            string category = ZhimeiImProtocol.GuessFileCategory(fileName, mime);
             var stored = StoreMockFile(fileName, mime, category, fileBytes);
             string fileUrl = $"{HttpBaseUrl}/files/{stored.FileId}/{Uri.EscapeDataString(stored.FileName)}";
             UploadedFilesCount++;
@@ -1029,13 +1037,27 @@ namespace Client.Services.ZhimeiConnector
             {
                 if (line.StartsWith("Content-Disposition:", StringComparison.OrdinalIgnoreCase))
                 {
-                    int fnIdx = line.IndexOf("filename=", StringComparison.OrdinalIgnoreCase);
-                    if (fnIdx >= 0)
+                    // Prefer RFC 5987 UTF-8 filename*=utf-8''... emitted by HttpClient for non-ASCII names
+                    int fnStarIdx = line.IndexOf("filename*=", StringComparison.OrdinalIgnoreCase);
+                    if (fnStarIdx >= 0)
                     {
-                        string raw = line[(fnIdx + "filename=".Length)..].Trim();
-                        int semi = raw.IndexOf(';');
-                        if (semi >= 0) raw = raw[..semi].Trim();
-                        fileName = raw.Trim('"');
+                        string rawStar = line[(fnStarIdx + "filename*=".Length)..].Trim();
+                        int semi = rawStar.IndexOf(';');
+                        if (semi >= 0) rawStar = rawStar[..semi].Trim();
+                        int quotes = rawStar.IndexOf("''", StringComparison.Ordinal);
+                        if (quotes >= 0) rawStar = rawStar[(quotes + 2)..];
+                        try { fileName = Uri.UnescapeDataString(rawStar.Trim('"')); } catch { }
+                    }
+                    else
+                    {
+                        int fnIdx = line.IndexOf("filename=", StringComparison.OrdinalIgnoreCase);
+                        if (fnIdx >= 0)
+                        {
+                            string raw = line[(fnIdx + "filename=".Length)..].Trim();
+                            int semi = raw.IndexOf(';');
+                            if (semi >= 0) raw = raw[..semi].Trim();
+                            fileName = raw.Trim('"');
+                        }
                     }
                 }
                 else if (line.StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase))
@@ -1193,34 +1215,167 @@ namespace Client.Services.ZhimeiConnector
             }
         }
 
-        private static string GuessMimeType(string fileName) =>
-            Path.GetExtension(fileName).ToLowerInvariant() switch
-            {
-                ".jpg" or ".jpeg" => "image/jpeg",
-                ".png" => "image/png",
-                ".gif" => "image/gif",
-                ".webp" => "image/webp",
-                ".bmp" => "image/bmp",
-                ".wav" => "audio/wav",
-                ".mp3" => "audio/mpeg",
-                ".m4a" => "audio/mp4",
-                ".ogg" => "audio/ogg",
-                ".amr" => "audio/amr",
-                ".mp4" => "video/mp4",
-                ".pdf" => "application/pdf",
-                _ => "application/octet-stream"
-            };
-
-        private static string GuessFileCategory(string fileName, string mime)
+        /// <summary>
+        /// Generates a clean ~2.2-second pleasant dual-tone chime WAV file in temp storage for 1-click
+        /// local audio uplink/downlink &amp; WeChat native voice-bubble testing (zero external dependencies).
+        /// </summary>
+        public static string CreateSyntheticTestWavFile()
         {
-            if (mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return "image";
-            if (mime.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)) return "audio";
-            if (mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase)) return "video";
-            string ext = Path.GetExtension(fileName).ToLowerInvariant();
-            if (ext is ".jpg" or ".jpeg" or ".png" or ".bmp" or ".gif" or ".webp") return "image";
-            if (ext is ".wav" or ".mp3" or ".m4a" or ".silk" or ".amr" or ".ogg" or ".aac") return "audio";
-            if (ext is ".mp4" or ".mov" or ".avi") return "video";
-            return "file";
+            const int sampleRate = 24000;
+            const double durationSec = 2.2;
+            int totalSamples = (int)(sampleRate * durationSec);
+            byte[] pcm = new byte[totalSamples * 2];
+
+            for (int i = 0; i < totalSamples; i++)
+            {
+                double t = i / (double)sampleRate;
+                double env = 1.0;
+                if (t < 0.08) env = t / 0.08;
+                else if (t > durationSec - 0.15) env = Math.Max(0, (durationSec - t) / 0.15);
+
+                double freq = t < 0.72 ? 523.25 : t < 1.44 ? 659.25 : 783.99; // C5 -> E5 -> G5 triad
+                double wave = 0.65 * Math.Sin(2.0 * Math.PI * freq * t)
+                            + 0.25 * Math.Sin(2.0 * Math.PI * (freq * 1.5) * t);
+                short sample = (short)Math.Clamp(wave * env * 13500.0, short.MinValue, short.MaxValue);
+                pcm[i * 2] = (byte)(sample & 0xFF);
+                pcm[i * 2 + 1] = (byte)((sample >> 8) & 0xFF);
+            }
+
+            byte[] wav = WeChat4Db.WeChat4MediaDecoder.BuildStandardPcmWav(pcm, sampleRate, channels: 1, bitsPerSample: 16);
+            string dir = Path.Combine(Path.GetTempPath(), "ZhimeiSimMedia");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, $"sim_voice_{DateTime.Now:HHmmss}_{Guid.NewGuid().ToString("N")[..4]}.wav");
+            File.WriteAllBytes(path, wav);
+            return path;
+        }
+
+        /// <summary>
+        /// Generates a crisp 240x140 gradient PNG test card in temp storage with zero external libraries
+        /// (pure RFC 2083 PNG + uncompressed zlib stream) for 1-click WS image uplink/downlink verification.
+        /// </summary>
+        public static string CreateSyntheticTestPngFile()
+        {
+            const int w = 240;
+            const int h = 140;
+            int rowStride = 1 + w * 3;
+            byte[] rawScanlines = new byte[rowStride * h];
+
+            for (int y = 0; y < h; y++)
+            {
+                int rowOff = y * rowStride;
+                rawScanlines[rowOff] = 0; // Filter type 0 (None)
+                for (int x = 0; x < w; x++)
+                {
+                    bool border = x < 6 || x >= w - 6 || y < 6 || y >= h - 6;
+                    bool innerCard = x >= 22 && x < w - 22 && y >= 22 && y < h - 22;
+                    bool checkBar = y >= 58 && y <= 82 && x >= 44 && x < w - 44;
+                    byte r, g, b;
+                    if (border)
+                    {
+                        r = 99; g = 102; b = 241; // Brand indigo border
+                    }
+                    else if (checkBar)
+                    {
+                        r = 7; g = 193; b = 96; // WeChat green accent bar
+                    }
+                    else if (innerCard)
+                    {
+                        r = 250; g = 251; b = 255;
+                    }
+                    else
+                    {
+                        r = (byte)(232 + (x * 18) / w);
+                        g = (byte)(236 + (y * 14) / h);
+                        b = 252;
+                    }
+                    int px = rowOff + 1 + x * 3;
+                    rawScanlines[px] = r;
+                    rawScanlines[px + 1] = g;
+                    rawScanlines[px + 2] = b;
+                }
+            }
+
+            byte[] png = EncodeRgbPng(w, h, rawScanlines);
+            string dir = Path.Combine(Path.GetTempPath(), "ZhimeiSimMedia");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, $"sim_img_{DateTime.Now:HHmmss}_{Guid.NewGuid().ToString("N")[..4]}.png");
+            File.WriteAllBytes(path, png);
+            return path;
+        }
+
+        private static byte[] EncodeRgbPng(int width, int height, byte[] rawScanlines)
+        {
+            using var ms = new MemoryStream();
+            ms.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+            byte[] ihdr = new byte[13];
+            WriteBeUInt32(ihdr, 0, (uint)width);
+            WriteBeUInt32(ihdr, 4, (uint)height);
+            ihdr[8] = 8; // 8-bit depth
+            ihdr[9] = 2; // RGB color type
+            WritePngChunk(ms, "IHDR"u8, ihdr);
+
+            using var zms = new MemoryStream();
+            zms.WriteByte(0x78); // zlib CMF
+            zms.WriteByte(0x9C); // zlib FLG
+            using (var ds = new System.IO.Compression.DeflateStream(zms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+            {
+                ds.Write(rawScanlines, 0, rawScanlines.Length);
+            }
+            uint adler = ComputeAdler32(rawScanlines);
+            byte[] adlerBytes = new byte[4];
+            WriteBeUInt32(adlerBytes, 0, adler);
+            zms.Write(adlerBytes);
+            WritePngChunk(ms, "IDAT"u8, zms.ToArray());
+
+            WritePngChunk(ms, "IEND"u8, []);
+            return ms.ToArray();
+        }
+
+        private static void WritePngChunk(Stream s, ReadOnlySpan<byte> type, byte[] data)
+        {
+            byte[] len = new byte[4];
+            WriteBeUInt32(len, 0, (uint)data.Length);
+            s.Write(len);
+            s.Write(type);
+            if (data.Length > 0) s.Write(data);
+
+            uint crc = 0xFFFFFFFFu;
+            foreach (byte b in type) crc = UpdateCrc32(crc, b);
+            foreach (byte b in data) crc = UpdateCrc32(crc, b);
+            crc ^= 0xFFFFFFFFu;
+            byte[] crcBytes = new byte[4];
+            WriteBeUInt32(crcBytes, 0, crc);
+            s.Write(crcBytes);
+        }
+
+        private static uint UpdateCrc32(uint crc, byte b)
+        {
+            crc ^= b;
+            for (int k = 0; k < 8; k++)
+            {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+            }
+            return crc;
+        }
+
+        private static uint ComputeAdler32(byte[] data)
+        {
+            uint a = 1, b = 0;
+            foreach (byte v in data)
+            {
+                a = (a + v) % 65521u;
+                b = (b + a) % 65521u;
+            }
+            return (b << 16) | a;
+        }
+
+        private static void WriteBeUInt32(byte[] buf, int offset, uint val)
+        {
+            buf[offset] = (byte)(val >> 24);
+            buf[offset + 1] = (byte)(val >> 16);
+            buf[offset + 2] = (byte)(val >> 8);
+            buf[offset + 3] = (byte)val;
         }
 
         private static string Truncate(string s, int max)

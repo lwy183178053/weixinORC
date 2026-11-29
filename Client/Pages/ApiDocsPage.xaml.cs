@@ -521,18 +521,20 @@ namespace Client.Pages
         private static List<DocSection> BuildProtocolSections() =>
         [
             new(
-                "overview", "01", "协议总览与调用方向", "架构总览",
-                "本客户端直接内置智美 IM 连接器，不再依赖本地 8989/8990 双端口中转服务。所有上行同步走本地微信/企微只读库解析，所有下行动作走统一 OCR + Win32 RPA 串行管线。",
+                "overview", "01", "协议总览与双端能力矩阵", "架构总览",
+                "本客户端直接内置智美 IM WebSocket 连接器：上行采集走微信/企微本地 SQLCipher 只读解密与 WAL 增量监听，下行投递统一经由 ImOutboundService 单互斥锁 OCR + Win32 RPA 管线执行。",
                 [
                     "WebSocket 直连地址默认：wss://www.zhimeiai.net/api-im/platform/ws（公网 /api-im 前缀由网关转发至 /platform/ws）。",
                     "文件上传地址默认：https://www.zhimeiai.net/api-im/files/upload（multipart/form-data，单文件上限 10 MB）。",
-                    "两级授权：机构预置 licence（org_preset.json）+ 账号 licence（config.json 的 connector_key），日志与导出文件自动脱敏。"
+                    "两级授权：机构预置 licence（org_preset.json）+ 账号 licence（config.json 的 connector_key），日志与导出文件自动脱敏。",
+                    "个人微信 (wechat) 全能力：上下行均支持文本、图片、原生绿色语音条（虚拟声卡自动切麦灌流）、视频、文件与群 @，全部支持 WAL 落库确权与防回流去重。",
+                    "企业微信 (wechat_work) 全能力：上下行支持文本、图片、文件、视频、群 @ 与多企业自动切换；因企微 PC 端无原生语音条按钮，下行音频自动降级为音频文件附件发送。"
                 ],
                 ["调用链路", "协议与路径", "核心用途"],
                 [
                     new("连接器 → 智美 IM", "WSS /platform/ws", "连接认证、心跳保活、上行消息、联系人/群同步、平台事件、下行指令与发送回执"),
-                    new("连接器 → 智美 IM", "POST /files/upload", "上行图片 / 语音 / 文件转存 OSS，获取公网 file_url 写入上行 message.content"),
-                    new("连接器 → OSS/CDN", "HTTP GET", "执行下行图片 / 文件 / 语音发送前下载媒体至本地临时目录（自动校验大小与类型）")
+                    new("连接器 → 智美 IM", "POST /files/upload", "上行图片 / 语音 / 视频 / 文件转存 OSS，获取 file_url 写入上行 message.content"),
+                    new("连接器 → OSS/CDN", "HTTP GET", "执行下行图片 / 语音 / 视频 / 文件发送前下载媒体至本地临时目录（自动识别 MIME 扩展名与大小校验）")
                 ],
                 []),
 
@@ -629,11 +631,11 @@ namespace Client.Pages
 
             new(
                 "upstream", "04", "上行消息 (message)", "连接器 → IM",
-                "检测到客户发来新消息或员工在手机/桌面端主动发出新消息时，连接器将消息封装为 type=message（requires_ack=true）推送至智美 IM。",
+                "检测到客户发来新消息或员工在手机/桌面端主动发出新消息时，连接器将消息封装为 type=message（requires_ack=true）推送至智美 IM；企微连接器启动时自动拉起 WeComSync 实时 WAL 监听。",
                 [
-                    "防历史洪泛：启动建连时建立各会话时间戳水位线，只上报建连后的增量消息。",
-                    "防下行回流重复：通过短期发送指纹缓存识别刚由本机发出的下行消息，避免二次上行。",
-                    "图片/语音/文件会先从本地缓存解密或读取并 POST 至 /files/upload，取回 file_url 写入 content。"
+                    "防历史洪泛：启动建连时锁定全部会话时间戳与连接基准时间，新增会话亦不会回放历史消息；自动过滤系统提示消息。",
+                    "防下行回流重复：支持文本（自动忽略群 @ 前缀）及图片/语音/视频/文件类型的短期可消费指纹去重，避免本机下行消息回流。",
+                    "多媒体自动转存：个微自动解密 .dat 图片、SILK→WAV 语音（带 duration）及本地视频/文件；企微自动等待缓存落盘并嗅探真实 MIME 上传 /files/upload。"
                 ],
                 ["data 字段", "类型", "说明"],
                 [
@@ -641,7 +643,7 @@ namespace Client.Pages
                     new("target_type", "string", "会话类型：person（私聊，默认）或 group（群聊）"),
                     new("content", "string (必填)", "文本内容，或媒体上传后的 file_url"),
                     new("content_type", "string", "text / image / file / audio / video"),
-                    new("content_attributes", "object", "媒体扩展属性（filename / file_size / file_category / duration 等）"),
+                    new("content_attributes", "object", "媒体扩展属性（file_url / filename / original_filename / file_size / file_category / mime_type / duration / original_msg_type）"),
                     new("message_id", "string", "第三方原始消息 ID，用于幂等去重与回执映射"),
                     new("sender_type", "string", "customer（客户/他人）或 user（当前登录账号本人）"),
                     new("sender_external_id", "string", "群聊内实际发言人原生 ID（私聊为 null）"),
@@ -770,13 +772,13 @@ namespace Client.Pages
 
             new(
                 "downlink", "07", "下行指令与发送回执", "IM → OCR → 回执",
-                "服务端向连接器下发 type=message 下行指令后，本机通过单一串行网关 ImOutboundService 自动定位微信/企微窗口完成发送，并回传 message_connector_sent 或 message_connector_failed。",
+                "服务端向连接器下发 type=message 下行指令后，本机通过单一串行网关 ImOutboundService 自动定位微信/企微窗口完成发送（自动匹配多企业与固定窗口归一化），并回传 message_connector_sent 或 message_connector_failed。",
                 [
-                    "单一全局 RPA 串行网关：下行发送、自动回复与工作台手发共享唯一锁，杜绝键鼠/剪贴板互踩。",
-                    "桌面状态与草稿防呆：检测到 Windows 锁屏/RDP 断开时自动暂停；目标输入框存在人工未发送草稿时自动跳过绝不覆盖。",
-                    "文本支持群内真实 @（at_list 自动反查群成员昵称并在输入框触发 @ 弹窗 OCR 核验）。",
-                    "图片/文件/视频先下载至本地临时目录，通过剪贴板 CF_HDROP 粘贴发送并做 WAL 落库确权。",
-                    "语音 (content_type=audio)：个人微信 4.x 就绪内置 VB-CABLE 虚拟声卡时自动临时切麦→灌流→发原生绿色语音条→还原原麦克风；企微或无虚拟声卡自动降级发音频文件。"
+                    "单一全局 RPA 串行网关：下行发送、自动回复与工作台手发共享唯一锁，杜绝键鼠/剪贴板互踩；支持按 ESC 立即中止。",
+                    "桌面状态与安全防呆：锁屏/RDP 断开或企微弹出扫码安全验证窗时自动暂停上报 ready=false；输入框存在未发草稿时自动跳过绝不覆盖。",
+                    "个人微信 (wechat) 下行：支持文本（含群真 @）、图片/视频/文件（CF_HDROP 粘贴）与语音（content_type=audio/voice 时自动切默认麦→VB-CABLE 灌流→发送微信原生绿色语音条→还原原麦克风），全部支持 WAL 落库确权。",
+                    "企业微信 (wechat_work) 下行：按绑定账号自动定位目标企业并支持多企业切换，支持文本（含群真 @）、图片/文件/视频（CF_HDROP 粘贴与粘贴像素校验重试）与 WAL 落库确权；因企微 PC 无原生语音条，audio 自动按音频文件附件发送。",
+                    "本地全链路测试：可直接在「接口服务 → 模拟测试系统」一键启动本地模拟 IM 服务端，支持文字/一键生成测试图/一键生成测试音/现场录音测试完整上下行与回执。"
                 ],
                 ["回执类型 / 字段", "类型", "说明"],
                 [

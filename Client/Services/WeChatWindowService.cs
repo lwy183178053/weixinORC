@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using Client.Models;
 using Microsoft.Win32;
-using Windows.Graphics.Imaging;
 
 namespace Client.Services
 {
@@ -35,143 +34,8 @@ namespace Client.Services
         private string _cachedPersonalExePath = string.Empty;
         private string _cachedEnterpriseExePath = string.Empty;
 
-        public string PauseReason { get; private set; } = string.Empty;
-
-        public WeChatMonitorSnapshot CaptureMonitorSnapshot()
+        public string ResolveWeChatExecutablePath()
         {
-            var windows = EnumerateWindows(includeAllVisibleWindows: false);
-            var windowsByPid = windows.GroupBy(w => w.ProcessId).ToDictionary(g => g.Key, g => g.ToList());
-            var processes = new List<WeChatProcessInfo>();
-
-            foreach (string procName in new[] { "Weixin", "WeChat", "WXWork" })
-            {
-                Process[] found;
-                try
-                {
-                    found = Process.GetProcessesByName(procName);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                foreach (var proc in found)
-                {
-                    using (proc)
-                    {
-                        try
-                        {
-                            int pid = proc.Id;
-                            if (pid <= 0 || pid == Environment.ProcessId) continue;
-
-                            var accountType = ClassifyProcess(proc.ProcessName);
-                            string exePath = TryGetProcessPath(proc);
-                            string version = TryGetFileVersion(exePath);
-                            DateTime? startTime = TryGetStartTime(proc);
-                            double memMb = 0;
-                            int threads = 0;
-                            try { memMb = proc.WorkingSet64 / (1024.0 * 1024.0); } catch { }
-                            try { threads = proc.Threads.Count; } catch { }
-
-                            if (accountType == WeChatAccountType.Personal && !string.IsNullOrWhiteSpace(exePath))
-                            {
-                                _cachedPersonalExePath = exePath;
-                            }
-                            else if (accountType == WeChatAccountType.Enterprise && !string.IsNullOrWhiteSpace(exePath))
-                            {
-                                _cachedEnterpriseExePath = exePath;
-                            }
-
-                            windowsByPid.TryGetValue(pid, out var pidWindows);
-                            pidWindows ??= [];
-                            bool isMain = pidWindows.Count > 0;
-                            WeChatLoginState procLoginState = InferProcessLoginState(pidWindows, isMain);
-
-                            processes.Add(new WeChatProcessInfo
-                            {
-                                ProcessId = pid,
-                                ProcessName = proc.ProcessName,
-                                AccountType = accountType,
-                                Version = version,
-                                ExecutablePath = exePath,
-                                MemoryMb = memMb,
-                                ThreadCount = threads,
-                                StartTime = startTime,
-                                WindowCount = pidWindows.Count,
-                                IsMainProcess = isMain,
-                                LoginState = procLoginState
-                            });
-                        }
-                        catch
-                        {
-                            // Process may exit mid-enumeration; skip cleanly.
-                        }
-                    }
-                }
-            }
-
-            // If only 1 process of a given name exists (e.g. hidden in tray with 0 visible windows), mark it as main process.
-            foreach (var grp in processes.GroupBy(p => p.ProcessName, StringComparer.OrdinalIgnoreCase))
-            {
-                if (!grp.Any(p => p.IsMainProcess))
-                {
-                    var top = grp.OrderByDescending(p => p.MemoryMb).First();
-                    top.IsMainProcess = true;
-                    if (top.LoginState == WeChatLoginState.Unknown)
-                    {
-                        top.LoginState = WeChatLoginState.HiddenOrMinimized;
-                    }
-                }
-            }
-
-            processes = processes
-                .OrderBy(p => p.AccountType == WeChatAccountType.Personal ? 0 : 1)
-                .ThenByDescending(p => p.IsMainProcess)
-                .ThenByDescending(p => p.WindowCount)
-                .ThenByDescending(p => p.MemoryMb)
-                .ToList();
-
-            int loggedInCount = processes.Count(p => p.IsMainProcess && p.LoginState == WeChatLoginState.LoggedIn);
-            int loginPendingCount = processes.Count(p => p.IsMainProcess && p.LoginState == WeChatLoginState.LoginPage);
-            int mainWindowCount = windows.Count(w => w.WindowRole == "主窗口");
-            string resolvedExe = ResolveWeChatExecutablePath(processes);
-            string primaryVersion = processes.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p.Version))?.Version
-                                    ?? TryGetFileVersion(resolvedExe);
-
-            string overallStatus = processes.Count == 0
-                ? "未运行"
-                : loggedInCount > 0
-                    ? $"运行中 · 已登录 ({loggedInCount})"
-                    : loginPendingCount > 0
-                        ? "运行中 · 待扫码登录"
-                        : "运行中 · 后台/托盘驻留";
-
-            return new WeChatMonitorSnapshot
-            {
-                CapturedAt = DateTime.Now,
-                Processes = processes,
-                Windows = windows,
-                LoggedInCount = loggedInCount,
-                LoginPendingCount = loginPendingCount,
-                MainWindowCount = mainWindowCount,
-                PrimaryVersion = primaryVersion,
-                ResolvedExecutablePath = resolvedExe,
-                OverallStatusLabel = overallStatus
-            };
-        }
-
-        public string ResolveWeChatExecutablePath(List<WeChatProcessInfo>? runningProcesses = null)
-        {
-            // 1. Running personal WeChat process
-            string? fromRunning = runningProcesses?
-                .FirstOrDefault(p => p.AccountType == WeChatAccountType.Personal && !string.IsNullOrWhiteSpace(p.ExecutablePath) && File.Exists(p.ExecutablePath))
-                ?.ExecutablePath;
-            if (!string.IsNullOrWhiteSpace(fromRunning))
-            {
-                _cachedPersonalExePath = fromRunning;
-                return fromRunning;
-            }
-
             foreach (string procName in PersonalWeChatProcesses)
             {
                 try
@@ -236,18 +100,8 @@ namespace Client.Services
             return string.Empty;
         }
 
-        public string ResolveWeComExecutablePath(List<WeChatProcessInfo>? runningProcesses = null)
+        public string ResolveWeComExecutablePath()
         {
-            string? fromRunning = runningProcesses?
-                .FirstOrDefault(p => p.AccountType == WeChatAccountType.Enterprise && !string.IsNullOrWhiteSpace(p.ExecutablePath) && File.Exists(p.ExecutablePath))
-                ?.ExecutablePath;
-            if (!string.IsNullOrWhiteSpace(fromRunning))
-            {
-                _cachedEnterpriseExePath = fromRunning;
-                return fromRunning;
-            }
-
-            // Probe live WXWork processes directly if caller didn't pass a snapshot
             try
             {
                 foreach (var p in Process.GetProcessesByName("WXWork"))
@@ -296,112 +150,6 @@ namespace Client.Services
             }
 
             return string.Empty;
-        }
-
-        public async Task<WeChatEnsureWindowResult> LaunchOrActivateWeChatAsync(CancellationToken ct = default) =>
-            await EnsurePersonalWeChatWindowReadyAsync(autoLaunchIfClosed: true, allowLoginPageSuccess: true, ct: ct);
-
-        public async Task<WeChatEnsureWindowResult> RestartWeChatAsync(CancellationToken ct = default)
-        {
-            var snap = CaptureMonitorSnapshot();
-            string exePath = ResolveWeChatExecutablePath(snap.Processes);
-            if (string.IsNullOrWhiteSpace(exePath))
-            {
-                return new WeChatEnsureWindowResult
-                {
-                    Success = false,
-                    Message = "未找到微信程序路径，请先点击「配置路径」选择 Weixin.exe 或 WeChat.exe。"
-                };
-            }
-
-            AppServices.Logs.Info("WIN", $"正在安全重启微信：{exePath}");
-
-            // 1. Gracefully request close on main windows first
-            foreach (string procName in PersonalWeChatProcesses)
-            {
-                try
-                {
-                    foreach (var p in Process.GetProcessesByName(procName))
-                    {
-                        using (p)
-                        {
-                            try { _ = p.CloseMainWindow(); } catch { }
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            // Wait up to 2.4s for graceful shutdown
-            for (int i = 0; i < 12; i++)
-            {
-                await Task.Delay(200, ct);
-                if (!HasRunningPersonalWeChat()) break;
-            }
-
-            // 2. Force-terminate any leftover personal WeChat processes if still alive
-            foreach (string procName in PersonalWeChatProcesses)
-            {
-                try
-                {
-                    foreach (var p in Process.GetProcessesByName(procName))
-                    {
-                        using (p)
-                        {
-                            try
-                            {
-                                if (!p.HasExited) p.Kill(entireProcessTree: true);
-                            }
-                            catch { }
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            await Task.Delay(650, ct);
-
-            // 3. Relaunch and wait for window
-            try
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = exePath,
-                    WorkingDirectory = Path.GetDirectoryName(exePath) ?? string.Empty,
-                    UseShellExecute = true
-                });
-            }
-            catch (Exception ex)
-            {
-                return new WeChatEnsureWindowResult
-                {
-                    Success = false,
-                    Message = $"重启启动微信失败：{ex.Message}"
-                };
-            }
-
-            var win = await WaitForPersonalWindowAsync(timeoutMs: 9000, ct);
-            if (win is not null)
-            {
-                _ = Win32WindowHelper.ForceBringToForeground(win.Hwnd);
-                return new WeChatEnsureWindowResult
-                {
-                    Success = true,
-                    Window = win,
-                    WasAutoLaunched = true,
-                    IsLoginPage = win.DetectedState == WeChatLoginState.LoginPage,
-                    Message = win.DetectedState == WeChatLoginState.LoginPage
-                        ? "微信已重启，当前位于登录界面（请扫码登录）。"
-                        : $"微信已重启并唤起主窗口（PID {win.ProcessId}）。"
-                };
-            }
-
-            return new WeChatEnsureWindowResult
-            {
-                Success = true,
-                WasAutoLaunched = true,
-                Message = "已发送重启微信指令，程序正在初始化中..."
-            };
         }
 
         /// <summary>
@@ -819,78 +567,6 @@ namespace Client.Services
                 .ToList();
         }
 
-        public bool ShowWindow(WeChatWindowInfo window)
-        {
-            if (!Win32WindowHelper.IsWindow(window.Hwnd))
-            {
-                return false;
-            }
-
-            // For hidden Enterprise WeChat windows, NEVER call ShowWindow(SW_SHOW) directly (may show an unpainted black frame);
-            // use single-instance WXWork.exe launch so WXWork itself shows & paints the active main window cleanly.
-            if (window.AccountType == WeChatAccountType.Enterprise && !Win32WindowHelper.IsWindowVisible(window.Hwnd))
-            {
-                string weComExe = ResolveWeComExecutablePath();
-                if (!string.IsNullOrWhiteSpace(weComExe))
-                {
-                    TryStartExecutable(weComExe);
-                    window.IsVisible = true;
-                    window.IsMinimized = false;
-                    PauseReason = string.Empty;
-                    AppServices.Logs.Info("WIN", $"通过单实例恢复显示企业微信窗口：{window.DisplayTitle}");
-                    return true;
-                }
-            }
-
-            _ = Win32WindowHelper.ForceBringToForeground(window.Hwnd);
-
-            // Tray-hidden / folded fallback: single-instance activation unhides cleanly for both WeChat & WeCom
-            if (!Win32WindowHelper.IsWindowVisible(window.Hwnd) || Win32WindowHelper.IsWindowCollapsedOrOffScreen(window.Hwnd))
-            {
-                string exe = window.AccountType == WeChatAccountType.Enterprise
-                    ? ResolveWeComExecutablePath()
-                    : window.AccountType == WeChatAccountType.Personal
-                        ? ResolveWeChatExecutablePath()
-                        : string.Empty;
-                if (!string.IsNullOrWhiteSpace(exe))
-                {
-                    TryStartExecutable(exe);
-                }
-            }
-
-            window.IsVisible = true;
-            window.IsMinimized = false;
-            PauseReason = string.Empty;
-            AppServices.Logs.Info("WIN", $"恢复显示窗口：{window.DisplayTitle}");
-            return true;
-        }
-
-        public bool HideWindow(WeChatWindowInfo window)
-        {
-            if (!Win32WindowHelper.IsWindow(window.Hwnd))
-            {
-                return false;
-            }
-
-            _ = Win32WindowHelper.ShowWindow(window.Hwnd, Win32WindowHelper.SW_MINIMIZE);
-            window.IsMinimized = true;
-            window.DetectedState = WeChatLoginState.HiddenOrMinimized;
-            PauseReason = "已最小化该微信窗口，可在任务栏或点击「唤起前台」随时恢复。";
-            AppServices.Logs.Info("WIN", $"最小化窗口：{window.DisplayTitle}");
-            return true;
-        }
-
-        public SoftwareBitmap CaptureWindow(WeChatWindowInfo window)
-        {
-            if (!window.IsVisible || window.IsMinimized || Win32WindowHelper.IsIconic(window.Hwnd) || !Win32WindowHelper.IsWindowVisible(window.Hwnd))
-            {
-                _ = ShowWindow(window);
-                Thread.Sleep(280);
-            }
-            AppServices.Logs.Info("WIN", $"正在截取窗口画面：{window.DisplayTitle} ({window.DimensionsLabel})");
-            return Win32WindowHelper.CaptureWindowToSoftwareBitmap(window.Hwnd);
-        }
-
         private async Task<WeChatWindowInfo?> WaitForPersonalWindowAsync(int timeoutMs, CancellationToken ct)
         {
             int elapsed = 0;
@@ -1083,18 +759,6 @@ namespace Client.Services
             return null;
         }
 
-        private static WeChatLoginState InferProcessLoginState(List<WeChatWindowInfo> pidWindows, bool isMainProcess)
-        {
-            if (pidWindows.Count == 0)
-            {
-                return isMainProcess ? WeChatLoginState.HiddenOrMinimized : WeChatLoginState.Unknown;
-            }
-            if (pidWindows.Any(w => w.DetectedState == WeChatLoginState.LoggedIn)) return WeChatLoginState.LoggedIn;
-            if (pidWindows.Any(w => w.DetectedState == WeChatLoginState.LoginPage)) return WeChatLoginState.LoginPage;
-            if (pidWindows.Any(w => w.DetectedState == WeChatLoginState.HiddenOrMinimized)) return WeChatLoginState.HiddenOrMinimized;
-            return WeChatLoginState.Unknown;
-        }
-
         private static string InferWindowRole(
             string className,
             string title,
@@ -1189,27 +853,6 @@ namespace Client.Services
         {
             try { return proc.MainModule?.FileName ?? string.Empty; }
             catch { return string.Empty; }
-        }
-
-        private static DateTime? TryGetStartTime(Process proc)
-        {
-            try { return proc.StartTime; }
-            catch { return null; }
-        }
-
-        private static string TryGetFileVersion(string exePath)
-        {
-            if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath)) return string.Empty;
-            try
-            {
-                var info = FileVersionInfo.GetVersionInfo(exePath);
-                string ver = !string.IsNullOrWhiteSpace(info.ProductVersion) ? info.ProductVersion : info.FileVersion ?? string.Empty;
-                return ver.Split(' ')[0].Trim();
-            }
-            catch
-            {
-                return string.Empty;
-            }
         }
     }
 }

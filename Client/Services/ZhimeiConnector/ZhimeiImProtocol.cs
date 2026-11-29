@@ -430,15 +430,23 @@ namespace Client.Services.ZhimeiConnector
                 targetType = looksGroup ? "group" : "person";
             }
 
-            string contentType = GetStr(data, "content_type", "text").ToLowerInvariant();
+            string contentType = NormalizeContentType(GetStr(data, "content_type", "text"));
             string content = GetStr(data, "content", GetStr(data, "msg", GetStr(data, "text")));
-            string fileUrl = string.Empty;
-            string fileName = string.Empty;
+            string fileUrl = GetStr(data, "file_url", GetStr(data, "url"));
+            string fileName = GetStr(data, "original_filename", GetStr(data, "filename", GetStr(data, "file_name")));
 
             if (data.TryGetProperty("content_attributes", out var attr) && attr.ValueKind == JsonValueKind.Object)
             {
-                fileUrl = GetStr(attr, "file_url", GetStr(attr, "url"));
-                fileName = GetStr(attr, "original_filename", GetStr(attr, "filename", GetStr(attr, "file_name")));
+                string attrUrl = GetStr(attr, "file_url",
+                    GetStr(attr, "url",
+                    GetStr(attr, "media_url",
+                    GetStr(attr, "audio_url",
+                    GetStr(attr, "voice_url",
+                    GetStr(attr, "image_url"))))));
+                if (!string.IsNullOrWhiteSpace(attrUrl)) fileUrl = attrUrl;
+
+                string attrName = GetStr(attr, "original_filename", GetStr(attr, "filename", GetStr(attr, "file_name")));
+                if (!string.IsNullOrWhiteSpace(attrName)) fileName = attrName;
             }
             if (string.IsNullOrWhiteSpace(fileUrl) && contentType is "image" or "file" or "video" or "audio")
             {
@@ -561,6 +569,136 @@ namespace Client.Services.ZhimeiConnector
                     ErrorMessage = $"解析上传响应失败(HTTP {statusCode})：{ex.Message}"
                 };
             }
+        }
+
+        public static string NormalizeContentType(string? rawType) =>
+            (rawType ?? "text").Trim().ToLowerInvariant() switch
+            {
+                "image" or "img" or "picture" or "photo" => "image",
+                "audio" or "voice" => "audio",
+                "video" => "video",
+                "file" or "doc" or "document" or "attachment" => "file",
+                _ => "text"
+            };
+
+        public static string GuessMimeType(string? fileName, ReadOnlySpan<byte> sniffBytes = default)
+        {
+            if (sniffBytes.Length >= 4)
+            {
+                if (sniffBytes[0] == 0x89 && sniffBytes[1] == 0x50 && sniffBytes[2] == 0x4E && sniffBytes[3] == 0x47)
+                    return "image/png";
+                if (sniffBytes[0] == 0xFF && sniffBytes[1] == 0xD8 && sniffBytes[2] == 0xFF)
+                    return "image/jpeg";
+                if (sniffBytes[0] == (byte)'G' && sniffBytes[1] == (byte)'I' && sniffBytes[2] == (byte)'F' && sniffBytes[3] == (byte)'8')
+                    return "image/gif";
+                if (sniffBytes.Length >= 12 &&
+                    sniffBytes[0] == (byte)'R' && sniffBytes[1] == (byte)'I' && sniffBytes[2] == (byte)'F' && sniffBytes[3] == (byte)'F')
+                {
+                    if (sniffBytes[8] == (byte)'W' && sniffBytes[9] == (byte)'E' && sniffBytes[10] == (byte)'B' && sniffBytes[11] == (byte)'P')
+                        return "image/webp";
+                    if (sniffBytes[8] == (byte)'W' && sniffBytes[9] == (byte)'A' && sniffBytes[10] == (byte)'V' && sniffBytes[11] == (byte)'E')
+                        return "audio/wav";
+                }
+                if (sniffBytes[0] == (byte)'B' && sniffBytes[1] == (byte)'M')
+                    return "image/bmp";
+                if (sniffBytes[0] == (byte)'O' && sniffBytes[1] == (byte)'g' && sniffBytes[2] == (byte)'g' && sniffBytes[3] == (byte)'S')
+                    return "audio/ogg";
+            }
+
+            return Path.GetExtension(fileName ?? string.Empty).ToLowerInvariant() switch
+            {
+                ".jpg" or ".jpeg" => "image/jpeg",
+                ".png" => "image/png",
+                ".gif" => "image/gif",
+                ".webp" => "image/webp",
+                ".bmp" => "image/bmp",
+                ".wav" => "audio/wav",
+                ".mp3" => "audio/mpeg",
+                ".m4a" => "audio/mp4",
+                ".aac" => "audio/aac",
+                ".ogg" => "audio/ogg",
+                ".amr" => "audio/amr",
+                ".silk" => "audio/silk",
+                ".mp4" => "video/mp4",
+                ".mov" => "video/quicktime",
+                ".pdf" => "application/pdf",
+                ".txt" => "text/plain",
+                _ => "application/octet-stream"
+            };
+        }
+
+        public static string GuessExtensionFromMime(string? mimeType, string contentType)
+        {
+            string m = (mimeType ?? string.Empty).Trim().ToLowerInvariant();
+            int semi = m.IndexOf(';');
+            if (semi >= 0) m = m[..semi].Trim();
+
+            string byMime = m switch
+            {
+                "image/png" => ".png",
+                "image/jpeg" or "image/jpg" => ".jpg",
+                "image/gif" => ".gif",
+                "image/webp" => ".webp",
+                "image/bmp" => ".bmp",
+                "audio/wav" or "audio/x-wav" or "audio/wave" => ".wav",
+                "audio/mpeg" or "audio/mp3" => ".mp3",
+                "audio/mp4" or "audio/x-m4a" or "audio/m4a" => ".m4a",
+                "audio/ogg" => ".ogg",
+                "audio/amr" => ".amr",
+                "audio/aac" => ".aac",
+                "audio/silk" => ".silk",
+                "video/mp4" => ".mp4",
+                "video/quicktime" => ".mov",
+                "application/pdf" => ".pdf",
+                _ => string.Empty
+            };
+            if (!string.IsNullOrEmpty(byMime)) return byMime;
+
+            return contentType switch
+            {
+                "image" => ".jpg",
+                "video" => ".mp4",
+                "audio" => ".wav",
+                _ => ".bin"
+            };
+        }
+
+        public static string GuessFileCategory(string? fileName, string? mime)
+        {
+            string m = (mime ?? string.Empty).Trim();
+            if (m.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return "image";
+            if (m.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)) return "audio";
+            if (m.StartsWith("video/", StringComparison.OrdinalIgnoreCase)) return "video";
+            string ext = Path.GetExtension(fileName ?? string.Empty).ToLowerInvariant();
+            if (ext is ".jpg" or ".jpeg" or ".png" or ".bmp" or ".gif" or ".webp") return "image";
+            if (ext is ".wav" or ".mp3" or ".m4a" or ".silk" or ".amr" or ".ogg" or ".aac") return "audio";
+            if (ext is ".mp4" or ".mov" or ".avi" or ".webm") return "video";
+            return "file";
+        }
+
+        public static void WriteMediaContentAttributes(
+            Utf8JsonWriter w,
+            ImUploadFileResult uploaded,
+            int durationSeconds = 0,
+            int originalMsgType = 0,
+            string? cdnKey = null,
+            string? aesKey = null)
+        {
+            w.WriteStartObject();
+            w.WriteString("file_url", uploaded.FileUrl);
+            if (!string.IsNullOrWhiteSpace(uploaded.OriginalFilename))
+            {
+                w.WriteString("filename", uploaded.OriginalFilename);
+                w.WriteString("original_filename", uploaded.OriginalFilename);
+            }
+            if (uploaded.FileSize > 0) w.WriteNumber("file_size", uploaded.FileSize);
+            if (!string.IsNullOrWhiteSpace(uploaded.FileCategory)) w.WriteString("file_category", uploaded.FileCategory);
+            if (!string.IsNullOrWhiteSpace(uploaded.MimeType)) w.WriteString("mime_type", uploaded.MimeType);
+            if (durationSeconds > 0) w.WriteNumber("duration", durationSeconds);
+            if (originalMsgType > 0) w.WriteNumber("original_msg_type", originalMsgType);
+            if (!string.IsNullOrWhiteSpace(cdnKey)) w.WriteString("cdn_key", cdnKey);
+            if (!string.IsNullOrWhiteSpace(aesKey)) w.WriteString("aes_key", aesKey);
+            w.WriteEndObject();
         }
 
         public static string GetStr(JsonElement el, string key, string fallback = "")

@@ -167,6 +167,7 @@ namespace Client.Services.WeComDb
     public sealed class WeComEvent
     {
         public string EventKind { get; init; } = string.Empty; // message, group_name_changed, group_member_joined, group_member_left, logout
+        public string AccountId { get; init; } = string.Empty;
         public WeComMessage? Message { get; init; }
         public string ConversationId { get; init; } = string.Empty;
         public string RoomId { get; init; } = string.Empty;

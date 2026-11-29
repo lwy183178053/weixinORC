@@ -31,12 +31,6 @@ namespace Client.Models
         public string AudioUrl { get; set; } = string.Empty;
     }
 
-    public sealed class UploadAudioRequest
-    {
-        [JsonPropertyName("audio_base64")]
-        public string AudioBase64 { get; set; } = string.Empty;
-    }
-
     public sealed class CustomerDto : INotifyPropertyChanged
     {
         private ImageSource? _avatarImage;
@@ -341,22 +335,6 @@ namespace Client.Models
 
         [JsonPropertyName("next_cursor")]
         public long NextCursor { get; set; }
-    }
-
-    public sealed class CreateMessageRequest
-    {
-        [JsonPropertyName("direction")]
-        public string Direction { get; set; } = "outgoing";
-
-        [JsonPropertyName("content")]
-        public string Content { get; set; } = string.Empty;
-
-        [JsonPropertyName("image_url")]
-        public string ImageUrl { get; set; } = string.Empty;
-
-        [JsonPropertyName("sent_at")]
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public string? SentAt { get; set; }
     }
 
     public sealed class GroupDto : INotifyPropertyChanged
@@ -774,48 +752,6 @@ namespace Client.Models
         public long NextCursor { get; set; }
     }
 
-    public sealed class CreateGroupMemberRequest
-    {
-        [JsonPropertyName("local_key")]
-        public string LocalKey { get; set; } = string.Empty;
-
-        [JsonPropertyName("native_id")]
-        public string NativeId { get; set; } = string.Empty;
-
-        [JsonPropertyName("group_nickname")]
-        public string GroupNickname { get; set; } = string.Empty;
-
-        [JsonPropertyName("wechat_name")]
-        public string WechatName { get; set; } = string.Empty;
-
-        [JsonPropertyName("wechat_remark")]
-        public string WechatRemark { get; set; } = string.Empty;
-
-        [JsonPropertyName("wechat_account")]
-        public string WechatAccount { get; set; } = string.Empty;
-
-        [JsonPropertyName("gender")]
-        public string Gender { get; set; } = string.Empty;
-
-        [JsonPropertyName("region")]
-        public string Region { get; set; } = string.Empty;
-
-        [JsonPropertyName("phone")]
-        public string Phone { get; set; } = string.Empty;
-
-        [JsonPropertyName("signature")]
-        public string Signature { get; set; } = string.Empty;
-
-        [JsonPropertyName("source")]
-        public string Source { get; set; } = string.Empty;
-
-        [JsonPropertyName("role")]
-        public string Role { get; set; } = string.Empty;
-
-        [JsonPropertyName("note")]
-        public string Note { get; set; } = string.Empty;
-    }
-
     public sealed class GroupMessageDto
     {
         [JsonPropertyName("id")]
@@ -859,61 +795,6 @@ namespace Client.Models
 
         [JsonPropertyName("next_cursor")]
         public long NextCursor { get; set; }
-    }
-
-    public sealed class CreateGroupMessageRequest
-    {
-        [JsonPropertyName("sender_name")]
-        public string SenderName { get; set; } = string.Empty;
-
-        [JsonPropertyName("direction")]
-        public string Direction { get; set; } = "outgoing";
-
-        [JsonPropertyName("content")]
-        public string Content { get; set; } = string.Empty;
-
-        [JsonPropertyName("image_url")]
-        public string ImageUrl { get; set; } = string.Empty;
-
-        [JsonPropertyName("sent_at")]
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public string? SentAt { get; set; }
-    }
-
-    public sealed class AuditLogDto
-    {
-        [JsonPropertyName("id")]
-        public long Id { get; set; }
-
-        [JsonPropertyName("action")]
-        public string Action { get; set; } = string.Empty;
-
-        [JsonPropertyName("target_type")]
-        public string TargetType { get; set; } = string.Empty;
-
-        [JsonPropertyName("target_id")]
-        public string TargetId { get; set; } = string.Empty;
-
-        [JsonPropertyName("detail")]
-        public string Detail { get; set; } = string.Empty;
-
-        [JsonPropertyName("created_at")]
-        public string CreatedAt { get; set; } = string.Empty;
-    }
-
-    public sealed class CreateAuditLogRequest
-    {
-        [JsonPropertyName("action")]
-        public string Action { get; set; } = string.Empty;
-
-        [JsonPropertyName("target_type")]
-        public string TargetType { get; set; } = string.Empty;
-
-        [JsonPropertyName("target_id")]
-        public string TargetId { get; set; } = string.Empty;
-
-        [JsonPropertyName("detail")]
-        public string Detail { get; set; } = string.Empty;
     }
 
     // ---- Direct Local AI DTOs (Group Auto-Reply & Voice Transcription) ----
@@ -1167,12 +1048,6 @@ namespace Client.Models
         public List<string> ExistingIds { get; set; } = [];
     }
 
-    public sealed class UploadChatVideoResponse
-    {
-        [JsonPropertyName("video_url")]
-        public string VideoUrl { get; set; } = string.Empty;
-    }
-
     public sealed class WeChatAccountDto : INotifyPropertyChanged
     {
         private ImageSource? _avatarImage;
@@ -1305,11 +1180,5 @@ namespace Client.Models
 
         private void OnPropertyChanged([CallerMemberName] string? name = null) =>
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
-    }
-
-    public sealed class WeChatAccountListResponse
-    {
-        [JsonPropertyName("items")]
-        public List<WeChatAccountDto> Items { get; set; } = [];
     }
 }

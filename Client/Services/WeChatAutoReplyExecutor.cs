@@ -754,15 +754,40 @@ namespace Client.Services
                     }
                 }
 
-                // Step D: Post-send WAL verification
+                // Step D: Post-send WAL verification (supports text AND standalone image/voice/video/file!)
                 bool walConfirmed = false;
                 string walNote = string.Empty;
-                if (autoSend && verifyWal && !string.IsNullOrWhiteSpace(verifySessionKey) && !string.IsNullOrWhiteSpace(cleanReply))
+                if (autoSend && verifyWal && !string.IsNullOrWhiteSpace(verifySessionKey))
                 {
-                    var (okWal, detailWal) = await AppServices.WeChat4Sync.VerifyGroupOutgoingMessageDeliveredAsync(
-                        verifySessionKey, cleanReply, sentWindowStartUtc, ct);
-                    walConfirmed = okWal;
-                    if (!string.IsNullOrWhiteSpace(detailWal)) walNote = " " + detailWal;
+                    int expectedMediaBaseType = 0;
+                    if (string.IsNullOrWhiteSpace(cleanReply))
+                    {
+                        if (usedNativeVoice)
+                        {
+                            expectedMediaBaseType = 34; // Native WeChat voice bubble
+                        }
+                        else if (validFiles.Count > 0)
+                        {
+                            string ext = Path.GetExtension(validFiles[0]).ToLowerInvariant();
+                            expectedMediaBaseType = ext is ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp" or ".bmp"
+                                ? 3
+                                : ext is ".mp4" or ".mov" or ".avi" or ".webm"
+                                    ? 43
+                                    : 49;
+                        }
+                        else if (hasAudio)
+                        {
+                            expectedMediaBaseType = -1; // Audio fallback file or voice
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(cleanReply) || expectedMediaBaseType != 0)
+                    {
+                        var (okWal, detailWal) = await AppServices.WeChat4Sync.VerifyOutgoingMessageDeliveredAsync(
+                            verifySessionKey, cleanReply, expectedMediaBaseType, sentWindowStartUtc, ct);
+                        walConfirmed = okWal;
+                        if (!string.IsNullOrWhiteSpace(detailWal)) walNote = " " + detailWal;
+                    }
                 }
 
                 sw.Stop();

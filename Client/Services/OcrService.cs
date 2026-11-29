@@ -1,4 +1,3 @@
-using Client.Models;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics.Imaging;
 using Windows.Storage;
@@ -17,37 +16,6 @@ namespace Client.Services
         }
 
         public RapidOcrEngine RapidEngine => _rapidEngine;
-
-        public static bool HasClipboardBitmapFast()
-        {
-            try
-            {
-                var data = Clipboard.GetContent();
-                return data is not null && data.Contains(StandardDataFormats.Bitmap);
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        public static async Task<bool> HasClipboardImageAsync()
-        {
-            try
-            {
-                var data = Clipboard.GetContent();
-                if (data is null) return false;
-                if (data.Contains(StandardDataFormats.Bitmap)) return true;
-                if (!data.Contains(StandardDataFormats.StorageItems)) return false;
-
-                var items = await data.GetStorageItemsAsync();
-                return items.Any(i => IsSupportedImageName(i.Name));
-            }
-            catch
-            {
-                return false;
-            }
-        }
 
         public static async Task<SoftwareBitmap> LoadImageFileFromPathAsync(string filePath)
         {
@@ -97,26 +65,6 @@ namespace Client.Services
             }
 
             return (null, string.Empty);
-        }
-
-        public async Task<(OcrRecognitionResult? Result, string ErrorMessage)> TryRecognizeClipboardTextAsync()
-        {
-            if (!_rapidEngine.IsAvailable)
-            {
-                return (null, _rapidEngine.AvailabilityNote);
-            }
-
-            var (bmp, _) = await TryLoadImageFromClipboardAsync();
-            if (bmp is null)
-            {
-                return (null, "剪贴板中没有图片，请先截聊天内容再试。");
-            }
-
-            using (bmp)
-            {
-                var ocr = await _rapidEngine.RecognizeAsync(bmp);
-                return (ocr, string.Empty);
-            }
         }
 
         private static bool IsSupportedImageName(string name) =>

@@ -31,6 +31,9 @@ namespace Client.Pages
         private string _simUpMediaPath = string.Empty;
         private string _simDownMediaPath = string.Empty;
         private string _lastPendingDownlinkId = string.Empty;
+        private readonly HashSet<string> _simTempMediaFiles = new(StringComparer.OrdinalIgnoreCase);
+        private DispatcherTimer? _simRecTimer;
+        private string _simRecTarget = string.Empty; // "up" | "down" | ""
         private int _activeTabIndex;
         private bool _isComponentReady;
         private bool _isInitializingUi = true;
@@ -75,7 +78,11 @@ namespace Client.Pages
             }
         }
 
-        private void ConnectorBridgePage_Unloaded(object sender, RoutedEventArgs e) => UnsubscribeEvents();
+        private void ConnectorBridgePage_Unloaded(object sender, RoutedEventArgs e)
+        {
+            UnsubscribeEvents();
+            CancelSimMicRecordingIfActive();
+        }
 
         private void SubscribeEvents()
         {
@@ -489,9 +496,32 @@ namespace Client.Pages
             SimCmdProfileBtn.IsEnabled = simConnected;
             SimCmdGroupsBtn.IsEnabled = simConnected;
             SimCmdContactsBtn.IsEnabled = simConnected;
+            SimCmdGroupInfoBtn.IsEnabled = simConnected;
             SimCmdMembersBtn.IsEnabled = simConnected;
             SendSimUpButton.IsEnabled = simConnected;
             SendSimDownButton.IsEnabled = simConnected;
+
+            UpdateSimPlatformCapabilityHints();
+        }
+
+        private void UpdateSimPlatformCapabilityHints()
+        {
+            if (!_isComponentReady || SimCapabilityHintText is null) return;
+            bool isWeCom = SelectedSimPlatform == "wechat_work";
+            if (isWeCom)
+            {
+                SimCapabilityHintText.Text =
+                    "企微能力对齐：支持 文字 / 图片 / 文件 / 群@ / 多企业自动切换与 WAL 确权（企微 PC 无原生语音条，音频自动按文件附件发送）；真实收发消息自动上行并过滤下行回流。";
+                if (SimDownAudioItem is not null) SimDownAudioItem.Content = "语音 (audio · 企微按文件发)";
+            }
+            else
+            {
+                bool vCableReady = AppServices.VirtualAudio.HasVirtualCableInstalled(AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName);
+                string vcLabel = vCableReady ? "虚拟声卡已就绪→原生绿色语音条" : "未装虚拟声卡→自动降级音频文件";
+                SimCapabilityHintText.Text =
+                    $"个微能力对齐：支持 文字 / 图片 / 原生绿色语音条（{vcLabel}）/ 文件 / 群@ 与 WAL 确权；真实收发消息自动上行并过滤下行回流。";
+                if (SimDownAudioItem is not null) SimDownAudioItem.Content = vCableReady ? "语音 (audio · 原生语音条)" : "语音 (audio · 文件降级)";
+            }
         }
 
         // =========================================================================
@@ -729,7 +759,11 @@ namespace Client.Pages
 
         private void SimPlatformCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (!_isInitializingUi) PopulateSimTargets();
+            if (!_isInitializingUi)
+            {
+                PopulateSimTargets();
+                UpdateSimPlatformCapabilityHints();
+            }
         }
 
         private void SimStartStopButton_Click(object sender, RoutedEventArgs e)
@@ -776,26 +810,36 @@ namespace Client.Pages
             WorkbenchPage.Current?.ShowToast(msg, isError: !ok);
         }
 
-        private async void SimCmdMembers_Click(object sender, RoutedEventArgs e)
+        private string ResolveSelectedSimGroupId()
         {
-            string groupId = string.Empty;
             if (((SimDownTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group" &&
                 !string.IsNullOrWhiteSpace(SimDownTargetIdBox.Text))
             {
-                groupId = SimDownTargetIdBox.Text.Trim();
+                return SimDownTargetIdBox.Text.Trim();
             }
-            else if (((SimUpTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group" &&
-                     !string.IsNullOrWhiteSpace(SimUpTargetIdBox.Text))
+            if (((SimUpTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group" &&
+                !string.IsNullOrWhiteSpace(SimUpTargetIdBox.Text))
             {
-                groupId = SimUpTargetIdBox.Text.Trim();
+                return SimUpTargetIdBox.Text.Trim();
             }
-            else
-            {
-                // Auto-pick first group of active platform for convenience
-                var firstGroup = BuildTargetOptions(SelectedSimPlatform, isGroup: true).FirstOrDefault();
-                groupId = firstGroup?.ExternalId ?? string.Empty;
-            }
+            return BuildTargetOptions(SelectedSimPlatform, isGroup: true).FirstOrDefault()?.ExternalId ?? string.Empty;
+        }
 
+        private async void SimCmdGroupInfo_Click(object sender, RoutedEventArgs e)
+        {
+            string groupId = ResolveSelectedSimGroupId();
+            if (string.IsNullOrWhiteSpace(groupId))
+            {
+                WorkbenchPage.Current?.ShowToast("请先在下方选择一个群聊或输入群 ID（如 xxx@chatroom / R:xxx）", isError: true);
+                return;
+            }
+            var (ok, msg) = await AppServices.MockImServer.PushSystemCommandAsync("get_group_info", groupId);
+            WorkbenchPage.Current?.ShowToast(msg, isError: !ok);
+        }
+
+        private async void SimCmdMembers_Click(object sender, RoutedEventArgs e)
+        {
+            string groupId = ResolveSelectedSimGroupId();
             if (string.IsNullOrWhiteSpace(groupId))
             {
                 WorkbenchPage.Current?.ShowToast("请先在下方选择一个群聊或输入群 ID（如 xxx@chatroom / R:xxx）", isError: true);
@@ -903,8 +947,11 @@ namespace Client.Pages
 
         private void SimUpTargetTypeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_isInitializingUi) return;
-            PopulateSimTargets();
+            if (SimUpAtBox is null || SimUpAtCol is null) return;
+            bool isGroup = ((SimUpTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group";
+            SimUpAtBox.Visibility = isGroup ? Visibility.Visible : Visibility.Collapsed;
+            SimUpAtCol.Width = isGroup ? new GridLength(145) : new GridLength(0);
+            if (!_isInitializingUi) PopulateSimTargets();
         }
 
         private void SimUpTargetCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -924,6 +971,7 @@ namespace Client.Pages
             bool isText = ct == "text";
             SimUpTextBox.Visibility = isText ? Visibility.Visible : Visibility.Collapsed;
             SimUpMediaRow.Visibility = isText ? Visibility.Collapsed : Visibility.Visible;
+            UpdateSimMediaActionButtons(ct, SimUpQuickGenBtn, SimUpMicRecBtn);
         }
 
         private void PickSimUpFile_Click(object sender, RoutedEventArgs e)
@@ -936,15 +984,20 @@ namespace Client.Pages
                 _ => Win32WindowHelper.PickAnyFilePath(AppServices.MainWindowHandle)
             };
             if (string.IsNullOrWhiteSpace(path)) return;
-            _simUpMediaPath = path;
-            SimUpMediaPathBox.Text = path;
+            SetSimMediaPath(isDownlink: false, path, isTempGenerated: false);
         }
 
-        private void ClearSimUpFile_Click(object sender, RoutedEventArgs e)
+        private void ClearSimUpFile_Click(object sender, RoutedEventArgs e) =>
+            SetSimMediaPath(isDownlink: false, string.Empty, isTempGenerated: false);
+
+        private void SimUpQuickGen_Click(object sender, RoutedEventArgs e)
         {
-            _simUpMediaPath = string.Empty;
-            SimUpMediaPathBox.Text = string.Empty;
+            string ct = ((SimUpContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "text";
+            GenerateQuickSimMedia(isDownlink: false, ct);
         }
+
+        private async void SimUpMicRec_Click(object sender, RoutedEventArgs e) =>
+            await ToggleSimMicRecordingAsync(isDownlink: false);
 
         private async void SendSimUpButton_Click(object sender, RoutedEventArgs e)
         {
@@ -960,6 +1013,7 @@ namespace Client.Pages
             string targetType = ((SimUpTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "person";
             string senderType = ((SimUpSenderTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "customer";
             string contentType = ((SimUpContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "text";
+            var atList = targetType == "group" ? ParseAtListInput(SimUpAtBox?.Text) : null;
 
             SendSimUpButton.IsEnabled = false;
             SimUpResultText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
@@ -972,7 +1026,8 @@ namespace Client.Pages
                     contentType: contentType,
                     textContent: SimUpTextBox.Text,
                     localFilePath: contentType == "text" ? null : _simUpMediaPath,
-                    senderType: senderType);
+                    senderType: senderType,
+                    atList: atList);
 
                 SimUpResultText.Foreground = (Brush)Application.Current.Resources[ok ? "SuccessTextBrush" : "DangerTextBrush"];
                 SimUpResultText.Text = ok ? $"✓ {msg}" : $"✕ {msg}";
@@ -1016,6 +1071,7 @@ namespace Client.Pages
             bool isText = ct == "text";
             SimDownTextBox.Visibility = isText ? Visibility.Visible : Visibility.Collapsed;
             SimDownMediaRow.Visibility = isText ? Visibility.Collapsed : Visibility.Visible;
+            UpdateSimMediaActionButtons(ct, SimDownQuickGenBtn, SimDownMicRecBtn);
         }
 
         private void PickSimDownFile_Click(object sender, RoutedEventArgs e)
@@ -1028,14 +1084,184 @@ namespace Client.Pages
                 _ => Win32WindowHelper.PickAnyFilePath(AppServices.MainWindowHandle)
             };
             if (string.IsNullOrWhiteSpace(path)) return;
-            _simDownMediaPath = path;
-            SimDownMediaPathBox.Text = path;
+            SetSimMediaPath(isDownlink: true, path, isTempGenerated: false);
         }
 
-        private void ClearSimDownFile_Click(object sender, RoutedEventArgs e)
+        private void ClearSimDownFile_Click(object sender, RoutedEventArgs e) =>
+            SetSimMediaPath(isDownlink: true, string.Empty, isTempGenerated: false);
+
+        private void SimDownQuickGen_Click(object sender, RoutedEventArgs e)
         {
-            _simDownMediaPath = string.Empty;
-            SimDownMediaPathBox.Text = string.Empty;
+            string ct = ((SimDownContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "text";
+            GenerateQuickSimMedia(isDownlink: true, ct);
+        }
+
+        private async void SimDownMicRec_Click(object sender, RoutedEventArgs e) =>
+            await ToggleSimMicRecordingAsync(isDownlink: true);
+
+        private static void UpdateSimMediaActionButtons(string contentType, Button? quickGenBtn, Button? micRecBtn)
+        {
+            if (quickGenBtn is not null)
+            {
+                if (contentType == "image")
+                {
+                    quickGenBtn.Content = "🖼 生成测试图";
+                    quickGenBtn.Visibility = Visibility.Visible;
+                }
+                else if (contentType == "audio")
+                {
+                    quickGenBtn.Content = "♪ 生成测试音 (2.2s)";
+                    quickGenBtn.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    quickGenBtn.Visibility = Visibility.Collapsed;
+                }
+            }
+            if (micRecBtn is not null)
+            {
+                micRecBtn.Visibility = contentType == "audio" ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+
+        private void SetSimMediaPath(bool isDownlink, string path, bool isTempGenerated)
+        {
+            string prev = isDownlink ? _simDownMediaPath : _simUpMediaPath;
+            if (!string.IsNullOrWhiteSpace(prev) &&
+                !string.Equals(prev, path, StringComparison.OrdinalIgnoreCase) &&
+                _simTempMediaFiles.Remove(prev))
+            {
+                try { File.Delete(prev); } catch { }
+            }
+
+            if (isTempGenerated && !string.IsNullOrWhiteSpace(path))
+            {
+                _simTempMediaFiles.Add(path);
+            }
+
+            if (isDownlink)
+            {
+                _simDownMediaPath = path;
+                SimDownMediaPathBox.Text = path;
+            }
+            else
+            {
+                _simUpMediaPath = path;
+                SimUpMediaPathBox.Text = path;
+            }
+        }
+
+        private void GenerateQuickSimMedia(bool isDownlink, string contentType)
+        {
+            try
+            {
+                if (contentType == "image")
+                {
+                    string png = LocalMockImServerService.CreateSyntheticTestPngFile();
+                    SetSimMediaPath(isDownlink, png, isTempGenerated: true);
+                    WorkbenchPage.Current?.ShowToast("✓ 已生成本地测试图片（PNG）");
+                }
+                else if (contentType == "audio")
+                {
+                    string wav = LocalMockImServerService.CreateSyntheticTestWavFile();
+                    SetSimMediaPath(isDownlink, wav, isTempGenerated: true);
+                    WorkbenchPage.Current?.ShowToast("✓ 已生成 2.2 秒测试音频（24kHz WAV）");
+                }
+            }
+            catch (Exception ex)
+            {
+                WorkbenchPage.Current?.ShowToast($"生成测试媒体失败：{ex.Message}", isError: true);
+            }
+        }
+
+        private async Task ToggleSimMicRecordingAsync(bool isDownlink)
+        {
+            string targetTag = isDownlink ? "down" : "up";
+            Button activeBtn = isDownlink ? SimDownMicRecBtn : SimUpMicRecBtn;
+            Button otherBtn = isDownlink ? SimUpMicRecBtn : SimDownMicRecBtn;
+
+            if (AppServices.VirtualAudio.IsRecordingMic)
+            {
+                bool stoppingSame = string.Equals(_simRecTarget, targetTag, StringComparison.Ordinal);
+                _simRecTimer?.Stop();
+                _simRecTimer = null;
+                string prevTag = _simRecTarget;
+                _simRecTarget = string.Empty;
+
+                SimUpMicRecBtn.Content = "🎙 现场录音";
+                SimDownMicRecBtn.Content = "🎙 现场录音";
+                SimUpMicRecBtn.IsEnabled = true;
+                SimDownMicRecBtn.IsEnabled = true;
+
+                var (ok, wavPath, durSec, err) = await AppServices.VirtualAudio.StopMicRecordingToTempWavAsync();
+                if (ok && !string.IsNullOrWhiteSpace(wavPath))
+                {
+                    SetSimMediaPath(prevTag == "down", wavPath, isTempGenerated: true);
+                    WorkbenchPage.Current?.ShowToast($"✓ 已录制 {durSec:F1} 秒语音 WAV，点击发送即可完整测试");
+                }
+                else if (!string.IsNullOrWhiteSpace(err))
+                {
+                    WorkbenchPage.Current?.ShowToast(err, isError: true);
+                }
+
+                if (stoppingSame) return;
+            }
+
+            var (started, startErr) = AppServices.VirtualAudio.StartMicRecording();
+            if (!started)
+            {
+                WorkbenchPage.Current?.ShowToast(startErr, isError: true);
+                return;
+            }
+
+            _simRecTarget = targetTag;
+            otherBtn.IsEnabled = false;
+            activeBtn.Content = "⏹ 停止录音 (00:00)";
+
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+            timer.Tick += async (_, _) =>
+            {
+                if (!AppServices.VirtualAudio.IsRecordingMic)
+                {
+                    timer.Stop();
+                    return;
+                }
+                var elapsed = AppServices.VirtualAudio.CurrentRecordingDuration;
+                float lvl = AppServices.VirtualAudio.CurrentMicLevel;
+                string vu = lvl >= 0.45f ? "音量饱满" : lvl >= 0.08f ? "收音正常" : "请说话";
+                activeBtn.Content = $"⏹ 停止 ({elapsed:mm\\:ss} · {vu})";
+                if (elapsed.TotalSeconds >= 55)
+                {
+                    await ToggleSimMicRecordingAsync(isDownlink);
+                }
+            };
+            _simRecTimer = timer;
+            timer.Start();
+        }
+
+        private void CancelSimMicRecordingIfActive()
+        {
+            _simRecTimer?.Stop();
+            _simRecTimer = null;
+            if (!string.IsNullOrEmpty(_simRecTarget) && AppServices.VirtualAudio.IsRecordingMic)
+            {
+                AppServices.VirtualAudio.CancelMicRecording();
+            }
+            _simRecTarget = string.Empty;
+            if (SimUpMicRecBtn is not null) { SimUpMicRecBtn.Content = "🎙 现场录音"; SimUpMicRecBtn.IsEnabled = true; }
+            if (SimDownMicRecBtn is not null) { SimDownMicRecBtn.Content = "🎙 现场录音"; SimDownMicRecBtn.IsEnabled = true; }
+        }
+
+        private static List<string> ParseAtListInput(string? raw)
+        {
+            var list = new List<string>();
+            if (string.IsNullOrWhiteSpace(raw)) return list;
+            foreach (string part in raw.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                string s = part.Trim();
+                if (!string.IsNullOrWhiteSpace(s)) list.Add(s);
+            }
+            return list;
         }
 
         private async void SendSimDownButton_Click(object sender, RoutedEventArgs e)
@@ -1049,15 +1275,7 @@ namespace Client.Pages
 
             string targetType = ((SimDownTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "person";
             string contentType = ((SimDownContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "text";
-            var atList = new List<string>();
-            if (targetType == "group" && !string.IsNullOrWhiteSpace(SimDownAtBox.Text))
-            {
-                foreach (string part in SimDownAtBox.Text.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries))
-                {
-                    string s = part.Trim();
-                    if (!string.IsNullOrWhiteSpace(s)) atList.Add(s);
-                }
-            }
+            var atList = targetType == "group" ? ParseAtListInput(SimDownAtBox.Text) : [];
 
             SendSimDownButton.IsEnabled = false;
             SimDownResultText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];

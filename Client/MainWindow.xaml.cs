@@ -32,7 +32,6 @@ namespace Client
             Instance = this;
 
             AppServices.MainWindowHandle = WinRT.Interop.WindowNative.GetWindowHandle(this);
-            try { AppServices.Backend.SetBaseUrl(AppServices.Settings.Current.BackendUrl); } catch { }
 
             AppWindow.Closing += (_, args) =>
             {
@@ -50,6 +49,7 @@ namespace Client
                 try { AppServices.ZhimeiConnector.Dispose(); } catch { }
                 try { AppServices.MockImServer.Dispose(); } catch { }
                 try { AppServices.Tray.Dispose(); } catch { }
+                try { AppServices.FriendAutoAccept.Dispose(); } catch { }
                 try { AppServices.WeComSync.Dispose(); } catch { }
                 try { VoicePlaybackService.Shared.Dispose(); } catch { }
                 try { AppServices.WeChat4Sync.Dispose(); } catch { }

@@ -479,9 +479,9 @@ namespace Client.Services
                     return (true, false, $"已打开企微群「{cleanTitle}」并粘贴至输入框（未自动发送，等待确认）。");
                 }
 
-                // Step 5: Post-send WAL confirmation in WeCom message.db
+                // Step 5: Post-send WAL confirmation in WeCom message.db (covers text AND standalone image/file!)
                 bool walConfirmed = false;
-                if (!string.IsNullOrWhiteSpace(verifyConversationId) && !string.IsNullOrWhiteSpace(cleanText))
+                if (!string.IsNullOrWhiteSpace(verifyConversationId) && (!string.IsNullOrWhiteSpace(cleanText) || hasFiles))
                 {
                     walConfirmed = await AppServices.WeComSync.VerifyOutgoingMessageDeliveredAsync(
                         verifyConversationId,

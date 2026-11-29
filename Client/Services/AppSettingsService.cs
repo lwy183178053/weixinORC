@@ -9,7 +9,6 @@ namespace Client.Services
     {
         public string Theme { get; set; } = "light";
         public string AccentPalette { get; set; } = "violet";
-        public string BackendUrl { get; set; } = "local://workbench";
         public string LocalOperatorName { get; set; } = "本地工作台";
         public string WeChatExecutablePath { get; set; } = string.Empty;
         public List<string> CollapsedCustomerTags { get; set; } = [];
@@ -96,10 +95,6 @@ namespace Client.Services
                 Current = new AppSettingsData();
             }
 
-            if (string.IsNullOrWhiteSpace(Current.BackendUrl))
-            {
-                Current.BackendUrl = "local://workbench";
-            }
             if (string.IsNullOrWhiteSpace(Current.LocalOperatorName))
             {
                 Current.LocalOperatorName = "本地工作台";

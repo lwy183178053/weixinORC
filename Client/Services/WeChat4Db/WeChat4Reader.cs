@@ -807,6 +807,30 @@ namespace Client.Services.WeChat4Db
         }
 
         /// <summary>
+        /// Extracts the attachment filename from a WeChat 4.x file message ("📎 [文件] foo.pdf (120 KB)")
+        /// and resolves its local path under msg/file/&lt;yyyy-MM&gt;/.
+        /// </summary>
+        public string? TryResolveMessageFilePath(WeChat4Message msg)
+        {
+            if (msg.Kind != "file" || string.IsNullOrWhiteSpace(msg.Content)) return null;
+            string name = ExtractFileNameFromFileMessage(msg.Content);
+            return string.IsNullOrWhiteSpace(name) ? null : _mediaDecoder.TryResolveFileAttachmentPath(name);
+        }
+
+        public static string ExtractFileNameFromFileMessage(string content)
+        {
+            string s = (content ?? string.Empty).Trim();
+            int idx = s.IndexOf("[文件]", StringComparison.Ordinal);
+            if (idx >= 0) s = s[(idx + "[文件]".Length)..].Trim();
+            if (s.EndsWith(")", StringComparison.Ordinal))
+            {
+                int open = s.LastIndexOf(" (", StringComparison.Ordinal);
+                if (open > 0) s = s[..open].Trim();
+            }
+            return s;
+        }
+
+        /// <summary>
         /// Reads voice audio blob from decrypted media_N.db (VoiceInfo) for a voice message
         /// and decodes Tencent SILK v3 into playable 24kHz mono PCM WAV bytes.
         /// </summary>
@@ -1120,14 +1144,21 @@ namespace Client.Services.WeChat4Db
 
         /// <summary>
         /// Checks the newest messages of a session across message shards to confirm whether an outgoing
-        /// automated reply with matching text actually persisted into WeChat's SQLite/WAL storage.
+        /// automated reply (text, image, voice, video, or file) actually persisted into WeChat's SQLite/WAL storage.
+        /// Pass <paramref name="expectedMediaBaseType"/> &gt; 0 (e.g. 3=image, 34=voice, 43=video, 49=file, or -1=any media)
+        /// when verifying standalone media/voice messages without text.
         /// </summary>
-        public bool HasRecentOutgoingMessageMatching(string sessionUsername, string expectedText, long minCreateTimeUnix)
+        public bool HasRecentOutgoingMessageMatching(
+            string sessionUsername,
+            string? expectedText,
+            long minCreateTimeUnix,
+            int expectedMediaBaseType = 0)
         {
-            if (string.IsNullOrWhiteSpace(sessionUsername) || string.IsNullOrWhiteSpace(expectedText)) return false;
-            string expectedNorm = NormalizeMessageForDeliveryMatch(expectedText);
-            if (expectedNorm.Length == 0) return false;
-            string probe = expectedNorm.Length > 32 ? expectedNorm[..32] : expectedNorm;
+            if (string.IsNullOrWhiteSpace(sessionUsername)) return false;
+            string expectedNorm = NormalizeMessageForDeliveryMatch(expectedText ?? string.Empty);
+            bool checkText = expectedNorm.Length > 0;
+            if (!checkText && expectedMediaBaseType == 0) return false;
+            string probe = checkText && expectedNorm.Length > 32 ? expectedNorm[..32] : expectedNorm;
 
             string table = MsgTableFor(sessionUsername);
             bool isGroup = IsGroupUsername(sessionUsername);
@@ -1157,7 +1188,21 @@ namespace Client.Services.WeChat4Db
 
                         long rawType = r.IsDBNull(0) ? 0 : r.GetInt64(0);
                         int baseType = NormalizeLocalType(rawType);
-                        if (baseType != 1) continue;
+                        if (checkText)
+                        {
+                            if (baseType != 1) continue;
+                        }
+                        else
+                        {
+                            bool mediaMatch = expectedMediaBaseType < 0
+                                ? baseType is 3 or 34 or 43 or 62 or 49 or 11001 or 11002
+                                : expectedMediaBaseType == 43
+                                    ? baseType is 43 or 62
+                                    : expectedMediaBaseType == 49
+                                        ? baseType is 49 or 11001 or 11002
+                                        : baseType == expectedMediaBaseType;
+                            if (!mediaMatch) continue;
+                        }
 
                         long realSenderId = r.IsDBNull(1) ? 0 : r.GetInt64(1);
                         name2Id.TryGetValue(realSenderId, out string? sender);
@@ -1172,6 +1217,8 @@ namespace Client.Services.WeChat4Db
                         bool isOutgoing = !string.IsNullOrEmpty(SelfWxid) &&
                                           (string.IsNullOrEmpty(sender) || sender.Equals(SelfWxid, StringComparison.OrdinalIgnoreCase));
                         if (!isOutgoing) continue;
+
+                        if (!checkText) return true;
 
                         string actualNorm = NormalizeMessageForDeliveryMatch(body);
                         if (actualNorm.Length == 0) continue;

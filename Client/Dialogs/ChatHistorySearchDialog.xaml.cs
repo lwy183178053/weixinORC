@@ -61,6 +61,7 @@ namespace Client.Dialogs
 
         private readonly bool _isGroup;
         private readonly long _targetId;
+        private readonly bool _usePreloaded;
         private readonly string _conversationTitle;
         private readonly string _peerFallbackName;
 
@@ -83,8 +84,32 @@ namespace Client.Dialogs
             RequestedTheme = AppServices.Settings.CurrentElementTheme;
             _isGroup = isGroup;
             _targetId = targetId;
+            _usePreloaded = false;
             _conversationTitle = string.IsNullOrWhiteSpace(conversationTitle) ? "当前会话" : conversationTitle.Trim();
             _peerFallbackName = string.IsNullOrWhiteSpace(peerFallbackName) ? _conversationTitle : peerFallbackName.Trim();
+
+            DialogTitleText.Text = $"查找聊天记录 · {_conversationTitle}";
+            ResultsListView.ItemsSource = _visibleItems;
+
+            Loaded += ChatHistorySearchDialog_Loaded;
+            Closed += ChatHistorySearchDialog_Closed;
+        }
+
+        public ChatHistorySearchDialog(string conversationTitle, IEnumerable<ChatHistorySearchItem> preloadedItems)
+        {
+            InitializeComponent();
+            RequestedTheme = AppServices.Settings.CurrentElementTheme;
+            _usePreloaded = true;
+            _conversationTitle = string.IsNullOrWhiteSpace(conversationTitle) ? "当前会话" : conversationTitle.Trim();
+            _peerFallbackName = _conversationTitle;
+
+            foreach (var item in preloadedItems)
+            {
+                if (_loadedIds.Add(item.Id))
+                {
+                    _allItems.Add(item);
+                }
+            }
 
             DialogTitleText.Text = $"查找聊天记录 · {_conversationTitle}";
             ResultsListView.ItemsSource = _visibleItems;
@@ -97,7 +122,17 @@ namespace Client.Dialogs
         {
             Loaded -= ChatHistorySearchDialog_Loaded;
             UpdateMediaFilterVisuals();
-            await LoadMessagesBatchAsync(InitialFetchLimit);
+            if (_usePreloaded)
+            {
+                LoadingPanel.Visibility = Visibility.Collapsed;
+                LoadMoreHistoryButton.Visibility = Visibility.Collapsed;
+                RebuildDateBoundsAndChips();
+                ApplySearchAndFilter();
+            }
+            else
+            {
+                await LoadMessagesBatchAsync(InitialFetchLimit);
+            }
             KeywordBox.Focus(FocusState.Programmatic);
         }
 

@@ -31,7 +31,7 @@
                                 <TextBlock x:Name="StatusBadgeText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="检测中" />
                             </Border>
                         </StackPanel>
-                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="并列监控个人微信与企业微信运行状态、登录账号及消息变化，无 Hook 纯只读同步" />
+                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="个人微信与企业微信实时状态与同步控制" />
                     </StackPanel>
                 </StackPanel>
 
@@ -165,18 +165,8 @@
                                     </Border>
                                 </Grid>
 
-                                <!-- Unified Footer Actions -->
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock x:Name="WatchStatusSummaryText" Grid.Column="0" VerticalAlignment="Center" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="自动监听待命中" TextTrimming="CharacterEllipsis" />
-                                    <StackPanel Grid.Column="1" HorizontalAlignment="Right" Orientation="Horizontal" Spacing="6">
-                                        <Button Height="28" Padding="10,0" Click="OpenWeChatPersonal_Click" Content="微信个人" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                        <Button Height="28" Padding="10,0" Click="OpenWeChatGroups_Click" Content="微信群聊" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    </StackPanel>
-                                </Grid>
+                                <!-- Status Footer -->
+                                <TextBlock x:Name="WatchStatusSummaryText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="自动监听待命中" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                         </Border>
 
@@ -265,18 +255,8 @@
                                     </Border>
                                 </Grid>
 
-                                <!-- Unified Footer Actions -->
-                                <Grid ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock x:Name="WeComWatchSummaryText" Grid.Column="0" VerticalAlignment="Center" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="只读监听本地企微数据库" TextTrimming="CharacterEllipsis" />
-                                    <StackPanel Grid.Column="1" HorizontalAlignment="Right" Orientation="Horizontal" Spacing="6">
-                                        <Button Height="28" Padding="10,0" Click="OpenWeComPersonal_Click" Content="企微个人" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                        <Button Height="28" Padding="10,0" Click="OpenWeComGroups_Click" Content="企微群聊" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    </StackPanel>
-                                </Grid>
+                                <!-- Status Footer -->
+                                <TextBlock x:Name="WeComWatchSummaryText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="只读监听中" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                         </Border>
                     </Grid>
@@ -459,7 +439,7 @@
                                         <TextBlock
                                             FontSize="11.5"
                                             Foreground="{StaticResource TextMutedBrush}"
-                                            Text="自动切入微信「通讯录 → 新的朋友」，通过 OCR 识别待验证申请并在「通过朋友验证」弹窗自动点击确定（操作期间按 ESC 随时中止）"
+                                            Text="自动检查微信「新的朋友」并通过好友验证（ESC 可随时中止）"
                                             TextWrapping="Wrap" />
                                     </StackPanel>
                                 </StackPanel>

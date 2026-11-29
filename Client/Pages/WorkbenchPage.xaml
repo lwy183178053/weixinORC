@@ -326,7 +326,7 @@
                     VerticalAlignment="Center"
                     FontSize="11.5"
                     Foreground="{StaticResource TextMutedBrush}"
-                    Text="个微与企微双端协同 · 实时只读监听消息变化" />
+                    Text="个微 · 企微双端实时运行" />
             </Grid>
         </Border>
     </Grid>

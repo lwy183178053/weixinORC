@@ -22,11 +22,15 @@
             BorderBrush="{StaticResource AppBorderBrush}"
             BorderThickness="0,0,0,1">
             <Grid ColumnSpacing="12">
-                <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                     <Ellipse x:Name="ImStatusDot" Width="10" Height="10" Fill="{StaticResource TextMutedBrush}" />
                     <StackPanel Spacing="2">
                         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <TextBlock FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="智美 AI 微信连接器（无 Hook 直连智美 IM）" />
+                            <TextBlock FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="智美 IM 连接器" />
                             <Border x:Name="ImStatusBadge" Padding="8,2" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="9">
                                 <TextBlock x:Name="ImStatusBadgeText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="已停止" />
                             </Border>
@@ -34,23 +38,11 @@
                                 <TextBlock x:Name="ImLatencyBadgeText" FontFamily="Consolas" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Text="RTT --" />
                             </Border>
                         </StackPanel>
-                        <TextBlock x:Name="ImEnvStatusLine" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="直连智美 IM WebSocket（第 3–5 章协议）· 两级 licence 绑定校验 · 支持任务 A/B 实测与旧版双端口调试" />
+                        <TextBlock x:Name="ImEnvStatusLine" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="WebSocket 直连智美 IM · 两级 licence 授权校验" />
                     </StackPanel>
                 </StackPanel>
 
-                <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
-                    <Button
-                        Height="32"
-                        Padding="12,0"
-                        Click="MinimizeToTrayButton_Click"
-                        FontSize="12"
-                        Style="{StaticResource SecondaryOutlineButtonStyle}"
-                        ToolTipService.ToolTip="将主窗口隐藏到系统托盘，连接器继续在后台运行">
-                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                            <FontIcon FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Glyph="&#xE921;" />
-                            <TextBlock Text="最小化到托盘" />
-                        </StackPanel>
-                    </Button>
+                <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
                     <Button
                         Height="32"
                         Padding="12,0"
@@ -59,7 +51,7 @@
                         Style="{StaticResource SecondaryOutlineButtonStyle}">
                         <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                             <FontIcon FontSize="12" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE895;" />
-                            <TextBlock Text="刷新双端快照" />
+                            <TextBlock Text="刷新状态" />
                         </StackPanel>
                     </Button>
                     <Button
@@ -82,9 +74,9 @@
             BorderBrush="{StaticResource AppBorderSubtleBrush}"
             BorderThickness="0,0,0,1">
             <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button x:Name="TabDirectImBtn" Height="30" Padding="14,0" Click="SwitchTabDirectIm_Click" Content="① 智美 IM 直连与授权" FontSize="12" Style="{StaticResource PrimaryVioletButtonStyle}" />
-                <Button x:Name="TabVerifyBtn" Height="30" Padding="14,0" Click="SwitchTabVerify_Click" Content="② 任务 A/B 联调验证台" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                <Button x:Name="TabLegacyBridgeBtn" Height="30" Padding="14,0" Click="SwitchTabLegacyBridge_Click" Content="③ 兼容旧版 8989/8990 调试" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                <Button x:Name="TabDirectImBtn" Height="30" Padding="14,0" Click="SwitchTabDirectIm_Click" Content="连接与授权" FontSize="12" Style="{StaticResource PrimaryVioletButtonStyle}" />
+                <Button x:Name="TabVerifyBtn" Height="30" Padding="14,0" Click="SwitchTabVerify_Click" Content="联调验证" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                <Button x:Name="TabLegacyBridgeBtn" Height="30" Padding="14,0" Click="SwitchTabLegacyBridge_Click" Content="8989/8990 调试" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
             </StackPanel>
         </Border>
 
@@ -158,13 +150,13 @@
                                         </ComboBox>
 
                                         <TextBlock Grid.Row="1" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="账号 licence *" />
-                                        <PasswordBox x:Name="ImConnectorKeyBox" Grid.Row="1" Grid.Column="1" PlaceholderText="输入甲方分配的账号 licence（connector_key），日志自动脱敏" />
+                                        <PasswordBox x:Name="ImConnectorKeyBox" Grid.Row="1" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="输入账号 licence (connector_key)" Style="{StaticResource SoftPasswordBoxStyle}" />
 
                                         <TextBlock Grid.Row="2" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="机构 licence" />
-                                        <PasswordBox x:Name="ImOrgLicenceBox" Grid.Row="2" Grid.Column="1" PlaceholderText="机构版打包时已预置；联调时可在此临时覆盖" />
+                                        <PasswordBox x:Name="ImOrgLicenceBox" Grid.Row="2" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="机构版已预置，可选覆盖" Style="{StaticResource SoftPasswordBoxStyle}" />
 
                                         <TextBlock Grid.Row="3" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="third_account_id" />
-                                        <TextBox x:Name="ImThirdAccountIdBox" Grid.Row="3" Grid.Column="1" PlaceholderText="选填数字 ID（若甲方通过前置接口或认证返回则自动回填）" Style="{StaticResource SoftTextBoxStyle}" />
+                                        <TextBox x:Name="ImThirdAccountIdBox" Grid.Row="3" Grid.Column="1" PlaceholderText="选填数字 ID" Style="{StaticResource SoftTextBoxStyle}" />
 
                                         <TextBlock Grid.Row="4" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="IM WebSocket" />
                                         <TextBox x:Name="ImWsUrlBox" Grid.Row="4" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="wss://www.zhimeiai.net/api-im/platform/ws" Style="{StaticResource SoftTextBoxStyle}" />
@@ -397,15 +389,20 @@
                     <StackPanel x:Name="LegacyBridgePanel" Spacing="16" Visibility="Collapsed">
 
                         <Border Padding="14,10" Background="{StaticResource WarningBgBrush}" CornerRadius="10">
-                            <Grid>
-                                <TextBlock VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource WarningTextBrush}" Text="旧版第 6 章本地双端口适配服务（8990/8989）仅供本地接口自测与兼容参考，正式交付请使用「① 智美 IM 直连与授权」。" TextWrapping="Wrap" Margin="0,0,140,0" />
+                            <Grid ColumnSpacing="14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource WarningTextBrush}" Text="本地 8990/8989 双端口服务仅供接口兼容调试。" TextWrapping="Wrap" />
                                 <ToggleSwitch
                                     x:Name="BridgeMasterToggle"
+                                    Grid.Column="1"
                                     HorizontalAlignment="Right"
                                     MinWidth="0"
                                     VerticalAlignment="Center"
                                     OffContent="已停止"
-                                    OnContent="8989/8990 运行中"
+                                    OnContent="运行中"
                                     Toggled="BridgeMasterToggle_Toggled" />
                             </Grid>
                         </Border>

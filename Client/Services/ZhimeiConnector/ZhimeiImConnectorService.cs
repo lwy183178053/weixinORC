@@ -1751,6 +1751,7 @@ namespace Client.Services.ZhimeiConnector
                             filePath: tempFile,
                             atDisplayNames: atNames,
                             verifyConversationId: verifyConvId,
+                            targetCorpName: reader?.SelfCorpName,
                             ct: ct);
                         return (ok, ok ? string.Empty : detail);
                     }

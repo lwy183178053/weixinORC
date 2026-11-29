@@ -1,115 +1,84 @@
-# weixinORC — 微信客户管理与智能识别工作台
+# 智美工作台 / 智美 AI 微信连接器 (`weixinORC`)
 
-一套面向企业员工的 Windows 桌面微信客户管理与 OCR 辅助系统，采用 **WinUI 3（.NET 10）桌面客户端 + Go（Gin + SQLite）后端** 架构，内置 **RapidOCR PP-OCRv5 离线中文识别引擎**，支持按员工账号严格隔离客户与群组数据。
+一款纯单机、免后端的 Windows 桌面客户端（**WinUI 3 / .NET 10 x64 单 EXE**），面向个人微信（4.x）与企业微信（4.x/5.x）提供**非 Hook 只读监听、多企业 OCR/RPA 自动操作、全本地 SQLite 存储、群 `@` AI 自动回复**以及**智美 IM 平台直连（WebSocket）**能力。
+
+> **免后端单程序架构**：已移除历史 Go 后端，双击 `Client.exe` 即可运行。所有客户/群聊档案、消息与媒体默认保存在 `%LOCALAPPDATA%\weixinORC\`，大模型密钥经 Windows DPAPI 加密后直连 OpenAI 兼容接口。
 
 ---
 
-## 一、环境要求
+## 一、核心功能
+
+### 1. 微信 / 企微统一四视图工作台
+左侧导航提供四个视觉与交互比例完全统一的 IM 视图（左列表 `268px` · 中会话 · 右资料 `356px`）：
+- **微信个人 / 微信群聊**：按微信标签或群聊分类导入并实时监听个人微信 4.x；支持收发文字、图片上传与 `Ctrl+V` 粘贴、图片全屏预览、语音播放与转文字、全文记录搜索、群成员列表与点选真 `@`、快捷跳转至微信会话。
+- **企微个人 / 企微群聊**：按所属企业分组导入并实时监听企业微信 4.x/5.x；支持与个人微信对等的收发文字/图片/搜索/气泡复制/真 `@`，并内置**多企业 OCR 自动切换**（发送或定位前自动点击企微左下角「我的企业」切换至目标企业，也可右键企业分组手动切换）。
+
+### 2. 双端实时监听与新好友自动通过
+- **双端监听 (`WeChatSyncPage`)**：并列监控本地 `Weixin.exe` 与 `WXWork.exe` 运行状态、账号信息与增量同步；非注入/非 Hook，仅只读解密本地数据库与 WAL 增量帧。
+- **OCR 自动通过好友**：支持按备注前缀、标签、关键词过滤与闲时触发，借助内置 **RapidOCR PP-OCRv5 离线模型**定位并自动处理个人微信好友申请。
+
+### 3. 群 `@` AI 自动回复（直连大模型）
+- 在 **设置 → 大模型** 中配置任意 OpenAI 兼容接口（Base URL、DPAPI 加密 API Key、模型名称、系统提示词）并一键测试连通。
+- 在 **自动回复 (`AutoReplyPage`)** 中按群开启 AI 自动回复，支持群聊上下文、图片理解、话术示例与自定义约束；触发后自动通过 RPA 定位微信/企微对应群并回复。
+
+### 4. 智美 IM 连接器与双端口接口服务
+- **智美 IM 直连 (`ConnectorBridgePage`)**：支持机构级 `org_preset.json` + 员工账号级 `config.json`（`connector_key`）二级授权、账号绑定校验、WebSocket 心跳保活与断线重连、文件上传/下行收发、后台托盘静默运行与 Windows 锁屏/RDP 断连保护。
+- **本地兼容桥接**：可选开启本地 HTTP 回调桥接（默认 `8990` 个人微信 / `8989` 企业微信）与内置协议验证台。
+
+---
+
+## 二、环境要求
 
 - **操作系统**：Windows 10 (1809+) / Windows 11（x64）
-- **后端**：Go `1.24+`（纯 Go SQLite 驱动，无需 CGO / GCC）
-- **客户端**：.NET `10.0` SDK + Windows App Runtime（项目已配置非打包原生桌面运行模式）
+- **开发编译**：.NET `10.0` SDK（含 Windows Desktop SDK）
+- **目标软件**：Windows 微信 4.x（`Weixin.exe`）和/或 企业微信 4.x/5.x（`WXWork.exe`）
+- **成品运行**：通过 `打包发布.bat` 生成的自包含发布包无需目标机器预装 .NET 10 或 Windows App Runtime。
 
 ---
 
-## 二、快速启动
+## 三、快速启动与打包
 
-### 方式 A：一键脚本启动（推荐）
-- **同时启动 Go 后端 + 客户端**：双击项目根目录的 `启动联调环境.bat`（自动检测端口是否已启动、等待后端就绪并拉起客户端；加 `--rebuild` 参数可强制重新编译客户端）
-- **仅启动 Go 后端**：双击 `启动后端.bat`
-- **仅启动客户端**：双击 `启动客户端.bat`（加 `--rebuild` 可强制重新编译）
-
-默认服务地址：`http://127.0.0.1:28765`  
-默认本地测试账号：`demo` / `demo123`
-
----
-
-### 方式 B：手动启动 Go 后端
-
-> **注意**：当前项目尚未接入正式外部认证源前，本地联调必须开启 `MOCK_AUTH=1` 并设置模拟账号密码，否则登录会提示「服务端尚未配置认证源」。
-
-#### 1. Windows CMD
-```cmd
-cd Server
-set GOOS=windows
-set GOARCH=amd64
-set MOCK_AUTH=1
-set MOCK_ACCOUNT=demo
-set MOCK_PASSWORD=demo123
-go run .
-```
-
-#### 2. Windows PowerShell
-```powershell
-cd Server
-$env:GOOS="windows"
-$env:GOARCH="amd64"
-$env:MOCK_AUTH="1"
-$env:MOCK_ACCOUNT="demo"
-$env:MOCK_PASSWORD="demo123"
-go run .
-```
-
-#### 3. GoLand / VS Code 运行配置
-在 Run Configuration 的 **Environment Variables（环境变量）** 中添加：
-```text
-MOCK_AUTH=1;MOCK_ACCOUNT=demo;MOCK_PASSWORD=demo123
-```
-
-#### 常用后端环境变量
-| 变量名 | 默认值 | 说明 |
-| --- | --- | --- |
-| `SERVER_ADDR` | `127.0.0.1:28765` | 监听地址与端口（`MOCK_AUTH=1` 时仅允许绑定本机回环地址） |
-| `DATABASE_PATH` | `data/weixinorc.db` | SQLite 数据库文件路径 |
-| `SESSION_TTL_HOURS` | `168`（7 天） | 登录令牌有效期（小时，范围 `1~720`） |
-| `MOCK_AUTH` | 关闭 | 设为 `1` 或 `true` 启用本地单账号模拟登录 |
-| `MOCK_ACCOUNT` | 空 | 模拟登录账号（`MOCK_AUTH=1` 时必填） |
-| `MOCK_PASSWORD` | 空 | 模拟登录密码（`MOCK_AUTH=1` 时必填） |
-
-启动成功后终端会输出：
-```text
-server listening on 127.0.0.1:28765
-```
-可访问 `http://127.0.0.1:28765/healthz` 验证返回 `{"status":"ok"}`。
-
----
-
-### 方式 C：手动编译与启动 WinUI 3 客户端
+### 1. 开发启动（Debug x64）
+双击根目录 `启动客户端.bat`（支持传参 `--rebuild` 强制重新编译），或在 PowerShell 中运行：
 
 ```powershell
-# 编译客户端（自动部署 RapidOCR PP-OCRv5 离线模型）
-dotnet build Client\Client.csproj -p:Platform=x64 -v minimal
+# 编译 Debug x64（自动复制 RapidOCR PP-OCRv5 离线模型）
+dotnet build Client\Client.csproj -c Debug -p:Platform=x64 -v minimal
 
-# 直接启动可执行文件
+# 启动客户端
 .\Client\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64\Client.exe
 ```
 
-也可以直接用 Visual Studio 打开 `Client\Client.slnx`，选择 `x64` 平台运行调试。
+也可直接用 Visual Studio 打开 `Client\Client.slnx`，选择 `x64` 平台运行调试。
 
----
+### 2. 单机免后端版一键打包
+双击或命令行执行 `打包发布.bat`（支持 `--no-pause` 无交互模式）：
 
-## 三、基本使用指南
+```cmd
+打包发布.bat --no-pause
+```
 
-### 1. 员工登录
-- 启动客户端后先进入独立登录页，右上角绿点表示后端服务在线。
-- 输入员工账号密码（本地联调可点击 **「填入本地测试账号」** 自动填入 `demo / demo123`），点击 **「立即登录」** 进入工作台。
-- 如后端部署在其它端口或局域网地址，可展开「服务地址配置」修改并测试连通性。
+输出产物位于 `output\`（已加入 `.gitignore`）：
+- `output\client\Client.exe` — 独立自包含运行目录（含 WinUI 3 运行时、VC++ 运行库、RapidOCR PP-OCRv5 模型）
+- `output\智美工作台-单机版.zip` — 可直接分发的便携压缩包
 
-### 2. 客户档案 & 群组档案（仿微信 IM 工作台）
-- **左栏（列表）**：支持按备注、昵称、微信号、电话、群名快速搜索。
-  - 点击左上角紫色 **`+`** 按钮弹出 **「截图识别导入」** 窗口。
-  - 在微信中截取客户资料卡或群信息图复制到剪贴板，在工作台或弹窗内直接按 **`Ctrl+V`**（或点击上传图片），自动通过离线 RapidOCR 识别并预填昵称、微信号、地区、电话、个性签名、来源、添加时间等字段，人工核对后一键入库。
-- **中栏（会话记录）**：
-  - 支持展示和记录双方对话（左侧白色气泡为对方，右侧绿色气泡为我方）。
-  - 聊天区与输入框之间支持**鼠标上下拖拽分隔条**自由调整输入框高度。
-  - 点击输入区右上角 **「截图导入对话」**，粘贴整张微信聊天截图即可自动按绿色/白色气泡与位置区分我方/对方，过滤系统提示后核对并一键批量导入。
-- **右栏（资料卡与员工备注）**：
-  - 展示客户/群组完整资料及底部 **「员工跟进备注」** 专属卡片。
-  - 点击右上角 **「编辑」** 可修改任意字段及员工备注，点击 **「保存」** 同步至 Go 后端；点击 **「删除」** 经二次确认后可移除档案及关联记录。
+### 3. 机构专属连接器打包（预置 `org_preset.json`）
+面向多员工分发时，可使用 `scripts/package-org-connector.ps1` 自动写入机构级预置配置并生成便携 ZIP（不包含任何员工个人密钥）：
 
-### 3. 微信窗口监控与 OCR
-- 左侧导航切换到 **「微信OCR」**，可检测当前运行的微信（`WeChat` / `Weixin`）与企业微信（`WXWork`）窗口。
-- 支持窗口显示/隐藏暂停控制、直接截取窗口画面并叠加显示 RapidOCR 文本框坐标，以及人工核验后直接入库。
+```powershell
+.\scripts\package-org-connector.ps1 `
+    -OrgName "示例机构" `
+    -OrgLicence "ORG_LICENCE_VALUE" `
+    -PlatformMode both `
+    -ReuseExistingPublish
+```
+
+### 4. 本地 Mock IM 联调服务（可选）
+无需真实线上 IM 服务端即可用零依赖 Python 脚本验证连接器鉴权、心跳、上下行消息与文件上传：
+
+```powershell
+python scripts\mock_zhimei_im_server.py --port 18080
+```
 
 ---
 
@@ -117,32 +86,46 @@ dotnet build Client\Client.csproj -p:Platform=x64 -v minimal
 
 ```text
 weixinORC/
-├── Client/                      # WinUI 3 (.NET 10) 桌面客户端
-│   ├── Assets/OcrModels/        # RapidOCR PP-OCRv5 离线中文识别模型与字典
-│   ├── Controls/                # 自定义控件（可拖拽分隔条等）
-│   ├── Dialogs/                 # 客户/群组/聊天截图 OCR 导入弹窗
-│   ├── Models/                  # 前后端 DTO 与界面模型
-│   ├── Pages/                   # 登录页、工作台壳、客户/群组 IM、微信监控页
-│   └── Services/                # Go API 客户端、Win32 窗口控制、RapidOCR 与解析器
-├── Server/                      # Go (Gin + SQLite) 后端服务
-│   ├── main.go                  # 配置加载与 HTTP 服务入口
-│   └── internal/
-│       ├── auth/                # 员工认证接口、Mock 实现与 Bearer 会话中间件
-│       ├── store/               # SQLite 建表迁移、客户/群组/消息存储
-│       └── api/                 # REST API 路由与处理器
-├── doc/                         # 项目实施计划与需求核对文档
-├── 启动后端.bat                  # 仅启动 Go 后端 (127.0.0.1:28765, demo/demo123)
-├── 启动客户端.bat                # 仅启动 WinUI 3 客户端（支持 --rebuild）
-└── 启动联调环境.bat              # 一键启动 Go 后端 + 等待就绪 + 启动客户端
+├── Client/                          # WinUI 3 (.NET 10 x64) 独立桌面客户端
+│   ├── Assets/OcrModels/            # RapidOCR PP-OCRv5 离线中文识别模型与字典
+│   ├── Controls/                    # 自定义控件（分隔条、富文本消息气泡视图等）
+│   ├── Dialogs/                     # 设置、历史记录搜索、好友/群聊导入、图片预览弹窗
+│   ├── Models/                      # 本地工作台与双端监听数据模型
+│   ├── Pages/                       # 工作台壳、微信/企微四视图、双端监听、自动回复、接口服务
+│   └── Services/
+│       ├── WeChat4Db/               # 微信 4.x SQLCipher4 只读解密、WAL 合并与媒体解码
+│       ├── WeComDb/                 # 企业微信 4.x/5.x 多企业只读解密与会话解析
+│       ├── ZhimeiConnector/         # 智美 IM WS 协议、二级配置与联调验证服务
+│       ├── LocalWorkbenchStore.cs   # 本地 SQLite 工作台存储（workbench.db + media）
+│       ├── LocalDirectAiService.cs  # OpenAI 兼容大模型直连与语音转写服务
+│       ├── WeChatAutoReplyExecutor.cs / WeComAutoReplyExecutor.cs  # OCR + RPA 自动操作引擎
+│       └── RapidOcrEngine.cs / WindowsSessionGuard.cs / SystemTrayService.cs
+├── doc/                             # 技术文档
+│   ├── 系统架构与使用说明.md          # 整体架构、本地存储、OCR/RPA 与连接器部署说明
+│   └── 微信数据库表结构说明.md        # Windows 微信 4.x SQLCipher 数据库表结构详解
+├── scripts/
+│   ├── package-org-connector.ps1    # 机构专属连接器一键打包脚本
+│   └── mock_zhimei_im_server.py     # 本地 Mock 智美 IM WebSocket/HTTP 联调服务
+├── 启动客户端.bat                    # 一键编译并启动 Debug 客户端
+└── 打包发布.bat                      # 一键编译 Release 自包含客户端并生成单机版 ZIP
 ```
 
 ---
 
-## 五、常见问题
+## 五、本地数据与配置路径
 
-1. **登录提示「服务端尚未配置认证源」**  
-   说明 Go 后端启动时没有设置 `MOCK_AUTH=1`、`MOCK_ACCOUNT`、`MOCK_PASSWORD`（参见第二节手动启动命令或直接双击 `启动联调环境.bat`）。
-2. **`go run .` 提示 `executable file not found in %PATH%`**  
-   本机 Go 全局环境可能设为了 `GOOS=linux`，在当前终端执行 `$env:GOOS="windows"; $env:GOARCH="amd64"`（或 `go env -w GOOS=windows GOARCH=amd64`）后再运行即可。
-3. **修改并重启 Go 后端后客户端操作提示未登录**  
-   当前本地会话令牌存放在内存中，重启后端后在客户端点右上角「退出登录」重新登录一次即可。
+| 路径 | 说明 |
+| :--- | :--- |
+| `%LOCALAPPDATA%\weixinORC\workbench.db` | 本地 SQLite 数据库（客户、群聊、消息、去重索引、自动回复配置） |
+| `%LOCALAPPDATA%\weixinORC\media\` | 本地缓存头像、压缩图片、音频 WAV |
+| `%LOCALAPPDATA%\weixinORC\settings.json` | 主题配色、监听开关、自动通过策略、大模型配置（API Key 经 DPAPI 加密） |
+| `%LOCALAPPDATA%\weixinORC\config.json` | 连接器本机账号配置（若同目录存在便携 `./config.json` 则优先读取） |
+| `<Client.exe 同目录>\org_preset.json` | 机构专属版预置配置（打包脚本生成） |
+| `%LOCALAPPDATA%\weixinORC\logs\` | 按日滚动的运行日志（敏感凭据自动脱敏） |
+
+---
+
+## 六、延伸文档
+
+- [系统架构与使用说明](doc/系统架构与使用说明.md) — 完整模块职责、企微多企业 OCR 切换原理、智美 IM 连接器与部署指南
+- [微信数据库表结构说明](doc/微信数据库表结构说明.md) — Windows 微信 4.x SQLCipher4 加密机制、WAL 合并与 `.dat` 图片解密详解

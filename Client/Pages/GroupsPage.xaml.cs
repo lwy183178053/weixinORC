@@ -54,7 +54,7 @@ namespace Client.Pages
                 leftDefault: 268, leftMin: 220, leftMax: 420,
                 centerMin: 450,
                 rightDefault: 356, rightMin: 290, rightMax: 520);
-            _ = ComposerResizeController.Attach(ChatStageGrid, ComposerRow, ComposerSplitter, minHeight: 128);
+            _ = ComposerResizeController.Attach(ChatStageGrid, ComposerRow, ComposerSplitter, minHeight: 120);
             Loaded += GroupsPage_Loaded;
             Unloaded += GroupsPage_Unloaded;
         }
@@ -549,8 +549,8 @@ namespace Client.Pages
 
             if (g is null)
             {
-                ActiveGroupTitle.Text = "请选择左侧群组";
-                ActiveGroupMeta.Text = "点击左上角「+」选择要管理的微信群，导入后自动巡检监听新消息";
+                ActiveGroupTitle.Text = "未选择群组";
+                ActiveGroupMeta.Text = string.Empty;
                 return;
             }
 

@@ -36,7 +36,7 @@
                         <TextBlock
                             FontSize="12"
                             Foreground="{StaticResource TextMutedBrush}"
-                            Text="检测到已启用群聊有人 @自己 后，结合问答示例生成回答，自动打开微信搜索进群并粘贴回复（操作期间按 ESC 可立即中止）" />
+                            Text="已启用群聊有人 @自己 时自动生成并发送回复（ESC 随时中止）" />
                     </StackPanel>
                 </StackPanel>
 

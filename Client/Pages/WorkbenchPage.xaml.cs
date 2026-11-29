@@ -222,7 +222,7 @@ namespace Client.Pages
         private void RefreshHeaderAndFooter()
         {
             AppServices.Backend.RefreshLocalIdentity();
-            FooterEmployeeText.Text = "单机免后端模式 · 本地全量存储";
+            FooterEmployeeText.Text = "本地单机模式";
             FooterOcrText.Text = AppServices.WeChat4Sync.WatchStatusText;
         }
 

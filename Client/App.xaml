@@ -12,11 +12,29 @@
 
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#7C5CFC" />
+                    <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#6946F5" />
+                    <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#5835E0" />
+                    <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#7C5CFC" />
+                    <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#6946F5" />
+                    <SolidColorBrush x:Key="ToggleSwitchFillOnPressed" Color="#5835E0" />
+                    <SolidColorBrush x:Key="ToggleSwitchStrokeOn" Color="#7C5CFC" />
+                    <SolidColorBrush x:Key="ToggleSwitchStrokeOnPointerOver" Color="#6946F5" />
+                    <SolidColorBrush x:Key="ToggleSwitchStrokeOnPressed" Color="#5835E0" />
                     <SolidColorBrush x:Key="SmokeFillColorDefaultBrush" Color="#4D0F172A" />
                     <SolidColorBrush x:Key="ContentDialogSmokeFill" Color="#4D0F172A" />
                     <SolidColorBrush x:Key="SystemControlPageBackgroundMediumAltMediumBrush" Color="#4D0F172A" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#8B6EFF" />
+                    <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#9B82FF" />
+                    <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#7454F5" />
+                    <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#8B6EFF" />
+                    <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#9B82FF" />
+                    <SolidColorBrush x:Key="ToggleSwitchFillOnPressed" Color="#7454F5" />
+                    <SolidColorBrush x:Key="ToggleSwitchStrokeOn" Color="#8B6EFF" />
+                    <SolidColorBrush x:Key="ToggleSwitchStrokeOnPointerOver" Color="#9B82FF" />
+                    <SolidColorBrush x:Key="ToggleSwitchStrokeOnPressed" Color="#7454F5" />
                     <SolidColorBrush x:Key="SmokeFillColorDefaultBrush" Color="#B804050A" />
                     <SolidColorBrush x:Key="ContentDialogSmokeFill" Color="#B804050A" />
                     <SolidColorBrush x:Key="SystemControlPageBackgroundMediumAltMediumBrush" Color="#B804050A" />

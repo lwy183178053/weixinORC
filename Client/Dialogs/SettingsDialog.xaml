@@ -303,16 +303,7 @@
                                         HorizontalAlignment="Right"
                                         VerticalAlignment="Center"
                                         OffContent="已关闭"
-                                        OnContent="已启用">
-                                        <ToggleSwitch.Resources>
-                                            <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="BrandPrimaryBrush" />
-                                            <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="BrandPrimaryHoverBrush" />
-                                            <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="BrandPrimaryPressedBrush" />
-                                            <StaticResource x:Key="ToggleSwitchStrokeOn" ResourceKey="BrandPrimaryBrush" />
-                                            <StaticResource x:Key="ToggleSwitchStrokeOnPointerOver" ResourceKey="BrandPrimaryHoverBrush" />
-                                            <StaticResource x:Key="ToggleSwitchStrokeOnPressed" ResourceKey="BrandPrimaryPressedBrush" />
-                                        </ToggleSwitch.Resources>
-                                    </ToggleSwitch>
+                                        OnContent="已启用" />
                                 </Grid>
 
                                 <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />

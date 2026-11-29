@@ -269,6 +269,12 @@ namespace Client.Services
                 SetBrush(res, "AccentFillColorDefaultBrush", 0x8B, 0x6E, 0xFF);
                 SetBrush(res, "AccentFillColorSecondaryBrush", 0x9B, 0x82, 0xFF);
                 SetBrush(res, "AccentFillColorTertiaryBrush", 0x74, 0x54, 0xF5);
+                SetBrush(res, "ToggleSwitchFillOn", 0x8B, 0x6E, 0xFF);
+                SetBrush(res, "ToggleSwitchFillOnPointerOver", 0x9B, 0x82, 0xFF);
+                SetBrush(res, "ToggleSwitchFillOnPressed", 0x74, 0x54, 0xF5);
+                SetBrush(res, "ToggleSwitchStrokeOn", 0x8B, 0x6E, 0xFF);
+                SetBrush(res, "ToggleSwitchStrokeOnPointerOver", 0x9B, 0x82, 0xFF);
+                SetBrush(res, "ToggleSwitchStrokeOnPressed", 0x74, 0x54, 0xF5);
                 SetBrush(res, "ContentDialogBackground", 0x15, 0x18, 0x21);
                 SetBrush(res, "ContentDialogBorderBrush", 0x2A, 0x30, 0x40);
                 SetBrush(res, "SmokeFillColorDefaultBrush", 0x04, 0x05, 0x0A, 0xB2);
@@ -396,6 +402,12 @@ namespace Client.Services
             SetBrush(res, "AccentFillColorDefaultBrush", p.Primary.R, p.Primary.G, p.Primary.B);
             SetBrush(res, "AccentFillColorSecondaryBrush", p.Hover.R, p.Hover.G, p.Hover.B);
             SetBrush(res, "AccentFillColorTertiaryBrush", p.Pressed.R, p.Pressed.G, p.Pressed.B);
+            SetBrush(res, "ToggleSwitchFillOn", p.Primary.R, p.Primary.G, p.Primary.B);
+            SetBrush(res, "ToggleSwitchFillOnPointerOver", p.Hover.R, p.Hover.G, p.Hover.B);
+            SetBrush(res, "ToggleSwitchFillOnPressed", p.Pressed.R, p.Pressed.G, p.Pressed.B);
+            SetBrush(res, "ToggleSwitchStrokeOn", p.Primary.R, p.Primary.G, p.Primary.B);
+            SetBrush(res, "ToggleSwitchStrokeOnPointerOver", p.Hover.R, p.Hover.G, p.Hover.B);
+            SetBrush(res, "ToggleSwitchStrokeOnPressed", p.Pressed.R, p.Pressed.G, p.Pressed.B);
         }
 
         private static void SetBrush(ResourceDictionary res, string key, byte r, byte g, byte b, byte a = 255)

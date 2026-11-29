@@ -755,8 +755,8 @@ namespace Client.Pages
 
             if (c is null)
             {
-                ActiveCustomerTitle.Text = "请选择左侧客户";
-                ActiveCustomerMeta.Text = "点击左上角「+」按微信标签挑选好友导入，导入后自动监听消息更新";
+                ActiveCustomerTitle.Text = "未选择客户";
+                ActiveCustomerMeta.Text = string.Empty;
                 return;
             }
 

@@ -7,7 +7,6 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:models="using:Client.Models"
-    xmlns:services="using:Client.Services"
     mc:Ignorable="d">
 
     <Grid x:Name="RootThreePaneGrid" Background="{StaticResource AppSurfaceBrush}">
@@ -287,20 +286,13 @@
 
                     <StackPanel
                         x:Name="EmptyListHint"
-                        Margin="20,44"
+                        Margin="20,48"
                         HorizontalAlignment="Center"
                         VerticalAlignment="Top"
-                        Spacing="10"
+                        Spacing="6"
                         Visibility="Collapsed">
-                        <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无群组档案" />
-                        <TextBlock HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="点击下方或左上角「+」，勾选要管理的微信群导入群头像、成员与聊天记录，并自动巡检同步。" TextAlignment="Center" TextWrapping="Wrap" />
-                        <Button
-                            HorizontalAlignment="Center"
-                            Height="32"
-                            Click="AddGroupButton_Click"
-                            Content="从微信选择群聊导入"
-                            FontSize="12"
-                            Style="{StaticResource PrimaryVioletButtonStyle}" />
+                        <TextBlock HorizontalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无群聊" />
+                        <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="点上方「+」导入" TextAlignment="Center" />
                     </StackPanel>
                 </Grid>
             </Grid>
@@ -315,14 +307,14 @@
                 <RowDefinition Height="56" />
                 <RowDefinition Height="*" MinHeight="160" />
                 <RowDefinition Height="8" />
-                <RowDefinition x:Name="ComposerRow" Height="172" MinHeight="128" MaxHeight="440" />
+                <RowDefinition x:Name="ComposerRow" Height="168" MinHeight="120" MaxHeight="440" />
             </Grid.RowDefinitions>
 
             <Border Grid.Row="0" Padding="18,0" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="0,0,0,1">
                 <Grid>
                     <StackPanel VerticalAlignment="Center" Spacing="2">
-                        <TextBlock x:Name="ActiveGroupTitle" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="请选择左侧群组" />
-                        <TextBlock x:Name="ActiveGroupMeta" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="点击左上角「+」选择要管理的微信群，导入后自动巡检监听新消息" />
+                        <TextBlock x:Name="ActiveGroupTitle" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="未选择群组" />
+                        <TextBlock x:Name="ActiveGroupMeta" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="" />
                     </StackPanel>
 
                     <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
@@ -423,11 +415,10 @@
                 </Border>
 
                 <StackPanel x:Name="EmptyChatHint" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
-                    <Border Width="52" Height="52" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="14">
-                        <FontIcon FontSize="22" Foreground="{StaticResource InfoTextBrush}" Glyph="&#xE716;" />
+                    <Border Width="48" Height="48" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="14">
+                        <FontIcon FontSize="20" Foreground="{StaticResource InfoTextBrush}" Glyph="&#xE716;" />
                     </Border>
-                    <TextBlock x:Name="EmptyChatTitle" HorizontalAlignment="Center" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无群聊记录" />
-                    <TextBlock HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="可点击顶部「刷新同步」拉取微信群聊记录，或在下方直接补充对话" />
+                    <TextBlock x:Name="EmptyChatTitle" HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无群聊记录" />
                 </StackPanel>
 
                 <ListView x:Name="MessagesListView" Grid.Row="2" Padding="18,14" IsItemClickEnabled="False" ItemClick="MessagesListView_ItemClick" SelectionMode="None">
@@ -753,7 +744,7 @@
                             Foreground="{StaticResource TextPrimaryBrush}"
                             KeyDown="MessageInputBox_KeyDown"
                             Paste="MessageInputBox_Paste"
-                            PlaceholderText="输入群聊内容...（Enter 发送，Shift+Enter 换行，可点下方上传图片）"
+                            PlaceholderText="输入群消息，Enter 发送"
                             TextWrapping="Wrap">
                             <TextBox.Resources>
                                 <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
@@ -888,12 +879,11 @@
                 </Border>
 
                 <!-- Empty Selection -->
-                <StackPanel x:Name="EmptyDetailHint" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Spacing="10">
+                <StackPanel x:Name="EmptyDetailHint" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Spacing="8">
                     <Border Width="48" Height="48" HorizontalAlignment="Center" Background="{StaticResource InfoBgBrush}" CornerRadius="12">
                         <FontIcon FontSize="20" Foreground="{StaticResource InfoTextBrush}" Glyph="&#xE716;" />
                     </Border>
                     <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未选择群组" />
-                    <TextBlock HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="选择左侧群组查看群成员、群公告与跟进备注，或点左上角「+」导入新群。" TextAlignment="Center" TextWrapping="Wrap" />
                 </StackPanel>
 
                 <!-- TAB 1: Group Profile & Members (Unified with Customer Profile card layout) -->
@@ -993,7 +983,7 @@
                                         BorderBrush="{StaticResource AppBorderBrush}"
                                         BorderThickness="1"
                                         CornerRadius="8">
-                                        <TextBlock x:Name="ViewMembersText" FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" LineHeight="19" Text="暂无已建档成员，点击顶部「刷新同步」即可拉取群成员。" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="ViewMembersText" FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" LineHeight="19" Text="暂无成员" TextWrapping="Wrap" />
                                     </Border>
 
                                     <ListView
@@ -1074,7 +1064,7 @@
                                     <StackPanel Spacing="6">
                                         <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                                             <FontIcon FontSize="12" Foreground="{StaticResource InfoTextBrush}" Glyph="&#xE789;" />
-                                            <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="群公告（自动喂给 AI 参考）" />
+                                            <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="群公告" />
                                         </StackPanel>
                                         <TextBlock
                                             x:Name="ViewGroupAnnouncementText"
@@ -1122,7 +1112,7 @@
                                             FontSize="11.5"
                                             Foreground="{StaticResource TextMutedBrush}"
                                             MaxLines="2"
-                                            Text="未开启本群新人自动欢迎，点击「配置欢迎语」弹窗设置。"
+                                            Text="未开启"
                                             TextTrimming="CharacterEllipsis"
                                             TextWrapping="Wrap" />
                                     </StackPanel>

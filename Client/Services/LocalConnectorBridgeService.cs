@@ -669,6 +669,7 @@ namespace Client.Services
                     filePath: filePath,
                     atDisplayNames: atDisplayNames,
                     verifyConversationId: verifyConvId,
+                    targetCorpName: reader.SelfCorpName,
                     ct: ct);
 
                 if (!sentOk)

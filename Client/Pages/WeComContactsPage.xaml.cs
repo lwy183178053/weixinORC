@@ -4,11 +4,16 @@ using Client.Dialogs;
 using Client.Models;
 using Client.Services;
 using Client.Services.WeComDb;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Navigation;
+using Windows.Storage.Pickers;
+using Windows.System;
+using Windows.UI.Core;
 
 namespace Client.Pages
 {
@@ -21,6 +26,7 @@ namespace Client.Pages
 
         private List<WeComAccountSnapshot> _accounts = [];
         private WeComUser? _selectedUser;
+        private PendingChatImage? _pendingChatImage;
         private bool _isMultiSelectMode;
         private bool _isLoading;
         private CancellationTokenSource? _avatarCts;
@@ -36,9 +42,10 @@ namespace Client.Pages
                 LeftPaneColumn, LeftPaneSplitter,
                 CenterPaneColumn, RightPaneSplitter,
                 RightPaneColumn,
-                leftDefault: 278, leftMin: 220, leftMax: 420,
-                centerMin: 440,
-                rightDefault: 346, rightMin: 280, rightMax: 500);
+                leftDefault: 268, leftMin: 220, leftMax: 420,
+                centerMin: 450,
+                rightDefault: 356, rightMin: 290, rightMax: 520);
+            _ = ComposerResizeController.Attach(ChatStageGrid, ComposerRow, ComposerSplitter, minHeight: 120);
             Loaded += WeComContactsPage_Loaded;
             Unloaded += WeComContactsPage_Unloaded;
         }
@@ -100,20 +107,15 @@ namespace Client.Pages
             if (_isLoading) return;
             _isLoading = true;
             ReloadChatButton.IsEnabled = false;
-            SidebarSummaryText.Text = "正在同步企业微信数据...";
             try
             {
-                var (_, msg) = await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh);
+                await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh);
                 _accounts = AppServices.WeComSync.LoadedAccounts.ToList();
                 RebuildRows();
-                if (_accounts.Count == 0 && !string.IsNullOrWhiteSpace(msg))
-                {
-                    SidebarSummaryText.Text = "未检测到已登录企业微信";
-                }
             }
             catch (Exception ex)
             {
-                SidebarSummaryText.Text = $"加载失败：{ex.Message}";
+                WorkbenchPage.Current?.ShowToast($"同步企微失败：{ex.Message}", isError: true);
             }
             finally
             {
@@ -128,8 +130,6 @@ namespace Client.Pages
             var importedKeys = AppServices.WeComSync.GetImportedContactKeys();
             _rows.Clear();
 
-            int totalImportedMatched = 0;
-            int corpsWithItems = 0;
             WeComSidebarRow? activeRow = null;
 
             foreach (var acc in _accounts)
@@ -151,17 +151,14 @@ namespace Client.Pages
                 var filtered = list.ToList();
                 if (filtered.Count == 0) continue;
 
-                corpsWithItems++;
-                totalImportedMatched += filtered.Count;
                 string corpKey = acc.AccountId;
                 bool collapsed = _collapsedCorps.Contains(corpKey) && string.IsNullOrEmpty(q);
-                string headerLabel = acc.IsPrimary ? $"{acc.CorpName} (当前活跃)" : acc.CorpName;
 
                 _rows.Add(new WeComSidebarRow
                 {
                     IsCorpHeader = true,
                     CorpKey = corpKey,
-                    CorpName = headerLabel,
+                    CorpName = acc.CorpName,
                     CorpItemCount = filtered.Count,
                     IsCollapsed = collapsed
                 });
@@ -190,21 +187,9 @@ namespace Client.Pages
                 }
             }
 
-            if (importedKeys.Count == 0)
-            {
-                SidebarSummaryText.Text = _accounts.Count > 0
-                    ? $"已识别 {_accounts.Count} 家企业 · 点右上角「+」按需导入"
-                    : "点击右上角「+」从企业微信导入联系人";
-                EmptySidebarText.Text = "点击下方或左上角「+」，按企业勾选要监控的企微联系人导入，导入后自动监听消息更新。";
-            }
-            else
-            {
-                SidebarSummaryText.Text = $"已导入 {totalImportedMatched} 位联系人 · {corpsWithItems} 家企业";
-                EmptySidebarText.Text = string.IsNullOrEmpty(q)
-                    ? "当前已导入联系人所属企业暂未就绪，请点击「刷新同步」或点「+」重新导入。"
-                    : $"未找到匹配「{q}」的已导入联系人。";
-            }
-
+            EmptySidebarText.Text = !string.IsNullOrEmpty(q)
+                ? $"未找到「{q}」"
+                : "点上方「+」导入";
             EmptySidebarHint.Visibility = _rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
             if (_selectedUser is not null)
@@ -233,27 +218,18 @@ namespace Client.Pages
         {
             _selectedUser = null;
             _messages.Clear();
-            ActiveContactTitle.Text = "请选择左侧企微联系人";
+            ClearPendingChatImage();
+            ActiveContactTitle.Text = "未选择联系人";
             ActiveCorpBadge.Visibility = Visibility.Collapsed;
-            ActiveContactMeta.Text = "点击左上角「+」按企业挑选并导入联系人，导入后按企业分组实时监听";
+            ActiveContactMeta.Text = string.Empty;
+            ActiveContactMeta.Visibility = Visibility.Collapsed;
             SendMessageButton.IsEnabled = false;
+            UploadChatImageButton.IsEnabled = false;
+            OpenInWeComButton.IsEnabled = false;
+            SearchMessagesButton.IsEnabled = false;
             EmptyChatHint.Visibility = Visibility.Visible;
-
-            ProfileNameText.Text = "未选择联系人";
-            ProfileTypeText.Text = "请在左侧选择已导入联系人";
-            ProfileAvatarInitial.Text = "企";
-            ProfileAvatarImage.Source = null;
-            ProfileAvatarImage.Visibility = Visibility.Collapsed;
-            ProfileAvatarInitial.Visibility = Visibility.Visible;
-            ProfileOwnerCorpText.Text = "-";
-            ProfileRemarkText.Text = "-";
-            ProfileCompanyText.Text = "-";
-            ProfilePhoneText.Text = "-";
-            ProfileDescText.Text = "-";
-            ProfileUserIdText.Text = "user_id: -";
-            ProfileCorpIdText.Text = "corp_id: -";
-            ProfileConvIdText.Text = "conv_id: -";
-            ProfileStatsText.Text = "本地消息数: 0";
+            EmptyProfileHint.Visibility = Visibility.Visible;
+            ProfileContentScroll.Visibility = Visibility.Collapsed;
         }
 
         private void HydrateRowAvatars()
@@ -311,8 +287,8 @@ namespace Client.Pages
                     _accounts = AppServices.WeComSync.LoadedAccounts.ToList();
                     RebuildRows();
                     string toast = dialog.ImportedAddedCount > 0
-                        ? $"✓ 已导入 {dialog.ImportedAddedCount} 位企业微信联系人"
-                        : "所选联系人已在监控列表中";
+                        ? $"✓ 已导入 {dialog.ImportedAddedCount} 位联系人"
+                        : "所选联系人已在列表中";
                     WorkbenchPage.Current?.ShowToast(toast);
                 }
             }
@@ -326,11 +302,21 @@ namespace Client.Pages
             }
         }
 
-        private void MultiSelectContactsButton_Click(object sender, RoutedEventArgs e) =>
-            SetMultiSelectMode(!_isMultiSelectMode);
+        private async void SwitchWeComEnterpriseMenuItem_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender as FrameworkElement)?.DataContext is not WeComSidebarRow row || !row.IsCorpHeader) return;
+            WorkbenchPage.Current?.ShowToast($"正在切换企业微信至「{row.CorpName}」...");
+            var exec = new WeComAutoReplyExecutor();
+            var (ok, msg) = await exec.SwitchEnterpriseAsync(row.CorpName);
+            WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
+            if (ok)
+            {
+                await LoadAllAccountsAsync(forceRefresh: true);
+            }
+        }
 
-        private void ExitMultiSelectButton_Click(object sender, RoutedEventArgs e) =>
-            SetMultiSelectMode(false);
+        private void MultiSelectContactsButton_Click(object sender, RoutedEventArgs e) => SetMultiSelectMode(!_isMultiSelectMode);
+        private void ExitMultiSelectButton_Click(object sender, RoutedEventArgs e) => SetMultiSelectMode(false);
 
         private void SetMultiSelectMode(bool enabled)
         {
@@ -358,8 +344,7 @@ namespace Client.Pages
         private void SelectAllContactsButton_Click(object sender, RoutedEventArgs e)
         {
             var items = _rows.Where(r => !r.IsCorpHeader).ToList();
-            bool allChecked = items.Count > 0 && items.All(r => _checkedItemKeys.Contains(r.ItemKey));
-            bool target = !allChecked;
+            bool target = !(items.Count > 0 && items.All(r => _checkedItemKeys.Contains(r.ItemKey)));
             foreach (var r in items)
             {
                 r.IsChecked = target;
@@ -375,7 +360,7 @@ namespace Client.Pages
             int removed = AppServices.WeComSync.RemoveImportedContactKeys(_checkedItemKeys.ToList());
             SetMultiSelectMode(false);
             RebuildRows();
-            WorkbenchPage.Current?.ShowToast($"✓ 已从监控列表移除 {removed} 位企微联系人");
+            WorkbenchPage.Current?.ShowToast($"✓ 已移除 {removed} 位联系人");
         }
 
         private void MultiSelectRowMenuItem_Click(object sender, RoutedEventArgs e)
@@ -433,19 +418,32 @@ namespace Client.Pages
             if (row.User is null) return;
             foreach (var r in _rows) r.IsActive = ReferenceEquals(r, row);
             _selectedUser = row.User;
+            ClearPendingChatImage();
+            SendStatusText.Text = string.Empty;
 
             var u = row.User;
             ActiveContactTitle.Text = u.DisplayName;
             ActiveCorpBadgeText.Text = u.OwnerCorpName;
             ActiveCorpBadge.Visibility = Visibility.Visible;
             ActiveContactMeta.Text = u.IsExternal
-                ? $"外部联系人 · {(string.IsNullOrWhiteSpace(u.ExternalCorpName) ? "@微信" : u.ExternalCorpName)} · ID: {u.UserId}"
-                : $"企业内部同事 · {u.OwnerCorpName} · ID: {u.UserId}";
+                ? $"{(string.IsNullOrWhiteSpace(u.ExternalCorpName) ? "@微信" : u.ExternalCorpName)} · {u.UserId}"
+                : $"内部同事 · {u.UserId}";
+            ActiveContactMeta.Visibility = Visibility.Visible;
 
             SendMessageButton.IsEnabled = true;
+            UploadChatImageButton.IsEnabled = true;
+            OpenInWeComButton.IsEnabled = true;
+            SearchMessagesButton.IsEnabled = true;
+
+            EmptyProfileHint.Visibility = Visibility.Collapsed;
+            ProfileContentScroll.Visibility = Visibility.Visible;
 
             ProfileNameText.Text = u.DisplayName;
-            ProfileTypeText.Text = u.IsExternal ? "外部微信/企微客户" : "本企业内部同事";
+            ProfileTypeText.Text = u.IsExternal ? "外部客户" : "内部同事";
+            ProfileHeaderCorpText.Text = $"归属企业：{u.OwnerCorpName}";
+            string companyDisplay = string.Join(" · ", new[] { u.ExternalCorpName, u.Position }.Where(s => !string.IsNullOrWhiteSpace(s)));
+            if (string.IsNullOrWhiteSpace(companyDisplay)) companyDisplay = u.IsExternal ? "@微信" : u.OwnerCorpName;
+            ProfileHeaderCompanyText.Text = $"对方企业：{companyDisplay}";
             ProfileAvatarInitial.Text = row.AvatarInitial;
             if (row.AvatarImage is not null)
             {
@@ -460,19 +458,18 @@ namespace Client.Pages
                 ProfileAvatarInitial.Visibility = Visibility.Visible;
             }
 
-            ProfileOwnerCorpText.Text = $"{u.OwnerCorpName} (账号 {u.OwnerAccountId})";
+            ProfileOwnerCorpText.Text = u.OwnerCorpName;
             ProfileRemarkText.Text = string.Join(" / ", new[] { u.Remark, u.Name, u.RealName }.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct());
             if (string.IsNullOrWhiteSpace(ProfileRemarkText.Text)) ProfileRemarkText.Text = "-";
-            ProfileCompanyText.Text = string.Join(" · ", new[] { u.ExternalCorpName, u.Position }.Where(s => !string.IsNullOrWhiteSpace(s)));
-            if (string.IsNullOrWhiteSpace(ProfileCompanyText.Text)) ProfileCompanyText.Text = u.IsExternal ? "@微信" : u.OwnerCorpName;
+            ProfileCompanyText.Text = companyDisplay;
             ProfilePhoneText.Text = string.Join(" / ", new[] { u.Phone, u.Email }.Where(s => !string.IsNullOrWhiteSpace(s)));
             if (string.IsNullOrWhiteSpace(ProfilePhoneText.Text)) ProfilePhoneText.Text = "-";
             ProfileDescText.Text = string.IsNullOrWhiteSpace(u.Description) ? "-" : u.Description;
 
             ProfileUserIdText.Text = $"user_id: {u.UserId}";
             ProfileCorpIdText.Text = $"corp_id: {(string.IsNullOrWhiteSpace(u.CorpId) ? u.OwnerCorpId : u.CorpId)}";
-            ProfileConvIdText.Text = $"conv_id: {(string.IsNullOrWhiteSpace(u.ConversationId) ? "(尚无单聊会话)" : u.ConversationId)}";
-            ProfileStatsText.Text = $"本地消息数: {u.MessageCount} 条";
+            ProfileConvIdText.Text = $"conv_id: {(string.IsNullOrWhiteSpace(u.ConversationId) ? "-" : u.ConversationId)}";
+            ProfileStatsText.Text = $"本地消息: {u.MessageCount} 条";
 
             LoadConversationMessages(u);
         }
@@ -491,7 +488,7 @@ namespace Client.Pages
                 ? u.ConversationId
                 : reader.BuildSingleConversationId(u.UserId);
 
-            var msgs = reader.ReadConversationMessages(convId, 150);
+            var msgs = reader.ReadConversationMessages(convId, 200);
             foreach (var m in msgs)
             {
                 var item = new ChatBubbleItem
@@ -510,6 +507,7 @@ namespace Client.Pages
                 {
                     try
                     {
+                        item.BubbleImageBytes = File.ReadAllBytes(m.LocalFilePath);
                         item.BubbleImage = new BitmapImage(new Uri(m.LocalFilePath));
                         item.Content = string.Empty;
                     }
@@ -526,27 +524,183 @@ namespace Client.Pages
             }
         }
 
+        // ---- Chat Header Actions: Open in WeCom / Search History / Refresh ----
+
+        private async void OpenInWeComButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedUser is null) return;
+            OpenInWeComButton.IsEnabled = false;
+            try
+            {
+                var exec = new WeComAutoReplyExecutor();
+                var (ok, msg) = await exec.OpenConversationAsync(
+                    searchKey: !string.IsNullOrWhiteSpace(_selectedUser.Remark) ? _selectedUser.Remark : _selectedUser.DisplayName,
+                    expectedDisplayName: _selectedUser.DisplayName,
+                    isGroup: false,
+                    targetCorpName: _selectedUser.OwnerCorpName);
+                WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
+            }
+            finally
+            {
+                OpenInWeComButton.IsEnabled = _selectedUser is not null;
+            }
+        }
+
+        private async void SearchMessagesButton_Click(object sender, RoutedEventArgs e)
+        {
+            var u = _selectedUser;
+            if (u is null || !AppServices.TryBeginModalDialog()) return;
+            try
+            {
+                var reader = AppServices.WeComSync.GetReaderForAccount(u.OwnerAccountId);
+                string convId = !string.IsNullOrWhiteSpace(u.ConversationId)
+                    ? u.ConversationId
+                    : reader?.BuildSingleConversationId(u.UserId) ?? string.Empty;
+
+                var allMsgs = reader?.ReadConversationMessages(convId, 2000) ?? [];
+                var items = allMsgs.Select(m => new ChatHistorySearchItem
+                {
+                    Id = m.MessageId,
+                    SenderName = m.IsOutgoing ? "我" : u.DisplayName,
+                    IsOutgoing = m.IsOutgoing,
+                    Content = m.Content ?? string.Empty,
+                    ImageUrl = m.Kind == "image" ? (m.LocalFilePath ?? string.Empty) : string.Empty,
+                    LocalTime = m.SendTime > 0
+                        ? DateTimeOffset.FromUnixTimeSeconds(m.SendTime).ToLocalTime().DateTime
+                        : DateTime.MinValue
+                });
+
+                var dialog = new ChatHistorySearchDialog(u.DisplayName, items) { XamlRoot = XamlRoot };
+                await dialog.ShowAsync();
+                if (dialog.SelectedJumpMessageId > 0)
+                {
+                    var match = _messages.FirstOrDefault(b => b.Id == dialog.SelectedJumpMessageId);
+                    if (match is not null) MessagesListView.ScrollIntoView(match, ScrollIntoViewAlignment.Leading);
+                }
+            }
+            catch (Exception ex)
+            {
+                WorkbenchPage.Current?.ShowToast($"查找记录失败：{ex.Message}", isError: true);
+            }
+            finally
+            {
+                AppServices.EndModalDialog();
+            }
+        }
+
         private void SearchBox_TextChanged(object sender, TextChangedEventArgs e) => RebuildRows();
 
         private async void RefreshButton_Click(object sender, RoutedEventArgs e)
         {
             await LoadAllAccountsAsync(forceRefresh: true);
-            if (_selectedUser is not null)
+            if (_selectedUser is not null) LoadConversationMessages(_selectedUser);
+        }
+
+        // ---- Bubble Context Menu & Image Viewer ----
+
+        private async void CopyMessageMenuItem_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
+            string status = await ChatPageSharedHelper.CopyBubbleToClipboardAsync(item);
+            WorkbenchPage.Current?.ShowToast(status);
+        }
+
+        private void BubbleImage_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
+            if (item.BubbleImageBytes is { Length: > 0 })
             {
-                LoadConversationMessages(_selectedUser);
+                ImageViewerWindow.ShowImage(item.BubbleImageBytes, $"{_selectedUser?.DisplayName ?? "企微"} · 图片");
             }
         }
 
-        private async void SendMessageButton_Click(object sender, RoutedEventArgs e)
+        // ---- Image Attachment & Direct Send ----
+
+        private async void UploadChatImageButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedUser is null) return;
+            var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.PicturesLibrary };
+            picker.FileTypeFilter.Add(".png");
+            picker.FileTypeFilter.Add(".jpg");
+            picker.FileTypeFilter.Add(".jpeg");
+            picker.FileTypeFilter.Add(".webp");
+            picker.FileTypeFilter.Add(".bmp");
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, AppServices.MainWindowHandle);
+
+            var file = await picker.PickSingleFileAsync();
+            if (file is null) return;
+            var img = await ChatImageHelper.TryLoadFromFileAsync(file.Path);
+            if (img is not null) SetPendingChatImage(img);
+        }
+
+        private async void SendInputBox_Paste(object sender, TextControlPasteEventArgs e)
+        {
+            var img = await ChatImageHelper.TryLoadFromClipboardAsync();
+            if (img is not null)
+            {
+                e.Handled = true;
+                SetPendingChatImage(img);
+            }
+        }
+
+        private void SetPendingChatImage(PendingChatImage img)
+        {
+            _pendingChatImage = img;
+            PendingChatImagePreview.Source = img.Preview;
+            PendingChatImageNameText.Text = img.DisplayName;
+            PendingChatImageBar.Visibility = Visibility.Visible;
+        }
+
+        private void ClearPendingChatImage_Click(object sender, RoutedEventArgs e) => ClearPendingChatImage();
+
+        private void ClearPendingChatImage()
+        {
+            _pendingChatImage = null;
+            PendingChatImagePreview.Source = null;
+            PendingChatImageNameText.Text = string.Empty;
+            PendingChatImageBar.Visibility = Visibility.Collapsed;
+        }
+
+        private void SendInputBox_KeyDown(object sender, KeyRoutedEventArgs e)
+        {
+            if (e.Key == VirtualKey.Enter)
+            {
+                bool shiftDown = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
+                if (!shiftDown)
+                {
+                    e.Handled = true;
+                    _ = SendCurrentDraftAsync();
+                }
+            }
+        }
+
+        private void SendMessageButton_Click(object sender, RoutedEventArgs e) => _ = SendCurrentDraftAsync();
+
+        private async Task SendCurrentDraftAsync()
         {
             if (_selectedUser is null) return;
             string text = SendInputBox.Text.Trim();
-            if (string.IsNullOrWhiteSpace(text)) return;
+            var pendingImg = _pendingChatImage;
+            if (string.IsNullOrWhiteSpace(text) && pendingImg is null) return;
 
             SendMessageButton.IsEnabled = false;
-            SendStatusText.Text = $"正在通过无 Hook RPA 向「{_selectedUser.DisplayName}」发送...";
+            SendStatusText.Text = "正在发送...";
+            string? tempFilePath = null;
             try
             {
+                if (pendingImg is { Bytes.Length: > 0 })
+                {
+                    string ext = ChatImageHelper.DetectMimeType(pendingImg.Bytes) switch
+                    {
+                        "image/png" => ".png",
+                        "image/gif" => ".gif",
+                        "image/webp" => ".webp",
+                        _ => ".jpg"
+                    };
+                    tempFilePath = Path.Combine(Path.GetTempPath(), $"wecom_send_{Guid.NewGuid():N}{ext}");
+                    await File.WriteAllBytesAsync(tempFilePath, pendingImg.Bytes);
+                }
+
                 var reader = AppServices.WeComSync.GetReaderForAccount(_selectedUser.OwnerAccountId);
                 string convId = !string.IsNullOrWhiteSpace(_selectedUser.ConversationId)
                     ? _selectedUser.ConversationId
@@ -558,13 +712,16 @@ namespace Client.Pages
                     expectedDisplayName: _selectedUser.DisplayName,
                     isGroup: false,
                     text: text,
-                    verifyConversationId: convId);
+                    filePath: tempFilePath,
+                    verifyConversationId: convId,
+                    targetCorpName: _selectedUser.OwnerCorpName);
 
-                SendStatusText.Text = msg;
+                SendStatusText.Text = ok ? string.Empty : msg;
                 WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
                 if (ok)
                 {
                     SendInputBox.Text = string.Empty;
+                    ClearPendingChatImage();
                     await LoadAllAccountsAsync(forceRefresh: true);
                     if (_selectedUser is not null) LoadConversationMessages(_selectedUser);
                 }
@@ -576,6 +733,10 @@ namespace Client.Pages
             }
             finally
             {
+                if (tempFilePath is not null)
+                {
+                    try { File.Delete(tempFilePath); } catch { }
+                }
                 SendMessageButton.IsEnabled = _selectedUser is not null;
             }
         }

@@ -7,7 +7,6 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:models="using:Client.Models"
-    xmlns:services="using:Client.Services"
     mc:Ignorable="d">
 
     <Grid x:Name="RootThreePaneGrid" Background="{StaticResource AppSurfaceBrush}">
@@ -334,20 +333,13 @@
 
                     <StackPanel
                         x:Name="EmptyListHint"
-                        Margin="20,44"
+                        Margin="20,48"
                         HorizontalAlignment="Center"
                         VerticalAlignment="Top"
-                        Spacing="10"
+                        Spacing="6"
                         Visibility="Collapsed">
-                        <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无客户档案" />
-                        <TextBlock HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="点击下方或左上角「+」，按微信标签挑选好友导入，导入后自动监听消息更新。" TextAlignment="Center" TextWrapping="Wrap" />
-                        <Button
-                            HorizontalAlignment="Center"
-                            Height="32"
-                            Click="AddCustomerButton_Click"
-                            Content="从微信选择好友导入"
-                            FontSize="12"
-                            Style="{StaticResource PrimaryVioletButtonStyle}" />
+                        <TextBlock HorizontalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无客户" />
+                        <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="点上方「+」导入" TextAlignment="Center" />
                     </StackPanel>
                 </Grid>
             </Grid>
@@ -374,8 +366,8 @@
                 BorderThickness="0,0,0,1">
                 <Grid>
                     <StackPanel VerticalAlignment="Center" Spacing="2">
-                        <TextBlock x:Name="ActiveCustomerTitle" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="请选择左侧客户" />
-                        <TextBlock x:Name="ActiveCustomerMeta" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="点击左上角「+」按微信标签挑选并导入客户，导入后自动监听新消息" />
+                        <TextBlock x:Name="ActiveCustomerTitle" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="未选择客户" />
+                        <TextBlock x:Name="ActiveCustomerMeta" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="" />
                     </StackPanel>
 
                     <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
@@ -476,11 +468,10 @@
                 </Border>
 
                 <StackPanel x:Name="EmptyChatHint" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
-                    <Border Width="52" Height="52" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="14">
-                        <FontIcon FontSize="22" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE8BD;" />
+                    <Border Width="48" Height="48" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="14">
+                        <FontIcon FontSize="20" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE8BD;" />
                     </Border>
-                    <TextBlock x:Name="EmptyChatTitle" HorizontalAlignment="Center" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无聊天记录" />
-                    <TextBlock HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="可点击顶部「刷新同步」拉取微信聊天记录，或在下方直接补充对话" />
+                    <TextBlock x:Name="EmptyChatTitle" HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无聊天记录" />
                 </StackPanel>
 
                 <ListView x:Name="MessagesListView" Grid.Row="2" Padding="18,14" IsItemClickEnabled="False" ItemClick="MessagesListView_ItemClick" SelectionMode="None">
@@ -814,7 +805,7 @@
                             Foreground="{StaticResource TextPrimaryBrush}"
                             KeyDown="MessageInputBox_KeyDown"
                             Paste="MessageInputBox_Paste"
-                            PlaceholderText="输入聊天内容...（Enter 发送，Shift+Enter 换行，可点下方上传图片）"
+                            PlaceholderText="输入消息，Enter 发送"
                             TextWrapping="Wrap">
                             <TextBox.Resources>
                                 <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
@@ -943,12 +934,11 @@
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center"
                     Padding="24"
-                    Spacing="10">
+                    Spacing="8">
                     <Border Width="48" Height="48" HorizontalAlignment="Center" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="12">
                         <FontIcon FontSize="20" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE77B;" />
                     </Border>
                     <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未选择客户" />
-                    <TextBlock HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="在左侧选择客户即可查看或编辑基本资料与员工备注。" TextAlignment="Center" TextWrapping="Wrap" />
                 </StackPanel>
 
                 <!-- TAB 1: 基本资料 (Clean view card; edit opens modal dialog) -->
@@ -1171,7 +1161,7 @@
                                         Foreground="{StaticResource TextSecondaryBrush}"
                                         IsTextSelectionEnabled="True"
                                         LineHeight="20"
-                                        Text="暂无员工备注，点击上方编辑图标即可补充客户意向与跟进内容。"
+                                        Text="暂无备注"
                                         TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>

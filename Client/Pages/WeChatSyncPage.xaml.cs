@@ -477,11 +477,6 @@ namespace Client.Pages
             }
         }
 
-        private void OpenWeChatPersonal_Click(object sender, RoutedEventArgs e) => WorkbenchPage.Current?.SwitchSection("customers");
-        private void OpenWeChatGroups_Click(object sender, RoutedEventArgs e) => WorkbenchPage.Current?.SwitchSection("groups");
-        private void OpenWeComPersonal_Click(object sender, RoutedEventArgs e) => WorkbenchPage.Current?.SwitchSection("wecom_contacts");
-        private void OpenWeComGroups_Click(object sender, RoutedEventArgs e) => WorkbenchPage.Current?.SwitchSection("wecom_groups");
-
         // ---- Auto-Accept WeChat Friend Requests Handlers ----
 
         private void OnFriendAutoAcceptStateChanged() => DispatcherQueue.TryEnqueue(RefreshAutoAcceptCard);

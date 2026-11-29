@@ -378,11 +378,6 @@ namespace Client.Pages
             LoadExistingImLogs();
         }
 
-        private void MinimizeToTrayButton_Click(object sender, RoutedEventArgs e)
-        {
-            MainWindow.Instance?.MinimizeToTray();
-        }
-
         // ==================== Tab 2: Task A & B Verification Actions ====================
 
         private async void RunTaskAButton_Click(object sender, RoutedEventArgs e)

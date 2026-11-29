@@ -11,11 +11,11 @@
 
     <Grid x:Name="RootThreePaneGrid" Background="{StaticResource AppSurfaceBrush}">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition x:Name="LeftPaneColumn" Width="278" MinWidth="220" />
+            <ColumnDefinition x:Name="LeftPaneColumn" Width="268" MinWidth="220" />
             <ColumnDefinition Width="6" />
-            <ColumnDefinition x:Name="CenterPaneColumn" Width="*" MinWidth="440" />
+            <ColumnDefinition x:Name="CenterPaneColumn" Width="*" MinWidth="450" />
             <ColumnDefinition Width="6" />
-            <ColumnDefinition x:Name="RightPaneColumn" Width="346" MinWidth="280" />
+            <ColumnDefinition x:Name="RightPaneColumn" Width="356" MinWidth="290" />
         </Grid.ColumnDefinitions>
 
         <!-- Column 0: Enterprise-Grouped Imported WeCom Contacts Sidebar -->
@@ -24,11 +24,10 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="56" />
                     <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <!-- Search + Multi-Select + Unified "+" Import Button -->
+                <!-- Search + Multi-Select + Add Button -->
                 <Border
                     Grid.Row="0"
                     Padding="10,0"
@@ -46,7 +45,7 @@
                             Height="32"
                             Padding="8,5"
                             FontSize="12"
-                            PlaceholderText="搜索已导入企微联系人..."
+                            PlaceholderText="搜索联系人/企业..."
                             Style="{StaticResource SoftTextBoxStyle}"
                             TextChanged="SearchBox_TextChanged" />
                         <Button
@@ -58,7 +57,7 @@
                             Click="MultiSelectContactsButton_Click"
                             CornerRadius="6"
                             Style="{StaticResource SecondaryOutlineButtonStyle}"
-                            ToolTipService.ToolTip="多选批量移除联系人">
+                            ToolTipService.ToolTip="多选管理">
                             <FontIcon x:Name="MultiSelectContactsIcon" FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" Glyph="&#xE762;" />
                         </Button>
                         <Button
@@ -70,13 +69,13 @@
                             Click="AddWeComContactButton_Click"
                             CornerRadius="6"
                             Style="{StaticResource PrimaryVioletButtonStyle}"
-                            ToolTipService.ToolTip="从企业微信选择联系人导入">
+                            ToolTipService.ToolTip="导入企微联系人">
                             <FontIcon FontSize="13" Foreground="#FFFFFF" Glyph="&#xE710;" />
                         </Button>
                     </Grid>
                 </Border>
 
-                <!-- Compact Batch Remove Bar (Visible in Multi-Select Mode) -->
+                <!-- Compact Batch Remove Bar -->
                 <Border
                     x:Name="ContactMultiSelectBar"
                     Grid.Row="1"
@@ -94,51 +93,15 @@
                             Foreground="{StaticResource BrandHighlightTextBrush}"
                             Text="已选 0" />
                         <StackPanel HorizontalAlignment="Right" Orientation="Horizontal" Spacing="4">
-                            <Button
-                                Height="24"
-                                Padding="7,0"
-                                Click="SelectAllContactsButton_Click"
-                                Content="全选"
-                                FontSize="11"
-                                Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                            <Button
-                                x:Name="RemoveSelectedContactsButton"
-                                Height="24"
-                                Padding="7,0"
-                                Click="RemoveSelectedContactsButton_Click"
-                                Content="移除"
-                                FontSize="11"
-                                IsEnabled="False"
-                                Style="{StaticResource DangerOutlineButtonStyle}" />
-                            <Button
-                                Height="24"
-                                Padding="7,0"
-                                Click="ExitMultiSelectButton_Click"
-                                Content="取消"
-                                FontSize="11"
-                                Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                            <Button Height="24" Padding="7,0" Click="SelectAllContactsButton_Click" Content="全选" FontSize="11" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                            <Button x:Name="RemoveSelectedContactsButton" Height="24" Padding="7,0" Click="RemoveSelectedContactsButton_Click" Content="移除" FontSize="11" IsEnabled="False" Style="{StaticResource DangerOutlineButtonStyle}" />
+                            <Button Height="24" Padding="7,0" Click="ExitMultiSelectButton_Click" Content="取消" FontSize="11" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                         </StackPanel>
                     </Grid>
                 </Border>
 
-                <!-- Enterprise Summary Strip -->
-                <Border
-                    Grid.Row="2"
-                    Padding="10,6"
-                    Background="{StaticResource AppSurfaceBrush}"
-                    BorderBrush="{StaticResource AppBorderSubtleBrush}"
-                    BorderThickness="0,0,0,1">
-                    <TextBlock
-                        x:Name="SidebarSummaryText"
-                        VerticalAlignment="Center"
-                        FontSize="11.5"
-                        Foreground="{StaticResource TextMutedBrush}"
-                        Text="点击右上角「+」按企业导入监控联系人"
-                        TextTrimming="CharacterEllipsis" />
-                </Border>
-
                 <!-- Enterprise-Grouped Collapsible Contacts List -->
-                <Grid Grid.Row="3">
+                <Grid Grid.Row="2">
                     <ListView
                         x:Name="ContactsListView"
                         Padding="6,4"
@@ -160,53 +123,34 @@
                         <ListView.ItemTemplate>
                             <DataTemplate x:DataType="models:WeComSidebarRow">
                                 <Grid>
-                                    <!-- Enterprise Group Header Row -->
+                                    <!-- Enterprise Group Header (Matched with CustomersPage Tag Header) -->
                                     <Border
-                                        Margin="0,5,0,2"
-                                        Padding="7,5"
-                                        Background="{StaticResource AppSurfaceBrush}"
-                                        BorderBrush="{StaticResource AppBorderSubtleBrush}"
-                                        BorderThickness="1"
+                                        Margin="0,4,0,1"
+                                        Padding="6,4"
+                                        Background="Transparent"
                                         CornerRadius="6"
                                         Visibility="{x:Bind CorpHeaderVisibility}">
-                                        <Grid ColumnSpacing="6">
+                                        <Border.ContextFlyout>
+                                            <MenuFlyout>
+                                                <MenuFlyoutItem Click="SwitchWeComEnterpriseMenuItem_Click" Text="在企业微信中切换到此企业">
+                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8AB;" /></MenuFlyoutItem.Icon>
+                                                </MenuFlyoutItem>
+                                            </MenuFlyout>
+                                        </Border.ContextFlyout>
+                                        <Grid ColumnSpacing="5">
                                             <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
 
-                                            <FontIcon
-                                                Grid.Column="0"
-                                                VerticalAlignment="Center"
-                                                FontSize="9.5"
-                                                Foreground="{StaticResource TextMutedBrush}"
-                                                Glyph="{x:Bind ChevronGlyph, Mode=OneWay}" />
-
-                                            <FontIcon
-                                                Grid.Column="1"
-                                                VerticalAlignment="Center"
-                                                FontSize="11.5"
-                                                Foreground="{StaticResource BrandPrimaryBrush}"
-                                                Glyph="&#xE731;" />
-
-                                            <TextBlock
-                                                Grid.Column="2"
-                                                VerticalAlignment="Center"
-                                                FontSize="11.5"
-                                                FontWeight="SemiBold"
-                                                Foreground="{StaticResource TextPrimaryBrush}"
-                                                Text="{x:Bind CorpName}"
-                                                TextTrimming="CharacterEllipsis" />
-
-                                            <Border
-                                                Grid.Column="3"
-                                                Padding="6,1"
-                                                VerticalAlignment="Center"
-                                                Background="{StaticResource BrandSoftBgBrush}"
-                                                CornerRadius="8">
-                                                <TextBlock FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="{x:Bind CorpCountText}" />
+                                            <FontIcon Grid.Column="0" VerticalAlignment="Center" FontSize="9.5" Foreground="{StaticResource TextMutedBrush}" Glyph="{x:Bind ChevronGlyph, Mode=OneWay}" />
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                <FontIcon FontSize="10" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE731;" />
+                                                <TextBlock FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="{x:Bind CorpName}" TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                            <Border Grid.Column="2" Padding="5,1" VerticalAlignment="Center" Background="{StaticResource AppBorderSubtleBrush}" CornerRadius="8">
+                                                <TextBlock FontSize="10" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind CorpCountText}" />
                                             </Border>
                                         </Grid>
                                     </Border>
@@ -222,11 +166,11 @@
                                         Visibility="{x:Bind ItemRowVisibility}">
                                         <Border.ContextFlyout>
                                             <MenuFlyout>
-                                                <MenuFlyoutItem Click="MultiSelectRowMenuItem_Click" Text="多选批量管理">
+                                                <MenuFlyoutItem Click="MultiSelectRowMenuItem_Click" Text="多选管理">
                                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE762;" /></MenuFlyoutItem.Icon>
                                                 </MenuFlyoutItem>
                                                 <MenuFlyoutSeparator />
-                                                <MenuFlyoutItem Click="RemoveContactRowMenuItem_Click" Foreground="{StaticResource DangerTextBrush}" Text="从监控列表移除">
+                                                <MenuFlyoutItem Click="RemoveContactRowMenuItem_Click" Foreground="{StaticResource DangerTextBrush}" Text="移除">
                                                     <MenuFlyoutItem.Icon><FontIcon Foreground="{StaticResource DangerTextBrush}" Glyph="&#xE74D;" /></MenuFlyoutItem.Icon>
                                                 </MenuFlyoutItem>
                                             </MenuFlyout>
@@ -257,18 +201,8 @@
                                                 BorderThickness="1"
                                                 CornerRadius="7">
                                                 <Grid>
-                                                    <TextBlock
-                                                        HorizontalAlignment="Center"
-                                                        VerticalAlignment="Center"
-                                                        FontSize="13"
-                                                        FontWeight="Bold"
-                                                        Foreground="{StaticResource BrandPrimaryBrush}"
-                                                        Text="{x:Bind AvatarInitial}"
-                                                        Visibility="{x:Bind AvatarInitialVisibility, Mode=OneWay}" />
-                                                    <Image
-                                                        Source="{x:Bind AvatarImage, Mode=OneWay}"
-                                                        Stretch="UniformToFill"
-                                                        Visibility="{x:Bind AvatarImageVisibility, Mode=OneWay}" />
+                                                    <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="13.5" FontWeight="Bold" Foreground="{StaticResource BrandPrimaryBrush}" Text="{x:Bind AvatarInitial}" Visibility="{x:Bind AvatarInitialVisibility, Mode=OneWay}" />
+                                                    <Image Source="{x:Bind AvatarImage, Mode=OneWay}" Stretch="UniformToFill" Visibility="{x:Bind AvatarImageVisibility, Mode=OneWay}" />
                                                 </Grid>
                                             </Border>
 
@@ -285,36 +219,16 @@
                                                     </Grid.ColumnDefinitions>
 
                                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                                        <TextBlock
-                                                            FontSize="12.5"
-                                                            FontWeight="SemiBold"
-                                                            Foreground="{StaticResource TextPrimaryBrush}"
-                                                            Text="{x:Bind DisplayName}"
-                                                            TextTrimming="CharacterEllipsis" />
-                                                        <Border
-                                                            Padding="4,0.5"
-                                                            VerticalAlignment="Center"
-                                                            Background="{StaticResource SuccessBgBrush}"
-                                                            CornerRadius="4"
-                                                            Visibility="{x:Bind TagBadgeVisibility}">
+                                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="{x:Bind DisplayName}" TextTrimming="CharacterEllipsis" />
+                                                        <Border Padding="4,0.5" VerticalAlignment="Center" Background="{StaticResource SuccessBgBrush}" CornerRadius="4" Visibility="{x:Bind TagBadgeVisibility}">
                                                             <TextBlock FontSize="9.5" Foreground="{StaticResource SuccessTextBrush}" Text="{x:Bind TagBadgeText}" MaxWidth="72" TextTrimming="CharacterEllipsis" />
                                                         </Border>
                                                     </StackPanel>
 
-                                                    <TextBlock
-                                                        Grid.Column="1"
-                                                        VerticalAlignment="Center"
-                                                        FontSize="10"
-                                                        Foreground="{StaticResource TextMutedBrush}"
-                                                        Text="{x:Bind TimeShort}" />
+                                                    <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeShort}" />
                                                 </Grid>
 
-                                                <TextBlock
-                                                    Grid.Row="1"
-                                                    FontSize="11"
-                                                    Foreground="{StaticResource TextMutedBrush}"
-                                                    Text="{x:Bind PreviewLine}"
-                                                    TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Grid.Row="1" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind PreviewLine}" TextTrimming="CharacterEllipsis" />
                                             </Grid>
                                         </Grid>
                                     </Border>
@@ -325,14 +239,13 @@
 
                     <StackPanel
                         x:Name="EmptySidebarHint"
-                        Margin="20,44"
+                        Margin="20,48"
                         HorizontalAlignment="Center"
                         VerticalAlignment="Top"
-                        Spacing="10"
+                        Spacing="6"
                         Visibility="Collapsed">
-                        <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂未导入企微联系人" />
-                        <TextBlock x:Name="EmptySidebarText" HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="点击下方或左上角「+」，按企业勾选要监控的企微联系人导入，导入后自动监听消息更新。" TextAlignment="Center" TextWrapping="Wrap" />
-                        <Button HorizontalAlignment="Center" Height="32" Click="AddWeComContactButton_Click" Content="从企业微信选择联系人导入" FontSize="12" Style="{StaticResource PrimaryVioletButtonStyle}" />
+                        <TextBlock HorizontalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无企微联系人" />
+                        <TextBlock x:Name="EmptySidebarText" HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="点上方「+」导入" TextAlignment="Center" TextWrapping="Wrap" />
                     </StackPanel>
                 </Grid>
             </Grid>
@@ -341,15 +254,16 @@
         <!-- Column 1: Left Splitter -->
         <controls:VerticalResizeSplitter x:Name="LeftPaneSplitter" Grid.Column="1" />
 
-        <!-- Column 2: Chat History Stage + RPA Direct Reply -->
+        <!-- Column 2: Chat Stage + Draggable Rounded Composer -->
         <Grid x:Name="ChatStageGrid" Grid.Column="2" Background="{StaticResource AppChatCanvasBgBrush}">
             <Grid.RowDefinitions>
                 <RowDefinition Height="56" />
-                <RowDefinition Height="*" MinHeight="180" />
-                <RowDefinition Height="132" />
+                <RowDefinition Height="*" MinHeight="160" />
+                <RowDefinition Height="8" />
+                <RowDefinition x:Name="ComposerRow" Height="168" MinHeight="120" MaxHeight="440" />
             </Grid.RowDefinitions>
 
-            <!-- Chat Header -->
+            <!-- Chat Header (Unified with CustomersPage) -->
             <Border
                 Grid.Row="0"
                 Padding="18,0"
@@ -363,15 +277,43 @@
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
                         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <TextBlock x:Name="ActiveContactTitle" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="请选择左侧企微联系人" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="ActiveContactTitle" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="未选择联系人" TextTrimming="CharacterEllipsis" />
                             <Border x:Name="ActiveCorpBadge" Padding="7,2" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="8" Visibility="Collapsed">
                                 <TextBlock x:Name="ActiveCorpBadgeText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" />
                             </Border>
                         </StackPanel>
-                        <TextBlock x:Name="ActiveContactMeta" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="点击左上角「+」按企业挑选并导入联系人，导入后按企业分组实时监听" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="ActiveContactMeta" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="" TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
+                        <Button
+                            x:Name="OpenInWeComButton"
+                            Height="30"
+                            Padding="10,0"
+                            Click="OpenInWeComButton_Click"
+                            FontSize="12"
+                            IsEnabled="False"
+                            Style="{StaticResource SecondaryOutlineButtonStyle}"
+                            ToolTipService.ToolTip="自动切换对应企业并在企业微信中打开该会话">
+                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                <FontIcon FontSize="12" Foreground="{StaticResource SuccessTextBrush}" Glyph="&#xE8A7;" />
+                                <TextBlock Text="在企微打开" />
+                            </StackPanel>
+                        </Button>
+                        <Button
+                            x:Name="SearchMessagesButton"
+                            Height="30"
+                            Padding="10,0"
+                            Click="SearchMessagesButton_Click"
+                            FontSize="12"
+                            IsEnabled="False"
+                            Style="{StaticResource SecondaryOutlineButtonStyle}"
+                            ToolTipService.ToolTip="查找历史记录">
+                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                <FontIcon FontSize="12" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE721;" />
+                                <TextBlock Text="查找记录" />
+                            </StackPanel>
+                        </Button>
                         <Button
                             x:Name="ReloadChatButton"
                             Height="30"
@@ -379,7 +321,7 @@
                             Click="RefreshButton_Click"
                             FontSize="12"
                             Style="{StaticResource SecondaryOutlineButtonStyle}"
-                            ToolTipService.ToolTip="刷新已导入企业微信联系人的最新资料与聊天记录">
+                            ToolTipService.ToolTip="刷新同步">
                             <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                                 <FontIcon FontSize="12" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE895;" />
                                 <TextBlock Text="刷新同步" />
@@ -392,11 +334,10 @@
             <!-- Message Bubbles -->
             <Grid Grid.Row="1">
                 <StackPanel x:Name="EmptyChatHint" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
-                    <Border Width="52" Height="52" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="14">
-                        <FontIcon FontSize="22" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE8BD;" />
+                    <Border Width="48" Height="48" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="14">
+                        <FontIcon FontSize="20" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE8BD;" />
                     </Border>
-                    <TextBlock x:Name="EmptyChatTitle" HorizontalAlignment="Center" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无单聊记录" />
-                    <TextBlock HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择已导入的企业联系人即可实时查看聊天记录，或在下方直接发送消息" />
+                    <TextBlock x:Name="EmptyChatTitle" HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无聊天记录" />
                 </StackPanel>
 
                 <ListView x:Name="MessagesListView" Padding="18,14" IsItemClickEnabled="False" SelectionMode="None">
@@ -427,17 +368,18 @@
                                     </Border>
                                     <StackPanel Grid.Column="1" HorizontalAlignment="Left" MaxWidth="460" Spacing="3">
                                         <Border Padding="12,9" Background="{StaticResource ChatIncomingBgBrush}" BorderBrush="{StaticResource ChatIncomingBorderBrush}" BorderThickness="1" CornerRadius="4,10,10,10">
+                                            <Border.ContextFlyout>
+                                                <MenuFlyout>
+                                                    <MenuFlyoutItem Click="CopyMessageMenuItem_Click" Text="复制">
+                                                        <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
+                                                    </MenuFlyoutItem>
+                                                </MenuFlyout>
+                                            </Border.ContextFlyout>
                                             <StackPanel Spacing="6">
-                                                <controls:WeChatMessageContentView
-                                                    IsOutgoing="False"
-                                                    Text="{x:Bind Content, Mode=OneWay}"
-                                                    Visibility="{x:Bind ContentVisibility, Mode=OneWay}" />
-                                                <Image
-                                                    MaxWidth="260"
-                                                    MaxHeight="220"
-                                                    Source="{x:Bind BubbleImage, Mode=OneWay}"
-                                                    Stretch="Uniform"
-                                                    Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}" />
+                                                <controls:WeChatMessageContentView IsOutgoing="False" Text="{x:Bind Content, Mode=OneWay}" Visibility="{x:Bind ContentVisibility, Mode=OneWay}" />
+                                                <Button Padding="0" Background="Transparent" BorderThickness="0" Click="BubbleImage_Click" CornerRadius="6" Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}">
+                                                    <Image MaxWidth="260" MaxHeight="220" Source="{x:Bind BubbleImage, Mode=OneWay}" Stretch="Uniform" />
+                                                </Button>
                                             </StackPanel>
                                         </Border>
                                         <TextBlock FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeLabel, Mode=OneWay}" />
@@ -452,17 +394,18 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" HorizontalAlignment="Right" MaxWidth="460" Spacing="3">
                                         <Border Padding="12,9" Background="{StaticResource ChatOutgoingBgBrush}" CornerRadius="10,4,10,10">
+                                            <Border.ContextFlyout>
+                                                <MenuFlyout>
+                                                    <MenuFlyoutItem Click="CopyMessageMenuItem_Click" Text="复制">
+                                                        <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
+                                                    </MenuFlyoutItem>
+                                                </MenuFlyout>
+                                            </Border.ContextFlyout>
                                             <StackPanel Spacing="6">
-                                                <controls:WeChatMessageContentView
-                                                    IsOutgoing="True"
-                                                    Text="{x:Bind Content, Mode=OneWay}"
-                                                    Visibility="{x:Bind ContentVisibility, Mode=OneWay}" />
-                                                <Image
-                                                    MaxWidth="260"
-                                                    MaxHeight="220"
-                                                    Source="{x:Bind BubbleImage, Mode=OneWay}"
-                                                    Stretch="Uniform"
-                                                    Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}" />
+                                                <controls:WeChatMessageContentView IsOutgoing="True" Text="{x:Bind Content, Mode=OneWay}" Visibility="{x:Bind ContentVisibility, Mode=OneWay}" />
+                                                <Button Padding="0" Background="Transparent" BorderThickness="0" Click="BubbleImage_Click" CornerRadius="6" Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}">
+                                                    <Image MaxWidth="260" MaxHeight="220" Source="{x:Bind BubbleImage, Mode=OneWay}" Stretch="Uniform" />
+                                                </Button>
                                             </StackPanel>
                                         </Border>
                                         <TextBlock HorizontalAlignment="Right" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeLabel, Mode=OneWay}" />
@@ -477,129 +420,250 @@
                 </ListView>
             </Grid>
 
-            <!-- Bottom Direct RPA Composer -->
-            <Border
-                Grid.Row="2"
-                Padding="14,10"
-                Background="{StaticResource AppSurfaceBrush}"
-                BorderBrush="{StaticResource AppBorderBrush}"
-                BorderThickness="0,1,0,0">
-                <Grid RowSpacing="8">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
+            <!-- Composer Splitter -->
+            <controls:HorizontalResizeSplitter x:Name="ComposerSplitter" Grid.Row="2" />
 
-                    <TextBox
-                        x:Name="SendInputBox"
-                        Grid.Row="0"
-                        AcceptsReturn="True"
-                        FontSize="13"
-                        PlaceholderText="输入要通过无 Hook RPA 发送给该企微联系人的消息..."
-                        Style="{StaticResource SoftTextBoxStyle}"
-                        TextWrapping="Wrap" />
+            <!-- Bottom Unified Rounded Composer (Matches CustomersPage) -->
+            <Grid Grid.Row="3" Padding="14,4,14,12">
+                <Border
+                    Padding="13,10,11,10"
+                    Background="{StaticResource AppSurfaceBrush}"
+                    BorderBrush="{StaticResource AppBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="16">
+                    <Grid RowSpacing="6">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
 
-                    <Grid Grid.Row="1">
-                        <TextBlock
-                            x:Name="SendStatusText"
-                            VerticalAlignment="Center"
-                            FontSize="11.5"
-                            Foreground="{StaticResource TextMutedBrush}"
-                            Text="只读监听本地企业微信库 · 发送时通过 OCR+RPA 自动确权" />
-                        <Button
-                            x:Name="SendMessageButton"
-                            Height="30"
-                            Padding="16,0"
-                            HorizontalAlignment="Right"
-                            Click="SendMessageButton_Click"
-                            Content="发送到企微"
-                            FontSize="12"
-                            IsEnabled="False"
-                            Style="{StaticResource PrimaryVioletButtonStyle}" />
+                        <!-- Pending Image Attachment Strip -->
+                        <Border
+                            x:Name="PendingChatImageBar"
+                            Grid.Row="0"
+                            Padding="8,6"
+                            Background="{StaticResource AppCanvasBgBrush}"
+                            BorderBrush="{StaticResource AppBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Visibility="Collapsed">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Width="40" Height="40" CornerRadius="6">
+                                    <Image x:Name="PendingChatImagePreview" Stretch="UniformToFill" />
+                                </Border>
+                                <TextBlock x:Name="PendingChatImageNameText" Grid.Column="1" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                <Button Grid.Column="2" Width="24" Height="24" Padding="0" VerticalAlignment="Center" Background="Transparent" BorderThickness="0" Click="ClearPendingChatImage_Click" CornerRadius="12" ToolTipService.ToolTip="移除图片">
+                                    <FontIcon FontSize="11" Foreground="{StaticResource TextMutedBrush}" Glyph="&#xE711;" />
+                                </Button>
+                            </Grid>
+                        </Border>
+
+                        <!-- Seamless Multi-Line Input -->
+                        <TextBox
+                            x:Name="SendInputBox"
+                            Grid.Row="1"
+                            Padding="3,2"
+                            AcceptsReturn="True"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            FontSize="13.5"
+                            Foreground="{StaticResource TextPrimaryBrush}"
+                            KeyDown="SendInputBox_KeyDown"
+                            Paste="SendInputBox_Paste"
+                            PlaceholderText="输入消息，Enter 发送"
+                            TextWrapping="Wrap">
+                            <TextBox.Resources>
+                                <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                                <Thickness x:Key="TextControlBorderThemeThickness">0</Thickness>
+                                <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                            </TextBox.Resources>
+                        </TextBox>
+
+                        <!-- Bottom Toolbar -->
+                        <Grid Grid.Row="2" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <Button
+                                x:Name="UploadChatImageButton"
+                                Grid.Column="0"
+                                Width="30"
+                                Height="30"
+                                Padding="0"
+                                Background="Transparent"
+                                BorderBrush="{StaticResource AppBorderBrush}"
+                                BorderThickness="1"
+                                Click="UploadChatImageButton_Click"
+                                CornerRadius="15"
+                                IsEnabled="False"
+                                ToolTipService.ToolTip="发送图片（支持 Ctrl+V 粘贴）">
+                                <FontIcon FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" Glyph="&#xE91B;" />
+                            </Button>
+
+                            <TextBlock
+                                x:Name="SendStatusText"
+                                Grid.Column="1"
+                                Margin="6,0"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Center"
+                                FontSize="11.5"
+                                Foreground="{StaticResource TextMutedBrush}"
+                                Text=""
+                                TextTrimming="CharacterEllipsis" />
+
+                            <Button
+                                x:Name="SendMessageButton"
+                                Grid.Column="2"
+                                Width="32"
+                                Height="32"
+                                Padding="0"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Center"
+                                Click="SendMessageButton_Click"
+                                CornerRadius="16"
+                                IsEnabled="False"
+                                Style="{StaticResource PrimaryVioletButtonStyle}"
+                                ToolTipService.ToolTip="发送到企业微信 (Enter)">
+                                <FontIcon FontSize="13" Foreground="#FFFFFF" Glyph="&#xE74A;" />
+                            </Button>
+                        </Grid>
                     </Grid>
-                </Grid>
-            </Border>
+                </Border>
+            </Grid>
         </Grid>
 
         <!-- Column 3: Right Splitter -->
         <controls:VerticalResizeSplitter x:Name="RightPaneSplitter" Grid.Column="3" />
 
-        <!-- Column 4: Contact Profile Details -->
+        <!-- Column 4: Contact Profile Details (Uniform 56px Header) -->
         <Border Grid.Column="4" Background="{StaticResource AppSurfaceBrush}">
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                <StackPanel Padding="18,16" Spacing="14">
-                    <TextBlock FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="企微联系人档案" />
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="56" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
 
-                    <Border
-                        Padding="14"
-                        Background="{StaticResource AppSurfaceAltBrush}"
-                        BorderBrush="{StaticResource AppBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="10">
-                        <StackPanel Spacing="10">
-                            <Grid ColumnSpacing="12">
+                <Border Grid.Row="0" Padding="16,0" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="0,0,0,1">
+                    <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                        <FontIcon FontSize="13.5" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE77B;" />
+                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="基本资料" />
+                    </StackPanel>
+                </Border>
+
+                <StackPanel x:Name="EmptyProfileHint" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Spacing="8">
+                    <Border Width="48" Height="48" HorizontalAlignment="Center" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="12">
+                        <FontIcon FontSize="20" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE77B;" />
+                    </Border>
+                    <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未选择联系人" />
+                </StackPanel>
+
+                <ScrollViewer x:Name="ProfileContentScroll" Grid.Row="1" Padding="16,14" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                    <StackPanel Spacing="14">
+                        <!-- Top 56x56 Avatar & Identity (Exact proportion parity with CustomersPage) -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="58" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Width="56" Height="56" Background="{StaticResource BrandSoftBgBrush}" BorderBrush="{StaticResource BrandSoftBorderBrush}" BorderThickness="1" CornerRadius="10">
+                                <Grid>
+                                    <TextBlock x:Name="ProfileAvatarInitial" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="20" FontWeight="Bold" Foreground="{StaticResource BrandPrimaryBrush}" Text="企" />
+                                    <Image x:Name="ProfileAvatarImage" Stretch="UniformToFill" Visibility="Collapsed" />
+                                </Grid>
+                            </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <TextBlock x:Name="ProfileNameText" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" TextTrimming="CharacterEllipsis" />
+                                    <Border Padding="6,1" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="8">
+                                        <TextBlock x:Name="ProfileTypeText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="联系人" />
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock x:Name="ProfileHeaderCorpText" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="归属企业：-" TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="ProfileHeaderCompanyText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="对方企业：-" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                        <!-- Horizontal Key-Value Rows (Exact proportion parity with CustomersPage) -->
+                        <StackPanel Spacing="11">
+                            <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Text="企微基础资料" />
+
+                            <Grid ColumnSpacing="10">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="46" />
+                                    <ColumnDefinition Width="64" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <Border Width="46" Height="46" Background="{StaticResource BrandSoftBgBrush}" BorderBrush="{StaticResource BrandSoftBorderBrush}" BorderThickness="1" CornerRadius="10">
-                                    <Grid>
-                                        <TextBlock x:Name="ProfileAvatarInitial" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="18" FontWeight="Bold" Foreground="{StaticResource BrandPrimaryBrush}" Text="企" />
-                                        <Image x:Name="ProfileAvatarImage" Stretch="UniformToFill" Visibility="Collapsed" />
-                                    </Grid>
-                                </Border>
-                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-                                    <TextBlock x:Name="ProfileNameText" FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="未选择联系人" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="ProfileTypeText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="请在左侧选择已导入联系人" />
-                                </StackPanel>
+                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="归属企业" />
+                                <TextBlock x:Name="ProfileOwnerCorpText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="-" TextWrapping="Wrap" />
                             </Grid>
 
-                            <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="64" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="备注姓名" />
+                                <TextBlock x:Name="ProfileRemarkText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="-" TextWrapping="Wrap" />
+                            </Grid>
 
-                            <StackPanel Spacing="6">
-                                <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="归属我方企业" />
-                                <TextBlock x:Name="ProfileOwnerCorpText" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" TextWrapping="Wrap" />
-                            </StackPanel>
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="64" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="企业职位" />
+                                <TextBlock x:Name="ProfileCompanyText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="-" TextWrapping="Wrap" />
+                            </Grid>
 
-                            <StackPanel Spacing="6">
-                                <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="备注 / 真实姓名" />
-                                <TextBlock x:Name="ProfileRemarkText" FontSize="12.5" Foreground="{StaticResource TextPrimaryBrush}" Text="-" TextWrapping="Wrap" />
-                            </StackPanel>
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="64" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="手机邮箱" />
+                                <TextBlock x:Name="ProfilePhoneText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="-" TextWrapping="Wrap" />
+                            </Grid>
 
-                            <StackPanel Spacing="6">
-                                <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="对方企业 / 职位" />
-                                <TextBlock x:Name="ProfileCompanyText" FontSize="12.5" Foreground="{StaticResource TextPrimaryBrush}" Text="-" TextWrapping="Wrap" />
-                            </StackPanel>
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="64" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="客户描述" />
+                                <TextBlock x:Name="ProfileDescText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="-" TextWrapping="Wrap" />
+                            </Grid>
 
-                            <StackPanel Spacing="6">
-                                <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="手机 / 邮箱" />
-                                <TextBlock x:Name="ProfilePhoneText" FontSize="12.5" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="-" TextWrapping="Wrap" />
-                            </StackPanel>
+                            <Border Height="1" Margin="0,3" Background="{StaticResource AppBorderSubtleBrush}" />
 
-                            <StackPanel Spacing="6">
-                                <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="描述备注" />
-                                <TextBlock x:Name="ProfileDescText" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="-" TextWrapping="Wrap" />
-                            </StackPanel>
+                            <!-- Bottom Tinted Metadata Card (Matches CustomersPage bottom card) -->
+                            <Border Padding="14" Background="{StaticResource BrandCardTintBrush}" BorderBrush="{StaticResource BrandSoftBorderBrush}" BorderThickness="1" CornerRadius="10">
+                                <StackPanel Spacing="7">
+                                    <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="标识与会话" />
+                                    <TextBlock x:Name="ProfileUserIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="user_id: -" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="ProfileCorpIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="corp_id: -" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="ProfileConvIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="conv_id: -" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="ProfileStatsText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="本地消息: 0" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
-                    </Border>
-
-                    <!-- Account & Session Metadata Card -->
-                    <Border
-                        Padding="14"
-                        Background="{StaticResource AppSurfaceAltBrush}"
-                        BorderBrush="{StaticResource AppBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="10">
-                        <StackPanel Spacing="8">
-                            <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="账号与会话信息" />
-                            <TextBlock x:Name="ProfileUserIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="user_id: -" TextWrapping="Wrap" />
-                            <TextBlock x:Name="ProfileCorpIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="corp_id: -" TextWrapping="Wrap" />
-                            <TextBlock x:Name="ProfileConvIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="conv_id: -" TextWrapping="Wrap" />
-                            <TextBlock x:Name="ProfileStatsText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="本地消息数: 0" />
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-            </ScrollViewer>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
         </Border>
     </Grid>
 </Page>

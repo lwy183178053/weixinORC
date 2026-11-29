@@ -32,12 +32,14 @@ namespace Client.Pages
         private string _simDownMediaPath = string.Empty;
         private string _lastPendingDownlinkId = string.Empty;
         private int _activeTabIndex;
-        private bool _isInitializingUi;
+        private bool _isComponentReady;
+        private bool _isInitializingUi = true;
         private bool _hasLoadedConfigIntoFields;
 
         public ConnectorBridgePage()
         {
             InitializeComponent();
+            _isComponentReady = true;
             NavigationCacheMode = NavigationCacheMode.Required;
             ImLogListView.ItemsSource = _imLogs;
             SimTrafficListView.ItemsSource = _simTraffic;
@@ -199,7 +201,7 @@ namespace Client.Pages
 
         private void ImLogFilterCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (!_isInitializingUi) ApplyImLogFilter();
+            if (_isComponentReady && !_isInitializingUi) ApplyImLogFilter();
         }
 
         private void LoadExistingSimTraffic()
@@ -214,6 +216,12 @@ namespace Client.Pages
 
         private void ApplySimTrafficFilter(bool autoSelectLatest = false)
         {
+            if (!_isComponentReady || SimTrafficListView is null || EmptySimTrafficHint is null ||
+                SelectedPacketHeaderText is null || SelectedPacketJsonText is null)
+            {
+                return;
+            }
+
             string filter = ((SimTrafficFilterCombo?.SelectedItem as ComboBoxItem)?.Tag as string) ?? "ALL";
             bool showHb = SimShowHeartbeatCheck?.IsChecked == true;
             string? prevSelectedId = (SimTrafficListView.SelectedItem as MockImTrafficItem)?.Id;
@@ -250,12 +258,13 @@ namespace Client.Pages
 
         private void SimTrafficFilter_Changed(object sender, RoutedEventArgs e)
         {
-            if (!_isInitializingUi) ApplySimTrafficFilter(autoSelectLatest: false);
+            if (_isComponentReady && !_isInitializingUi) ApplySimTrafficFilter(autoSelectLatest: false);
         }
 
         private void SimTrafficListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (SimTrafficListView.SelectedItem is MockImTrafficItem item)
+            if (!_isComponentReady) return;
+            if (SimTrafficListView?.SelectedItem is MockImTrafficItem item)
             {
                 ShowPacketInspector(item);
             }

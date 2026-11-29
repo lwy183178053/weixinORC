@@ -1667,7 +1667,7 @@ namespace Client.Services.WeChat4Db
         private void ScheduleDebouncedTargetedSync(string reason)
         {
             CancellationToken rootToken;
-            CancellationTokenSource debounceCts;
+            CancellationToken debounceToken;
             TimeSpan delay;
             lock (_watcherLock)
             {
@@ -1688,17 +1688,18 @@ namespace Client.Services.WeChat4Db
                 if (_debounceCts is not null)
                 {
                     try { _debounceCts.Cancel(); } catch { }
-                    _debounceCts.Dispose();
+                    try { _debounceCts.Dispose(); } catch { }
                 }
-                debounceCts = CancellationTokenSource.CreateLinkedTokenSource(rootToken);
+                var debounceCts = CancellationTokenSource.CreateLinkedTokenSource(rootToken);
                 _debounceCts = debounceCts;
+                debounceToken = debounceCts.Token;
             }
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(delay, debounceCts.Token);
+                    await Task.Delay(delay, debounceToken);
                     lock (_watcherLock)
                     {
                         _debounceBurstStartedUtc = DateTimeOffset.MinValue;
@@ -1712,7 +1713,7 @@ namespace Client.Services.WeChat4Db
                         syncCustomers: true,
                         syncGroups: true,
                         isBackgroundAuto: true,
-                        ct: debounceCts.Token);
+                        ct: debounceToken);
 
                     if (ok && report is not null)
                     {
@@ -1727,12 +1728,13 @@ namespace Client.Services.WeChat4Db
                     }
                 }
                 catch (OperationCanceledException) { }
+                catch (ObjectDisposedException) { }
                 catch (Exception ex)
                 {
                     AppServices.Logs.Warn("WX4-WATCH", $"自动监听同步异常：{ex.Message}");
                     UpdateWatchStatus(BuildIdleWatchStatusText());
                 }
-            }, debounceCts.Token);
+            }, debounceToken);
         }
 
         private string BuildIdleWatchStatusText()

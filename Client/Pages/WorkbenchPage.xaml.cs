@@ -264,15 +264,6 @@ namespace Client.Pages
             try
             {
                 string normalized = AppSettingsService.NormalizeWorkbenchSection(tag);
-                _activeTag = normalized;
-                UpdateRailVisuals();
-
-                if (persist && !string.Equals(AppServices.Settings.Current.LastWorkbenchSection, normalized, StringComparison.OrdinalIgnoreCase))
-                {
-                    AppServices.Settings.Current.LastWorkbenchSection = normalized;
-                    AppServices.Settings.Save();
-                }
-
                 (Type pageType, string title) = normalized switch
                 {
                     "customers" => (typeof(CustomersPage), "微信 · 微信个人"),
@@ -285,17 +276,44 @@ namespace Client.Pages
                     _ => (typeof(WeChatSyncPage), "监控 · 双端实时监听")
                 };
 
-                ActiveTabTitleText.Text = title;
                 if (WorkspaceFrame.CurrentSourcePageType != pageType)
                 {
                     bool hadPage = WorkspaceFrame.CurrentSourcePageType is not null;
                     _tabFadeStoryboard?.Stop();
                     WorkspaceFrame.Opacity = 1.0;
-                    WorkspaceFrame.Navigate(pageType, null, new SuppressNavigationTransitionInfo());
+                    try
+                    {
+                        WorkspaceFrame.Navigate(pageType, null, new SuppressNavigationTransitionInfo());
+                    }
+                    catch (Exception navEx)
+                    {
+                        AppServices.Logs.Error("UI", $"页面导航失败 ({normalized} -> {pageType.Name})：{navEx}");
+                        if (pageType != typeof(CustomersPage))
+                        {
+                            normalized = "customers";
+                            title = "微信 · 微信个人";
+                            WorkspaceFrame.Navigate(typeof(CustomersPage), null, new SuppressNavigationTransitionInfo());
+                            ShowToast($"打开页面失败，已自动回退到微信个人页：{navEx.Message}", isError: true);
+                        }
+                        else
+                        {
+                            throw;
+                        }
+                    }
                     if (hadPage)
                     {
                         PlaySubtleTabFade();
                     }
+                }
+
+                _activeTag = normalized;
+                ActiveTabTitleText.Text = title;
+                UpdateRailVisuals();
+
+                if (persist && !string.Equals(AppServices.Settings.Current.LastWorkbenchSection, normalized, StringComparison.OrdinalIgnoreCase))
+                {
+                    AppServices.Settings.Current.LastWorkbenchSection = normalized;
+                    AppServices.Settings.Save();
                 }
             }
             finally

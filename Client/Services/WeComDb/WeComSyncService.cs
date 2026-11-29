@@ -271,13 +271,20 @@ namespace Client.Services.WeComDb
                         if (_wasProcessRunning && !runningNow)
                         {
                             _wasProcessRunning = false;
-                            UpdateStatus("企业微信进程已退出");
+                            UpdateStatus("企业微信进程已退出（离线缓存可用）");
                             EventDetected?.Invoke(new WeComEvent { EventKind = "logout" });
                             continue;
                         }
+                        bool justRestarted = !_wasProcessRunning && runningNow;
                         _wasProcessRunning = runningNow;
 
                         if (!runningNow) continue;
+                        if (justRestarted)
+                        {
+                            // Wait briefly for WXWork to finish reopening its SQLite files after restart
+                            await Task.Delay(1500, cts.Token);
+                            _activeKey = null;
+                        }
 
                         await _gate.WaitAsync(cts.Token);
                         try
@@ -286,8 +293,9 @@ namespace Client.Services.WeComDb
                             var newest = ResolveTargetAccount();
                             if (newest is not null &&
                                 (_activeAccount is null ||
-                                 !string.Equals(newest.AccountId, _activeAccount.AccountId, StringComparison.OrdinalIgnoreCase) &&
-                                 newest.LastModified > _activeAccount.LastModified.AddSeconds(2)))
+                                 justRestarted ||
+                                 (!string.Equals(newest.AccountId, _activeAccount.AccountId, StringComparison.OrdinalIgnoreCase) &&
+                                  newest.LastModified > _activeAccount.LastModified.AddSeconds(2))))
                             {
                                 _activeAccount = newest;
                                 _activeKey = null;
@@ -296,7 +304,12 @@ namespace Client.Services.WeComDb
                                 AttachFileWatcher();
                             }
 
-                            await RefreshUnlockedAsync(forceRefresh: false, emitEvents: true, cts.Token);
+                            await RefreshUnlockedAsync(forceRefresh: justRestarted, emitEvents: !justRestarted, cts.Token);
+                            if (justRestarted)
+                            {
+                                await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, cts.Token);
+                                AccountsUpdated?.Invoke();
+                            }
                         }
                         finally
                         {
@@ -376,24 +389,25 @@ namespace Client.Services.WeComDb
                 return;
             }
 
-            CancellationTokenSource? linked;
+            CancellationToken token;
             lock (_watchLock)
             {
                 if (_watchCts is null || _watchCts.IsCancellationRequested) return;
                 try { _debounceCts?.Cancel(); _debounceCts?.Dispose(); } catch { }
-                linked = CancellationTokenSource.CreateLinkedTokenSource(_watchCts.Token);
+                var linked = CancellationTokenSource.CreateLinkedTokenSource(_watchCts.Token);
                 _debounceCts = linked;
+                token = linked.Token;
             }
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(750, linked.Token);
-                    await _gate.WaitAsync(linked.Token);
+                    await Task.Delay(750, token);
+                    await _gate.WaitAsync(token);
                     try
                     {
-                        await RefreshUnlockedAsync(forceRefresh: false, emitEvents: true, linked.Token);
+                        await RefreshUnlockedAsync(forceRefresh: false, emitEvents: true, token);
                     }
                     finally
                     {
@@ -401,11 +415,12 @@ namespace Client.Services.WeComDb
                     }
                 }
                 catch (OperationCanceledException) { }
+                catch (ObjectDisposedException) { }
                 catch (Exception ex)
                 {
                     AppServices.Logs.Warn("WECOM", $"企业微信实时变化处理异常：{ex.Message}");
                 }
-            }, linked.Token);
+            }, token);
         }
 
         private WeComAccountDir? ResolveTargetAccount()

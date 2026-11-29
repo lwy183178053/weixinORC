@@ -1146,7 +1146,7 @@ namespace Client.Services
                 }
             }
 
-            // 2. Call Server AI endpoint with Q&A few-shot examples + compact group context + knowledge base + optional multimodal images
+            // 2. Call local direct LLM with Q&A few-shot examples + compact group context + optional multimodal images
             var payloads = enabledExamples.Select(e => new AutoReplyExamplePayload
             {
                 Category = e.Category,

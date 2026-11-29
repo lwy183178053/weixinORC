@@ -1,5 +1,6 @@
 using Client.Services.WeChat4Db;
 using Client.Services.WeComDb;
+using Client.Services.ZhimeiConnector;
 
 namespace Client.Services
 {
@@ -15,6 +16,8 @@ namespace Client.Services
         public static WeChat4SyncService WeChat4Sync { get; } = new();
         public static WeComSyncService WeComSync { get; } = new();
         public static LocalConnectorBridgeService LocalBridge { get; } = new();
+        public static ZhimeiImConnectorService ZhimeiConnector { get; } = new();
+        public static SystemTrayService Tray { get; } = new();
         public static GroupAutoReplyService GroupAutoReply { get; } = new();
         public static WeChatFriendAutoAcceptService FriendAutoAccept { get; } = new();
         public static LocalAiWorkspaceStore AiWorkspace { get; } = new();

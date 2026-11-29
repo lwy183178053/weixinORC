@@ -13,7 +13,6 @@ namespace Client.Pages
         public static WorkbenchPage? Current { get; private set; }
 
         private string _activeTag = "customers";
-        private bool _isLoggingOut;
         private Storyboard? _tabFadeStoryboard;
         private Storyboard? _toastFadeStoryboard;
         private CancellationTokenSource? _toastDismissCts;
@@ -37,6 +36,7 @@ namespace Client.Pages
             Loaded -= WorkbenchPage_Loaded;
             AppServices.Settings.ThemeChanged += OnThemeChanged;
             AppServices.WeChat4Sync.AutoSyncStatusChanged += OnAutoSyncStatusChanged;
+            AppServices.Backend.DirectAi.SettingsChanged += OnLocalAiSettingsChanged;
             MainWindow.Instance?.SetDragRegion(WorkbenchDragRegion);
             RefreshHeaderAndFooter();
             UpdateThemeToggleVisual(AppServices.Settings.IsDarkMode);
@@ -51,6 +51,7 @@ namespace Client.Pages
         {
             AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeChat4Sync.AutoSyncStatusChanged -= OnAutoSyncStatusChanged;
+            AppServices.Backend.DirectAi.SettingsChanged -= OnLocalAiSettingsChanged;
             _toastDismissCts?.Cancel();
             _toastDismissCts?.Dispose();
             _toastDismissCts = null;
@@ -220,19 +221,37 @@ namespace Client.Pages
             ToolTipService.SetToolTip(ThemeToggleButton, isDark ? "切换到明亮模式" : "切换到黑夜模式");
         }
 
+        private void OnLocalAiSettingsChanged()
+        {
+            DispatcherQueue.TryEnqueue(RefreshHeaderAndFooter);
+        }
+
         private void RefreshHeaderAndFooter()
         {
+            AppServices.Backend.RefreshLocalIdentity();
             var employee = AppServices.Backend.CurrentEmployee;
-            string host = AppServices.Backend.BaseUrl.Replace("http://", "").Replace("https://", "");
-            TopBackendText.Text = "服务已连接";
-            ToolTipService.SetToolTip(TopServerBadge, $"当前服务地址：{host}");
+            var ai = AppServices.Backend.DirectAi;
+
+            if (ai.IsConfigured)
+            {
+                string modelShort = ai.Current.Model.Length > 20 ? ai.Current.Model[..20] + "…" : ai.Current.Model;
+                TopBackendText.Text = $"大模型直连 · {modelShort}";
+                TopAiDot.Fill = (Brush)Application.Current.Resources["SuccessTextBrush"];
+                ToolTipService.SetToolTip(TopServerBadge, $"本地免后端模式 · 当前直连模型：{ai.Current.Model}（点击修改大模型设置）");
+            }
+            else
+            {
+                TopBackendText.Text = "本地模式 · 配置大模型";
+                TopAiDot.Fill = (Brush)Application.Current.Resources["WarningTextBrush"];
+                ToolTipService.SetToolTip(TopServerBadge, "本地免后端单机运行中 · 点击配置 OpenAI 兼容大模型");
+            }
 
             if (employee is not null)
             {
-                string display = string.IsNullOrWhiteSpace(employee.DisplayName) ? employee.Account : employee.DisplayName;
-                TopEmployeeNameText.Text = $"{display} ({employee.Account})";
-                EmployeeInitialText.Text = display.Length > 0 ? display[..1].ToUpperInvariant() : "E";
-                FooterEmployeeText.Text = $"员工 ID: {employee.EmployeeId}";
+                string display = string.IsNullOrWhiteSpace(employee.DisplayName) ? "本地工作台" : employee.DisplayName;
+                TopEmployeeNameText.Text = display;
+                EmployeeInitialText.Text = display.Length > 0 ? display[..1].ToUpperInvariant() : "本";
+                FooterEmployeeText.Text = "单机免后端模式 · 本地全量存储";
             }
 
             FooterOcrText.Text = AppServices.WeChat4Sync.WatchStatusText;
@@ -245,6 +264,8 @@ namespace Client.Pages
                 SwitchSection(tag);
             }
         }
+
+        public void OpenConnectorPanel() => SwitchSection("bridge", persist: true);
 
         public void SwitchSection(string tag, bool persist = true)
         {
@@ -266,7 +287,7 @@ namespace Client.Pages
                 "wecom_groups" => (typeof(WeComGroupsPage), "微信 · 企微群聊"),
                 "ai" => (typeof(AiAssistantPage), "监控 · AI 助手"),
                 "autoreply" => (typeof(AutoReplyPage), "监控 · 自动回复"),
-                "bridge" => (typeof(ConnectorBridgePage), "接口 · 双端口服务 (8990 / 8989)"),
+                "bridge" => (typeof(ConnectorBridgePage), "接口 · 智美 IM 连接器"),
                 _ => (typeof(WeChatSyncPage), "监控 · 双端实时监听")
             };
 
@@ -339,12 +360,18 @@ namespace Client.Pages
             AppServices.Settings.ToggleTheme();
         }
 
-        private async void SettingsButton_Click(object sender, RoutedEventArgs e)
+        private void SettingsButton_Click(object sender, RoutedEventArgs e) =>
+            _ = OpenSettingsDialogAsync("general");
+
+        private void OpenAiSettingsBadge_Click(object sender, RoutedEventArgs e) =>
+            _ = OpenSettingsDialogAsync("ai");
+
+        public async Task OpenSettingsDialogAsync(string initialCategory = "general")
         {
             if (!AppServices.TryBeginModalDialog()) return;
             try
             {
-                var dialog = new SettingsDialog
+                var dialog = new SettingsDialog(initialCategory)
                 {
                     XamlRoot = XamlRoot,
                     RequestedTheme = AppServices.Settings.CurrentElementTheme
@@ -362,31 +389,9 @@ namespace Client.Pages
             }
         }
 
-        private async void LogoutButton_Click(object sender, RoutedEventArgs e)
+        private void MinimizeToTrayRailButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoggingOut) return;
-            _isLoggingOut = true;
-            try
-            {
-                AppServices.GroupAutoReply.ResetRuntimeStateForLogout();
-                AppServices.FriendAutoAccept.StopWatching();
-                AppServices.WeChat4Sync.ResetAccountCachesForLogout();
-                await AppServices.Backend.LogoutAsync();
-                CustomersPage.ClearSessionLocalState();
-                // Evict all cached workspace pages so switching accounts starts with a clean slate.
-                WorkspaceFrame.CacheSize = 0;
-                WorkspaceFrame.Content = null;
-                WorkspaceFrame.CacheSize = 8;
-                MainWindow.Instance?.ShowLoginView();
-            }
-            catch (Exception ex)
-            {
-                AppServices.Logs.Error("AUTH", $"退出登录异常：{ex.Message}");
-            }
-            finally
-            {
-                _isLoggingOut = false;
-            }
+            MainWindow.Instance?.MinimizeToTray();
         }
     }
 }

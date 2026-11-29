@@ -74,6 +74,39 @@ namespace Client.Services.WeChat4Db
         public Dictionary<string, string> LabelNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, WeChatSessionState> SessionStates { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public static bool IsWeComGroupUsername(string? username) =>
+            !string.IsNullOrWhiteSpace(username) &&
+            username.Trim().EndsWith("@im.chatroom", StringComparison.OrdinalIgnoreCase);
+
+        public static bool IsGroupUsername(string? username) =>
+            !string.IsNullOrWhiteSpace(username) &&
+            (username.Trim().EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase) ||
+             username.Trim().EndsWith("@im.chatroom", StringComparison.OrdinalIgnoreCase));
+
+        public static bool IsWeComContactUsername(string? username) =>
+            !string.IsNullOrWhiteSpace(username) &&
+            (username.Trim().EndsWith("@openim", StringComparison.OrdinalIgnoreCase) ||
+             username.Trim().EndsWith("@kefu.openim", StringComparison.OrdinalIgnoreCase));
+
+        public static string ClassifyNativeIdKind(string? username)
+        {
+            if (string.IsNullOrWhiteSpace(username)) return "unknown";
+            string u = username.Trim();
+            if (u.EndsWith("@openim", StringComparison.OrdinalIgnoreCase) ||
+                u.EndsWith("@kefu.openim", StringComparison.OrdinalIgnoreCase)) return "openim";
+            if (u.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase)) return "wxid";
+            if (u.StartsWith("v3_", StringComparison.OrdinalIgnoreCase) ||
+                u.StartsWith("v4_", StringComparison.OrdinalIgnoreCase)) return "encrypted_v3_v4";
+            return "custom_wx_id";
+        }
+
+        public WeChat4Contact? FindContact(string? username) =>
+            !string.IsNullOrWhiteSpace(username) && _allContactsByUsername.TryGetValue(username.Trim(), out var c)
+                ? c
+                : null;
+
+        public IReadOnlyCollection<WeChat4Contact> AllContacts => _allContactsByUsername.Values;
+
         private readonly Dictionary<string, WeChat4Contact> _allContactsByUsername = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, WeChat4Contact> _allContactsByRowId = new(StringComparer.Ordinal);
         private readonly Dictionary<string, HashSet<string>> _groupMemberSet = new(StringComparer.OrdinalIgnoreCase);
@@ -305,14 +338,16 @@ namespace Client.Services.WeChat4Db
 
                         var tagList = ResolveLabelList(rawLabels);
                         string tags = string.Join(", ", tagList);
-                        bool isGroup = username.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase);
+                        bool isWeComGroup = IsWeComGroupUsername(username);
+                        bool isGroup = IsGroupUsername(username);
+                        bool isWeComContact = IsWeComContactUsername(username);
                         bool isOfficial = username.StartsWith("gh_", StringComparison.OrdinalIgnoreCase) || (verifyFlag & 8) != 0;
                         bool isSystem = SystemUsernames.Contains(username) || username.StartsWith("fake_", StringComparison.OrdinalIgnoreCase);
 
                         bool isSelf = !string.IsNullOrWhiteSpace(SelfWxid) &&
                                       username.Equals(SelfWxid, StringComparison.OrdinalIgnoreCase);
                         bool isFriend = table == "contact" && !isGroup && !isOfficial && !isSystem && !isSelf &&
-                                        (localType == 0 || localType == 1 || localType == 3 || localType == 5 || !string.IsNullOrWhiteSpace(remark));
+                                        (isWeComContact || localType == 0 || localType == 1 || localType == 3 || localType == 5 || !string.IsNullOrWhiteSpace(remark));
 
                         var contact = new WeChat4Contact
                         {
@@ -333,6 +368,8 @@ namespace Client.Services.WeChat4Db
                             LocalType = localType,
                             IsFriend = isFriend,
                             IsGroup = isGroup,
+                            IsWeComContact = isWeComContact,
+                            IsWeComGroup = isWeComGroup,
                             IsOfficial = isOfficial,
                             IsSystem = isSystem
                         };
@@ -397,7 +434,7 @@ namespace Client.Services.WeChat4Db
                     while (r.Read())
                     {
                         string username = GetColString(r, "username", "user_name");
-                        if (string.IsNullOrWhiteSpace(username) || !username.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase))
+                        if (!IsGroupUsername(username))
                             continue;
 
                         string id = GetColString(r, "id");
@@ -432,6 +469,7 @@ namespace Client.Services.WeChat4Db
                 catch { }
 
                 var membersByRoom = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var unresolvedByRoom = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 if (tables.Contains("chatroom_member"))
                 {
                     try
@@ -444,7 +482,11 @@ namespace Client.Services.WeChat4Db
                             string roomId = GetColString(r, "room_id");
                             string memId = GetColString(r, "member_id");
                             if (!roomById.TryGetValue(roomId, out var roomInfo)) continue;
-                            if (!_allContactsByRowId.TryGetValue(memId, out var memContact)) continue;
+                            if (!_allContactsByRowId.TryGetValue(memId, out var memContact))
+                            {
+                                unresolvedByRoom[roomInfo.Username] = unresolvedByRoom.GetValueOrDefault(roomInfo.Username) + 1;
+                                continue;
+                            }
 
                             if (!membersByRoom.TryGetValue(roomInfo.Username, out var list))
                             {
@@ -457,21 +499,39 @@ namespace Client.Services.WeChat4Db
                     catch { }
                 }
 
+                var addedGroupUsernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var kv in roomById.Values)
                 {
                     var memberUsernames = membersByRoom.TryGetValue(kv.Username, out var rawMembers)
                         ? rawMembers.Distinct(StringComparer.OrdinalIgnoreCase).ToList()
                         : [];
 
+                    // Also merge any member usernames seen in chat_room.ext_buffer if chatroom_member missed them
+                    foreach (string extKey in kv.MemberNicks.Keys)
+                    {
+                        if (!string.IsNullOrWhiteSpace(extKey) &&
+                            !memberUsernames.Contains(extKey, StringComparer.OrdinalIgnoreCase))
+                        {
+                            memberUsernames.Add(extKey);
+                        }
+                    }
+
                     _groupMemberSet[kv.Username] = new HashSet<string>(memberUsernames, StringComparer.OrdinalIgnoreCase);
                     var members = new List<WeChat4GroupMember>(memberUsernames.Count);
                     string myNick = string.Empty;
+                    bool hasWeComMembers = false;
+                    bool hasEncryptedMembers = false;
 
                     foreach (var mWxid in memberUsernames)
                     {
                         _allContactsByUsername.TryGetValue(mWxid, out var mc);
                         kv.MemberNicks.TryGetValue(mWxid, out var gNick);
                         gNick ??= string.Empty;
+
+                        bool mIsWeCom = IsWeComContactUsername(mWxid);
+                        if (mIsWeCom) hasWeComMembers = true;
+                        string idKind = ClassifyNativeIdKind(mWxid);
+                        if (idKind == "encrypted_v3_v4") hasEncryptedMembers = true;
 
                         if (!string.IsNullOrWhiteSpace(SelfWxid) && mWxid.Equals(SelfWxid, StringComparison.OrdinalIgnoreCase))
                         {
@@ -489,9 +549,22 @@ namespace Client.Services.WeChat4Db
                             Region = mc?.Region ?? string.Empty,
                             Signature = mc?.Signature ?? string.Empty,
                             Role = !string.IsNullOrWhiteSpace(kv.Owner) && mWxid.Equals(kv.Owner, StringComparison.OrdinalIgnoreCase) ? "群主" : string.Empty,
-                            AvatarUrl = mc?.AvatarUrl ?? string.Empty
+                            AvatarUrl = mc?.AvatarUrl ?? string.Empty,
+                            IsFriend = mc?.IsFriend ?? false,
+                            IsWeComContact = mIsWeCom,
+                            NativeIdKind = idKind
                         });
                     }
+
+                    int unresolvedCount = unresolvedByRoom.GetValueOrDefault(kv.Username);
+                    bool isFullSnapshot = members.Count > 0 && unresolvedCount == 0 && !hasEncryptedMembers;
+                    string snapshotNote = isFullSnapshot
+                        ? string.Empty
+                        : (members.Count == 0
+                            ? "本地 chatroom_member 尚未缓存该群成员，请先在桌面微信打开该群"
+                            : unresolvedCount > 0
+                                ? $"有 {unresolvedCount} 条成员关联未在本地通讯录命中"
+                                : "含加密临时成员标识(v3/v4)");
 
                     string groupName = kv.DisplayName;
                     if (string.IsNullOrWhiteSpace(groupName))
@@ -499,7 +572,9 @@ namespace Client.Services.WeChat4Db
                         var sampleNames = members.Take(3).Select(m => m.DisplayName).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
                         groupName = sampleNames.Count > 0
                             ? string.Join("、", sampleNames)
-                            : kv.Username.Replace("@chatroom", "", StringComparison.OrdinalIgnoreCase);
+                            : kv.Username
+                                .Replace("@im.chatroom", "", StringComparison.OrdinalIgnoreCase)
+                                .Replace("@chatroom", "", StringComparison.OrdinalIgnoreCase);
                     }
 
                     _allContactsByUsername.TryGetValue(kv.Username, out var roomContactForAvatar);
@@ -511,8 +586,38 @@ namespace Client.Services.WeChat4Db
                         Announcement = kv.Announcement,
                         AvatarUrl = roomContactForAvatar?.AvatarUrl ?? string.Empty,
                         MemberCount = members.Count,
-                        Members = members
+                        Members = members,
+                        IsWeComGroup = IsWeComGroupUsername(kv.Username),
+                        HasWeComMembers = hasWeComMembers,
+                        IsFullSnapshot = isFullSnapshot,
+                        SnapshotNote = snapshotNote
                     });
+                    addedGroupUsernames.Add(kv.Username);
+                }
+
+                // Fallback: capture any @im.chatroom or @chatroom present in contact table but absent from chat_room
+                foreach (var c in _allContactsByUsername.Values)
+                {
+                    if (!c.IsGroup || addedGroupUsernames.Contains(c.Username)) continue;
+                    string gName = !string.IsNullOrWhiteSpace(c.Remark) ? c.Remark
+                        : !string.IsNullOrWhiteSpace(c.NickName) ? c.NickName
+                        : c.Username.Replace("@im.chatroom", "", StringComparison.OrdinalIgnoreCase)
+                                    .Replace("@chatroom", "", StringComparison.OrdinalIgnoreCase);
+                    announcementByRoom.TryGetValue(c.Username, out var fbAnn);
+                    Groups.Add(new WeChat4Group
+                    {
+                        Username = c.Username,
+                        GroupName = gName,
+                        Announcement = fbAnn ?? string.Empty,
+                        AvatarUrl = c.AvatarUrl,
+                        MemberCount = 0,
+                        Members = [],
+                        IsWeComGroup = IsWeComGroupUsername(c.Username),
+                        HasWeComMembers = IsWeComGroupUsername(c.Username),
+                        IsFullSnapshot = false,
+                        SnapshotNote = "仅从 contact 表识别到该群，chat_room 尚未缓存完整成员列表"
+                    });
+                    addedGroupUsernames.Add(c.Username);
                 }
             }
         }
@@ -589,6 +694,29 @@ namespace Client.Services.WeChat4Db
                         g.IsHidden = isHidden;
                         g.IsPinned = isPinned;
                         g.Draft = draft;
+                    }
+                    else if (IsGroupUsername(username))
+                    {
+                        // Capture newly-active @im.chatroom or @chatroom sessions that haven't been flushed into chat_room yet
+                        var fbGroup = new WeChat4Group
+                        {
+                            Username = username,
+                            GroupName = username
+                                .Replace("@im.chatroom", "", StringComparison.OrdinalIgnoreCase)
+                                .Replace("@chatroom", "", StringComparison.OrdinalIgnoreCase),
+                            IsWeComGroup = IsWeComGroupUsername(username),
+                            HasWeComMembers = IsWeComGroupUsername(username),
+                            IsFullSnapshot = false,
+                            SnapshotNote = "仅从 SessionTable 识别到该群，尚未同步完整成员列表",
+                            LastMessageSummary = summary,
+                            LastMessageTime = effectiveLastTime,
+                            UnreadCount = unreadCount,
+                            IsHidden = isHidden,
+                            IsPinned = isPinned,
+                            Draft = draft
+                        };
+                        Groups.Add(fbGroup);
+                        groupMap[username] = fbGroup;
                     }
                 }
             }
@@ -760,7 +888,7 @@ namespace Client.Services.WeChat4Db
         {
             string table = MsgTableFor(sessionUsername);
             var all = new List<WeChat4Message>();
-            bool isGroup = sessionUsername.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase);
+            bool isGroup = IsGroupUsername(sessionUsername);
 
             for (int shard = 0; shard < _msgDbs.Count; shard++)
             {
@@ -843,10 +971,15 @@ namespace Client.Services.WeChat4Db
 
                         bool mentionedSelf = false;
                         bool mentionedAll = false;
-                        if (isGroup && !isOutgoing && !isSystemEvent && rawSource is not null)
+                        List<string> atUsernames = [];
+                        if (isGroup && !isSystemEvent && rawSource is not null)
                         {
                             string sourceText = DecodeContent(rawSource, null);
-                            ParseAtMentionFlags(sourceText, SelfWxid, out mentionedSelf, out mentionedAll);
+                            ParseAtMentionFlags(sourceText, SelfWxid, out mentionedSelf, out mentionedAll, atUsernames);
+                            if (isOutgoing)
+                            {
+                                mentionedSelf = false;
+                            }
                         }
 
                         string senderName = isSystemEvent
@@ -872,6 +1005,7 @@ namespace Client.Services.WeChat4Db
                             IsOutgoing = isOutgoing,
                             MentionedSelf = mentionedSelf,
                             MentionedAll = mentionedAll,
+                            AtUsernames = atUsernames,
                             IsSystemEvent = isSystemEvent,
                             ReferencedServerId = refSvrId,
                             ReferencedMsgType = refMsgType,
@@ -915,7 +1049,7 @@ namespace Client.Services.WeChat4Db
             if (!long.TryParse(serverId.Trim(), out long svrId) || svrId == 0) return null;
 
             string table = MsgTableFor(sessionUsername);
-            bool isGroup = sessionUsername.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase);
+            bool isGroup = IsGroupUsername(sessionUsername);
 
             for (int shard = _msgDbs.Count - 1; shard >= 0; shard--)
             {
@@ -996,7 +1130,7 @@ namespace Client.Services.WeChat4Db
             string probe = expectedNorm.Length > 32 ? expectedNorm[..32] : expectedNorm;
 
             string table = MsgTableFor(sessionUsername);
-            bool isGroup = sessionUsername.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase);
+            bool isGroup = IsGroupUsername(sessionUsername);
 
             for (int shard = _msgDbs.Count - 1; shard >= 0; shard--)
             {
@@ -1068,7 +1202,12 @@ namespace Client.Services.WeChat4Db
             return sb.ToString();
         }
 
-        private static void ParseAtMentionFlags(string sourceXml, string selfWxid, out bool mentionedSelf, out bool mentionedAll)
+        private static void ParseAtMentionFlags(
+            string sourceXml,
+            string selfWxid,
+            out bool mentionedSelf,
+            out bool mentionedAll,
+            List<string>? atUsernames = null)
         {
             mentionedSelf = false;
             mentionedAll = false;
@@ -1083,6 +1222,10 @@ namespace Client.Services.WeChat4Db
             string list = sourceXml[start..end].Replace("<![CDATA[", "").Replace("]]>", "");
             foreach (string raw in list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
+                if (atUsernames is not null && !atUsernames.Contains(raw, StringComparer.OrdinalIgnoreCase))
+                {
+                    atUsernames.Add(raw);
+                }
                 if (raw.Equals("notify@all", StringComparison.OrdinalIgnoreCase))
                 {
                     mentionedAll = true;
@@ -1280,7 +1423,7 @@ namespace Client.Services.WeChat4Db
 
             bool recognizable = string.IsNullOrEmpty(sender) &&
                 (maybe.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase) ||
-                 maybe.EndsWith("@openim", StringComparison.OrdinalIgnoreCase));
+                 IsWeComContactUsername(maybe));
 
             if (known || recognizable)
             {

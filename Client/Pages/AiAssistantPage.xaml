@@ -255,7 +255,7 @@
                                 HorizontalAlignment="Center"
                                 FontSize="12"
                                 Foreground="{StaticResource WarningTextBrush}"
-                                Text="AI 服务暂未启用，请联系管理员配置。" />
+                                Text="本地大模型尚未配置，请点击顶部「配置大模型」或左下角「设置 → 大模型」填写接口地址与 API Key。" />
                         </Border>
 
                         <!-- 4 Quick Starter Cards -->
@@ -322,13 +322,13 @@
                                 BorderThickness="1"
                                 Click="StarterPromptCard_Click"
                                 CornerRadius="10"
-                                Tag="请检索企业知识库里的产品卖点、报价政策与话术红线，帮我总结成一份员工日常回复速查表。">
+                                Tag="请查看我最近活跃的客户私聊和群聊记录，帮我按紧急程度整理一份今日待跟进与回复清单。">
                                 <StackPanel Spacing="4">
                                     <StackPanel Orientation="Horizontal" Spacing="6">
-                                        <FontIcon FontSize="13" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE82D;" />
-                                        <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="企业知识库速查" />
+                                        <FontIcon FontSize="13" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE8BD;" />
+                                        <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="近期活跃会话梳理" />
                                     </StackPanel>
-                                    <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="整理产品口径、常见问题与话术红线" TextWrapping="Wrap" />
+                                    <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="汇总近期客户与群聊动态，生成跟进清单" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Button>
 

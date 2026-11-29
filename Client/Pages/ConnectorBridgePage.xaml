@@ -10,10 +10,11 @@
     <Grid Background="{StaticResource AppCanvasBgBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- Row 0: Header -->
+        <!-- Row 0: Unified Header -->
         <Border
             Grid.Row="0"
             Padding="24,14"
@@ -22,222 +23,548 @@
             BorderThickness="0,0,0,1">
             <Grid ColumnSpacing="12">
                 <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                    <Ellipse x:Name="BridgeStatusDot" Width="10" Height="10" Fill="{StaticResource TextMutedBrush}" />
+                    <Ellipse x:Name="ImStatusDot" Width="10" Height="10" Fill="{StaticResource TextMutedBrush}" />
                     <StackPanel Spacing="2">
                         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <TextBlock FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="甲方连接器接口服务（双端口无 Hook 适配）" />
-                            <Border Padding="8,2" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="9">
-                                <TextBlock x:Name="BridgeBadgeText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="检测中" />
+                            <TextBlock FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="智美 AI 微信连接器（无 Hook 直连智美 IM）" />
+                            <Border x:Name="ImStatusBadge" Padding="8,2" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="9">
+                                <TextBlock x:Name="ImStatusBadgeText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="已停止" />
+                            </Border>
+                            <Border Padding="8,2" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
+                                <TextBlock x:Name="ImLatencyBadgeText" FontFamily="Consolas" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Text="RTT --" />
                             </Border>
                         </StackPanel>
-                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="兼容智美 IM 连接器标准本地接口协议：企业微信 127.0.0.1:8989/api 与 个人微信 127.0.0.1:8990/api（只读 DB + RPA 零注入替代）" />
+                        <TextBlock x:Name="ImEnvStatusLine" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="直连智美 IM WebSocket（第 3–5 章协议）· 两级 licence 绑定校验 · 支持任务 A/B 实测与旧版双端口调试" />
                     </StackPanel>
                 </StackPanel>
 
-                <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="10">
+                <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
+                    <Button
+                        Height="32"
+                        Padding="12,0"
+                        Click="MinimizeToTrayButton_Click"
+                        FontSize="12"
+                        Style="{StaticResource SecondaryOutlineButtonStyle}"
+                        ToolTipService.ToolTip="将主窗口隐藏到系统托盘，连接器继续在后台运行">
+                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <FontIcon FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Glyph="&#xE921;" />
+                            <TextBlock Text="最小化到托盘" />
+                        </StackPanel>
+                    </Button>
                     <Button
                         Height="32"
                         Padding="12,0"
                         Click="RefreshAllStatusButton_Click"
                         FontSize="12"
-                        Style="{StaticResource SecondaryOutlineButtonStyle}"
-                        ToolTipService.ToolTip="刷新个人微信 8990 与企业微信 8989 端口适配状态">
+                        Style="{StaticResource SecondaryOutlineButtonStyle}">
                         <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                             <FontIcon FontSize="12" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE895;" />
-                            <TextBlock Text="刷新同步" />
+                            <TextBlock Text="刷新双端快照" />
                         </StackPanel>
                     </Button>
-                    <ToggleSwitch
-                        x:Name="BridgeMasterToggle"
-                        MinWidth="0"
-                        VerticalAlignment="Center"
-                        OffContent="已停止"
-                        OnContent="服务运行中"
-                        Toggled="BridgeMasterToggle_Toggled" />
+                    <Button
+                        x:Name="ImRunStopButton"
+                        Height="32"
+                        Padding="16,0"
+                        Click="ImRunStopButton_Click"
+                        FontSize="12"
+                        Style="{StaticResource PrimaryVioletButtonStyle}"
+                        Content="▶ 运行连接器" />
                 </StackPanel>
             </Grid>
         </Border>
 
-        <!-- Row 1: Main Scrollable Content -->
-        <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+        <!-- Row 1: Sub-Navigation Tabs -->
+        <Border
+            Grid.Row="1"
+            Padding="24,8"
+            Background="{StaticResource AppSurfaceAltBrush}"
+            BorderBrush="{StaticResource AppBorderSubtleBrush}"
+            BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Name="TabDirectImBtn" Height="30" Padding="14,0" Click="SwitchTabDirectIm_Click" Content="① 智美 IM 直连与授权" FontSize="12" Style="{StaticResource PrimaryVioletButtonStyle}" />
+                <Button x:Name="TabVerifyBtn" Height="30" Padding="14,0" Click="SwitchTabVerify_Click" Content="② 任务 A/B 联调验证台" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                <Button x:Name="TabLegacyBridgeBtn" Height="30" Padding="14,0" Click="SwitchTabLegacyBridge_Click" Content="③ 兼容旧版 8989/8990 调试" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+            </StackPanel>
+        </Border>
+
+        <!-- Row 2: Scrollable Body -->
+        <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled">
             <Grid Padding="24,18">
-                <StackPanel MaxWidth="1040" HorizontalAlignment="Stretch" Spacing="16">
+                <StackPanel MaxWidth="1060" HorizontalAlignment="Stretch" Spacing="16">
 
-                    <!-- Dual Port Overview Cards -->
-                    <Grid ColumnSpacing="14">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
+                    <!-- ==================== TAB 1: DIRECT ZHIMEI IM CONNECTOR ==================== -->
+                    <StackPanel x:Name="DirectImPanel" Spacing="16" Visibility="Visible">
 
-                        <!-- Port 1: Personal WeChat 8990 -->
+                        <!-- Alert Banner for Auth / Environment Errors -->
                         <Border
-                            Grid.Column="0"
+                            x:Name="ImAlertBanner"
+                            Padding="14,10"
+                            Background="{StaticResource DangerBgBrush}"
+                            BorderBrush="{StaticResource DangerBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Visibility="Collapsed">
+                            <Grid ColumnSpacing="10">
+                                <FontIcon HorizontalAlignment="Left" VerticalAlignment="Center" FontSize="16" Foreground="{StaticResource DangerTextBrush}" Glyph="&#xE783;" />
+                                <TextBlock x:Name="ImAlertBannerText" Margin="26,0,0,0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource DangerTextBrush}" TextWrapping="Wrap" />
+                            </Grid>
+                        </Border>
+
+                        <!-- Top 2-Column: Licence & Binding Config | Bound Account & Live Metrics -->
+                        <Grid ColumnSpacing="14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.25*" />
+                                <ColumnDefinition Width="1*" />
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Left Card: Two-Level Licence & config.json -->
+                            <Border
+                                Grid.Column="0"
+                                Padding="18,16"
+                                Background="{StaticResource AppSurfaceBrush}"
+                                BorderBrush="{StaticResource BrandSoftBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="12">
+                                <StackPanel Spacing="12">
+                                    <Grid>
+                                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <FontIcon FontSize="14" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE8D7;" />
+                                            <TextBlock FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="两级授权配置（config.json）" />
+                                        </StackPanel>
+                                        <TextBlock x:Name="OrgPresetStatusText" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="机构配置：未预置" />
+                                    </Grid>
+
+                                    <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                    <Grid ColumnSpacing="10" RowSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="118" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+
+                                        <TextBlock Grid.Row="0" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="目标平台" />
+                                        <ComboBox x:Name="ImPlatformCombo" Grid.Row="0" Grid.Column="1" HorizontalAlignment="Stretch" FontSize="12">
+                                            <ComboBoxItem Content="个人微信 (wechat)" Tag="wechat" />
+                                            <ComboBoxItem Content="企业微信 (wechat_work)" Tag="wechat_work" />
+                                        </ComboBox>
+
+                                        <TextBlock Grid.Row="1" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="账号 licence *" />
+                                        <PasswordBox x:Name="ImConnectorKeyBox" Grid.Row="1" Grid.Column="1" PlaceholderText="输入甲方分配的账号 licence（connector_key），日志自动脱敏" />
+
+                                        <TextBlock Grid.Row="2" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="机构 licence" />
+                                        <PasswordBox x:Name="ImOrgLicenceBox" Grid.Row="2" Grid.Column="1" PlaceholderText="机构版打包时已预置；联调时可在此临时覆盖" />
+
+                                        <TextBlock Grid.Row="3" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="third_account_id" />
+                                        <TextBox x:Name="ImThirdAccountIdBox" Grid.Row="3" Grid.Column="1" PlaceholderText="选填数字 ID（若甲方通过前置接口或认证返回则自动回填）" Style="{StaticResource SoftTextBoxStyle}" />
+
+                                        <TextBlock Grid.Row="4" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="IM WebSocket" />
+                                        <TextBox x:Name="ImWsUrlBox" Grid.Row="4" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="wss://www.zhimeiai.net/api-im/platform/ws" Style="{StaticResource SoftTextBoxStyle}" />
+
+                                        <TextBlock Grid.Row="5" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="文件上传基准地址" />
+                                        <TextBox x:Name="ImHttpBaseUrlBox" Grid.Row="5" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="https://www.zhimeiai.net/api-im" Style="{StaticResource SoftTextBoxStyle}" />
+                                    </Grid>
+
+                                    <StackPanel Orientation="Horizontal" Spacing="16">
+                                        <CheckBox x:Name="ImAutoStartCheck" Content="启动客户端时自动运行连接器" FontSize="12" />
+                                        <CheckBox x:Name="ImMinimizeToTrayCheck" Content="关闭窗口时最小化到系统托盘" FontSize="12" />
+                                    </StackPanel>
+
+                                    <Grid>
+                                        <TextBlock x:Name="ConfigPathHintText" VerticalAlignment="Center" FontFamily="Consolas" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="config.json" TextTrimming="CharacterEllipsis" />
+                                        <StackPanel HorizontalAlignment="Right" Orientation="Horizontal" Spacing="8">
+                                            <Button Height="30" Padding="14,0" Click="SaveConnectorConfig_Click" Content="保存至 config.json" FontSize="12" Style="{StaticResource PrimaryVioletButtonStyle}" />
+                                        </StackPanel>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Right Card: Bound Account + Health & Metrics -->
+                            <Border
+                                Grid.Column="1"
+                                Padding="18,16"
+                                Background="{StaticResource AppSurfaceBrush}"
+                                BorderBrush="{StaticResource AppBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="12">
+                                <StackPanel Spacing="12">
+                                    <Grid>
+                                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <FontIcon FontSize="14" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE77B;" />
+                                            <TextBlock FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="当前绑定账号与运行态" />
+                                        </StackPanel>
+                                        <Border x:Name="ImReadyPill" Padding="8,2" HorizontalAlignment="Right" VerticalAlignment="Center" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
+                                            <TextBlock x:Name="ImReadyPillText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未就绪" />
+                                        </Border>
+                                    </Grid>
+
+                                    <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                    <StackPanel Spacing="6">
+                                        <TextBlock x:Name="BoundAccountNameText" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="尚未绑定（点击运行后采集校验）" />
+                                        <TextBlock x:Name="BoundAccountIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="账号 ID：--" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="BoundConnectorIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" IsTextSelectionEnabled="True" Text="connector_id：-- · 实例：--" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="BoundAvatarStatusText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="当前账号头像：待采集" TextWrapping="Wrap" />
+                                    </StackPanel>
+
+                                    <!-- 3 Live Counters -->
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0" Padding="10,8" Background="{StaticResource AppInputBgBrush}" CornerRadius="8">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="上行消息" />
+                                                <TextBlock x:Name="MetricUpCountText" FontSize="18" FontWeight="Bold" Foreground="{StaticResource BrandPrimaryBrush}" Text="0" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Grid.Column="1" Padding="10,8" Background="{StaticResource AppInputBgBrush}" CornerRadius="8">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="下行成功" />
+                                                <TextBlock x:Name="MetricDownOkText" FontSize="18" FontWeight="Bold" Foreground="{StaticResource SuccessTextBrush}" Text="0" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Grid.Column="2" Padding="10,8" Background="{StaticResource AppInputBgBrush}" CornerRadius="8">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="下行失败" />
+                                                <TextBlock x:Name="MetricDownFailText" FontSize="18" FontWeight="Bold" Foreground="{StaticResource DangerTextBrush}" Text="0" />
+                                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+
+                                    <Border Padding="10,8" Background="{StaticResource AppSurfaceAltBrush}" BorderBrush="{StaticResource AppBorderSubtleBrush}" BorderThickness="1" CornerRadius="8">
+                                        <TextBlock x:Name="DesktopGuardSummaryText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="桌面环境检测：等待检测（锁屏/RDP 断开自动暂停）" TextWrapping="Wrap" />
+                                    </Border>
+
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Height="28" Padding="10,0" Click="ManualImSyncButton_Click" Content="立即同步联系人与群" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        <Button Height="28" Padding="10,0" Click="ExportImLogsButton_Click" Content="导出脱敏日志" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <!-- Zhimei IM Realtime Logs -->
+                        <Border
+                            Padding="16,14"
+                            Background="{StaticResource AppSurfaceBrush}"
+                            BorderBrush="{StaticResource AppBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="12">
+                            <StackPanel Spacing="8">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <FontIcon FontSize="14" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE9D2;" />
+                                        <TextBlock FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="智美 IM 连接器实时运维日志（已自动脱敏 licence）" />
+                                    </StackPanel>
+                                    <Button Height="26" Padding="10,0" HorizontalAlignment="Right" Click="ClearImLogsButton_Click" Content="清空日志" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                </Grid>
+
+                                <ListView x:Name="ImLogListView" Height="220" SelectionMode="None">
+                                    <ListView.ItemContainerStyle>
+                                        <Style TargetType="ListViewItem">
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                            <Setter Property="Padding" Value="6,3" />
+                                            <Setter Property="MinHeight" Value="0" />
+                                        </Style>
+                                    </ListView.ItemContainerStyle>
+                                    <ListView.ItemTemplate>
+                                        <DataTemplate x:DataType="x:String">
+                                            <TextBlock FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="{x:Bind}" TextWrapping="Wrap" />
+                                        </DataTemplate>
+                                    </ListView.ItemTemplate>
+                                </ListView>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- ==================== TAB 2: TASK A & TASK B VERIFICATION BENCH ==================== -->
+                    <StackPanel x:Name="VerifyPanel" Spacing="16" Visibility="Collapsed">
+
+                        <!-- Task A Card: Group Member Native ID Audit -->
+                        <Border
                             Padding="18,16"
                             Background="{StaticResource AppSurfaceBrush}"
                             BorderBrush="{StaticResource BrandSoftBorderBrush}"
                             BorderThickness="1"
                             CornerRadius="12">
-                            <StackPanel Spacing="10">
+                            <StackPanel Spacing="12">
                                 <Grid>
-                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <Border Width="30" Height="30" Background="{StaticResource SuccessBgBrush}" CornerRadius="8">
-                                            <FontIcon FontSize="14" Foreground="{StaticResource SuccessTextBrush}" Glyph="&#xE8BD;" />
-                                        </Border>
-                                        <StackPanel Spacing="1">
-                                            <TextBlock FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="个人微信接口端口" />
-                                            <TextBlock x:Name="WxEndpointText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource BrandPrimaryBrush}" IsTextSelectionEnabled="True" Text="http://127.0.0.1:8990/api" />
-                                        </StackPanel>
+                                    <StackPanel Spacing="2">
+                                        <TextBlock FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="任务 A：双端群成员原生 ID（wx_id / @openim / user_id）与分类实测" />
+                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="自动扫描个人微信 4.x 与企业微信本地只读库，按「能看到人 / 原生 ID / 好友匹配 / 可私聊或@」输出脱敏实测报告" />
                                     </StackPanel>
-                                    <Border x:Name="WxStatusPill" Padding="8,3" HorizontalAlignment="Right" VerticalAlignment="Center" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
-                                        <TextBlock x:Name="WxStatusPillText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未启动" />
-                                    </Border>
+                                    <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
+                                        <Button Height="30" Padding="12,0" Click="CopyTaskAReportButton_Click" Content="复制报告发甲方" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        <Button x:Name="RunTaskAButton" Height="30" Padding="14,0" Click="RunTaskAButton_Click" Content="运行任务 A 核查" FontSize="12" Style="{StaticResource PrimaryVioletButtonStyle}" />
+                                    </StackPanel>
                                 </Grid>
 
-                                <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
-
-                                <StackPanel Spacing="4">
-                                    <TextBlock x:Name="WxAccountInfoText" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" Text="当前在线：等待检测..." TextWrapping="Wrap" />
-                                    <TextBlock x:Name="WxCountsText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="好友 0 · 群聊 0 · 推送回调 http://127.0.0.1:9001" TextWrapping="Wrap" />
-                                    <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="已支持 type: 1(状态) 3(资料) 5(好友/群) 6(群成员) 7/8/9/13/14(发送) 19(详情) 29(群昵称) 47(语音目录) 48(PID) 73~75(下载)" TextWrapping="Wrap" />
-                                </StackPanel>
-
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Button Height="28" Padding="10,0" Click="TestWxHealth_Click" Content="自检 /health" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    <Button Height="28" Padding="10,0" Click="TestWxProfile_Click" Content="测 type=3 资料" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    <Button Height="28" Padding="10,0" Click="TestWxContacts_Click" Content="测 type=5 好友" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    <Button Height="28" Padding="10,0" Click="CopyWxEndpoint_Click" Content="复制地址" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                </StackPanel>
+                                <Border
+                                    MaxHeight="300"
+                                    Padding="12,10"
+                                    Background="{StaticResource AppInputBgBrush}"
+                                    BorderBrush="{StaticResource AppBorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <TextBlock
+                                            x:Name="TaskAReportText"
+                                            FontFamily="Consolas"
+                                            FontSize="11.5"
+                                            Foreground="{StaticResource TextPrimaryBrush}"
+                                            IsTextSelectionEnabled="True"
+                                            Text="点击右上角「运行任务 A 核查」生成当前账号的群成员原生 ID 与分类统计报告。"
+                                            TextWrapping="Wrap" />
+                                    </ScrollViewer>
+                                </Border>
                             </StackPanel>
                         </Border>
 
-                        <!-- Port 2: Enterprise WeCom 8989 -->
+                        <!-- Task B Card: Simulated Downlink Send to Personal WeChat WeCom Group -->
                         <Border
-                            Grid.Column="1"
                             Padding="18,16"
                             Background="{StaticResource AppSurfaceBrush}"
                             BorderBrush="{StaticResource BrandSoftBorderBrush}"
                             BorderThickness="1"
                             CornerRadius="12">
-                            <StackPanel Spacing="10">
-                                <Grid>
-                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <Border Width="30" Height="30" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="8">
-                                            <FontIcon FontSize="14" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE731;" />
-                                        </Border>
-                                        <StackPanel Spacing="1">
-                                            <TextBlock FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="企业微信接口端口" />
-                                            <TextBlock x:Name="WcEndpointText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource BrandPrimaryBrush}" IsTextSelectionEnabled="True" Text="http://127.0.0.1:8989/api" />
-                                        </StackPanel>
-                                    </StackPanel>
-                                    <Border x:Name="WcStatusPill" Padding="8,3" HorizontalAlignment="Right" VerticalAlignment="Center" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
-                                        <TextBlock x:Name="WcStatusPillText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未启动" />
-                                    </Border>
-                                </Grid>
-
-                                <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
-
-                                <StackPanel Spacing="4">
-                                    <TextBlock x:Name="WcAccountInfoText" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" Text="当前企业：等待检测..." TextWrapping="Wrap" />
-                                    <TextBlock x:Name="WcCountsText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="联系人 0 · 群聊 0 · 推送回调 http://127.0.0.1:9000" TextWrapping="Wrap" />
-                                    <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="已支持 type: 1000(状态) 1002(资料) 2000(联系人) 2002(群) 2003(群成员) 3000~3004/3009(发送) 4007(详情) 5008(群详) 9001~9004(下载) 10004(PID)" TextWrapping="Wrap" />
+                            <StackPanel Spacing="12">
+                                <StackPanel Spacing="2">
+                                    <TextBlock FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="任务 B：个人微信内「企业微信群」定位与模拟下行发消息实测" />
+                                    <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="支持直接选择已识别的 @im.chatroom 企业微信外部群或含 @openim 成员的群聊，验证能否进入并准确发出测试消息（含 OCR 核验 @ 弹窗）" TextWrapping="Wrap" />
                                 </StackPanel>
 
-                                <!-- Primary WeCom Corp Switcher for 8989 -->
-                                <Grid ColumnSpacing="8">
+                                <Grid ColumnSpacing="10" RowSpacing="10">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="120" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="8989绑定企业:" />
-                                    <ComboBox
-                                        x:Name="WeComAccountCombo"
-                                        Grid.Column="1"
-                                        HorizontalAlignment="Stretch"
-                                        FontSize="11.5"
-                                        PlaceholderText="自动选择最活跃企业"
-                                        SelectionChanged="WeComAccountCombo_SelectionChanged" />
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <TextBlock Grid.Row="0" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="选择个微群聊" />
+                                    <Grid Grid.Row="0" Grid.Column="1" ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox x:Name="TaskBGroupCombo" Grid.Column="0" HorizontalAlignment="Stretch" FontSize="12" PlaceholderText="点击右侧加载个微群聊列表（@im.chatroom 企微群会置顶高亮）" SelectionChanged="TaskBGroupCombo_SelectionChanged" />
+                                        <Button Grid.Column="1" Height="32" Padding="10,0" Click="ReloadTaskBGroupsButton_Click" Content="刷新群列表" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                    </Grid>
+
+                                    <TextBlock Grid.Row="1" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="或手填群名/ID" />
+                                    <TextBox x:Name="TaskBTargetInputBox" Grid.Row="1" Grid.Column="1" PlaceholderText="可填群聊显示名或 xxx@im.chatroom / xxx@chatroom" Style="{StaticResource SoftTextBoxStyle}" />
+
+                                    <TextBlock Grid.Row="2" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="测试发送文案" />
+                                    <TextBox x:Name="TaskBMessageBox" Grid.Row="2" Grid.Column="1" PlaceholderText="留空自动发送带时间戳的模拟下行测试文案" Style="{StaticResource SoftTextBoxStyle}" />
+
+                                    <TextBlock Grid.Row="3" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="可选 @ 指定成员" />
+                                    <TextBox x:Name="TaskBAtMemberBox" Grid.Row="3" Grid.Column="1" PlaceholderText="选填：输入群内成员昵称或 wxid（或 notify@all 测试 @所有人），留空则不 @" Style="{StaticResource SoftTextBoxStyle}" />
                                 </Grid>
 
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Button Height="28" Padding="10,0" Click="TestWcHealth_Click" Content="自检 /health" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    <Button Height="28" Padding="10,0" Click="TestWcProfile_Click" Content="测 type=1002 资料" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    <Button Height="28" Padding="10,0" Click="TestWcGroups_Click" Content="测 type=2002 群" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    <Button Height="28" Padding="10,0" Click="CopyWcEndpoint_Click" Content="复制地址" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button x:Name="RunTaskBProbeButton" Height="32" Padding="16,0" Click="RunTaskBProbeButton_Click" Content="执行任务 B 模拟下行发送" FontSize="12" Style="{StaticResource PrimaryVioletButtonStyle}" />
+                                    <TextBlock VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="提示：执行时请勿锁屏，随时按 ESC 可紧急中止发送。" />
                                 </StackPanel>
+
+                                <Border
+                                    Padding="12,10"
+                                    Background="{StaticResource AppInputBgBrush}"
+                                    BorderBrush="{StaticResource AppBorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8">
+                                    <TextBlock x:Name="TaskBResultText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="尚未执行任务 B 实测。" TextWrapping="Wrap" />
+                                </Border>
                             </StackPanel>
                         </Border>
-                    </Grid>
+                    </StackPanel>
 
-                    <!-- Live JSON Self-Test Console -->
-                    <Border
-                        Padding="16,14"
-                        Background="{StaticResource AppSurfaceBrush}"
-                        BorderBrush="{StaticResource AppBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="12">
-                        <StackPanel Spacing="10">
+                    <!-- ==================== TAB 3: LEGACY 8989/8990 LOCAL BRIDGE (DEBUG REFERENCE) ==================== -->
+                    <StackPanel x:Name="LegacyBridgePanel" Spacing="16" Visibility="Collapsed">
+
+                        <Border Padding="14,10" Background="{StaticResource WarningBgBrush}" CornerRadius="10">
                             <Grid>
-                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                    <FontIcon FontSize="14" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE756;" />
-                                    <TextBlock FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="接口实时响应预览（点击上方任意自检按钮即可现场联调验证）" />
-                                </StackPanel>
-                                <TextBlock x:Name="TestResultHeaderText" HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="尚未发起测试" />
+                                <TextBlock VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource WarningTextBrush}" Text="旧版第 6 章本地双端口适配服务（8990/8989）仅供本地接口自测与兼容参考，正式交付请使用「① 智美 IM 直连与授权」。" TextWrapping="Wrap" Margin="0,0,140,0" />
+                                <ToggleSwitch
+                                    x:Name="BridgeMasterToggle"
+                                    HorizontalAlignment="Right"
+                                    MinWidth="0"
+                                    VerticalAlignment="Center"
+                                    OffContent="已停止"
+                                    OnContent="8989/8990 运行中"
+                                    Toggled="BridgeMasterToggle_Toggled" />
                             </Grid>
+                        </Border>
 
+                        <!-- Dual Port Overview Cards -->
+                        <Grid ColumnSpacing="14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Port 1: Personal WeChat 8990 -->
                             <Border
-                                MaxHeight="260"
-                                Padding="12,10"
-                                Background="{StaticResource AppInputBgBrush}"
-                                BorderBrush="{StaticResource AppBorderSubtleBrush}"
+                                Grid.Column="0"
+                                Padding="18,16"
+                                Background="{StaticResource AppSurfaceBrush}"
+                                BorderBrush="{StaticResource BrandSoftBorderBrush}"
                                 BorderThickness="1"
-                                CornerRadius="8">
-                                <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                    <TextBlock
-                                        x:Name="TestResponseJsonText"
-                                        FontFamily="Consolas"
-                                        FontSize="11.5"
-                                        Foreground="{StaticResource TextPrimaryBrush}"
-                                        IsTextSelectionEnabled="True"
-                                        Text="点击上方 8990 或 8989 卡片中的自检按钮，实时查看接口返回的原始 JSON"
-                                        TextWrapping="Wrap" />
-                                </ScrollViewer>
-                            </Border>
-                        </StackPanel>
-                    </Border>
+                                CornerRadius="12">
+                                <StackPanel Spacing="10">
+                                    <Grid>
+                                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <Border Width="30" Height="30" Background="{StaticResource SuccessBgBrush}" CornerRadius="8">
+                                                <FontIcon FontSize="14" Foreground="{StaticResource SuccessTextBrush}" Glyph="&#xE8BD;" />
+                                            </Border>
+                                            <StackPanel Spacing="1">
+                                                <TextBlock FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="个人微信接口端口" />
+                                                <TextBlock x:Name="WxEndpointText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource BrandPrimaryBrush}" IsTextSelectionEnabled="True" Text="http://127.0.0.1:8990/api" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                        <Border x:Name="WxStatusPill" Padding="8,3" HorizontalAlignment="Right" VerticalAlignment="Center" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
+                                            <TextBlock x:Name="WxStatusPillText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未启动" />
+                                        </Border>
+                                    </Grid>
 
-                    <!-- Live Traffic & Push Log Panel -->
-                    <Border
-                        Padding="16,14"
-                        Background="{StaticResource AppSurfaceBrush}"
-                        BorderBrush="{StaticResource AppBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="12">
-                        <StackPanel Spacing="8">
-                            <Grid>
-                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                    <FontIcon FontSize="14" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE9D2;" />
-                                    <TextBlock FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="双端口实时调用与推送日志" />
+                                    <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                    <StackPanel Spacing="4">
+                                        <TextBlock x:Name="WxAccountInfoText" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" Text="当前在线：等待检测..." TextWrapping="Wrap" />
+                                        <TextBlock x:Name="WxCountsText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="好友 0 · 群聊 0 · 推送回调 http://127.0.0.1:9001" TextWrapping="Wrap" />
+                                    </StackPanel>
+
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Height="28" Padding="10,0" Click="TestWxHealth_Click" Content="自检 /health" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        <Button Height="28" Padding="10,0" Click="TestWxProfile_Click" Content="测 type=3 资料" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        <Button Height="28" Padding="10,0" Click="TestWxContacts_Click" Content="测 type=5 好友" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        <Button Height="28" Padding="10,0" Click="CopyWxEndpoint_Click" Content="复制地址" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                    </StackPanel>
                                 </StackPanel>
-                                <Button Height="26" Padding="10,0" HorizontalAlignment="Right" Click="ClearTrafficLogsButton_Click" Content="清空日志" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                            </Grid>
+                            </Border>
 
-                            <ListView x:Name="TrafficLogListView" Height="200" SelectionMode="None">
-                                <ListView.ItemContainerStyle>
-                                    <Style TargetType="ListViewItem">
-                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                        <Setter Property="Padding" Value="6,3" />
-                                        <Setter Property="MinHeight" Value="0" />
-                                    </Style>
-                                </ListView.ItemContainerStyle>
-                                <ListView.ItemTemplate>
-                                    <DataTemplate x:DataType="x:String">
-                                        <TextBlock FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="{x:Bind}" TextWrapping="Wrap" />
-                                    </DataTemplate>
-                                </ListView.ItemTemplate>
-                            </ListView>
-                        </StackPanel>
-                    </Border>
+                            <!-- Port 2: Enterprise WeCom 8989 -->
+                            <Border
+                                Grid.Column="1"
+                                Padding="18,16"
+                                Background="{StaticResource AppSurfaceBrush}"
+                                BorderBrush="{StaticResource BrandSoftBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="12">
+                                <StackPanel Spacing="10">
+                                    <Grid>
+                                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <Border Width="30" Height="30" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="8">
+                                                <FontIcon FontSize="14" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE731;" />
+                                            </Border>
+                                            <StackPanel Spacing="1">
+                                                <TextBlock FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="企业微信接口端口" />
+                                                <TextBlock x:Name="WcEndpointText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource BrandPrimaryBrush}" IsTextSelectionEnabled="True" Text="http://127.0.0.1:8989/api" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                        <Border x:Name="WcStatusPill" Padding="8,3" HorizontalAlignment="Right" VerticalAlignment="Center" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
+                                            <TextBlock x:Name="WcStatusPillText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未启动" />
+                                        </Border>
+                                    </Grid>
+
+                                    <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                    <StackPanel Spacing="4">
+                                        <TextBlock x:Name="WcAccountInfoText" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" Text="当前企业：等待检测..." TextWrapping="Wrap" />
+                                        <TextBlock x:Name="WcCountsText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="联系人 0 · 群聊 0 · 推送回调 http://127.0.0.1:9000" TextWrapping="Wrap" />
+                                    </StackPanel>
+
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="8989绑定企业:" />
+                                        <ComboBox
+                                            x:Name="WeComAccountCombo"
+                                            Grid.Column="1"
+                                            HorizontalAlignment="Stretch"
+                                            FontSize="11.5"
+                                            PlaceholderText="自动选择最活跃企业"
+                                            SelectionChanged="WeComAccountCombo_SelectionChanged" />
+                                    </Grid>
+
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Height="28" Padding="10,0" Click="TestWcHealth_Click" Content="自检 /health" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        <Button Height="28" Padding="10,0" Click="TestWcProfile_Click" Content="测 type=1002 资料" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        <Button Height="28" Padding="10,0" Click="TestWcGroups_Click" Content="测 type=2002 群" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        <Button Height="28" Padding="10,0" Click="CopyWcEndpoint_Click" Content="复制地址" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <!-- Live JSON Self-Test Console -->
+                        <Border
+                            Padding="16,14"
+                            Background="{StaticResource AppSurfaceBrush}"
+                            BorderBrush="{StaticResource AppBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="12">
+                            <StackPanel Spacing="10">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <FontIcon FontSize="14" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE756;" />
+                                        <TextBlock FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="本地 8990/8989 接口响应预览" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="TestResultHeaderText" HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="尚未发起测试" />
+                                </Grid>
+
+                                <Border MaxHeight="220" Padding="12,10" Background="{StaticResource AppInputBgBrush}" BorderBrush="{StaticResource AppBorderSubtleBrush}" BorderThickness="1" CornerRadius="8">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <TextBlock x:Name="TestResponseJsonText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="点击上方自检按钮查看返回 JSON" TextWrapping="Wrap" />
+                                    </ScrollViewer>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Legacy Traffic Log -->
+                        <Border Padding="16,14" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="12">
+                            <StackPanel Spacing="8">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <FontIcon FontSize="14" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE9D2;" />
+                                        <TextBlock FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="双端口实时调用与推送日志" />
+                                    </StackPanel>
+                                    <Button Height="26" Padding="10,0" HorizontalAlignment="Right" Click="ClearTrafficLogsButton_Click" Content="清空日志" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                </Grid>
+
+                                <ListView x:Name="TrafficLogListView" Height="180" SelectionMode="None">
+                                    <ListView.ItemContainerStyle>
+                                        <Style TargetType="ListViewItem">
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                            <Setter Property="Padding" Value="6,3" />
+                                            <Setter Property="MinHeight" Value="0" />
+                                        </Style>
+                                    </ListView.ItemContainerStyle>
+                                    <ListView.ItemTemplate>
+                                        <DataTemplate x:DataType="x:String">
+                                            <TextBlock FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="{x:Bind}" TextWrapping="Wrap" />
+                                        </DataTemplate>
+                                    </ListView.ItemTemplate>
+                                </ListView>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
 
                 </StackPanel>
             </Grid>

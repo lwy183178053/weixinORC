@@ -1,8 +1,4 @@
-using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
-using System.Text.Json;
 using Client.Models;
 
 namespace Client.Services
@@ -21,459 +17,275 @@ namespace Client.Services
             new() { IsSuccess = false, ErrorMessage = message, StatusCode = statusCode };
     }
 
-    public sealed class BackendApiClient
+    /// <summary>
+    /// 100% local in-process workbench data &amp; direct LLM facade (replaces external Go HTTP backend).
+    /// All customer/group/message/media storage runs directly on LocalWorkbenchStore (SQLite + local media folder),
+    /// and all AI calls go directly from Client.exe to the user-configured OpenAI-compatible LLM via LocalDirectAiService.
+    /// Zero dependency on any external server process or port.
+    /// </summary>
+    public sealed class BackendApiClient : IDisposable
     {
-        private readonly HttpClient _httpClient;
-        private readonly HttpClient _aiHttpClient;
         private readonly BoundedLruCache<string, byte[]> _avatarCache = new(
             maxEntries: 400, maxTotalBytes: 24L * 1024 * 1024, sizeSelector: b => b.Length, comparer: StringComparer.Ordinal);
         private readonly BoundedLruCache<string, byte[]> _chatImageCache = new(
             maxEntries: 150, maxTotalBytes: 48L * 1024 * 1024, sizeSelector: b => b.Length, comparer: StringComparer.Ordinal);
         private readonly BoundedLruCache<string, byte[]> _chatAudioCache = new(
             maxEntries: 80, maxTotalBytes: 24L * 1024 * 1024, sizeSelector: b => b.Length, comparer: StringComparer.Ordinal);
-        private readonly ConcurrentDictionary<string, Task<byte[]?>> _inflightMediaDownloads = new(StringComparer.Ordinal);
-        private static readonly JsonSerializerOptions JsonOptions = new()
-        {
-            PropertyNameCaseInsensitive = true
-        };
+
+        public LocalWorkbenchStore Store { get; }
+        public LocalDirectAiService DirectAi { get; }
 
         public BackendApiClient()
         {
-            _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-            _aiHttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(160) };
+            Store = new LocalWorkbenchStore();
+            DirectAi = new LocalDirectAiService(Store);
+            RefreshLocalIdentity();
         }
 
-        public string BaseUrl { get; private set; } = "http://127.0.0.1:28765";
-        public string AdminWebUrl => $"{BaseUrl}/admin";
-        public string? AccessToken { get; private set; }
-        public EmployeeIdentity? CurrentEmployee { get; private set; }
-        public bool IsAuthenticated => !string.IsNullOrEmpty(AccessToken) && CurrentEmployee is not null;
+        public string BaseUrl => "local://workbench";
+        public string AdminWebUrl => string.Empty;
+        public string? AccessToken => "local-single-exe";
+        public EmployeeIdentity CurrentEmployee { get; private set; } = new()
+        {
+            EmployeeId = "local",
+            Account = "local",
+            DisplayName = "本地工作台"
+        };
+        public bool IsAuthenticated => true;
 
         public void SetBaseUrl(string rawUrl)
         {
-            var trimmed = rawUrl.Trim().TrimEnd('/');
-            if (string.IsNullOrWhiteSpace(trimmed))
-            {
-                throw new ArgumentException("服务地址不能为空。");
-            }
-            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
-                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            {
-                throw new ArgumentException("请输入有效的 http:// 或 https:// 服务地址。");
-            }
-            BaseUrl = trimmed;
+            // No-op in standalone local mode (kept for backward compatibility)
         }
 
-        public async Task<ApiResult<string>> CheckHealthAsync(CancellationToken ct = default)
+        public void RefreshLocalIdentity(string? customDisplayName = null)
         {
-            try
+            string name = !string.IsNullOrWhiteSpace(customDisplayName)
+                ? customDisplayName.Trim()
+                : (!string.IsNullOrWhiteSpace(AppServices.Settings.Current.LocalOperatorName)
+                    ? AppServices.Settings.Current.LocalOperatorName.Trim()
+                    : "本地工作台");
+            CurrentEmployee = new EmployeeIdentity
             {
-                using var resp = await _httpClient.GetAsync($"{BaseUrl}/healthz", ct);
-                var body = await resp.Content.ReadAsStringAsync(ct);
-                if (resp.IsSuccessStatusCode)
-                {
-                    AppServices.Logs.Success("API", $"服务连接正常 ({BaseUrl})。");
-                    return ApiResult<string>.Ok($"服务正常 ({(int)resp.StatusCode})", resp.StatusCode);
-                }
-                AppServices.Logs.Warn("API", $"服务状态异常 ({(int)resp.StatusCode})：{BaseUrl}");
-                return ApiResult<string>.Fail($"服务检查失败 ({(int)resp.StatusCode}): {body}", resp.StatusCode);
-            }
-            catch (Exception ex)
-            {
-                AppServices.Logs.Error("API", $"无法连接服务 ({BaseUrl})：{ex.Message}");
-                return ApiResult<string>.Fail($"无法连接服务 ({BaseUrl})：{ex.Message}");
-            }
+                EmployeeId = "local",
+                Account = Environment.UserName,
+                DisplayName = name
+            };
         }
 
-        public async Task<ApiResult<LoginResponse>> LoginAsync(string account, string password, CancellationToken ct = default)
+        public Task<ApiResult<string>> CheckHealthAsync(CancellationToken ct = default) =>
+            Task.FromResult(ApiResult<string>.Ok("本地单机引擎运行正常", HttpStatusCode.OK));
+
+        public Task<ApiResult<LoginResponse>> LoginAsync(string account, string password, CancellationToken ct = default)
         {
-            try
+            RefreshLocalIdentity(string.IsNullOrWhiteSpace(account) ? null : account);
+            return Task.FromResult(ApiResult<LoginResponse>.Ok(new LoginResponse
             {
-                var payload = new LoginRequest { Account = account.Trim(), Password = password };
-                AppServices.Logs.Info("AUTH", $"正在验证账号「{payload.Account}」...");
-                using var resp = await _httpClient.PostAsJsonAsync($"{BaseUrl}/api/v1/login", payload, JsonOptions, ct);
-                if (resp.IsSuccessStatusCode)
-                {
-                    var data = await resp.Content.ReadFromJsonAsync<LoginResponse>(JsonOptions, ct);
-                    if (data is null || string.IsNullOrWhiteSpace(data.Token))
-                    {
-                        AppServices.Logs.Error("AUTH", "登录失败：返回缺少有效令牌。");
-                        return ApiResult<LoginResponse>.Fail("登录响应缺少有效令牌。", resp.StatusCode);
-                    }
-                    AccessToken = data.Token;
-                    CurrentEmployee = data.Employee;
-                    AppServices.Logs.Success("AUTH", $"账号「{payload.Account}」登录成功。");
-                    return ApiResult<LoginResponse>.Ok(data, resp.StatusCode);
-                }
-                string err = await ReadFriendlyErrorAsync(resp, ct);
-                AppServices.Logs.Warn("AUTH", $"账号「{payload.Account}」登录被拒绝：{err}");
-                return ApiResult<LoginResponse>.Fail(err, resp.StatusCode);
-            }
-            catch (Exception ex)
-            {
-                AppServices.Logs.Error("AUTH", $"登录请求异常：{ex.Message}");
-                return ApiResult<LoginResponse>.Fail($"登录请求失败：{ex.Message}");
-            }
+                Token = "local-single-exe",
+                ExpiresAt = DateTimeOffset.UtcNow.AddYears(10),
+                Employee = CurrentEmployee
+            }));
         }
 
-        public async Task<ApiResult<bool>> LogoutAsync(CancellationToken ct = default)
-        {
-            string? account = CurrentEmployee?.Account;
-            try
-            {
-                if (!string.IsNullOrEmpty(AccessToken))
-                {
-                    using var req = CreateAuthedRequest(HttpMethod.Post, "/api/v1/logout");
-                    using var resp = await _httpClient.SendAsync(req, ct);
-                    ClearSession();
-                    AppServices.Logs.Info("AUTH", $"账号「{account ?? "-"}」已退出登录。");
-                    return ApiResult<bool>.Ok(true, resp.StatusCode);
-                }
-                ClearSession();
-                return ApiResult<bool>.Ok(true);
-            }
-            catch (Exception ex)
-            {
-                ClearSession();
-                AppServices.Logs.Warn("AUTH", $"退出登录时通知服务端异常：{ex.Message}");
-                return ApiResult<bool>.Fail($"本地会话已清除，通知服务端登出失败：{ex.Message}");
-            }
-        }
+        public Task<ApiResult<bool>> LogoutAsync(CancellationToken ct = default) =>
+            Task.FromResult(ApiResult<bool>.Ok(true));
 
         // ---- Customers ----
 
-        public Task<ApiResult<CustomerListResponse>> ListCustomersAsync(int limit = 100, long cursor = 0, CancellationToken ct = default)
-        {
-            string qs = cursor > 0 ? $"?limit={limit}&cursor={cursor}" : $"?limit={limit}";
-            return SendAuthedAsync<CustomerListResponse>(HttpMethod.Get, $"/api/v1/customers{qs}", null, ct);
-        }
+        public Task<ApiResult<CustomerListResponse>> ListCustomersAsync(int limit = 100, long cursor = 0, CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<CustomerListResponse>.Ok(Store.ListCustomers(limit, cursor)), ct);
 
         public Task<List<CustomerDto>> ListAllCustomersAsync(int maxItems = 2000, CancellationToken ct = default) =>
             FetchAllPagesAsync(
-                (cursor, token) => ListCustomersAsync(limit: 100, cursor: cursor, ct: token),
+                (cursor, token) => ListCustomersAsync(limit: 200, cursor: cursor, ct: token),
                 d => d.Items,
                 d => d.NextCursor,
                 maxItems,
                 ct);
 
         public Task<ApiResult<CustomerDto>> UpdateCustomerAsync(long customerId, CreateCustomerRequest payload, CancellationToken ct = default) =>
-            SendAuthedAsync<CustomerDto>(HttpMethod.Patch, $"/api/v1/customers/{customerId}", payload, ct);
+            Task.Run(() =>
+            {
+                var updated = Store.UpdateCustomer(customerId, payload);
+                return updated is not null ? ApiResult<CustomerDto>.Ok(updated) : ApiResult<CustomerDto>.Fail("未找到该客户档案。", HttpStatusCode.NotFound);
+            }, ct);
 
         public Task<ApiResult<bool>> DeleteCustomerAsync(long customerId, CancellationToken ct = default) =>
-            SendAuthedNoContentAsync(HttpMethod.Delete, $"/api/v1/customers/{customerId}", ct);
+            Task.Run(() => ApiResult<bool>.Ok(Store.DeleteCustomer(customerId)), ct);
 
         public Task<ApiResult<CustomerDto>> UploadCustomerAvatarAsync(long customerId, byte[] imageBytes, CancellationToken ct = default) =>
-            UploadAvatarCoreAsync<CustomerDto>($"/api/v1/customers/{customerId}/avatar", imageBytes, d => d.AvatarUrl, ct);
-
-        public async Task<ApiResult<CustomerDto>> DeleteCustomerAvatarAsync(long customerId, string? oldAvatarUrl = null, CancellationToken ct = default)
-        {
-            var res = await SendAuthedAsync<CustomerDto>(HttpMethod.Delete, $"/api/v1/customers/{customerId}/avatar", null, ct);
-            if (res.IsSuccess && !string.IsNullOrWhiteSpace(oldAvatarUrl))
+            Task.Run(() =>
             {
-                _avatarCache.Remove(oldAvatarUrl);
-            }
-            return res;
-        }
+                string url = Store.SaveMediaBytes("avatars", imageBytes);
+                _avatarCache.Set(url, imageBytes);
+                var dto = Store.SetCustomerAvatar(customerId, url);
+                return dto is not null ? ApiResult<CustomerDto>.Ok(dto) : ApiResult<CustomerDto>.Fail("未找到客户档案。", HttpStatusCode.NotFound);
+            }, ct);
+
+        public Task<ApiResult<CustomerDto>> DeleteCustomerAvatarAsync(long customerId, string? oldAvatarUrl = null, CancellationToken ct = default) =>
+            Task.Run(() =>
+            {
+                if (!string.IsNullOrWhiteSpace(oldAvatarUrl)) _avatarCache.Remove(oldAvatarUrl);
+                var dto = Store.SetCustomerAvatar(customerId, string.Empty);
+                return dto is not null ? ApiResult<CustomerDto>.Ok(dto) : ApiResult<CustomerDto>.Fail("未找到客户档案。", HttpStatusCode.NotFound);
+            }, ct);
 
         public Task<byte[]?> DownloadAvatarBytesAsync(string? avatarUrl, CancellationToken ct = default) =>
-            DownloadCachedMediaBytesAsync(avatarUrl, _avatarCache, "avatar:", ct);
+            ReadLocalMediaCachedAsync(avatarUrl, _avatarCache, ct);
 
-        public async Task<ApiResult<UploadChatImageResponse>> UploadChatImageAsync(byte[] imageBytes, CancellationToken ct = default)
-        {
-            string b64 = Convert.ToBase64String(imageBytes);
-            var res = await SendAuthedAsync<UploadChatImageResponse>(
-                HttpMethod.Post,
-                "/api/v1/chat-images",
-                new UploadAvatarRequest { ImageBase64 = b64 },
-                ct);
-            if (res.IsSuccess && res.Data is not null && !string.IsNullOrWhiteSpace(res.Data.ImageUrl))
+        public Task<ApiResult<UploadChatImageResponse>> UploadChatImageAsync(byte[] imageBytes, CancellationToken ct = default) =>
+            Task.Run(() =>
             {
-                _chatImageCache.Set(res.Data.ImageUrl, imageBytes);
-            }
-            return res;
-        }
+                string url = Store.SaveMediaBytes("images", imageBytes);
+                _chatImageCache.Set(url, imageBytes);
+                return ApiResult<UploadChatImageResponse>.Ok(new UploadChatImageResponse { ImageUrl = url });
+            }, ct);
 
         public Task<byte[]?> DownloadChatImageBytesAsync(string? imageUrl, CancellationToken ct = default) =>
-            DownloadCachedMediaBytesAsync(imageUrl, _chatImageCache, "image:", ct);
+            ReadLocalMediaCachedAsync(imageUrl, _chatImageCache, ct);
 
-        public async Task<ApiResult<UploadChatAudioResponse>> UploadChatAudioAsync(byte[] audioBytes, CancellationToken ct = default)
-        {
-            string b64 = Convert.ToBase64String(audioBytes);
-            var res = await SendAuthedAsync<UploadChatAudioResponse>(
-                HttpMethod.Post,
-                "/api/v1/chat-audio",
-                new UploadAudioRequest { AudioBase64 = b64 },
-                ct);
-            if (res.IsSuccess && res.Data is not null && !string.IsNullOrWhiteSpace(res.Data.AudioUrl))
+        public Task<ApiResult<UploadChatAudioResponse>> UploadChatAudioAsync(byte[] audioBytes, CancellationToken ct = default) =>
+            Task.Run(() =>
             {
-                _chatAudioCache.Set(res.Data.AudioUrl, audioBytes);
-            }
-            return res;
-        }
+                string url = Store.SaveMediaBytes("audio", audioBytes, ".wav");
+                _chatAudioCache.Set(url, audioBytes);
+                return ApiResult<UploadChatAudioResponse>.Ok(new UploadChatAudioResponse { AudioUrl = url });
+            }, ct);
 
         public Task<byte[]?> DownloadChatAudioBytesAsync(string? audioUrl, CancellationToken ct = default) =>
-            DownloadCachedMediaBytesAsync(audioUrl, _chatAudioCache, "audio:", ct);
+            ReadLocalMediaCachedAsync(audioUrl, _chatAudioCache, ct);
 
-        private async Task<byte[]?> DownloadCachedMediaBytesAsync(
-            string? mediaUrl,
-            BoundedLruCache<string, byte[]> cache,
-            string inflightPrefix,
-            CancellationToken ct)
+        public Task<string?> DownloadChatVideoToTempFileAsync(string? videoUrl, CancellationToken ct = default) =>
+            Task.FromResult(Store.TryResolveMediaFilePath(videoUrl));
+
+        private Task<byte[]?> ReadLocalMediaCachedAsync(string? mediaUrl, BoundedLruCache<string, byte[]> cache, CancellationToken ct)
         {
-            if (string.IsNullOrWhiteSpace(mediaUrl) || !IsAuthenticated) return null;
-            if (cache.TryGetValue(mediaUrl, out var cached)) return cached;
-
-            // Only send Bearer token to relative paths or our configured backend host.
-            if (mediaUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                mediaUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(mediaUrl)) return Task.FromResult<byte[]?>(null);
+            if (cache.TryGetValue(mediaUrl, out var cached)) return Task.FromResult<byte[]?>(cached);
+            return Task.Run(() =>
             {
-                if (!mediaUrl.StartsWith(BaseUrl, StringComparison.OrdinalIgnoreCase))
-                {
-                    return null;
-                }
-            }
-
-            string path = mediaUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-                ? mediaUrl
-                : $"{BaseUrl}{(mediaUrl.StartsWith('/') ? mediaUrl : "/" + mediaUrl)}";
-
-            string inflightKey = inflightPrefix + mediaUrl;
-            var downloadTask = _inflightMediaDownloads.GetOrAdd(inflightKey, _ => FetchMediaAndCacheAsync(path, mediaUrl, cache, inflightKey));
-
-            try
-            {
-                return ct.CanBeCanceled ? await downloadTask.WaitAsync(ct) : await downloadTask;
-            }
-            catch (OperationCanceledException)
-            {
-                return null;
-            }
+                byte[]? bytes = Store.TryReadMediaBytes(mediaUrl);
+                if (bytes is { Length: > 0 }) cache.Set(mediaUrl, bytes);
+                return bytes;
+            }, ct);
         }
 
-        private async Task<byte[]?> FetchMediaAndCacheAsync(
-            string fullUrl,
-            string cacheKey,
-            BoundedLruCache<string, byte[]> cache,
-            string inflightKey)
-        {
-            try
-            {
-                string? token = AccessToken;
-                if (string.IsNullOrEmpty(token)) return null;
-                using var req = new HttpRequestMessage(HttpMethod.Get, fullUrl);
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                using var resp = await _httpClient.SendAsync(req);
-                if (!resp.IsSuccessStatusCode) return null;
-
-                byte[] bytes = await resp.Content.ReadAsByteArrayAsync();
-                if (bytes.Length > 0 && IsAuthenticated)
-                {
-                    cache.Set(cacheKey, bytes);
-                }
-                return bytes.Length > 0 ? bytes : null;
-            }
-            catch
-            {
-                return null;
-            }
-            finally
-            {
-                _inflightMediaDownloads.TryRemove(inflightKey, out _);
-            }
-        }
-
-        public async Task<string?> DownloadChatVideoToTempFileAsync(string? videoUrl, CancellationToken ct = default)
-        {
-            if (string.IsNullOrWhiteSpace(videoUrl) || !IsAuthenticated) return null;
-            try
-            {
-                if ((videoUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                     videoUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
-                    !videoUrl.StartsWith(BaseUrl, StringComparison.OrdinalIgnoreCase))
-                {
-                    return null;
-                }
-
-                string safeName = Path.GetFileName(videoUrl.Split('?')[0]);
-                if (string.IsNullOrWhiteSpace(safeName)) safeName = "video.mp4";
-                string cacheDir = Path.Combine(Path.GetTempPath(), "weixinORC_video_cache");
-                Directory.CreateDirectory(cacheDir);
-                string localPath = Path.Combine(cacheDir, safeName);
-                if (File.Exists(localPath) && new FileInfo(localPath).Length > 1024)
-                {
-                    return localPath;
-                }
-
-                string url = videoUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-                    ? videoUrl
-                    : $"{BaseUrl}{(videoUrl.StartsWith('/') ? videoUrl : "/" + videoUrl)}";
-                using var req = new HttpRequestMessage(HttpMethod.Get, url);
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AccessToken);
-                using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (!resp.IsSuccessStatusCode) return null;
-
-                string tmpPath = localPath + ".part";
-                await using (var src = await resp.Content.ReadAsStreamAsync(ct))
-                await using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 256 * 1024))
-                {
-                    await src.CopyToAsync(dst, ct);
-                }
-                File.Move(tmpPath, localPath, overwrite: true);
-                return localPath;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        public Task<ApiResult<MessageListResponse>> ListCustomerMessagesAsync(long customerId, int limit = 100, long cursor = 0, CancellationToken ct = default)
-        {
-            string qs = cursor > 0 ? $"?limit={limit}&cursor={cursor}" : $"?limit={limit}";
-            return SendAuthedAsync<MessageListResponse>(HttpMethod.Get, $"/api/v1/customers/{customerId}/messages{qs}", null, ct);
-        }
+        public Task<ApiResult<MessageListResponse>> ListCustomerMessagesAsync(long customerId, int limit = 100, long cursor = 0, CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<MessageListResponse>.Ok(Store.ListCustomerMessages(customerId, limit, cursor)), ct);
 
         public Task<ApiResult<MessageDto>> CreateCustomerMessageAsync(
             long customerId, string direction, string content, string? imageUrl = null, string? sentAtIso = null, CancellationToken ct = default) =>
-            SendAuthedAsync<MessageDto>(HttpMethod.Post, $"/api/v1/customers/{customerId}/messages",
-                new CreateMessageRequest
-                {
-                    Direction = direction,
-                    Content = content.Trim(),
-                    ImageUrl = imageUrl?.Trim() ?? string.Empty,
-                    SentAt = string.IsNullOrWhiteSpace(sentAtIso) ? null : sentAtIso.Trim()
-                }, ct);
+            Task.Run(() => ApiResult<MessageDto>.Ok(
+                Store.CreateCustomerMessage(customerId, direction, content.Trim(), imageUrl?.Trim() ?? string.Empty, sentAtIso)), ct);
 
         public Task<ApiResult<MessageDto>> UpdateCustomerMessageAsync(
             long customerId, long messageId, string direction, string content, string? imageUrl = null, CancellationToken ct = default) =>
-            SendAuthedAsync<MessageDto>(HttpMethod.Patch, $"/api/v1/customers/{customerId}/messages/{messageId}",
-                new CreateMessageRequest
-                {
-                    Direction = direction,
-                    Content = content.Trim(),
-                    ImageUrl = imageUrl?.Trim() ?? string.Empty
-                }, ct);
+            Task.Run(() =>
+            {
+                var dto = Store.UpdateCustomerMessage(customerId, messageId, direction, content.Trim(), imageUrl?.Trim() ?? string.Empty);
+                return dto is not null ? ApiResult<MessageDto>.Ok(dto) : ApiResult<MessageDto>.Fail("未找到该消息。", HttpStatusCode.NotFound);
+            }, ct);
 
         // ---- Groups ----
 
-        public Task<ApiResult<GroupListResponse>> ListGroupsAsync(int limit = 100, long cursor = 0, CancellationToken ct = default)
-        {
-            string qs = cursor > 0 ? $"?limit={limit}&cursor={cursor}" : $"?limit={limit}";
-            return SendAuthedAsync<GroupListResponse>(HttpMethod.Get, $"/api/v1/groups{qs}", null, ct);
-        }
+        public Task<ApiResult<GroupListResponse>> ListGroupsAsync(int limit = 100, long cursor = 0, CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<GroupListResponse>.Ok(Store.ListGroups(limit, cursor)), ct);
 
         public Task<List<GroupDto>> ListAllGroupsAsync(int maxItems = 1000, CancellationToken ct = default) =>
             FetchAllPagesAsync(
-                (cursor, token) => ListGroupsAsync(limit: 100, cursor: cursor, ct: token),
+                (cursor, token) => ListGroupsAsync(limit: 200, cursor: cursor, ct: token),
                 d => d.Items,
                 d => d.NextCursor,
                 maxItems,
                 ct);
 
         public Task<ApiResult<GroupDto>> UploadGroupAvatarAsync(long groupId, byte[] imageBytes, CancellationToken ct = default) =>
-            UploadAvatarCoreAsync<GroupDto>($"/api/v1/groups/{groupId}/avatar", imageBytes, d => d.AvatarUrl, ct);
+            Task.Run(() =>
+            {
+                string url = Store.SaveMediaBytes("avatars", imageBytes);
+                _avatarCache.Set(url, imageBytes);
+                var dto = Store.SetGroupAvatar(groupId, url);
+                return dto is not null ? ApiResult<GroupDto>.Ok(dto) : ApiResult<GroupDto>.Fail("未找到群组档案。", HttpStatusCode.NotFound);
+            }, ct);
 
         public Task<ApiResult<GroupDto>> UpdateGroupAsync(long groupId, CreateGroupRequest payload, CancellationToken ct = default) =>
-            SendAuthedAsync<GroupDto>(HttpMethod.Patch, $"/api/v1/groups/{groupId}", payload, ct);
+            Task.Run(() =>
+            {
+                var dto = Store.UpdateGroup(groupId, payload);
+                return dto is not null ? ApiResult<GroupDto>.Ok(dto) : ApiResult<GroupDto>.Fail("未找到群组档案。", HttpStatusCode.NotFound);
+            }, ct);
 
         public Task<ApiResult<GroupDto>> SetGroupAutoReplyAsync(long groupId, bool enabled, CancellationToken ct = default) =>
-            SendAuthedAsync<GroupDto>(HttpMethod.Patch, $"/api/v1/groups/{groupId}", new { auto_reply_enabled = enabled }, ct);
+            Task.Run(() =>
+            {
+                var dto = Store.SetGroupAutoReply(groupId, enabled);
+                return dto is not null ? ApiResult<GroupDto>.Ok(dto) : ApiResult<GroupDto>.Fail("未找到群组档案。", HttpStatusCode.NotFound);
+            }, ct);
 
         public Task<ApiResult<GroupDto>> SetGroupWelcomeAsync(long groupId, bool enabled, string template, CancellationToken ct = default) =>
-            SendAuthedAsync<GroupDto>(HttpMethod.Patch, $"/api/v1/groups/{groupId}",
-                new { welcome_enabled = enabled, welcome_template = template?.Trim() ?? string.Empty }, ct);
+            Task.Run(() =>
+            {
+                var dto = Store.SetGroupWelcome(groupId, enabled, template?.Trim() ?? string.Empty);
+                return dto is not null ? ApiResult<GroupDto>.Ok(dto) : ApiResult<GroupDto>.Fail("未找到群组档案。", HttpStatusCode.NotFound);
+            }, ct);
 
         public Task<ApiResult<bool>> DeleteGroupAsync(long groupId, CancellationToken ct = default) =>
-            SendAuthedNoContentAsync(HttpMethod.Delete, $"/api/v1/groups/{groupId}", ct);
+            Task.Run(() => ApiResult<bool>.Ok(Store.DeleteGroup(groupId)), ct);
 
-        public Task<ApiResult<GroupMemberListResponse>> ListGroupMembersAsync(long groupId, int limit = 100, long cursor = 0, CancellationToken ct = default)
-        {
-            string qs = cursor > 0 ? $"?limit={limit}&cursor={cursor}" : $"?limit={limit}";
-            return SendAuthedAsync<GroupMemberListResponse>(HttpMethod.Get, $"/api/v1/groups/{groupId}/members{qs}", null, ct);
-        }
+        public Task<ApiResult<GroupMemberListResponse>> ListGroupMembersAsync(long groupId, int limit = 100, long cursor = 0, CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<GroupMemberListResponse>.Ok(Store.ListGroupMembers(groupId, limit, cursor)), ct);
 
         public Task<List<GroupMemberDto>> ListAllGroupMembersAsync(long groupId, int maxItems = 500, CancellationToken ct = default) =>
             FetchAllPagesAsync(
-                (cursor, token) => ListGroupMembersAsync(groupId, limit: 100, cursor: cursor, ct: token),
+                (cursor, token) => ListGroupMembersAsync(groupId, limit: 200, cursor: cursor, ct: token),
                 d => d.Items,
                 d => d.NextCursor,
                 maxItems,
                 ct);
 
         public Task<ApiResult<GroupMemberDto>> UploadGroupMemberAvatarAsync(long groupId, long memberId, byte[] imageBytes, CancellationToken ct = default) =>
-            UploadAvatarCoreAsync<GroupMemberDto>($"/api/v1/groups/{groupId}/members/{memberId}/avatar", imageBytes, d => d.AvatarUrl, ct);
+            Task.Run(() =>
+            {
+                string url = Store.SaveMediaBytes("avatars", imageBytes);
+                _avatarCache.Set(url, imageBytes);
+                var dto = Store.SetGroupMemberAvatar(groupId, memberId, url);
+                return dto is not null ? ApiResult<GroupMemberDto>.Ok(dto) : ApiResult<GroupMemberDto>.Fail("未找到群成员。", HttpStatusCode.NotFound);
+            }, ct);
 
-        public Task<ApiResult<GroupMessageListResponse>> ListGroupMessagesAsync(long groupId, int limit = 100, long cursor = 0, CancellationToken ct = default)
-        {
-            string qs = cursor > 0 ? $"?limit={limit}&cursor={cursor}" : $"?limit={limit}";
-            return SendAuthedAsync<GroupMessageListResponse>(HttpMethod.Get, $"/api/v1/groups/{groupId}/messages{qs}", null, ct);
-        }
+        public Task<ApiResult<GroupMessageListResponse>> ListGroupMessagesAsync(long groupId, int limit = 100, long cursor = 0, CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<GroupMessageListResponse>.Ok(Store.ListGroupMessages(groupId, limit, cursor)), ct);
 
         public Task<ApiResult<GroupMessageDto>> CreateGroupMessageAsync(
             long groupId, string senderName, string direction, string content, string? imageUrl = null, string? sentAtIso = null, CancellationToken ct = default) =>
-            SendAuthedAsync<GroupMessageDto>(HttpMethod.Post, $"/api/v1/groups/{groupId}/messages",
-                new CreateGroupMessageRequest
-                {
-                    SenderName = senderName.Trim(),
-                    Direction = direction,
-                    Content = content.Trim(),
-                    ImageUrl = imageUrl?.Trim() ?? string.Empty,
-                    SentAt = string.IsNullOrWhiteSpace(sentAtIso) ? null : sentAtIso.Trim()
-                }, ct);
+            Task.Run(() => ApiResult<GroupMessageDto>.Ok(
+                Store.CreateGroupMessage(groupId, senderName.Trim(), direction, content.Trim(), imageUrl?.Trim() ?? string.Empty, sentAtIso)), ct);
 
         public Task<ApiResult<GroupMessageDto>> UpdateGroupMessageAsync(
             long groupId, long messageId, string senderName, string direction, string content, string? imageUrl = null, CancellationToken ct = default) =>
-            SendAuthedAsync<GroupMessageDto>(HttpMethod.Patch, $"/api/v1/groups/{groupId}/messages/{messageId}",
-                new CreateGroupMessageRequest
-                {
-                    SenderName = senderName.Trim(),
-                    Direction = direction,
-                    Content = content.Trim(),
-                    ImageUrl = imageUrl?.Trim() ?? string.Empty
-                }, ct);
+            Task.Run(() =>
+            {
+                var dto = Store.UpdateGroupMessage(groupId, messageId, senderName.Trim(), direction, content.Trim(), imageUrl?.Trim() ?? string.Empty);
+                return dto is not null ? ApiResult<GroupMessageDto>.Ok(dto) : ApiResult<GroupMessageDto>.Fail("未找到群消息。", HttpStatusCode.NotFound);
+            }, ct);
 
-        // ---- AI Gateway & Built-in Agent Skills ----
+        // ---- Direct Local AI Gateway (Zero Go Backend, Zero Knowledge Base) ----
 
         public Task<ApiResult<AiStatusResponse>> GetAiStatusAsync(CancellationToken ct = default) =>
-            SendAuthedAsync<AiStatusResponse>(HttpMethod.Get, "/api/v1/ai/status", null, ct);
+            Task.FromResult(ApiResult<AiStatusResponse>.Ok(DirectAi.GetStatus()));
 
         public Task<ApiResult<AiCustomerSummaryResponse>> SummarizeCustomerWithAiAsync(long customerId, CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<AiCustomerSummaryResponse>(HttpMethod.Post, "/api/v1/ai/customer-summary",
-                new { customer_id = customerId }, ct);
+            DirectAi.SummarizeCustomerAsync(customerId, ct);
 
         public Task<ApiResult<AiChatResponse>> CustomerAiChatAsync(
-            long customerId,
-            IEnumerable<AiChatTurnDto> history,
-            string message,
-            IEnumerable<string>? images = null,
-            CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<AiChatResponse>(HttpMethod.Post, "/api/v1/ai/customer-chat",
-                new
-                {
-                    customer_id = customerId,
-                    history = history.ToList(),
-                    message = message.Trim(),
-                    images = images?.ToList() ?? []
-                }, ct);
+            long customerId, IEnumerable<AiChatTurnDto> history, string message, IEnumerable<string>? images = null, CancellationToken ct = default) =>
+            DirectAi.CustomerChatAsync(customerId, history, message, images, ct);
 
         public Task<ApiResult<AiCustomerSummaryResponse>> SummarizeGroupWithAiAsync(long groupId, CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<AiCustomerSummaryResponse>(HttpMethod.Post, "/api/v1/ai/group-summary",
-                new { group_id = groupId }, ct);
+            DirectAi.SummarizeGroupAsync(groupId, ct);
 
         public Task<ApiResult<AiChatResponse>> GroupAiChatAsync(
-            long groupId,
-            IEnumerable<AiChatTurnDto> history,
-            string message,
-            IEnumerable<string>? images = null,
-            CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<AiChatResponse>(HttpMethod.Post, "/api/v1/ai/group-chat",
-                new
-                {
-                    group_id = groupId,
-                    history = history.ToList(),
-                    message = message.Trim(),
-                    images = images?.ToList() ?? []
-                }, ct);
+            long groupId, IEnumerable<AiChatTurnDto> history, string message, IEnumerable<string>? images = null, CancellationToken ct = default) =>
+            DirectAi.GroupChatAsync(groupId, history, message, images, ct);
 
         public Task<ApiResult<AiChatResponse>> GenerateGroupAutoReplyAsync(
             long groupId,
@@ -484,86 +296,54 @@ namespace Client.Services
             IEnumerable<AutoReplyExamplePayload> examples,
             IEnumerable<string>? images = null,
             CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<AiChatResponse>(HttpMethod.Post, "/api/v1/ai/group-auto-reply",
-                new
-                {
-                    group_id = groupId,
-                    sender_name = senderName?.Trim() ?? string.Empty,
-                    trigger_message = triggerMessage?.Trim() ?? string.Empty,
-                    custom_prompt = customPrompt?.Trim() ?? string.Empty,
-                    max_reply_chars = maxReplyChars,
-                    examples = examples.ToList(),
-                    images = images?.ToList() ?? []
-                }, ct);
+            DirectAi.GenerateGroupAutoReplyAsync(groupId, senderName, triggerMessage, customPrompt, maxReplyChars, examples, images, ct);
 
         public Task<ApiResult<AiChatResponse>> AgentAiChatAsync(
-            IEnumerable<AiChatTurnDto> history,
-            string message,
-            IEnumerable<string>? images = null,
-            CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<AiChatResponse>(HttpMethod.Post, "/api/v1/ai/agent-chat",
-                new
-                {
-                    history = history.ToList(),
-                    message = message.Trim(),
-                    images = images?.ToList() ?? []
-                }, ct);
+            IEnumerable<AiChatTurnDto> history, string message, IEnumerable<string>? images = null, CancellationToken ct = default) =>
+            DirectAi.AgentChatAsync(history, message, images, ct);
 
-        public Task<ApiResult<AiTranscribeResponse>> TranscribeChatAudioAsync(
-            string audioUrl,
-            CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<AiTranscribeResponse>(HttpMethod.Post, "/api/v1/ai/transcribe",
-                new { audio_url = audioUrl.Trim() }, ct);
+        public Task<ApiResult<AiTranscribeResponse>> TranscribeChatAudioAsync(string audioUrl, CancellationToken ct = default) =>
+            DirectAi.TranscribeAudioAsync(audioUrl, ct);
 
-        // ---- WeChat Accounts & 4.x Direct DB Batch Sync ----
+        // ---- WeChat Accounts & 4.x Direct Local Batch Sync ----
 
-        public async Task<List<WeChatAccountDto>> ListWeChatAccountsAsync(CancellationToken ct = default)
-        {
-            var res = await SendAuthedAsync<WeChatAccountListResponse>(HttpMethod.Get, "/api/v1/wechat-accounts", null, ct);
-            return res.IsSuccess && res.Data is not null ? res.Data.Items : [];
-        }
+        public Task<List<WeChatAccountDto>> ListWeChatAccountsAsync(CancellationToken ct = default) =>
+            Task.Run(() => Store.ListWeChatAccounts(), ct);
 
         public Task<ApiResult<WeChatAccountDto>> UpsertWeChatAccountAsync(
-            string accountType,
-            string wechatId,
-            string nickname,
-            string status = "online",
-            string alias = "",
-            string region = "",
-            string signature = "",
-            CancellationToken ct = default) =>
-            SendAuthedAsync<WeChatAccountDto>(HttpMethod.Post, "/api/v1/wechat-accounts",
-                new
-                {
-                    account_type = accountType,
-                    wechat_id = wechatId,
-                    alias = alias,
-                    nickname = nickname,
-                    region = region,
-                    signature = signature,
-                    status = status
-                }, ct);
+            string accountType, string wechatId, string nickname, string status = "online",
+            string alias = "", string region = "", string signature = "", CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<WeChatAccountDto>.Ok(
+                Store.UpsertWeChatAccount(accountType, wechatId, nickname, status, alias, region, signature)), ct);
 
         public Task<ApiResult<WeChatAccountDto>> UploadWeChatAccountAvatarAsync(long accountId, byte[] imageBytes, CancellationToken ct = default) =>
-            UploadAvatarCoreAsync<WeChatAccountDto>($"/api/v1/wechat-accounts/{accountId}/avatar", imageBytes, d => d.AvatarUrl, ct);
-
-        private async Task<ApiResult<T>> UploadAvatarCoreAsync<T>(string path, byte[] imageBytes, Func<T, string?> getUrl, CancellationToken ct)
-        {
-            var res = await SendAuthedAsync<T>(
-                HttpMethod.Post,
-                path,
-                new UploadAvatarRequest { ImageBase64 = Convert.ToBase64String(imageBytes) },
-                ct);
-            if (res.IsSuccess && res.Data is not null)
+            Task.Run(() =>
             {
-                string? url = getUrl(res.Data);
-                if (!string.IsNullOrWhiteSpace(url))
-                {
-                    _avatarCache.Set(url, imageBytes);
-                }
-            }
-            return res;
-        }
+                string url = Store.SaveMediaBytes("avatars", imageBytes);
+                _avatarCache.Set(url, imageBytes);
+                var dto = Store.SetWeChatAccountAvatar(accountId, url);
+                return dto is not null ? ApiResult<WeChatAccountDto>.Ok(dto) : ApiResult<WeChatAccountDto>.Fail("未找到微信账号。", HttpStatusCode.NotFound);
+            }, ct);
+
+        public Task<ApiResult<WeChatSyncCustomersResponse>> SyncWeChatCustomersAsync(
+            List<WeChatSyncCustomerPayload> items, string ownerWxid = "", CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<WeChatSyncCustomersResponse>.Ok(Store.SyncWeChatCustomers(items, ownerWxid)), ct);
+
+        public Task<ApiResult<WeChatSyncGroupsResponse>> SyncWeChatGroupsAsync(
+            List<WeChatSyncGroupPayload> items, string ownerWxid = "", CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<WeChatSyncGroupsResponse>.Ok(Store.SyncWeChatGroups(items, ownerWxid)), ct);
+
+        public Task<ApiResult<WeChatSyncMessagesResponse>> SyncCustomerMessagesAsync(
+            long customerId, List<WeChatSyncMessagePayload> items, CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<WeChatSyncMessagesResponse>.Ok(Store.SyncCustomerMessages(customerId, items)), ct);
+
+        public Task<ApiResult<WeChatSyncMessagesResponse>> SyncGroupMessagesAsync(
+            long groupId, List<WeChatSyncMessagePayload> items, CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<WeChatSyncMessagesResponse>.Ok(Store.SyncGroupMessages(groupId, items)), ct);
+
+        public Task<ApiResult<WeChatExistingIdsResponse>> CheckExistingMessageIdsAsync(
+            string scope, long targetId, List<string> externalIds, CancellationToken ct = default) =>
+            Task.Run(() => ApiResult<WeChatExistingIdsResponse>.Ok(Store.CheckExistingMessageIds(scope, targetId, externalIds)), ct);
 
         private static async Task<List<TItem>> FetchAllPagesAsync<TItem, TResp>(
             Func<long, CancellationToken, Task<ApiResult<TResp>>> fetchPage,
@@ -587,160 +367,9 @@ namespace Client.Services
             return all;
         }
 
-        public Task<ApiResult<WeChatSyncCustomersResponse>> SyncWeChatCustomersAsync(
-            List<WeChatSyncCustomerPayload> items,
-            string ownerWxid = "",
-            CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<WeChatSyncCustomersResponse>(
-                HttpMethod.Post,
-                "/api/v1/wechat-sync/customers",
-                new { owner_wxid = ownerWxid, items },
-                ct);
-
-        public Task<ApiResult<WeChatSyncGroupsResponse>> SyncWeChatGroupsAsync(
-            List<WeChatSyncGroupPayload> items,
-            string ownerWxid = "",
-            CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<WeChatSyncGroupsResponse>(
-                HttpMethod.Post,
-                "/api/v1/wechat-sync/groups",
-                new { owner_wxid = ownerWxid, items },
-                ct);
-
-        public Task<ApiResult<WeChatSyncMessagesResponse>> SyncCustomerMessagesAsync(
-            long customerId,
-            List<WeChatSyncMessagePayload> items,
-            CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<WeChatSyncMessagesResponse>(
-                HttpMethod.Post,
-                $"/api/v1/wechat-sync/customers/{customerId}/messages",
-                new { items },
-                ct);
-
-        public Task<ApiResult<WeChatSyncMessagesResponse>> SyncGroupMessagesAsync(
-            long groupId,
-            List<WeChatSyncMessagePayload> items,
-            CancellationToken ct = default) =>
-            SendAuthedLongRunningAsync<WeChatSyncMessagesResponse>(
-                HttpMethod.Post,
-                $"/api/v1/wechat-sync/groups/{groupId}/messages",
-                new { items },
-                ct);
-
-        public Task<ApiResult<WeChatExistingIdsResponse>> CheckExistingMessageIdsAsync(
-            string scope,
-            long targetId,
-            List<string> externalIds,
-            CancellationToken ct = default) =>
-            SendAuthedAsync<WeChatExistingIdsResponse>(
-                HttpMethod.Post,
-                "/api/v1/wechat-sync/existing-ids",
-                new { scope, target_id = targetId, external_ids = externalIds },
-                ct);
-
-        private Task<ApiResult<T>> SendAuthedLongRunningAsync<T>(HttpMethod method, string path, object? body, CancellationToken ct) =>
-            SendAuthedCoreAsync(_aiHttpClient, method, path, body, async (resp, token) =>
-            {
-                var data = await resp.Content.ReadFromJsonAsync<T>(JsonOptions, token);
-                return data is not null
-                    ? ApiResult<T>.Ok(data, resp.StatusCode)
-                    : ApiResult<T>.Fail("响应解析为空。", resp.StatusCode);
-            }, ct);
-
-        private Task<ApiResult<T>> SendAuthedAsync<T>(HttpMethod method, string path, object? body, CancellationToken ct) =>
-            SendAuthedCoreAsync(_httpClient, method, path, body, async (resp, token) =>
-            {
-                var data = await resp.Content.ReadFromJsonAsync<T>(JsonOptions, token);
-                return data is not null
-                    ? ApiResult<T>.Ok(data, resp.StatusCode)
-                    : ApiResult<T>.Fail("响应解析为空。", resp.StatusCode);
-            }, ct);
-
-        private Task<ApiResult<bool>> SendAuthedNoContentAsync(HttpMethod method, string path, CancellationToken ct) =>
-            SendAuthedCoreAsync(_httpClient, method, path, null, (resp, _) =>
-                Task.FromResult(ApiResult<bool>.Ok(true, resp.StatusCode)), ct);
-
-        private async Task<ApiResult<T>> SendAuthedCoreAsync<T>(
-            HttpClient httpClient,
-            HttpMethod method,
-            string path,
-            object? body,
-            Func<HttpResponseMessage, CancellationToken, Task<ApiResult<T>>> onSuccess,
-            CancellationToken ct)
+        public void Dispose()
         {
-            if (!IsAuthenticated)
-            {
-                return ApiResult<T>.Fail("请先登录员工账号。");
-            }
-            try
-            {
-                using var req = CreateAuthedRequest(method, path);
-                if (body is not null)
-                {
-                    req.Content = JsonContent.Create(body, options: JsonOptions);
-                }
-                using var resp = await httpClient.SendAsync(req, ct);
-                if (resp.IsSuccessStatusCode)
-                {
-                    if (method != HttpMethod.Get)
-                    {
-                        AppServices.Logs.Success("API", $"{method} {path} -> {(int)resp.StatusCode}");
-                    }
-                    return await onSuccess(resp, ct);
-                }
-                if (resp.StatusCode == HttpStatusCode.Unauthorized)
-                {
-                    ClearSession();
-                }
-                string errMsg = await ReadFriendlyErrorAsync(resp, ct);
-                AppServices.Logs.Warn("API", $"{method} {path} -> {(int)resp.StatusCode} ({errMsg})");
-                return ApiResult<T>.Fail(errMsg, resp.StatusCode);
-            }
-            catch (Exception ex)
-            {
-                AppServices.Logs.Error("API", $"{method} {path} 异常：{ex.Message}");
-                return ApiResult<T>.Fail($"请求失败：{ex.Message}");
-            }
-        }
-
-        private HttpRequestMessage CreateAuthedRequest(HttpMethod method, string relativePath)
-        {
-            var request = new HttpRequestMessage(method, $"{BaseUrl}{relativePath}");
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AccessToken);
-            return request;
-        }
-
-        private void ClearSession()
-        {
-            AccessToken = null;
-            CurrentEmployee = null;
-            _avatarCache.Clear();
-            _chatImageCache.Clear();
-            _chatAudioCache.Clear();
-            _inflightMediaDownloads.Clear();
-        }
-
-        private static async Task<string> ReadFriendlyErrorAsync(HttpResponseMessage response, CancellationToken ct)
-        {
-            string? code = null;
-            try
-            {
-                var err = await response.Content.ReadFromJsonAsync<ApiErrorResponse>(JsonOptions, ct);
-                code = err?.Error;
-            }
-            catch { }
-
-            return code switch
-            {
-                "authentication_unavailable" => "服务端尚未配置认证源，请联系管理员。",
-                "invalid_credentials" => "员工账号或密码错误。",
-                "unauthorized" => "登录状态已失效，请重新登录。",
-                "conflict" => "该微信号在当前员工名下已存在，请勿重复绑定。",
-                "group_name_required" => "群组名称不能为空。",
-                "field_too_long" => "提交的字段超出长度限制。",
-                not null when code.Length > 0 => $"请求失败 ({(int)response.StatusCode}): {code}",
-                _ => $"请求失败，HTTP 状态码 {(int)response.StatusCode}"
-            };
+            Store.Dispose();
         }
     }
 }

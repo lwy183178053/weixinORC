@@ -21,6 +21,7 @@ namespace Client
         private uint _lastAppliedDpi;
         private bool _isLoginMode = true;
         private bool _isClosed;
+        private bool _forceExit;
         private int _transitionVersion;
         private Storyboard? _revealStoryboard;
 
@@ -34,25 +35,113 @@ namespace Client
             AppServices.MainWindowHandle = WinRT.Interop.WindowNative.GetWindowHandle(this);
             try { AppServices.Backend.SetBaseUrl(AppServices.Settings.Current.BackendUrl); } catch { }
 
+            AppWindow.Closing += (_, args) =>
+            {
+                if (!_forceExit && AppServices.ZhimeiConnector.Config.Local.MinimizeToTrayOnClose)
+                {
+                    args.Cancel = true;
+                    MinimizeToTray();
+                }
+            };
+
             Closed += (_, _) =>
             {
                 _isClosed = true;
+                AppServices.ZhimeiConnector.StateChanged -= OnConnectorStateChangedForTray;
+                try { AppServices.ZhimeiConnector.Dispose(); } catch { }
+                try { AppServices.Tray.Dispose(); } catch { }
                 try { AppServices.LocalBridge.Dispose(); } catch { }
                 try { AppServices.WeComSync.Dispose(); } catch { }
                 try { VoicePlaybackService.Shared.Dispose(); } catch { }
                 try { AppServices.WeChat4Sync.Dispose(); } catch { }
-                AppServices.Logs.Info("SYS", "客户端窗口关闭，已释放后台监听、本地适配与媒体资源。");
+                try { AppServices.Backend.Dispose(); } catch { }
+                AppServices.Logs.Info("SYS", "客户端窗口关闭，已释放本地数据库、智美连接器、托盘与后台监听资源。");
                 AppServices.Logs.Flush();
             };
             RootFrame.ContentTransitions = [];
 
             ConfigureTitleBar();
+            InitializeSystemTray();
             AppServices.Settings.ApplyTheme(AppServices.Settings.IsDarkMode, save: false);
             AppWindow.Changed += AppWindow_Changed;
             AppServices.LocalBridge.StartIfEnabled();
+            AppServices.ZhimeiConnector.StartIfConfigured();
 
-            AppServices.Logs.Info("SYS", $"客户端启动完成，登录窗口 {LoginLogicalWidth}x{LoginLogicalHeight}，工作台默认 {DefaultLogicalWidth}x{DefaultLogicalHeight}。");
-            ShowLoginView();
+            AppServices.Logs.Info("SYS", $"单机免后端模式启动完成，直接进入工作台 ({DefaultLogicalWidth}x{DefaultLogicalHeight})。");
+            EnterWorkbench();
+        }
+
+        private void InitializeSystemTray()
+        {
+            string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
+            AppServices.Tray.IsConnectorRunningProvider = () => AppServices.ZhimeiConnector.IsRunning;
+            AppServices.Tray.ShowWindowRequested += RestoreFromTray;
+            AppServices.Tray.OpenConnectorPageRequested += () =>
+            {
+                RestoreFromTray();
+                DispatcherQueue.TryEnqueue(() => WorkbenchPage.Current?.OpenConnectorPanel());
+            };
+            AppServices.Tray.ToggleConnectorRequested += () =>
+            {
+                if (AppServices.ZhimeiConnector.IsRunning)
+                {
+                    AppServices.ZhimeiConnector.Stop("tray_menu_stop");
+                }
+                else
+                {
+                    AppServices.ZhimeiConnector.Start();
+                }
+            };
+            AppServices.Tray.ExitRequested += () =>
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    _forceExit = true;
+                    Close();
+                });
+            };
+            AppServices.Tray.Initialize(iconPath, "智美 AI 微信连接器（待机）");
+            AppServices.ZhimeiConnector.StateChanged += OnConnectorStateChangedForTray;
+        }
+
+        private void OnConnectorStateChangedForTray()
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed) return;
+                var c = AppServices.ZhimeiConnector;
+                string acct = string.IsNullOrWhiteSpace(c.BoundAccountName) ? "未绑定" : c.BoundAccountName;
+                AppServices.Tray.UpdateTooltip($"智美连接器 - {c.StateText} | {acct}");
+            });
+        }
+
+        public void MinimizeToTray()
+        {
+            try
+            {
+                AppWindow.Hide();
+                AppServices.Logs.Info("TRAY", "窗口已隐藏到系统托盘，连接器继续在后台运行。");
+            }
+            catch { }
+        }
+
+        public void RestoreFromTray()
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed) return;
+                try
+                {
+                    AppWindow.Show();
+                    if (AppWindow.Presenter is OverlappedPresenter p && p.State == OverlappedPresenterState.Minimized)
+                    {
+                        p.Restore();
+                    }
+                    Activate();
+                    Win32WindowHelper.EnsureWindowTrulyActive(AppServices.MainWindowHandle);
+                }
+                catch { }
+            });
         }
 
         private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)

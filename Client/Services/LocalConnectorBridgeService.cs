@@ -1017,7 +1017,7 @@ namespace Client.Services
                 return (200, WritePersonalErr(500, snap.ErrorMessage));
             }
 
-            bool isGroup = type is 13 or 14 || targetId.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase);
+            bool isGroup = type is 13 or 14 || WeChat4Reader.IsGroupUsername(targetId);
             string searchKey;
             string displayName;
             var atNames = new List<string>();
@@ -1310,7 +1310,7 @@ namespace Client.Services
                 }
                 _wechatLastSessionTs[sessionKey] = ts;
 
-                bool isGroup = sessionKey.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase);
+                bool isGroup = WeChat4Reader.IsGroupUsername(sessionKey);
                 var recent = reader.ReadMessages(sessionKey, maxCount: 20, skipSystem: false);
                 foreach (var m in recent)
                 {

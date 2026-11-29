@@ -42,11 +42,13 @@ namespace Client.Dialogs
     public sealed partial class SettingsDialog : ContentDialog
     {
         private readonly ObservableCollection<CompactLogRow> _visibleLogs = [];
+        private readonly string _initialCategory;
         private string _activeSection = "general";
         private bool _logsSubscribed;
 
-        public SettingsDialog()
+        public SettingsDialog(string initialCategory = "general")
         {
+            _initialCategory = string.IsNullOrWhiteSpace(initialCategory) ? "general" : initialCategory.Trim().ToLowerInvariant();
             InitializeComponent();
             RequestedTheme = AppServices.Settings.CurrentElementTheme;
             LogsListView.ItemsSource = _visibleLogs;
@@ -61,22 +63,37 @@ namespace Client.Dialogs
         private void SettingsDialog_Loaded(object sender, RoutedEventArgs e)
         {
             AppServices.Settings.ThemeChanged += Settings_ThemeChanged;
-            BackendUrlBox.Text = AppServices.Backend.BaseUrl;
 
-            var emp = AppServices.Backend.CurrentEmployee;
-            if (emp is not null)
+            // Load general operator name
+            LocalOperatorNameBox.Text = AppServices.Settings.Current.LocalOperatorName;
+
+            // Load direct LLM settings
+            var ai = AppServices.Backend.DirectAi;
+            ai.Load();
+            AiEnabledToggle.IsOn = ai.Current.Enabled;
+            AiBaseUrlBox.Text = ai.Current.BaseUrl;
+            AiApiKeyBox.Password = ai.Current.ApiKey;
+            AiModelBox.Text = ai.Current.Model;
+            AiSystemPromptBox.Text = ai.Current.SystemPrompt;
+
+            if (ai.IsConfigured)
             {
-                string display = string.IsNullOrWhiteSpace(emp.DisplayName) ? emp.Account : emp.DisplayName;
-                AccountAvatarText.Text = display.Length > 0 ? display[..1].ToUpperInvariant() : "E";
-                AccountHeadlineName.Text = display;
-                AccountHeadlineSub.Text = $"账号：{emp.Account}";
-                AccountNameText.Text = display;
-                AccountLoginText.Text = emp.Account;
-                AccountIdText.Text = emp.EmployeeId;
+                SetAiTestStatus($"当前已配置模型「{ai.Current.Model}」（API Key 已本地 DPAPI 加密保存）", "SuccessBgBrush", "SuccessTextBrush");
             }
 
+            // Load local storage stats
+            RefreshStorageSummary();
             UpdateAppearanceControls();
-            SelectCategory("general");
+            SelectCategory(_initialCategory is "ai" or "storage" or "logs" ? _initialCategory : "general");
+        }
+
+        private void RefreshStorageSummary()
+        {
+            var store = AppServices.Backend.Store;
+            var (c, g, cm, gm) = store.GetWorkspaceCounts();
+            LocalDbPathText.Text = $"本地数据库：{store.DatabasePath}";
+            LocalAiCfgPathText.Text = $"大模型配置：{AppServices.Backend.DirectAi.ConfigFilePath}";
+            LocalDbStatsText.Text = $"当前已归档：{c} 位客户 · {g} 个群聊 · {cm + gm} 条本地聊天记录";
         }
 
         private void Settings_ThemeChanged(bool isDark)
@@ -100,6 +117,16 @@ namespace Client.Dialogs
             {
                 AppServices.Settings.SetPalette(palette, save: true);
             }
+        }
+
+        private void SaveOperatorName_Click(object sender, RoutedEventArgs e)
+        {
+            string name = LocalOperatorNameBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(name)) name = "本地工作台";
+            AppServices.Settings.Current.LocalOperatorName = name;
+            AppServices.Settings.Save();
+            AppServices.Backend.RefreshLocalIdentity(name);
+            AppServices.Logs.Success("SYS", $"已更新本地工作台昵称为「{name}」。");
         }
 
         private void UpdateAppearanceControls()
@@ -132,13 +159,8 @@ namespace Client.Dialogs
         }
 
         private static void SetSwatchState(
-            Button btn,
-            FontIcon checkIcon,
-            bool selected,
-            Brush activeBorder,
-            Brush defaultBorder,
-            Brush activeBg,
-            Brush defaultBg)
+            Button btn, FontIcon checkIcon, bool selected,
+            Brush activeBorder, Brush defaultBorder, Brush activeBg, Brush defaultBg)
         {
             btn.BorderBrush = selected ? activeBorder : defaultBorder;
             btn.Background = selected ? activeBg : defaultBg;
@@ -159,18 +181,20 @@ namespace Client.Dialogs
             bool isLogs = tag == "logs";
 
             GeneralPanel.Visibility = tag == "general" ? Visibility.Visible : Visibility.Collapsed;
-            AccountPanel.Visibility = tag == "account" ? Visibility.Visible : Visibility.Collapsed;
-            ServerPanel.Visibility = tag == "server" ? Visibility.Visible : Visibility.Collapsed;
+            AiPanel.Visibility = tag == "ai" ? Visibility.Visible : Visibility.Collapsed;
+            StoragePanel.Visibility = tag == "storage" ? Visibility.Visible : Visibility.Collapsed;
             LogsPanel.Visibility = isLogs ? Visibility.Visible : Visibility.Collapsed;
-            BackToServerButton.Visibility = isLogs ? Visibility.Visible : Visibility.Collapsed;
+            BackToStorageButton.Visibility = isLogs ? Visibility.Visible : Visibility.Collapsed;
 
             (SectionTitleText.Text, SectionSubtitleText.Text) = tag switch
             {
-                "account" => ("账号", "当前已登录员工的账户信息"),
-                "server" => ("服务", "配置后端服务端 IP 地址并检测连接状态"),
-                "logs" => ("运行日志", "轻量实时日志流，支持筛选、自检与一键复制"),
+                "ai" => ("大模型直连配置", "客户端直接调用 OpenAI 兼容接口，无需独立后端服务"),
+                "storage" => ("本地存储与日志", "本机 SQLite 存档位置、媒体缓存与实时运行日志"),
+                "logs" => ("运行日志", "轻量实时日志流，支持筛选、环境自检与一键复制"),
                 _ => ("通用", "工作台基础偏好配置")
             };
+
+            if (tag == "storage") RefreshStorageSummary();
 
             if (isLogs)
             {
@@ -193,8 +217,8 @@ namespace Client.Dialogs
             var inactiveFg = (Brush)Application.Current.Resources["TextSecondaryBrush"];
 
             SetNavState(NavGeneralButton, NavGeneralIcon, NavGeneralText, _activeSection == "general", activeBg, activeFg, inactiveBg, inactiveFg);
-            SetNavState(NavAccountButton, NavAccountIcon, NavAccountText, _activeSection == "account", activeBg, activeFg, inactiveBg, inactiveFg);
-            SetNavState(NavServerButton, NavServerIcon, NavServerText, _activeSection is "server" or "logs", activeBg, activeFg, inactiveBg, inactiveFg);
+            SetNavState(NavAiButton, NavAiIcon, NavAiText, _activeSection == "ai", activeBg, activeFg, inactiveBg, inactiveFg);
+            SetNavState(NavStorageButton, NavStorageIcon, NavStorageText, _activeSection is "storage" or "logs", activeBg, activeFg, inactiveBg, inactiveFg);
         }
 
         private static void SetNavState(Button btn, FontIcon icon, TextBlock text, bool active, Brush activeBg, Brush activeFg, Brush inactiveBg, Brush inactiveFg)
@@ -205,73 +229,98 @@ namespace Client.Dialogs
             text.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
         }
 
-        private async void TestBackendBtn_Click(object sender, RoutedEventArgs e)
+        // ==================== Direct Local LLM Settings ====================
+
+        private bool SaveAiFormToLocal(out string errMsg)
         {
-            string url = BackendUrlBox.Text.Trim();
-            if (string.IsNullOrEmpty(url))
+            string baseUrl = AiBaseUrlBox.Text.Trim().TrimEnd('/');
+            string apiKey = AiApiKeyBox.Password.Trim();
+            string model = AiModelBox.Text.Trim();
+            string sysPrompt = AiSystemPromptBox.Text.Trim();
+            bool enabled = AiEnabledToggle.IsOn;
+
+            if (!string.IsNullOrWhiteSpace(baseUrl) &&
+                (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) ||
+                 (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)))
             {
-                SetServerPingStatus("请输入有效的服务端地址（例如 http://127.0.0.1:28765）。", "DangerBgBrush", "DangerTextBrush");
+                errMsg = "接口地址格式无效，请输入 http:// 或 https:// 开头的地址。";
+                return false;
+            }
+
+            AppServices.Backend.DirectAi.Save(new LocalAiSettingsData
+            {
+                Enabled = enabled,
+                BaseUrl = baseUrl,
+                ApiKey = apiKey,
+                Model = model,
+                SystemPrompt = string.IsNullOrWhiteSpace(sysPrompt) ? LocalAiSettingsData.DefaultSystemPrompt : sysPrompt,
+                TimeoutSec = AppServices.Backend.DirectAi.Current.TimeoutSec
+            });
+
+            errMsg = string.Empty;
+            return true;
+        }
+
+        private void SaveAiSettingsBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (!SaveAiFormToLocal(out var err))
+            {
+                SetAiTestStatus($"✕ {err}", "DangerBgBrush", "DangerTextBrush");
+                return;
+            }
+            SetAiTestStatus("✓ 已保存本地大模型配置（API Key 已通过 Windows DPAPI 加密写入本地）。", "SuccessBgBrush", "SuccessTextBrush");
+        }
+
+        private async void TestAiConnectionBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (!SaveAiFormToLocal(out var err))
+            {
+                SetAiTestStatus($"✕ {err}", "DangerBgBrush", "DangerTextBrush");
                 return;
             }
 
+            TestAiConnectionBtn.IsEnabled = false;
+            SaveAiSettingsBtn.IsEnabled = false;
+            SetAiTestStatus("正在直连测试大模型接口连通性...", "AppInputBgBrush", "TextSecondaryBrush");
             try
             {
-                AppServices.Backend.SetBaseUrl(url);
-            }
-            catch (Exception ex)
-            {
-                SetServerPingStatus($"✕ {ex.Message}", "DangerBgBrush", "DangerTextBrush");
-                return;
-            }
-
-            AppServices.Settings.Current.BackendUrl = AppServices.Backend.BaseUrl;
-            AppServices.Settings.Save();
-
-            TestBackendBtn.IsEnabled = false;
-            SetServerPingStatus("正在检测后端服务连通性...", "AppInputBgBrush", "TextSecondaryBrush");
-            var sw = Stopwatch.StartNew();
-            try
-            {
-                var res = await AppServices.Backend.CheckHealthAsync();
-                sw.Stop();
-                if (res.IsSuccess)
-                {
-                    SetServerPingStatus(
-                        $"✓ 服务连接正常（{AppServices.Backend.BaseUrl}，耗时 {sw.ElapsedMilliseconds} ms）",
-                        "SuccessBgBrush",
-                        "SuccessTextBrush");
-                }
-                else
-                {
-                    SetServerPingStatus($"✕ 连接失败：{res.ErrorMessage}", "DangerBgBrush", "DangerTextBrush");
-                }
-            }
-            catch (Exception ex)
-            {
-                SetServerPingStatus($"✕ 连接异常：{ex.Message}", "DangerBgBrush", "DangerTextBrush");
+                var (ok, _, msg) = await AppServices.Backend.DirectAi.TestConnectionAsync();
+                SetAiTestStatus(msg, ok ? "SuccessBgBrush" : "DangerBgBrush", ok ? "SuccessTextBrush" : "DangerTextBrush");
             }
             finally
             {
-                TestBackendBtn.IsEnabled = true;
+                TestAiConnectionBtn.IsEnabled = true;
+                SaveAiSettingsBtn.IsEnabled = true;
             }
         }
 
-        private void SetServerPingStatus(string message, string bgKey, string fgKey)
+        private void SetAiTestStatus(string message, string bgKey, string fgKey)
         {
-            ServerPingText.Text = message;
-            ServerPingBanner.Background = (Brush)Application.Current.Resources[bgKey];
-            ServerPingText.Foreground = (Brush)Application.Current.Resources[fgKey];
+            AiTestStatusText.Text = message;
+            AiTestBanner.Background = (Brush)Application.Current.Resources[bgKey];
+            AiTestStatusText.Foreground = (Brush)Application.Current.Resources[fgKey];
         }
 
-        private void OpenLogsSubView_Click(object sender, RoutedEventArgs e)
+        // ==================== Storage & Logs ====================
+
+        private void OpenDataDir_Click(object sender, RoutedEventArgs e)
         {
-            SelectCategory("logs");
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = AppServices.Backend.Store.DataRootDir,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("SYS", $"打开本地数据目录失败：{ex.Message}");
+            }
         }
 
-        private void BackToServerButton_Click(object sender, RoutedEventArgs e)
-        {
-            SelectCategory("server");
-        }
+        private void OpenLogsSubView_Click(object sender, RoutedEventArgs e) => SelectCategory("logs");
+        private void BackToStorageButton_Click(object sender, RoutedEventArgs e) => SelectCategory("storage");
 
         private void SubscribeLogs()
         {
@@ -325,12 +374,8 @@ namespace Client.Dialogs
                     _visibleLogs.Add(new CompactLogRow(entry));
                 }
             }
-
             UpdateLogSummary();
-            if (_visibleLogs.Count > 0)
-            {
-                LogsListView.ScrollIntoView(_visibleLogs[^1]);
-            }
+            if (_visibleLogs.Count > 0) LogsListView.ScrollIntoView(_visibleLogs[^1]);
         }
 
         private bool MatchesLogFilter(AppLogEntry entry)
@@ -350,7 +395,7 @@ namespace Client.Dialogs
             if (modTag != "all")
             {
                 bool modOk = modTag == "SYS_GROUP"
-                    ? entry.Module is "SYS" or "UI" or "AUTH" or "WX" or "WIN32"
+                    ? entry.Module is "SYS" or "UI" or "AUTH" or "WX" or "WIN32" or "TRAY"
                     : string.Equals(entry.Module, modTag, StringComparison.OrdinalIgnoreCase);
                 if (!modOk) return false;
             }
@@ -371,72 +416,49 @@ namespace Client.Dialogs
 
         private void LogFilter_Changed(object sender, SelectionChangedEventArgs e)
         {
-            if (LogsListView is not null && _activeSection == "logs")
-            {
-                ReloadLogs();
-            }
+            if (LogsListView is not null && _activeSection == "logs") ReloadLogs();
         }
 
         private void LogSearchBox_TextChanged(object sender, TextChangedEventArgs e)
         {
-            if (LogsListView is not null && _activeSection == "logs")
-            {
-                ReloadLogs();
-            }
+            if (LogsListView is not null && _activeSection == "logs") ReloadLogs();
         }
 
         private async void RunSelfCheck_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                AppServices.Logs.Info("SYS", $"开始执行运行环境自检...（日志文件：{AppServices.Logs.CurrentLogFilePath}）");
+                AppServices.Logs.Info("SYS", $"开始执行本地单机环境自检...（日志：{AppServices.Logs.CurrentLogFilePath}）");
+                var (c, g, cm, gm) = AppServices.Backend.Store.GetWorkspaceCounts();
+                AppServices.Logs.Success("SYS", $"本地 SQLite 数据库正常（客户 {c} · 群聊 {g} · 消息 {cm + gm}）。");
+
                 var procs = Client.Services.WeChat4Db.WeChat4Paths.FindWeixinProcesses();
                 var dirs = Client.Services.WeChat4Db.WeChat4Paths.ListAccountDirs();
                 if (procs.Count > 0 && dirs.Count > 0)
-                {
-                    AppServices.Logs.Success("WX4", $"电脑微信连接环境正常（已检测到运行进程 {procs.Count} 个、本地账号目录 {dirs.Count} 个）。");
-                }
+                    AppServices.Logs.Success("WX4", $"个人微信环境正常（进程 {procs.Count} 个，本地账号目录 {dirs.Count} 个）。");
                 else
-                {
-                    AppServices.Logs.Warn("WX4", $"电脑微信检测：未发现运行中的微信或本地账号目录（进程 {procs.Count}、目录 {dirs.Count}）。");
-                }
+                    AppServices.Logs.Warn("WX4", $"未发现运行中的个人微信或账号目录（进程 {procs.Count}、目录 {dirs.Count}）。");
 
-                var snap = AppServices.WeChatWindows.CaptureMonitorSnapshot();
-                var mainWin = snap.Windows.FirstOrDefault(w => w.AccountType == Models.WeChatAccountType.Personal && w.WindowRole == "主窗口");
-                if (mainWin is not null)
-                {
-                    string? mismatch = Win32WindowHelper.GetPrivilegeMismatchDetail(mainWin.Hwnd);
-                    if (!string.IsNullOrWhiteSpace(mismatch))
-                    {
-                        AppServices.Logs.Warn("WIN", mismatch);
-                    }
-                    else
-                    {
-                        AppServices.Logs.Success("WIN", $"微信主窗口就绪：{mainWin.DisplayTitle} ({mainWin.DimensionsLabel}，PID {mainWin.ProcessId})。");
-                    }
-                }
+                var desk = WindowsSessionGuard.CheckInteractiveStatus();
+                if (desk.IsInteractive)
+                    AppServices.Logs.Success("WIN", desk.Message);
                 else
-                {
-                    AppServices.Logs.Warn("WIN", $"当前未发现可见微信主窗口（微信状态：{snap.OverallStatusLabel}）。");
-                }
+                    AppServices.Logs.Warn("WIN", desk.Message);
 
                 if (AppServices.Ocr.RapidEngine.IsAvailable)
-                {
                     AppServices.Logs.Success("OCR", $"本地识别引擎就绪（{AppServices.Ocr.RapidEngine.AvailabilityNote}）。");
-                }
                 else
-                {
                     AppServices.Logs.Error("OCR", AppServices.Ocr.RapidEngine.AvailabilityNote);
-                }
 
-                var health = await AppServices.Backend.CheckHealthAsync();
-                if (health.IsSuccess)
+                if (AppServices.Backend.DirectAi.IsConfigured)
                 {
-                    AppServices.Logs.Success("API", $"后端服务连通正常（{AppServices.Backend.BaseUrl}）。");
+                    var (ok, _, msg) = await AppServices.Backend.DirectAi.TestConnectionAsync();
+                    if (ok) AppServices.Logs.Success("AI", msg);
+                    else AppServices.Logs.Error("AI", msg);
                 }
                 else
                 {
-                    AppServices.Logs.Error("API", $"后端服务连接失败：{health.ErrorMessage}");
+                    AppServices.Logs.Warn("AI", "本地大模型尚未配置，请前往「设置 → 大模型」填写接口地址、API Key 与模型名称。");
                 }
             }
             catch (Exception ex)
@@ -445,22 +467,17 @@ namespace Client.Dialogs
             }
         }
 
-        private void OpenLogFolder_Click(object sender, RoutedEventArgs e)
-        {
-            AppServices.Logs.OpenLogDirectory();
-        }
+        private void OpenLogFolder_Click(object sender, RoutedEventArgs e) => AppServices.Logs.OpenLogDirectory();
 
         private void CopyLogs_Click(object sender, RoutedEventArgs e)
         {
             if (_visibleLogs.Count == 0) return;
-
             try
             {
                 var text = string.Join(Environment.NewLine, _visibleLogs.Select(x => x.Entry.FormattedLine));
                 var pkg = new DataPackage();
                 pkg.SetText(text);
                 Clipboard.SetContent(pkg);
-
                 LogCopyFeedbackText.Text = $"已复制 {_visibleLogs.Count} 条日志";
                 LogCopyFeedbackText.Visibility = Visibility.Visible;
             }
@@ -477,10 +494,7 @@ namespace Client.Dialogs
             AppServices.Logs.Clear();
         }
 
-        private void CloseButton_Click(object sender, RoutedEventArgs e)
-        {
-            Hide();
-        }
+        private void CloseButton_Click(object sender, RoutedEventArgs e) => Hide();
 
         private void CloseAccelerator_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
         {

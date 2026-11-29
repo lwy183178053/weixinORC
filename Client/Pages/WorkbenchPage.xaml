@@ -63,23 +63,26 @@
                 <Grid x:Name="WorkbenchDragRegion" Grid.Column="1" Background="Transparent" />
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                    <Border
+                    <Button
                         x:Name="TopServerBadge"
-                        Padding="10,4"
+                        Height="26"
+                        Padding="10,0"
                         Background="{StaticResource BrandSoftBgBrush}"
                         BorderBrush="{StaticResource BrandSoftBorderBrush}"
                         BorderThickness="1"
-                        CornerRadius="12">
+                        Click="OpenAiSettingsBadge_Click"
+                        CornerRadius="12"
+                        ToolTipService.ToolTip="点击配置本地直连大模型（OpenAI 兼容 API）">
                         <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                            <Ellipse Width="7" Height="7" Fill="{StaticResource SuccessTextBrush}" />
+                            <Ellipse x:Name="TopAiDot" Width="7" Height="7" Fill="{StaticResource SuccessTextBrush}" />
                             <TextBlock
                                 x:Name="TopBackendText"
                                 FontSize="11.5"
                                 FontWeight="SemiBold"
                                 Foreground="{StaticResource BrandPrimaryBrush}"
-                                Text="服务已连接" />
+                                Text="本地模式" />
                         </StackPanel>
-                    </Border>
+                    </Button>
 
                     <Border
                         Padding="8,3,10,3"
@@ -264,15 +267,15 @@
                         </StackPanel>
                     </ScrollViewer>
 
-                    <!-- Bottom Utility Cluster: Logout -> Theme Toggle -> Settings -->
+                    <!-- Bottom Utility Cluster: Tray -> Theme Toggle -> Settings -->
                     <StackPanel Grid.Row="1" HorizontalAlignment="Center" Spacing="4">
                         <Button
-                            Click="LogoutButton_Click"
+                            Click="MinimizeToTrayRailButton_Click"
                             Style="{StaticResource RailButtonStyle}"
-                            ToolTipService.ToolTip="退出登录并返回登录界面">
+                            ToolTipService.ToolTip="隐藏主窗口到系统托盘，连接器继续在后台运行">
                             <StackPanel HorizontalAlignment="Center" Spacing="2">
-                                <FontIcon FontSize="14" Foreground="{StaticResource TextSecondaryBrush}" Glyph="&#xF3B1;" />
-                                <TextBlock HorizontalAlignment="Center" FontSize="9.5" Foreground="{StaticResource TextSecondaryBrush}" Text="退出" />
+                                <FontIcon FontSize="14" Foreground="{StaticResource TextSecondaryBrush}" Glyph="&#xE921;" />
+                                <TextBlock HorizontalAlignment="Center" FontSize="9.5" Foreground="{StaticResource TextSecondaryBrush}" Text="托盘" />
                             </StackPanel>
                         </Button>
 

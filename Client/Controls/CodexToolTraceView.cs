@@ -83,9 +83,6 @@ namespace Client.Controls
         {
             "get_current_time" => "\uE823",          // Clock
             "web_search" => "\uE774",                // Globe
-            "list_knowledge_catalog" => "\uE8F1",    // Library
-            "search_knowledge" => "\uE82D",          // Dictionary / book
-            "get_knowledge_detail" => "\uE8A5",      // Document
             "get_current_group_history" => "\uE8BD", // Group chat history
             "search_chat_messages" => "\uE721",      // Search
             "get_customer_detail" => "\uE77B",       // Contact
@@ -102,9 +99,6 @@ namespace Client.Controls
         {
             "get_current_time" => "查询时间",
             "web_search" => "联网搜索",
-            "list_knowledge_catalog" => "浏览产品目录",
-            "search_knowledge" => "检索产品知识",
-            "get_knowledge_detail" => "读取产品详情",
             "get_current_group_history" => "翻阅本群记录",
             "search_chat_messages" => "检索聊天",
             "get_customer_detail" => "查阅客户",

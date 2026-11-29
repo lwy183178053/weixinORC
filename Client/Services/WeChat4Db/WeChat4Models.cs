@@ -123,8 +123,18 @@ namespace Client.Services.WeChat4Db
         public int LocalType { get; init; }
         public bool IsFriend { get; init; }
         public bool IsGroup { get; init; }
+        public bool IsWeComContact { get; init; }
+        public bool IsWeComGroup { get; init; }
         public bool IsOfficial { get; init; }
         public bool IsSystem { get; init; }
+
+        public string ContactCategory =>
+            IsWeComGroup ? "wecom_external_group" :
+            IsGroup ? "wechat_group" :
+            IsWeComContact ? "wecom_contact" :
+            IsOfficial ? "official" :
+            IsSystem ? "system" :
+            IsFriend ? "wechat_friend" : "stranger";
         public bool HasMessages { get; set; }
         public int EstimatedMessageCount { get; set; }
         public string LastMessageSummary { get; set; } = string.Empty;
@@ -229,6 +239,9 @@ namespace Client.Services.WeChat4Db
         public string Signature { get; init; } = string.Empty;
         public string Role { get; init; } = string.Empty;
         public string AvatarUrl { get; init; } = string.Empty;
+        public bool IsFriend { get; init; }
+        public bool IsWeComContact { get; init; }
+        public string NativeIdKind { get; init; } = string.Empty;
 
         public string DisplayName => !string.IsNullOrWhiteSpace(GroupNickname)
             ? GroupNickname
@@ -254,6 +267,15 @@ namespace Client.Services.WeChat4Db
         public string AvatarUrl { get; init; } = string.Empty;
         public int MemberCount { get; init; }
         public List<WeChat4GroupMember> Members { get; init; } = [];
+        public bool IsWeComGroup { get; init; }
+        public bool HasWeComMembers { get; init; }
+        public bool IsFullSnapshot { get; init; } = true;
+        public string SnapshotNote { get; init; } = string.Empty;
+
+        public string GroupCategory =>
+            IsWeComGroup ? "wecom_external_group" :
+            HasWeComMembers ? "wechat_group_with_wecom" :
+            "wechat_group";
         public bool HasMessages { get; set; }
         public int EstimatedMessageCount { get; set; }
         public string LastMessageSummary { get; set; } = string.Empty;
@@ -346,6 +368,7 @@ namespace Client.Services.WeChat4Db
         public bool IsOutgoing { get; init; }
         public bool MentionedSelf { get; init; }
         public bool MentionedAll { get; init; }
+        public List<string> AtUsernames { get; init; } = [];
         public bool IsSystemEvent { get; init; }
         public string ReferencedServerId { get; init; } = string.Empty;
         public int ReferencedMsgType { get; init; }

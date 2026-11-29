@@ -45,6 +45,12 @@ namespace Client.Services
                 return (false, false, $"本地图文识别组件不可用：{AppServices.Ocr.RapidEngine.AvailabilityNote}");
             }
 
+            var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
+            if (!deskStatus.IsInteractive)
+            {
+                return (false, false, deskStatus.Message);
+            }
+
             var cfg = AppServices.GroupAutoReply.Config;
             int slowPad = cfg.SlowStableMode ? 240 : 0;
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
@@ -223,7 +229,7 @@ namespace Client.Services
                     }
                 }
 
-                // Step 4B: Send text (with optional @mentions in group)
+                // Step 4B: Send text (with optional OCR-verified @mentions in group)
                 if (!string.IsNullOrWhiteSpace(cleanText))
                 {
                     if (isGroup && atDisplayNames is { Count: > 0 })
@@ -232,19 +238,7 @@ namespace Client.Services
                         {
                             string atName = (rawAt ?? string.Empty).Trim();
                             if (string.IsNullOrWhiteSpace(atName)) continue;
-                            Win32WindowHelper.SendUnicodeText("@");
-                            await Task.Delay(140 + slowPad / 2, ct);
-                            if (atName.Equals("notify@all", StringComparison.OrdinalIgnoreCase) || atName == "所有人")
-                            {
-                                Win32WindowHelper.SendUnicodeText("所有人");
-                            }
-                            else
-                            {
-                                Win32WindowHelper.SendUnicodeText(atName);
-                            }
-                            await Task.Delay(220 + slowPad / 2, ct);
-                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                            await Task.Delay(100, ct);
+                            await TypeVerifiedWeComAtMentionAsync(hwnd, rawRect, inputX, inputY, atName, slowPad, ct);
                         }
                     }
 
@@ -472,12 +466,104 @@ namespace Client.Services
                 cropRect.Top + (int)Math.Round(imgY * syRatio));
         }
 
+        private async Task TypeVerifiedWeComAtMentionAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            int inputX,
+            int inputY,
+            string rawAtName,
+            int slowPad,
+            CancellationToken ct)
+        {
+            string targetLabel = rawAtName.Equals("notify@all", StringComparison.OrdinalIgnoreCase)
+                ? "所有人"
+                : rawAtName.Trim();
+            if (string.IsNullOrWhiteSpace(targetLabel)) return;
+
+            Win32WindowHelper.SendUnicodeText("@");
+            await Task.Delay(180 + slowPad / 2, ct);
+            Win32WindowHelper.SendUnicodeText(targetLabel);
+            await Task.Delay(260 + slowPad / 2, ct);
+
+            int roiLeft = Math.Max(rawRect.Left + (int)Math.Round(rawRect.Width * 0.25), inputX - 180);
+            int roiTop = Math.Max(rawRect.Top + 56, inputY - 310);
+            int roiRight = Math.Min(rawRect.Right - 16, roiLeft + 440);
+            int roiBottom = Math.Min(rawRect.Bottom - 20, inputY + 14);
+
+            bool clickedPopup = false;
+            if (roiRight - roiLeft >= 80 && roiBottom - roiTop >= 60)
+            {
+                var popupRect = new Win32WindowHelper.RECT
+                {
+                    Left = roiLeft,
+                    Top = roiTop,
+                    Right = roiRight,
+                    Bottom = roiBottom
+                };
+                try
+                {
+                    using var bmp = await Task.Run(
+                        () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(popupRect.Left, popupRect.Top, popupRect.Width, popupRect.Height),
+                        ct);
+                    var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
+                    if (ocr.Lines.Count > 0)
+                    {
+                        string targetNorm = NormalizeTitle(targetLabel);
+                        OcrLineResult? best = null;
+                        double bestScore = 0;
+                        double cutoffY = ocr.ImageHeight * 0.84;
+
+                        foreach (var line in ocr.Lines)
+                        {
+                            double cyImg = line.Bounds.Y + line.Bounds.Height * 0.5;
+                            if (cyImg >= cutoffY) continue;
+                            string t = line.Text.Trim();
+                            if (string.IsNullOrWhiteSpace(t) || t.StartsWith('@')) continue;
+
+                            double score = ComputeSimilarity(targetNorm, NormalizeTitle(t));
+                            if (score > bestScore)
+                            {
+                                bestScore = score;
+                                best = line;
+                            }
+                        }
+
+                        if (best is not null && bestScore >= 0.55)
+                        {
+                            var (cx, cy) = ImageToScreen(
+                                popupRect, ocr,
+                                best.Bounds.X + best.Bounds.Width * 0.5,
+                                best.Bounds.Y + best.Bounds.Height * 0.5);
+                            Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"OCR核验点击企微@候选「{best.Text.Trim()}」", skipReactivate: true);
+                            clickedPopup = true;
+                            AppServices.Logs.Success("WECOM-RPA",
+                                $"企微群 @ 弹窗 OCR 核验命中「{best.Text.Trim()}」（目标=「{targetLabel}」，匹配分={bestScore:F2}）。");
+                            await Task.Delay(140 + slowPad / 2, ct);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    AppServices.Logs.Warn("WECOM-RPA", $"企微 @ 弹窗 OCR 识别异常，回退回车确认：{ex.Message}");
+                }
+            }
+
+            if (!clickedPopup)
+            {
+                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                AppServices.Logs.Info("WECOM-RPA", $"企微群 @「{targetLabel}」已使用回车确认候选。");
+                await Task.Delay(120 + slowPad / 2, ct);
+            }
+        }
+
         private static string NormalizeTitle(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
             string s = TrailingCountRegex().Replace(raw.Trim(), string.Empty);
-            // Strip "@微信" suffix shown on WeCom external contacts
-            s = s.Replace("@微信", "", StringComparison.Ordinal);
+            // Strip "@微信" / "@企业名" / "外部" suffix shown on WeCom external contacts & groups
+            s = TrailingWeComTagRegex().Replace(s, string.Empty);
+            s = TrailingCountRegex().Replace(s.Trim(), string.Empty);
             return new string(s.Where(c => !char.IsWhiteSpace(c) && c != '\u2005' && c != '·').ToArray()).ToLowerInvariant();
         }
 
@@ -501,5 +587,8 @@ namespace Client.Services
 
         [GeneratedRegex(@"\s*[（(]\s*\d+\s*[)）]\s*$")]
         private static partial Regex TrailingCountRegex();
+
+        [GeneratedRegex(@"(\s*@[^\s()（）]{1,24}|\s*外部)+$")]
+        private static partial Regex TrailingWeComTagRegex();
     }
 }

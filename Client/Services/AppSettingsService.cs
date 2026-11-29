@@ -9,7 +9,8 @@ namespace Client.Services
     {
         public string Theme { get; set; } = "light";
         public string AccentPalette { get; set; } = "violet";
-        public string BackendUrl { get; set; } = "http://127.0.0.1:28765";
+        public string BackendUrl { get; set; } = "local://workbench";
+        public string LocalOperatorName { get; set; } = "本地工作台";
         public string WeChatExecutablePath { get; set; } = string.Empty;
         public List<string> CollapsedCustomerTags { get; set; } = [];
         public string WeChatSyncAccountDir { get; set; } = string.Empty;
@@ -109,7 +110,11 @@ namespace Client.Services
 
             if (string.IsNullOrWhiteSpace(Current.BackendUrl))
             {
-                Current.BackendUrl = "http://127.0.0.1:28765";
+                Current.BackendUrl = "local://workbench";
+            }
+            if (string.IsNullOrWhiteSpace(Current.LocalOperatorName))
+            {
+                Current.LocalOperatorName = "本地工作台";
             }
             if (string.IsNullOrWhiteSpace(Current.AccentPalette) || !ValidPalettes.Contains(Current.AccentPalette))
             {

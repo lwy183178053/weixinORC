@@ -31,14 +31,22 @@ namespace Client.Pages
             PendingImagesItemsControl.ItemsSource = _pendingImages;
 
             Loaded += AiAssistantPage_Loaded;
+            Unloaded += (_, _) => AppServices.Backend.DirectAi.SettingsChanged -= OnDirectAiSettingsChanged;
         }
 
         private async void AiAssistantPage_Loaded(object sender, RoutedEventArgs e)
         {
+            AppServices.Backend.DirectAi.SettingsChanged -= OnDirectAiSettingsChanged;
+            AppServices.Backend.DirectAi.SettingsChanged += OnDirectAiSettingsChanged;
+            await CheckServerAiConfiguredAsync();
             if (_hasLoadedOnce) return;
             _hasLoadedOnce = true;
             LoadLocalSessions();
-            await CheckServerAiConfiguredAsync();
+        }
+
+        private void OnDirectAiSettingsChanged()
+        {
+            DispatcherQueue.TryEnqueue(() => _ = CheckServerAiConfiguredAsync());
         }
 
         private void LoadLocalSessions()

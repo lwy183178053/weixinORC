@@ -55,15 +55,21 @@ namespace Client.Services
     /// </summary>
     public sealed partial class WeChatAutoReplyExecutor
     {
+        private static readonly string[] GroupDropdownHeaders =
+        [
+            "群聊", "企业微信群", "企业联系人群聊", "外部群"
+        ];
+
         private static readonly string[] NonGroupDropdownHeaders =
         [
-            "搜索网络结果", "聊天记录", "联系人", "公众号", "服务号", "视频号",
+            "搜索网络结果", "聊天记录", "联系人", "企业微信联系人", "公众号", "服务号", "视频号",
             "功能", "文章", "搜一搜", "小程序", "最常使用", "朋友圈"
         ];
 
         private static readonly string[] DropdownPresenceMarkers =
         [
-            "群聊", "搜索网络结果", "聊天记录", "联系人", "最常使用", "搜一搜", "功能"
+            "群聊", "企业微信群", "企业联系人群聊", "外部群", "企业微信",
+            "搜索网络结果", "聊天记录", "联系人", "最常使用", "搜一搜", "功能"
         ];
 
         private sealed record MatchedDropdownLine(
@@ -95,6 +101,13 @@ namespace Client.Services
                 string note = AppServices.Ocr.RapidEngine.AvailabilityNote;
                 AppServices.Logs.Error("AUTO", $"本地识别组件不可用：{note}");
                 return PrepareFail(cleanGroup, $"本地图文识别组件不可用：{note}", sw);
+            }
+
+            var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
+            if (!deskStatus.IsInteractive)
+            {
+                AppServices.Logs.Warn("AUTO", $"桌面不可交互({deskStatus.ReasonCode})：{deskStatus.Message}");
+                return PrepareFail(cleanGroup, deskStatus.Message, sw);
             }
 
             int slowPad = config.SlowStableMode ? 260 : 0;
@@ -325,9 +338,27 @@ namespace Client.Services
                 if (!switchedOk)
                 {
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
+                    await Task.Delay(240 + slowPad, ct);
+
+                    // Fallback #2 (crucial for unnamed / WeCom external @im.chatroom groups that don't show up cleanly in keyword search):
+                    // Scan the visible left chat session list pane directly!
+                    var (listOk, listHeader) = await TryLocateGroupInSessionListAsync(
+                        hwnd, rawRect, cleanGroup, config.VerifyGroupTitleBeforePaste, slowPad, ct);
+                    if (listOk)
+                    {
+                        switchedOk = true;
+                        detectedHeader = listHeader;
+                        AppServices.Logs.Success("AUTO",
+                            $"通过左侧会话列表兜底定位成功进入群「{detectedHeader}」（目标=「{cleanGroup}」）。");
+                    }
+                }
+
+                if (!switchedOk)
+                {
+                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
                     string reason = string.IsNullOrWhiteSpace(lastHeaderSeen)
-                        ? $"连续 {maxSwitchRounds} 次搜索均未在微信「群聊」栏目中确认到「{cleanGroup}」（已安全中止，未误发消息）。"
-                        : $"连续 {maxSwitchRounds} 次尝试点击进入群「{cleanGroup}」未成功（当前聊天标题仍为「{lastHeaderSeen}」，已安全中止发送）。";
+                        ? $"连续 {maxSwitchRounds} 次搜索及左侧会话列表兜底均未确认到群聊「{cleanGroup}」（卡在找不到群，已安全中止，未误发消息）。"
+                        : $"连续 {maxSwitchRounds} 次尝试进入群「{cleanGroup}」未成功（当前聊天标题仍为「{lastHeaderSeen}」，已安全中止发送）。";
                     AppServices.Logs.Warn("AUTO", reason);
                     return PrepareFail(cleanGroup, reason, sw);
                 }
@@ -653,6 +684,12 @@ namespace Client.Services
                 return (false, false, "待发送的文本和文件均为空。");
             }
 
+            var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
+            if (!deskStatus.IsInteractive)
+            {
+                return (false, false, deskStatus.Message);
+            }
+
             var cfg = AppServices.GroupAutoReply.Config;
             int slowPad = cfg.SlowStableMode ? 240 : 0;
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
@@ -713,7 +750,7 @@ namespace Client.Services
                     }
                 }
 
-                // Step 3B: Send text (with optional @mentions in group)
+                // Step 3B: Send text (with optional OCR-verified @mentions in group)
                 if (!string.IsNullOrWhiteSpace(cleanText))
                 {
                     if (isGroup && atDisplayNames is { Count: > 0 })
@@ -722,13 +759,7 @@ namespace Client.Services
                         {
                             string atName = (rawAt ?? string.Empty).Trim();
                             if (string.IsNullOrWhiteSpace(atName)) continue;
-                            Win32WindowHelper.SendUnicodeText("@");
-                            await Task.Delay(140 + slowPad / 2, ct);
-                            Win32WindowHelper.SendUnicodeText(
-                                atName.Equals("notify@all", StringComparison.OrdinalIgnoreCase) ? "所有人" : atName);
-                            await Task.Delay(220 + slowPad / 2, ct);
-                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                            await Task.Delay(100, ct);
+                            await TypeVerifiedAtMentionAsync(hwnd, rawRect, inputX, inputY, atName, slowPad, ct);
                         }
                     }
 
@@ -1302,7 +1333,9 @@ namespace Client.Services
             var groupHeader = dropdownLines.FirstOrDefault(l =>
             {
                 string t = l.Text.Trim();
-                return t == "群聊" || (t.StartsWith("群聊", StringComparison.Ordinal) && t.Length <= 4);
+                return GroupDropdownHeaders.Any(h =>
+                    t.Equals(h, StringComparison.Ordinal) ||
+                    (t.StartsWith(h, StringComparison.Ordinal) && t.Length <= h.Length + 3));
             });
 
             var otherHeaders = dropdownLines
@@ -1348,9 +1381,10 @@ namespace Client.Services
                 if (cy < bandTop || cy > bandBottom) continue;
 
                 string txt = line.Text.Trim();
-                if (string.IsNullOrWhiteSpace(txt) || txt == "群聊") continue;
+                if (string.IsNullOrWhiteSpace(txt) || GroupDropdownHeaders.Contains(txt, StringComparer.Ordinal)) continue;
                 if (NonGroupDropdownHeaders.Any(h => txt.StartsWith(h, StringComparison.Ordinal))) continue;
                 if (txt.StartsWith("包含:", StringComparison.Ordinal) || txt.StartsWith("包含：", StringComparison.Ordinal)) continue;
+                if (txt.StartsWith("包含企业微信", StringComparison.Ordinal)) continue;
 
                 double score = ComputeGroupNameSimilarity(targetNorm, NormalizeGroupTitle(txt));
                 if (score >= 0.52)
@@ -1436,8 +1470,192 @@ namespace Client.Services
         {
             if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
             string s = TrailingMemberCountRegex().Replace(raw.Trim(), string.Empty);
+            // Strip WeCom external group/contact visual badges often merged by OCR (e.g. "@某某公司", "@微信", "企业微信", "外部")
+            s = TrailingWeComBadgeRegex().Replace(s, string.Empty);
+            s = TrailingMemberCountRegex().Replace(s.Trim(), string.Empty);
             var chars = s.Where(c => !char.IsWhiteSpace(c) && c != '\u2005' && c != '·').ToArray();
             return new string(chars).ToLowerInvariant();
+        }
+
+        private async Task<(bool Ok, string DetectedHeader)> TryLocateGroupInSessionListAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            string targetGroupName,
+            bool verifyTitle,
+            int slowPad,
+            CancellationToken ct)
+        {
+            try
+            {
+                string targetNorm = NormalizeGroupTitle(targetGroupName);
+                if (string.IsNullOrEmpty(targetNorm)) return (false, string.Empty);
+
+                int cropLeft = rawRect.Left + (int)Math.Round(rawRect.Width * 0.05);
+                int cropTop = rawRect.Top + (int)Math.Round(rawRect.Height * 0.11);
+                int cropW = Math.Max(140, (int)Math.Round(rawRect.Width * 0.30));
+                int cropH = Math.Max(220, (int)Math.Round(rawRect.Height * 0.84));
+                var cropRect = new Win32WindowHelper.RECT
+                {
+                    Left = cropLeft,
+                    Top = cropTop,
+                    Right = cropLeft + cropW,
+                    Bottom = cropTop + cropH
+                };
+
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    if (Win32WindowHelper.IsEscapePressed()) return (false, string.Empty);
+
+                    using var bmp = await Task.Run(
+                        () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(cropRect.Left, cropRect.Top, cropRect.Width, cropRect.Height),
+                        ct);
+                    var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
+                    if (ocr.Lines.Count == 0) continue;
+
+                    OcrLineResult? bestLine = null;
+                    double bestScore = 0;
+                    foreach (var line in ocr.Lines)
+                    {
+                        string candNorm = NormalizeGroupTitle(line.Text);
+                        if (candNorm.Length < 2) continue;
+                        double score = ComputeGroupNameSimilarity(targetNorm, candNorm);
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestLine = line;
+                        }
+                    }
+
+                    if (bestLine is not null && bestScore >= 0.56)
+                    {
+                        var (cx, cy) = ImageToScreen(
+                            cropRect, ocr,
+                            bestLine.Bounds.X + bestLine.Bounds.Width * 0.5,
+                            bestLine.Bounds.Y + bestLine.Bounds.Height * 0.5);
+                        AppServices.Logs.Info("AUTO",
+                            $"左侧会话列表兜底命中「{bestLine.Text.Trim()}」(匹配分={bestScore:F2}) -> 点击 ({cx},{cy})");
+                        Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"点击会话列表群「{targetGroupName}」", skipReactivate: true);
+                        await Task.Delay(320 + slowPad, ct);
+
+                        var verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "会话列表兜底核验标题", ct);
+                        if (verifyTop is not null)
+                        {
+                            var (okTitle, header) = VerifyOpenedChatTitle(verifyTop.Value.Ocr, targetGroupName);
+                            if (okTitle || !verifyTitle)
+                            {
+                                return (true, header);
+                            }
+                        }
+                    }
+
+                    if (pass == 0)
+                    {
+                        // Scroll the left session list down slightly and check once more
+                        Win32WindowHelper.ScrollWheelAt(cropLeft + cropW / 2, cropTop + cropH / 2, -4);
+                        await Task.Delay(260 + slowPad, ct);
+                    }
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("AUTO", $"左侧会话列表兜底定位异常：{ex.Message}");
+            }
+            return (false, string.Empty);
+        }
+
+        private async Task TypeVerifiedAtMentionAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            int inputX,
+            int inputY,
+            string rawAtName,
+            int slowPad,
+            CancellationToken ct)
+        {
+            string targetLabel = rawAtName.Equals("notify@all", StringComparison.OrdinalIgnoreCase)
+                ? "所有人"
+                : rawAtName.Trim();
+            if (string.IsNullOrWhiteSpace(targetLabel)) return;
+
+            Win32WindowHelper.SendUnicodeText("@");
+            await Task.Delay(180 + slowPad / 2, ct);
+            Win32WindowHelper.SendUnicodeText(targetLabel);
+            await Task.Delay(260 + slowPad / 2, ct);
+
+            // Capture ROI directly above the chat input box where WeChat pops up the @ mention candidate list
+            int roiLeft = Math.Max(rawRect.Left + (int)Math.Round(rawRect.Width * 0.28), inputX - 180);
+            int roiTop = Math.Max(rawRect.Top + 56, inputY - 310);
+            int roiRight = Math.Min(rawRect.Right - 16, roiLeft + 440);
+            int roiBottom = Math.Min(rawRect.Bottom - 20, inputY + 14);
+
+            bool clickedPopup = false;
+            if (roiRight - roiLeft >= 80 && roiBottom - roiTop >= 60)
+            {
+                var popupRect = new Win32WindowHelper.RECT
+                {
+                    Left = roiLeft,
+                    Top = roiTop,
+                    Right = roiRight,
+                    Bottom = roiBottom
+                };
+
+                try
+                {
+                    using var bmp = await Task.Run(
+                        () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(popupRect.Left, popupRect.Top, popupRect.Width, popupRect.Height),
+                        ct);
+                    var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
+                    if (ocr.Lines.Count > 0)
+                    {
+                        string targetNorm = NormalizeGroupTitle(targetLabel);
+                        OcrLineResult? best = null;
+                        double bestScore = 0;
+
+                        // Ignore lines at the very bottom (the typed "@xxx" inside the input box itself)
+                        double inputLineCutoffY = ocr.ImageHeight * 0.84;
+                        foreach (var line in ocr.Lines)
+                        {
+                            double cyImg = line.Bounds.Y + line.Bounds.Height * 0.5;
+                            if (cyImg >= inputLineCutoffY) continue;
+                            string t = line.Text.Trim();
+                            if (string.IsNullOrWhiteSpace(t) || t.StartsWith('@')) continue;
+
+                            double score = ComputeGroupNameSimilarity(targetNorm, NormalizeGroupTitle(t));
+                            if (score > bestScore)
+                            {
+                                bestScore = score;
+                                best = line;
+                            }
+                        }
+
+                        if (best is not null && bestScore >= 0.55)
+                        {
+                            var (cx, cy) = ImageToScreen(
+                                popupRect, ocr,
+                                best.Bounds.X + best.Bounds.Width * 0.5,
+                                best.Bounds.Y + best.Bounds.Height * 0.5);
+                            Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"OCR核验点击微信@候选「{best.Text.Trim()}」", skipReactivate: true);
+                            clickedPopup = true;
+                            AppServices.Logs.Success("BRIDGE-WX",
+                                $"群内 @ 弹窗 OCR 核验命中「{best.Text.Trim()}」（目标=「{targetLabel}」，匹配分={bestScore:F2}）。");
+                            await Task.Delay(140 + slowPad / 2, ct);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    AppServices.Logs.Warn("BRIDGE-WX", $"微信 @ 弹窗 OCR 识别异常，回退回车确认：{ex.Message}");
+                }
+            }
+
+            if (!clickedPopup)
+            {
+                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                AppServices.Logs.Info("BRIDGE-WX", $"群内 @「{targetLabel}」已使用回车确认候选（未显式捕捉到独立弹窗项）。");
+                await Task.Delay(120 + slowPad / 2, ct);
+            }
         }
 
         private static double ComputeGroupNameSimilarity(string targetNorm, string candidateNorm)
@@ -1502,5 +1720,8 @@ namespace Client.Services
 
         [GeneratedRegex(@"\s*[（(]\s*\d+\s*[)）]\s*$")]
         private static partial Regex TrailingMemberCountRegex();
+
+        [GeneratedRegex(@"(\s*@[^\s()（）]{1,24}|\s*(企业微信|外部群?|企微))+$")]
+        private static partial Regex TrailingWeComBadgeRegex();
     }
 }

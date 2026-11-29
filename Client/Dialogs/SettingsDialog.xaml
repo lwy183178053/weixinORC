@@ -22,13 +22,13 @@
         <KeyboardAccelerator Key="Escape" Invoked="CloseAccelerator_Invoked" />
     </ContentDialog.KeyboardAccelerators>
 
-    <Grid Width="700" Height="460">
+    <Grid Width="760" Height="540">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="152" />
+            <ColumnDefinition Width="156" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <!-- Left Clean Navigation Sidebar (3 Sections Only: 通用 / 账号 / 服务) -->
+        <!-- Left Navigation Sidebar (3 Sections: 通用 / 大模型 / 存储与日志) -->
         <Border
             Grid.Column="0"
             Padding="12,18,12,16"
@@ -62,7 +62,7 @@
                 </Button>
 
                 <Button
-                    x:Name="NavAccountButton"
+                    x:Name="NavAiButton"
                     Height="36"
                     Padding="10,0"
                     HorizontalAlignment="Stretch"
@@ -71,15 +71,15 @@
                     BorderThickness="0"
                     Click="NavCategory_Click"
                     CornerRadius="8"
-                    Tag="account">
+                    Tag="ai">
                     <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
-                        <FontIcon x:Name="NavAccountIcon" FontSize="14" Glyph="&#xE77B;" />
-                        <TextBlock x:Name="NavAccountText" FontSize="13" Text="账号" />
+                        <FontIcon x:Name="NavAiIcon" FontSize="14" Glyph="&#xE99A;" />
+                        <TextBlock x:Name="NavAiText" FontSize="13" Text="大模型" />
                     </StackPanel>
                 </Button>
 
                 <Button
-                    x:Name="NavServerButton"
+                    x:Name="NavStorageButton"
                     Height="36"
                     Padding="10,0"
                     HorizontalAlignment="Stretch"
@@ -88,10 +88,10 @@
                     BorderThickness="0"
                     Click="NavCategory_Click"
                     CornerRadius="8"
-                    Tag="server">
+                    Tag="storage">
                     <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
-                        <FontIcon x:Name="NavServerIcon" FontSize="14" Glyph="&#xE774;" />
-                        <TextBlock x:Name="NavServerText" FontSize="13" Text="服务" />
+                        <FontIcon x:Name="NavStorageIcon" FontSize="14" Glyph="&#xEDA2;" />
+                        <TextBlock x:Name="NavStorageText" FontSize="13" Text="存储与日志" />
                     </StackPanel>
                 </Button>
             </StackPanel>
@@ -104,18 +104,18 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <!-- Top Header Bar + Optional Back Button + Close Button -->
+            <!-- Top Header Bar -->
             <Grid Grid.Row="0" Padding="24,18,16,12">
                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <Button
-                        x:Name="BackToServerButton"
+                        x:Name="BackToStorageButton"
                         Width="28"
                         Height="28"
                         Padding="0"
                         VerticalAlignment="Center"
-                        Click="BackToServerButton_Click"
+                        Click="BackToStorageButton_Click"
                         Style="{StaticResource DialogCloseButtonStyle}"
-                        ToolTipService.ToolTip="返回服务设置"
+                        ToolTipService.ToolTip="返回存储与日志"
                         Visibility="Collapsed">
                         <FontIcon FontSize="12" Glyph="&#xE72B;" />
                     </Button>
@@ -137,7 +137,7 @@
 
             <!-- Panel Body -->
             <Grid Grid.Row="1" Padding="24,4,24,18">
-                <!-- 1. GENERAL PANEL (Appearance Mode + Light Mode Accent Palette) -->
+                <!-- 1. GENERAL PANEL -->
                 <ScrollViewer x:Name="GeneralPanel">
                     <StackPanel Spacing="14">
                         <!-- Appearance Mode Card -->
@@ -167,29 +167,13 @@
                                     BorderThickness="1"
                                     CornerRadius="8">
                                     <StackPanel Orientation="Horizontal" Spacing="3">
-                                        <Button
-                                            x:Name="LightModeBtn"
-                                            Height="28"
-                                            Padding="12,0"
-                                            Background="Transparent"
-                                            BorderThickness="0"
-                                            Click="ThemeModeBtn_Click"
-                                            CornerRadius="6"
-                                            Tag="light">
+                                        <Button x:Name="LightModeBtn" Height="28" Padding="12,0" Background="Transparent" BorderThickness="0" Click="ThemeModeBtn_Click" CornerRadius="6" Tag="light">
                                             <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                                                 <FontIcon x:Name="LightModeIcon" FontSize="12" Glyph="&#xE706;" />
                                                 <TextBlock x:Name="LightModeText" FontSize="12" Text="明亮" />
                                             </StackPanel>
                                         </Button>
-                                        <Button
-                                            x:Name="DarkModeBtn"
-                                            Height="28"
-                                            Padding="12,0"
-                                            Background="Transparent"
-                                            BorderThickness="0"
-                                            Click="ThemeModeBtn_Click"
-                                            CornerRadius="6"
-                                            Tag="dark">
+                                        <Button x:Name="DarkModeBtn" Height="28" Padding="12,0" Background="Transparent" BorderThickness="0" Click="ThemeModeBtn_Click" CornerRadius="6" Tag="dark">
                                             <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                                                 <FontIcon x:Name="DarkModeIcon" FontSize="12" Glyph="&#xE708;" />
                                                 <TextBlock x:Name="DarkModeText" FontSize="12" Text="黑夜" />
@@ -208,12 +192,10 @@
                             BorderThickness="1"
                             CornerRadius="10">
                             <StackPanel Spacing="12">
-                                <Grid>
-                                    <StackPanel Spacing="3">
-                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="颜色偏好" />
-                                        <TextBlock x:Name="PaletteHintText" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="选择工作台主色调（仅在明亮模式下生效）" />
-                                    </StackPanel>
-                                </Grid>
+                                <StackPanel Spacing="3">
+                                    <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="颜色偏好" />
+                                    <TextBlock x:Name="PaletteHintText" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="选择工作台主色调（仅在明亮模式下生效）" />
+                                </StackPanel>
 
                                 <Grid x:Name="PaletteSwatchGrid" ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>
@@ -271,55 +253,109 @@
                                 </Grid>
                             </StackPanel>
                         </Border>
+
+                        <!-- Local Operator Name -->
+                        <Border
+                            Padding="16"
+                            Background="{StaticResource AppSurfaceBrush}"
+                            BorderBrush="{StaticResource AppBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10">
+                            <StackPanel Spacing="8">
+                                <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="本地工作台昵称" />
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="LocalOperatorNameBox" Grid.Column="0" Height="34" PlaceholderText="例如：张顾问 / 本地工作台" Style="{StaticResource SoftTextBoxStyle}" />
+                                    <Button Grid.Column="1" Height="34" Padding="14,0" Click="SaveOperatorName_Click" Content="保存" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </ScrollViewer>
 
-                <!-- 2. ACCOUNT PANEL -->
-                <ScrollViewer x:Name="AccountPanel" Visibility="Collapsed">
-                    <Border
-                        Padding="16"
-                        VerticalAlignment="Top"
-                        Background="{StaticResource AppSurfaceBrush}"
-                        BorderBrush="{StaticResource AppBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="10">
-                        <StackPanel Spacing="14">
-                            <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-                                <Border Width="44" Height="44" Background="{StaticResource BrandPrimaryBrush}" CornerRadius="22">
-                                    <TextBlock x:Name="AccountAvatarText" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="18" FontWeight="Bold" Foreground="#FFFFFF" Text="E" />
-                                </Border>
-                                <StackPanel Spacing="2" VerticalAlignment="Center">
-                                    <TextBlock x:Name="AccountHeadlineName" FontSize="15.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
-                                    <TextBlock x:Name="AccountHeadlineSub" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="当前已登录账号" />
+                <!-- 2. DIRECT LOCAL LLM SETTINGS PANEL -->
+                <ScrollViewer x:Name="AiPanel" Visibility="Collapsed">
+                    <StackPanel Spacing="12">
+                        <Border
+                            Padding="16"
+                            Background="{StaticResource AppSurfaceBrush}"
+                            BorderBrush="{StaticResource BrandSoftBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10">
+                            <StackPanel Spacing="11">
+                                <Grid>
+                                    <StackPanel Spacing="2" VerticalAlignment="Center">
+                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="启用本地直连大模型" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="客户端直接调用 OpenAI 兼容接口（无需部署后端，密钥通过 Windows DPAPI 本地加密保存）" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <ToggleSwitch x:Name="AiEnabledToggle" HorizontalAlignment="Right" MinWidth="0" OffContent="已关闭" OnContent="已启用" />
+                                </Grid>
+
+                                <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                <Grid ColumnSpacing="10" RowSpacing="9">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="96" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <TextBlock Grid.Row="0" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="接口地址" />
+                                    <TextBox x:Name="AiBaseUrlBox" Grid.Row="0" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="例如 https://api.openai.com/v1 或兼容中转地址" Style="{StaticResource SoftTextBoxStyle}" />
+
+                                    <TextBlock Grid.Row="1" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="API Key" />
+                                    <PasswordBox x:Name="AiApiKeyBox" Grid.Row="1" Grid.Column="1" PlaceholderText="输入 sk-... 密钥（仅本机 DPAPI 加密存储，不会明文写入日志）" />
+
+                                    <TextBlock Grid.Row="2" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="模型名称" />
+                                    <TextBox x:Name="AiModelBox" Grid.Row="2" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="例如 gpt-4o-mini / deepseek-chat / qwen-plus" Style="{StaticResource SoftTextBoxStyle}" />
+
+                                    <TextBlock Grid.Row="3" Grid.Column="0" Margin="0,6,0,0" VerticalAlignment="Top" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="系统提示词" />
+                                    <TextBox
+                                        x:Name="AiSystemPromptBox"
+                                        Grid.Row="3"
+                                        Grid.Column="1"
+                                        Height="74"
+                                        AcceptsReturn="True"
+                                        FontSize="12"
+                                        PlaceholderText="定义 AI 助手的基础角色与回复口吻..."
+                                        Style="{StaticResource SoftTextBoxStyle}"
+                                        TextWrapping="Wrap" />
+                                </Grid>
+
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="SaveAiSettingsBtn" Height="34" Padding="14,0" Click="SaveAiSettingsBtn_Click" Content="仅保存配置" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                    <Button x:Name="TestAiConnectionBtn" Height="34" Padding="16,0" Click="TestAiConnectionBtn_Click" Content="保存并测试连通" FontSize="12" Style="{StaticResource PrimaryVioletButtonStyle}" />
                                 </StackPanel>
+
+                                <Border
+                                    x:Name="AiTestBanner"
+                                    Padding="11,8"
+                                    Background="{StaticResource AppInputBgBrush}"
+                                    BorderBrush="{StaticResource AppBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="7">
+                                    <TextBlock
+                                        x:Name="AiTestStatusText"
+                                        FontSize="12"
+                                        Foreground="{StaticResource TextSecondaryBrush}"
+                                        Text="填写接口地址、API Key 和模型后点击「保存并测试连通」即可直接使用 AI 助手与群自动回复。"
+                                        TextWrapping="Wrap" />
+                                </Border>
                             </StackPanel>
-
-                            <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
-
-                            <Grid>
-                                <TextBlock FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="员工姓名" />
-                                <TextBlock x:Name="AccountNameText" HorizontalAlignment="Right" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
-                            </Grid>
-
-                            <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
-
-                            <Grid>
-                                <TextBlock FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="登录账号" />
-                                <TextBlock x:Name="AccountLoginText" HorizontalAlignment="Right" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
-                            </Grid>
-
-                            <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
-
-                            <Grid>
-                                <TextBlock FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="员工编号" />
-                                <TextBlock x:Name="AccountIdText" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" Text="-" />
-                            </Grid>
-                        </StackPanel>
-                    </Border>
+                        </Border>
+                    </StackPanel>
                 </ScrollViewer>
 
-                <!-- 3. SERVER PANEL -->
-                <ScrollViewer x:Name="ServerPanel" Visibility="Collapsed">
+                <!-- 3. LOCAL STORAGE & LOGS PANEL -->
+                <ScrollViewer x:Name="StoragePanel" Visibility="Collapsed">
                     <StackPanel Spacing="14">
                         <Border
                             Padding="16"
@@ -327,46 +363,22 @@
                             BorderBrush="{StaticResource AppBorderBrush}"
                             BorderThickness="1"
                             CornerRadius="10">
-                            <StackPanel Spacing="12">
-                                <StackPanel Spacing="6">
-                                    <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="服务端地址 (IP / 域名)" />
-                                    <Grid ColumnSpacing="8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox
-                                            x:Name="BackendUrlBox"
-                                            Grid.Column="0"
-                                            Height="36"
-                                            PlaceholderText="例如 http://127.0.0.1:28765"
-                                            Style="{StaticResource SoftTextBoxStyle}" />
-                                        <Button
-                                            x:Name="TestBackendBtn"
-                                            Grid.Column="1"
-                                            Height="36"
-                                            Padding="14,0"
-                                            Click="TestBackendBtn_Click"
-                                            Content="保存并测连通"
-                                            FontSize="12.5"
-                                            Style="{StaticResource PrimaryVioletButtonStyle}" />
-                                    </Grid>
-                                </StackPanel>
+                            <StackPanel Spacing="10">
+                                <Grid>
+                                    <StackPanel Spacing="2">
+                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="全本地单机存储（无需后端服务）" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="所有客户档案、群聊记录、图片/语音缓存与大模型配置均安全保存在本机目录" />
+                                    </StackPanel>
+                                    <Button Height="30" Padding="12,0" HorizontalAlignment="Right" VerticalAlignment="Center" Click="OpenDataDir_Click" Content="打开数据目录" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                </Grid>
 
-                                <Border
-                                    x:Name="ServerPingBanner"
-                                    Padding="11,8"
-                                    Background="{StaticResource AppInputBgBrush}"
-                                    BorderBrush="{StaticResource AppBorderBrush}"
-                                    BorderThickness="1"
-                                    CornerRadius="7">
-                                    <TextBlock
-                                        x:Name="ServerPingText"
-                                        FontSize="12"
-                                        Foreground="{StaticResource TextSecondaryBrush}"
-                                        Text="修改服务端地址后点击右侧按钮保存并检测连通性。"
-                                        TextWrapping="Wrap" />
-                                </Border>
+                                <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                <StackPanel Spacing="5">
+                                    <TextBlock x:Name="LocalDbPathText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="数据库：--" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="LocalAiCfgPathText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="AI 配置：--" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="LocalDbStatsText" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="已归档：--" />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 
@@ -383,14 +395,9 @@
                                 </Grid.ColumnDefinitions>
                                 <StackPanel VerticalAlignment="Center" Spacing="2">
                                     <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="运行日志" />
-                                    <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="查看服务连接、识别与运行输出记录" />
+                                    <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="查看微信监控、OCR 识别、大模型调用与连接器运行输出" />
                                 </StackPanel>
-                                <Button
-                                    Grid.Column="1"
-                                    Height="32"
-                                    Padding="12,0"
-                                    Click="OpenLogsSubView_Click"
-                                    Style="{StaticResource SecondaryOutlineButtonStyle}">
+                                <Button Grid.Column="1" Height="32" Padding="12,0" Click="OpenLogsSubView_Click" Style="{StaticResource SecondaryOutlineButtonStyle}">
                                     <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                         <FontIcon FontSize="12.5" Glyph="&#xE756;" />
                                         <TextBlock FontSize="12" Text="查看运行日志" />
@@ -401,7 +408,7 @@
                     </StackPanel>
                 </ScrollViewer>
 
-                <!-- 4. LIGHTWEIGHT INLINE LOGS SUB-VIEW (Opened from 服务 -> 查看运行日志) -->
+                <!-- 4. INLINE LOGS SUB-VIEW -->
                 <Grid x:Name="LogsPanel" RowSpacing="10" Visibility="Collapsed">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -409,7 +416,6 @@
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
 
-                    <!-- Compact Filter & Action Toolbar -->
                     <Grid Grid.Row="0" ColumnSpacing="6">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
@@ -418,14 +424,7 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <ComboBox
-                            x:Name="LogLevelFilterCombo"
-                            Grid.Column="0"
-                            Width="78"
-                            Height="30"
-                            FontSize="11.5"
-                            SelectedIndex="0"
-                            SelectionChanged="LogFilter_Changed">
+                        <ComboBox x:Name="LogLevelFilterCombo" Grid.Column="0" Width="78" Height="30" FontSize="11.5" SelectedIndex="0" SelectionChanged="LogFilter_Changed">
                             <ComboBoxItem Content="全部" Tag="all" />
                             <ComboBoxItem Content="信息" Tag="info" />
                             <ComboBoxItem Content="成功" Tag="ok" />
@@ -433,14 +432,7 @@
                             <ComboBoxItem Content="错误" Tag="err" />
                         </ComboBox>
 
-                        <ComboBox
-                            x:Name="LogModuleFilterCombo"
-                            Grid.Column="1"
-                            Width="104"
-                            Height="30"
-                            FontSize="11.5"
-                            SelectedIndex="0"
-                            SelectionChanged="LogFilter_Changed">
+                        <ComboBox x:Name="LogModuleFilterCombo" Grid.Column="1" Width="104" Height="30" FontSize="11.5" SelectedIndex="0" SelectionChanged="LogFilter_Changed">
                             <ComboBoxItem Content="全部模块" Tag="all" />
                             <ComboBoxItem Content="自动回复" Tag="REPLY" />
                             <ComboBoxItem Content="微信操控" Tag="AUTO" />
@@ -448,20 +440,11 @@
                             <ComboBoxItem Content="文字识别" Tag="OCR" />
                             <ComboBoxItem Content="微信监听" Tag="WX4" />
                             <ComboBoxItem Content="窗口管理" Tag="WIN" />
-                            <ComboBoxItem Content="接口通信" Tag="API" />
                             <ComboBoxItem Content="AI 引擎" Tag="AI" />
                             <ComboBoxItem Content="系统与界面" Tag="SYS_GROUP" />
                         </ComboBox>
 
-                        <TextBox
-                            x:Name="LogSearchBox"
-                            Grid.Column="2"
-                            Height="30"
-                            Padding="9,4"
-                            FontSize="12"
-                            PlaceholderText="筛选关键字..."
-                            Style="{StaticResource SoftTextBoxStyle}"
-                            TextChanged="LogSearchBox_TextChanged" />
+                        <TextBox x:Name="LogSearchBox" Grid.Column="2" Height="30" Padding="9,4" FontSize="12" PlaceholderText="筛选关键字..." Style="{StaticResource SoftTextBoxStyle}" TextChanged="LogSearchBox_TextChanged" />
 
                         <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="5">
                             <Button Height="30" Padding="8,0" Click="RunSelfCheck_Click" Content="自检" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
@@ -471,27 +454,10 @@
                         </StackPanel>
                     </Grid>
 
-                    <!-- Clean Light/Dark Adaptive Log Stream -->
-                    <Border
-                        Grid.Row="1"
-                        Background="{StaticResource AppCanvasBgBrush}"
-                        BorderBrush="{StaticResource AppBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="9">
+                    <Border Grid.Row="1" Background="{StaticResource AppCanvasBgBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="9">
                         <Grid>
-                            <TextBlock
-                                x:Name="EmptyLogsHint"
-                                HorizontalAlignment="Center"
-                                VerticalAlignment="Center"
-                                FontSize="12"
-                                Foreground="{StaticResource TextMutedBrush}"
-                                Text="暂无匹配的运行日志"
-                                Visibility="Collapsed" />
-
-                            <ListView
-                                x:Name="LogsListView"
-                                Padding="8,6"
-                                SelectionMode="None">
+                            <TextBlock x:Name="EmptyLogsHint" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="暂无匹配的运行日志" Visibility="Collapsed" />
+                            <ListView x:Name="LogsListView" Padding="8,6" SelectionMode="None">
                                 <ListView.ItemContainerStyle>
                                     <Style TargetType="ListViewItem">
                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -508,34 +474,10 @@
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="*" />
                                             </Grid.ColumnDefinitions>
-
-                                            <TextBlock
-                                                Grid.Column="0"
-                                                FontFamily="Consolas"
-                                                FontSize="11.5"
-                                                Foreground="{StaticResource TextMutedBrush}"
-                                                Text="{x:Bind TimeLabel}" />
-                                            <TextBlock
-                                                Grid.Column="1"
-                                                FontFamily="Consolas"
-                                                FontSize="11.5"
-                                                FontWeight="SemiBold"
-                                                Foreground="{x:Bind LevelBrush}"
-                                                Text="{x:Bind LevelLabel}" />
-                                            <TextBlock
-                                                Grid.Column="2"
-                                                FontFamily="Consolas"
-                                                FontSize="11.5"
-                                                Foreground="{StaticResource BrandPrimaryBrush}"
-                                                Text="{x:Bind ModuleLabel}" />
-                                            <TextBlock
-                                                Grid.Column="3"
-                                                FontFamily="Consolas"
-                                                FontSize="11.5"
-                                                Foreground="{StaticResource TextPrimaryBrush}"
-                                                IsTextSelectionEnabled="True"
-                                                Text="{x:Bind Message}"
-                                                TextWrapping="Wrap" />
+                                            <TextBlock Grid.Column="0" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeLabel}" />
+                                            <TextBlock Grid.Column="1" FontFamily="Consolas" FontSize="11.5" FontWeight="SemiBold" Foreground="{x:Bind LevelBrush}" Text="{x:Bind LevelLabel}" />
+                                            <TextBlock Grid.Column="2" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource BrandPrimaryBrush}" Text="{x:Bind ModuleLabel}" />
+                                            <TextBlock Grid.Column="3" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="{x:Bind Message}" TextWrapping="Wrap" />
                                         </Grid>
                                     </DataTemplate>
                                 </ListView.ItemTemplate>
@@ -543,19 +485,9 @@
                         </Grid>
                     </Border>
 
-                    <!-- Subtle Footer Bar -->
                     <Grid Grid.Row="2">
-                        <TextBlock
-                            x:Name="LogCountText"
-                            FontSize="11.5"
-                            Foreground="{StaticResource TextMutedBrush}"
-                            Text="共 0 条记录" />
-                        <TextBlock
-                            x:Name="LogCopyFeedbackText"
-                            HorizontalAlignment="Right"
-                            FontSize="11.5"
-                            Foreground="{StaticResource SuccessTextBrush}"
-                            Visibility="Collapsed" />
+                        <TextBlock x:Name="LogCountText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="共 0 条记录" />
+                        <TextBlock x:Name="LogCopyFeedbackText" HorizontalAlignment="Right" FontSize="11.5" Foreground="{StaticResource SuccessTextBrush}" Visibility="Collapsed" />
                     </Grid>
                 </Grid>
             </Grid>

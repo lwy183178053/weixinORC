@@ -290,6 +290,20 @@ namespace Client.Services.WeComDb
                 g.OwnerAccountId = AccountId;
                 g.OwnerCorpId = SelfCorpId;
                 g.OwnerCorpName = SelfCorpName;
+                if (!g.IsExternalGroup)
+                {
+                    bool hasExternalOrCrossCorpMember = g.Members.Any(m =>
+                        m.IsExternal ||
+                        (!string.IsNullOrWhiteSpace(m.CorpId) &&
+                         !string.IsNullOrWhiteSpace(SelfCorpId) &&
+                         !string.Equals(m.CorpId, SelfCorpId, StringComparison.OrdinalIgnoreCase)));
+                    g.IsExternalGroup = g.CustomerRoomType > 0 ||
+                                        g.PersonalRoomType > 0 ||
+                                        (g.RoomFlag & 0x400000L) != 0 ||
+                                        !string.IsNullOrWhiteSpace(g.WelcomeMessage) ||
+                                        hasExternalOrCrossCorpMember;
+                }
+                g.IsFullSnapshot = g.Members.Count > 0;
             }
         }
 
@@ -455,6 +469,11 @@ namespace Client.Services.WeComDb
                     if (convId.StartsWith("R:", StringComparison.OrdinalIgnoreCase))
                     {
                         string roomId = convId[2..];
+                        int custRoomType = (int)ReadColLong(r, cols, "customer_room_type");
+                        int persRoomType = (int)ReadColLong(r, cols, "personal_room_type");
+                        long roomFlag = ReadColLong(r, cols, "flag");
+                        string exOwner = ReadColString(r, cols, "ex_owner");
+                        long extAdminSwitch = ReadColLong(r, cols, "external_admin_switch");
                         var grp = new WeComGroup
                         {
                             ConversationId = convId,
@@ -466,6 +485,11 @@ namespace Client.Services.WeComDb
                             WelcomeMessage = ReadColString(r, cols, "room_welcome_message"),
                             AvatarUrl = ReadColString(r, cols, "personal_room_avatar_url"),
                             IsPinned = ReadColLong(r, cols, "is_sticked") > 0,
+                            CustomerRoomType = custRoomType,
+                            PersonalRoomType = persRoomType,
+                            RoomFlag = roomFlag,
+                            IsExternalGroup = custRoomType > 0 || persRoomType > 0 || (roomFlag & 0x400000L) != 0 ||
+                                              !string.IsNullOrWhiteSpace(exOwner) || extAdminSwitch > 0,
                             CreateTime = ReadColLong(r, cols, "create_time"),
                             LastMessageTime = ReadColLong(r, cols, "last_message_time")
                         };
@@ -525,6 +549,10 @@ namespace Client.Services.WeComDb
                             Name = user?.Name ?? string.Empty,
                             Remark = user?.Remark ?? string.Empty,
                             AvatarUrl = user?.AvatarUrl ?? string.Empty,
+                            UnionId = user?.UnionId ?? string.Empty,
+                            CorpId = user?.CorpId ?? string.Empty,
+                            IsExternal = user?.IsExternal ?? false,
+                            IsFriend = user is not null,
                             IsAdmin = ReadColLong(r, cols, "is_admin") > 0 || string.Equals(uid, grp.OwnerUserId, StringComparison.OrdinalIgnoreCase),
                             JoinTime = ReadColLong(r, cols, "join_time")
                         });

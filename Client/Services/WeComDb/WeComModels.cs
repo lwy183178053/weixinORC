@@ -37,6 +37,7 @@ namespace Client.Services.WeComDb
         public string UnionId { get; set; } = string.Empty;
         public int Gender { get; set; } // 0 unknown, 1 male, 2 female
         public bool IsExternal { get; set; }
+        public string ContactCategory => IsExternal ? "wecom_external_contact" : "wecom_internal_colleague";
         public long AddTime { get; set; }
         public string ConversationId { get; set; } = string.Empty;
         public long LastMessageTime { get; set; }
@@ -61,6 +62,10 @@ namespace Client.Services.WeComDb
         public string Name { get; set; } = string.Empty;
         public string Remark { get; set; } = string.Empty;
         public string AvatarUrl { get; set; } = string.Empty;
+        public string UnionId { get; set; } = string.Empty;
+        public string CorpId { get; set; } = string.Empty;
+        public bool IsExternal { get; set; }
+        public bool IsFriend { get; set; }
         public bool IsAdmin { get; set; }
         public long JoinTime { get; set; }
 
@@ -82,6 +87,12 @@ namespace Client.Services.WeComDb
         public string WelcomeMessage { get; set; } = string.Empty;
         public string AvatarUrl { get; set; } = string.Empty;
         public bool IsPinned { get; set; }
+        public int CustomerRoomType { get; set; }
+        public int PersonalRoomType { get; set; }
+        public long RoomFlag { get; set; }
+        public bool IsExternalGroup { get; set; }
+        public bool IsFullSnapshot { get; set; } = true;
+        public string GroupCategory => IsExternalGroup ? "wecom_external_group" : "wecom_internal_group";
         public long CreateTime { get; set; }
         public long LastMessageTime { get; set; }
         public string LastMessageSummary { get; set; } = string.Empty;

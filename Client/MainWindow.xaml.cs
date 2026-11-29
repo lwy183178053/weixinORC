@@ -11,15 +11,12 @@ namespace Client
 {
     public sealed partial class MainWindow : Window
     {
-        private const int LoginLogicalWidth = 740;
-        private const int LoginLogicalHeight = 450;
         private const int DefaultLogicalWidth = 1440;
         private const int DefaultLogicalHeight = 900;
         private const int MinLogicalWidth = 1040;
         private const int MinLogicalHeight = 640;
 
         private uint _lastAppliedDpi;
-        private bool _isLoginMode = true;
         private bool _isClosed;
         private bool _forceExit;
         private int _transitionVersion;
@@ -166,19 +163,6 @@ namespace Client
             uint dpi = Win32WindowHelper.GetDpiForWindow(AppServices.MainWindowHandle);
             _lastAppliedDpi = dpi;
 
-            if (_isLoginMode)
-            {
-                if (presenter.State == OverlappedPresenterState.Maximized)
-                {
-                    presenter.Restore();
-                }
-                presenter.PreferredMinimumWidth = null;
-                presenter.PreferredMinimumHeight = null;
-                presenter.IsMaximizable = false;
-                presenter.IsResizable = false;
-                return;
-            }
-
             presenter.IsResizable = true;
             presenter.IsMaximizable = true;
 
@@ -254,22 +238,9 @@ namespace Client
             SetTitleBar(element);
         }
 
-        public void ShowLoginView()
-        {
-            int version = ++_transitionVersion;
-            _isLoginMode = true;
-
-            bool cloaked = BeginCloakedTransition();
-            ApplyWindowConstraints();
-            ResizeClientAndCenter(LoginLogicalWidth, LoginLogicalHeight);
-            RootFrame.Navigate(typeof(LoginPage), null, new SuppressNavigationTransitionInfo());
-            _ = FinishCloakedTransitionAsync(version, LoginLogicalWidth, LoginLogicalHeight, cloaked, logEnterWorkbench: false);
-        }
-
         public void EnterWorkbench()
         {
             int version = ++_transitionVersion;
-            _isLoginMode = false;
 
             bool cloaked = BeginCloakedTransition();
             ApplyWindowConstraints();
@@ -281,8 +252,7 @@ namespace Client
         private bool BeginCloakedTransition()
         {
             _revealStoryboard?.Stop();
-            // Cloak the DWM surface BEFORE resizing so the outgoing page (e.g. LoginPage)
-            // is never stretched to the new dimensions and cold startup never flashes an oversized frame.
+            // Cloak the DWM surface BEFORE resizing so cold startup never flashes an oversized frame.
             bool cloaked = Win32WindowHelper.SetWindowCloaked(AppServices.MainWindowHandle, true);
             if (!cloaked)
             {
@@ -343,7 +313,7 @@ namespace Client
                     return;
                 }
 
-                if (logEnterWorkbench && !_isLoginMode)
+                if (logEnterWorkbench)
                 {
                     uint dpi = Win32WindowHelper.GetDpiForWindow(AppServices.MainWindowHandle);
                     var clientSize = AppWindow.ClientSize;

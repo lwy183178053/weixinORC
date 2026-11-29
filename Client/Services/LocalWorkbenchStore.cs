@@ -1206,50 +1206,6 @@ namespace Client.Services
             }
         }
 
-        public List<(string Scope, long TargetId, string TargetName, string Sender, string Content, string SentAt)> SearchChatMessages(string keyword, int limit = 25)
-        {
-            lock (_dbLock)
-            {
-                var hits = new List<(string, long, string, string, string, string)>();
-                if (string.IsNullOrWhiteSpace(keyword)) return hits;
-                string like = $"%{keyword.Trim()}%";
-                int half = Math.Max(5, limit / 2);
-
-                using (var c1 = _conn.CreateCommand())
-                {
-                    c1.CommandText = @"
-                        SELECT m.customer_id, COALESCE(NULLIF(c.wechat_remark,''), NULLIF(c.wechat_name,''), c.wechat_account), m.direction, m.content, m.sent_at
-                        FROM customer_messages m JOIN customers c ON c.id = m.customer_id
-                        WHERE m.content LIKE @q ORDER BY m.id DESC LIMIT @lim";
-                    c1.Parameters.AddWithValue("@q", like);
-                    c1.Parameters.AddWithValue("@lim", half);
-                    using var r = c1.ExecuteReader();
-                    while (r.Read())
-                    {
-                        string name = SafeStr(r, 1);
-                        string dir = SafeStr(r, 2);
-                        hits.Add(("私聊", r.GetInt64(0), name, dir == "outgoing" ? "我" : name, SafeStr(r, 3), SafeStr(r, 4)));
-                    }
-                }
-
-                using (var c2 = _conn.CreateCommand())
-                {
-                    c2.CommandText = @"
-                        SELECT m.group_id, g.group_name, m.sender_name, m.content, m.sent_at
-                        FROM group_messages m JOIN groups g ON g.id = m.group_id
-                        WHERE m.content LIKE @q ORDER BY m.id DESC LIMIT @lim";
-                    c2.Parameters.AddWithValue("@q", like);
-                    c2.Parameters.AddWithValue("@lim", half);
-                    using var r = c2.ExecuteReader();
-                    while (r.Read())
-                    {
-                        hits.Add(("群聊", r.GetInt64(0), SafeStr(r, 1), SafeStr(r, 2), SafeStr(r, 3), SafeStr(r, 4)));
-                    }
-                }
-                return hits;
-            }
-        }
-
         private void TouchCustomerLastMessage(long customerId, string content, string ts, SqliteTransaction? tx = null)
         {
             using var cmd = _conn.CreateCommand();

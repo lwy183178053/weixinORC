@@ -19,39 +19,6 @@ namespace Client.Models
         public string DisplayName { get; set; } = string.Empty;
     }
 
-    public sealed class LoginRequest
-    {
-        [JsonPropertyName("account")]
-        public string Account { get; set; } = string.Empty;
-
-        [JsonPropertyName("password")]
-        public string Password { get; set; } = string.Empty;
-    }
-
-    public sealed class LoginResponse
-    {
-        [JsonPropertyName("token")]
-        public string Token { get; set; } = string.Empty;
-
-        [JsonPropertyName("expires_at")]
-        public DateTimeOffset ExpiresAt { get; set; }
-
-        [JsonPropertyName("employee")]
-        public EmployeeIdentity Employee { get; set; } = new();
-    }
-
-    public sealed class ApiErrorResponse
-    {
-        [JsonPropertyName("error")]
-        public string Error { get; set; } = string.Empty;
-    }
-
-    public sealed class UploadAvatarRequest
-    {
-        [JsonPropertyName("image_base64")]
-        public string ImageBase64 { get; set; } = string.Empty;
-    }
-
     public sealed class UploadChatImageResponse
     {
         [JsonPropertyName("image_url")]
@@ -949,73 +916,7 @@ namespace Client.Models
         public string Detail { get; set; } = string.Empty;
     }
 
-    // ---- AI Gateway & Built-in Agent Skills DTOs ----
-
-    public sealed class AiSkillDto
-    {
-        [JsonPropertyName("id")]
-        public string Id { get; set; } = string.Empty;
-
-        [JsonPropertyName("name")]
-        public string Name { get; set; } = string.Empty;
-
-        [JsonPropertyName("description")]
-        public string Description { get; set; } = string.Empty;
-
-        [JsonPropertyName("category")]
-        public string Category { get; set; } = string.Empty;
-
-        [JsonPropertyName("scope")]
-        public string Scope { get; set; } = string.Empty;
-
-        [JsonPropertyName("scope_label")]
-        public string ScopeLabel { get; set; } = string.Empty;
-    }
-
-    public sealed class AiStatusResponse
-    {
-        [JsonPropertyName("enabled")]
-        public bool Enabled { get; set; }
-
-        [JsonPropertyName("configured")]
-        public bool Configured { get; set; }
-
-        [JsonPropertyName("model")]
-        public string Model { get; set; } = string.Empty;
-
-        [JsonPropertyName("base_url")]
-        public string BaseUrl { get; set; } = string.Empty;
-
-        [JsonPropertyName("skills")]
-        public List<AiSkillDto> Skills { get; set; } = [];
-    }
-
-    public sealed class AiChatTurnDto
-    {
-        [JsonPropertyName("role")]
-        public string Role { get; set; } = "user";
-
-        [JsonPropertyName("content")]
-        public string Content { get; set; } = string.Empty;
-    }
-
-    public sealed class AiToolTraceDto
-    {
-        [JsonPropertyName("skill_id")]
-        public string SkillId { get; set; } = string.Empty;
-
-        [JsonPropertyName("skill_name")]
-        public string SkillName { get; set; } = string.Empty;
-
-        [JsonPropertyName("target")]
-        public string Target { get; set; } = string.Empty;
-
-        [JsonPropertyName("summary")]
-        public string Summary { get; set; } = string.Empty;
-
-        [JsonPropertyName("ok")]
-        public bool Ok { get; set; }
-    }
+    // ---- Direct Local AI DTOs (Group Auto-Reply & Voice Transcription) ----
 
     public sealed class AiTranscribeResponse
     {
@@ -1029,21 +930,6 @@ namespace Client.Models
         public long LatencyMs { get; set; }
     }
 
-    public sealed class AiCustomerSummaryResponse
-    {
-        [JsonPropertyName("summary")]
-        public string Summary { get; set; } = string.Empty;
-
-        [JsonPropertyName("model")]
-        public string Model { get; set; } = string.Empty;
-
-        [JsonPropertyName("latency_ms")]
-        public long LatencyMs { get; set; }
-
-        [JsonPropertyName("message_count")]
-        public int MessageCount { get; set; }
-    }
-
     public sealed class AiChatResponse
     {
         [JsonPropertyName("reply")]
@@ -1054,9 +940,6 @@ namespace Client.Models
 
         [JsonPropertyName("latency_ms")]
         public long LatencyMs { get; set; }
-
-        [JsonPropertyName("tool_trace")]
-        public List<AiToolTraceDto> ToolTrace { get; set; } = [];
     }
 
     // ---- WeChat 4.x Direct DB Batch Sync DTOs ----

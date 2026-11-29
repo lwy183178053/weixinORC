@@ -1190,16 +1190,11 @@ namespace Client.Services
 
             if (aiRes.IsSuccess && !string.IsNullOrWhiteSpace(aiRes.Data?.Reply))
             {
-                string toolInfo = string.Empty;
-                if (aiRes.Data.ToolTrace is { Count: > 0 } traces)
-                {
-                    toolInfo = ", tools=" + string.Join(",", traces.Select(t => $"{t.SkillName}({t.Summary})"));
-                }
                 string modeLabel = attachedImages is { Count: > 0 }
                     ? "多模态 AI 生成"
                     : (payloads.Count > 0 ? "AI 示例生成" : "AI 生成");
                 AppServices.Logs.Info("AI",
-                    $"群自动回复生成成功：model={aiRes.Data.Model}, latency={aiRes.Data.LatencyMs} ms, chars={aiRes.Data.Reply.Length}, imgs={attachedImages?.Count ?? 0}{toolInfo}");
+                    $"群自动回复生成成功：model={aiRes.Data.Model}, latency={aiRes.Data.LatencyMs} ms, chars={aiRes.Data.Reply.Length}, imgs={attachedImages?.Count ?? 0}");
                 return (true, aiRes.Data.Reply.Trim(), modeLabel, string.Empty);
             }
 

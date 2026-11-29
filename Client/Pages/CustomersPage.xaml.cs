@@ -44,11 +44,9 @@ namespace Client.Pages
         }
 
         private readonly ObservableCollection<ChatBubbleItem> _currentMessages = [];
-        private readonly EntityAiPanelController _aiPanel;
         private PendingChatImage? _pendingChatImage;
         private CancellationTokenSource? _avatarHydrationCts;
         private CancellationTokenSource? _chatImageHydrationCts;
-        private string _activeRightTab = "profile";
         private bool _hasLoadedOnce;
         private long _handledSyncRevision = -1;
         private int _unreadNewMessagesCount;
@@ -62,48 +60,12 @@ namespace Client.Pages
         {
             InitializeComponent();
             NavigationCacheMode = NavigationCacheMode.Required;
-            _activeRightTab = AppSettingsService.NormalizeRightTab(AppServices.Settings.Current.LastCustomerRightTab);
             foreach (string tag in AppServices.Settings.Current.CollapsedCustomerTags)
             {
                 if (!string.IsNullOrWhiteSpace(tag)) _collapsedTags.Add(tag);
             }
             CustomersListView.ItemsSource = _customerRows;
             MessagesListView.ItemsSource = _currentMessages;
-            _aiPanel = new EntityAiPanelController(
-                new EntityAiPanelControls
-                {
-                    SummaryErrorBanner = AiSummaryErrorBanner,
-                    SummaryErrorText = AiSummaryErrorText,
-                    SummaryNoticeText = AiSummaryNoticeText,
-                    SummaryEmptyPanel = AiSummaryEmptyPanel,
-                    SummaryResultScroll = AiSummaryResultScroll,
-                    SummaryFooterBar = AiSummaryFooterBar,
-                    SummaryLoadingPanel = AiSummaryLoadingPanel,
-                    SummarySpinner = AiSummarySpinner,
-                    SummaryMarkdownView = AiSummaryMarkdownView,
-                    SummaryTimeText = AiSummaryTimeText,
-                    ChatEmptyPanel = AiChatEmptyPanel,
-                    ChatListView = AiChatListView,
-                    ClearChatButton = ClearAiChatButton,
-                    PendingImagesScroll = AiChatPendingImagesScroll,
-                    PendingImagesItems = AiChatPendingImagesItems,
-                    ChatInputBox = AiChatInputBox,
-                    ChatSendButton = AiChatSendButton,
-                    ChatAttachButton = AiChatAttachButton,
-                    ChatSendIcon = AiChatSendIcon,
-                    ChatSendBusyRing = AiChatSendBusyRing
-                },
-                new EntityAiPanelHooks
-                {
-                    GetActiveEntityId = () => _selectedCustomer?.Id,
-                    LoadWorkspace = id => AppServices.AiWorkspace.Load(id),
-                    SaveWorkspace = ws => AppServices.AiWorkspace.Save((CustomerAiWorkspaceData)ws),
-                    SummarizeAsync = id => AppServices.Backend.SummarizeCustomerWithAiAsync(id),
-                    ChatAsync = (id, history, prompt, imgs) => AppServices.Backend.CustomerAiChatAsync(id, history, prompt, imgs),
-                    UpdateContextLabels = UpdateAiContextLabels,
-                    PendingThinkingText = "正在查阅记录并思考回复...",
-                    LogPrefix = "客户 AI"
-                });
             _ = ThreePaneResizeController.Attach(
                 RootThreePaneGrid,
                 LeftPaneColumn, LeftPaneSplitter,
@@ -127,7 +89,6 @@ namespace Client.Pages
             AppServices.WeChat4Sync.SyncCompleted += OnWeChatSyncCompleted;
             AppServices.WeChat4Sync.AccountsUpdated += OnWeChatAccountsUpdated;
             AppServices.WeChat4Sync.SessionStatesUpdated += OnWeChatSessionStatesUpdated;
-            UpdateRightTabVisuals();
             UpdateDirectionToggleVisuals();
             ApplyLiveSessionStatesToCustomers();
             if (AppServices.WeChat4Sync.KnownAccounts.Count == 0 && AppServices.Backend.IsAuthenticated)
@@ -270,7 +231,6 @@ namespace Client.Pages
 
         private void OnSettingsThemeChanged(bool _)
         {
-            UpdateRightTabVisuals();
             UpdateDirectionToggleVisuals();
             ApplyLiveSessionStatesToCustomers();
         }
@@ -613,17 +573,14 @@ namespace Client.Pages
                     AppServices.Settings.Current.LastSelectedCustomerId = selected.Id;
                     AppServices.Settings.Save();
                 }
-                _aiPanel.LoadForEntity(selected.Id);
                 try { await LoadCustomerMessagesAsync(selected); }
                 catch (Exception ex) { AppServices.Logs.Error("UI", $"加载聊天记录异常：{ex.Message}"); }
-                UpdateAiContextLabels();
             }
             else
             {
                 _currentMessages.Clear();
                 _nextOlderMessageCursor = 0;
                 LoadOlderMessagesBar.Visibility = Visibility.Collapsed;
-                _aiPanel.ClearForNoEntity();
                 MultiSelectMessagesButton.IsEnabled = false;
                 EmptyChatTitle.Text = "暂无聊天记录";
                 EmptyChatHint.Visibility = Visibility.Visible;
@@ -794,7 +751,7 @@ namespace Client.Pages
             EditProfileButton.IsEnabled = hasCustomer;
             DeleteCustomerButton.IsEnabled = hasCustomer;
             EmptyProfileHint.Visibility = hasCustomer ? Visibility.Collapsed : Visibility.Visible;
-            UpdateRightTabVisibility();
+            ProfileTabContainer.Visibility = hasCustomer ? Visibility.Visible : Visibility.Collapsed;
 
             if (c is null)
             {
@@ -1330,7 +1287,6 @@ namespace Client.Pages
                             MessagesListView.ScrollIntoView(anchor, ScrollIntoViewAlignment.Leading);
                         }
                     }
-                    UpdateAiContextLabels();
                 }
             }
             catch (Exception ex)
@@ -1444,7 +1400,6 @@ namespace Client.Pages
             {
                 SetMultiSelectMode(false);
             }
-            UpdateAiContextLabels();
         }
 
         private void SetMultiSelectMode(bool enabled)
@@ -1710,85 +1665,6 @@ namespace Client.Pages
             RefreshMessageListEmptyState(_selectedCustomer?.DisplayName ?? string.Empty);
             ComposerHintText.Text = $"已移除 {targets.Count} 条聊天记录。";
         }
-
-        // ---- Right Panel Tabs: 基本资料 / AI 总结 / AI 对话 ----
-
-        private void RightTab_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button btn && btn.Tag is string tab)
-            {
-                string normalized = AppSettingsService.NormalizeRightTab(tab);
-                _activeRightTab = normalized;
-                if (!string.Equals(AppServices.Settings.Current.LastCustomerRightTab, normalized, StringComparison.OrdinalIgnoreCase))
-                {
-                    AppServices.Settings.Current.LastCustomerRightTab = normalized;
-                    AppServices.Settings.Save();
-                }
-                UpdateRightTabVisuals();
-                UpdateRightTabVisibility();
-            }
-        }
-
-        private void UpdateRightTabVisibility()
-        {
-            bool hasCustomer = _selectedCustomer is not null;
-            ProfileTabContainer.Visibility = hasCustomer && _activeRightTab == "profile" ? Visibility.Visible : Visibility.Collapsed;
-            AiSummaryTabContainer.Visibility = hasCustomer && _activeRightTab == "summary" ? Visibility.Visible : Visibility.Collapsed;
-            AiChatTabContainer.Visibility = hasCustomer && _activeRightTab == "aichat" ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        private void UpdateRightTabVisuals() =>
-            ChatPageSharedHelper.ApplyRightTabVisuals(
-                _activeRightTab,
-                RightTabProfileIcon, RightTabProfileText, RightTabProfileLine,
-                RightTabSummaryIcon, RightTabSummaryText, RightTabSummaryLine,
-                RightTabChatIcon, RightTabChatText, RightTabChatLine);
-
-        private void UpdateAiContextLabels()
-        {
-            if (_selectedCustomer is null) return;
-            int msgCount = _currentMessages.Count;
-            AiSummaryContextText.Text = $"{msgCount} 条对话";
-            AiChatContextTitle.Text = $"{_selectedCustomer.DisplayName} · {msgCount} 条对话";
-        }
-
-        private async void GenerateAiSummaryButton_Click(object sender, RoutedEventArgs e) =>
-            await _aiPanel.GenerateSummaryAsync();
-
-        private void CopyAiSummaryButton_Click(object sender, RoutedEventArgs e) =>
-            _aiPanel.CopySummary();
-
-        private void CopyAiChatMessageMenuItem_Click(object sender, RoutedEventArgs e) =>
-            _aiPanel.CopyChatMessage(sender);
-
-        private async void AiQuickPrompt_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button btn && btn.Content is string prompt)
-            {
-                await _aiPanel.SendMessageAsync(prompt);
-            }
-        }
-
-        private async void UploadCustomerAiImage_Click(object sender, RoutedEventArgs e) =>
-            await _aiPanel.UploadImageAsync();
-
-        private async void PasteCustomerAiImage_Click(object sender, RoutedEventArgs e) =>
-            await _aiPanel.PasteClipboardImageAsync();
-
-        private async void AiChatInputBox_Paste(object sender, TextControlPasteEventArgs e) =>
-            await _aiPanel.HandleInputPasteAsync(e);
-
-        private void RemoveCustomerAiImage_Click(object sender, RoutedEventArgs e) =>
-            _aiPanel.RemovePendingImage(sender);
-
-        private async void AiChatSendButton_Click(object sender, RoutedEventArgs e) =>
-            await _aiPanel.SendMessageAsync(AiChatInputBox.Text);
-
-        private async void AiChatInputBox_KeyDown(object sender, KeyRoutedEventArgs e) =>
-            await _aiPanel.HandleInputKeyDownAsync(e);
-
-        private void ClearAiChatButton_Click(object sender, RoutedEventArgs e) =>
-            _aiPanel.ClearChat();
 
         private void DirToggleBtn_Click(object sender, RoutedEventArgs e)
         {

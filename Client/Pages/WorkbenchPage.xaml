@@ -24,7 +24,6 @@
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
@@ -61,59 +60,6 @@
                 </StackPanel>
 
                 <Grid x:Name="WorkbenchDragRegion" Grid.Column="1" Background="Transparent" />
-
-                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                    <Button
-                        x:Name="TopServerBadge"
-                        Height="26"
-                        Padding="10,0"
-                        Background="{StaticResource BrandSoftBgBrush}"
-                        BorderBrush="{StaticResource BrandSoftBorderBrush}"
-                        BorderThickness="1"
-                        Click="OpenAiSettingsBadge_Click"
-                        CornerRadius="12"
-                        ToolTipService.ToolTip="点击配置本地直连大模型（OpenAI 兼容 API）">
-                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                            <Ellipse x:Name="TopAiDot" Width="7" Height="7" Fill="{StaticResource SuccessTextBrush}" />
-                            <TextBlock
-                                x:Name="TopBackendText"
-                                FontSize="11.5"
-                                FontWeight="SemiBold"
-                                Foreground="{StaticResource BrandPrimaryBrush}"
-                                Text="本地模式" />
-                        </StackPanel>
-                    </Button>
-
-                    <Border
-                        Padding="8,3,10,3"
-                        Background="{StaticResource AppSurfaceBrush}"
-                        BorderBrush="{StaticResource AppBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="14">
-                        <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                            <Border
-                                Width="20"
-                                Height="20"
-                                Background="{StaticResource BrandPrimaryBrush}"
-                                CornerRadius="10">
-                                <TextBlock
-                                    x:Name="EmployeeInitialText"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    FontSize="10.5"
-                                    FontWeight="Bold"
-                                    Foreground="#FFFFFF"
-                                    Text="M" />
-                            </Border>
-                            <TextBlock
-                                x:Name="TopEmployeeNameText"
-                                FontSize="12"
-                                FontWeight="SemiBold"
-                                Foreground="{StaticResource TextPrimaryBrush}"
-                                Text="员工" />
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
             </Grid>
         </Border>
 
@@ -197,7 +143,7 @@
                                 </StackPanel>
                             </Button>
 
-                            <!-- Section 2: 监控与智能（拆出独立区块：双端监听 + AI 助手 + 自动回复） -->
+                            <!-- Section 2: 监控与自动回复（双端监听 + 自动回复） -->
                             <Border Width="28" Height="1" Margin="0,4,0,2" Background="{StaticResource AppBorderBrush}" />
                             <TextBlock
                                 Margin="0,0,0,1"
@@ -216,18 +162,6 @@
                                 <StackPanel HorizontalAlignment="Center" Spacing="2">
                                     <FontIcon x:Name="RailOcrIcon" FontSize="14.5" Glyph="&#xE895;" />
                                     <TextBlock x:Name="RailOcrLabel" HorizontalAlignment="Center" FontSize="9.5" Text="双端监听" />
-                                </StackPanel>
-                            </Button>
-
-                            <Button
-                                x:Name="RailAiButton"
-                                Click="RailNav_Click"
-                                Style="{StaticResource RailButtonStyle}"
-                                Tag="ai"
-                                ToolTipService.ToolTip="AI 智能助手">
-                                <StackPanel HorizontalAlignment="Center" Spacing="2">
-                                    <FontIcon x:Name="RailAiIcon" FontSize="14.5" Glyph="&#xE99A;" />
-                                    <TextBlock x:Name="RailAiLabel" HorizontalAlignment="Center" FontSize="9.5" Text="AI 助手" />
                                 </StackPanel>
                             </Button>
 

@@ -36,7 +36,6 @@ namespace Client.Pages
             Loaded -= WorkbenchPage_Loaded;
             AppServices.Settings.ThemeChanged += OnThemeChanged;
             AppServices.WeChat4Sync.AutoSyncStatusChanged += OnAutoSyncStatusChanged;
-            AppServices.Backend.DirectAi.SettingsChanged += OnLocalAiSettingsChanged;
             MainWindow.Instance?.SetDragRegion(WorkbenchDragRegion);
             RefreshHeaderAndFooter();
             UpdateThemeToggleVisual(AppServices.Settings.IsDarkMode);
@@ -51,7 +50,6 @@ namespace Client.Pages
         {
             AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeChat4Sync.AutoSyncStatusChanged -= OnAutoSyncStatusChanged;
-            AppServices.Backend.DirectAi.SettingsChanged -= OnLocalAiSettingsChanged;
             _toastDismissCts?.Cancel();
             _toastDismissCts?.Dispose();
             _toastDismissCts = null;
@@ -221,39 +219,10 @@ namespace Client.Pages
             ToolTipService.SetToolTip(ThemeToggleButton, isDark ? "切换到明亮模式" : "切换到黑夜模式");
         }
 
-        private void OnLocalAiSettingsChanged()
-        {
-            DispatcherQueue.TryEnqueue(RefreshHeaderAndFooter);
-        }
-
         private void RefreshHeaderAndFooter()
         {
             AppServices.Backend.RefreshLocalIdentity();
-            var employee = AppServices.Backend.CurrentEmployee;
-            var ai = AppServices.Backend.DirectAi;
-
-            if (ai.IsConfigured)
-            {
-                string modelShort = ai.Current.Model.Length > 20 ? ai.Current.Model[..20] + "…" : ai.Current.Model;
-                TopBackendText.Text = $"大模型直连 · {modelShort}";
-                TopAiDot.Fill = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                ToolTipService.SetToolTip(TopServerBadge, $"本地免后端模式 · 当前直连模型：{ai.Current.Model}（点击修改大模型设置）");
-            }
-            else
-            {
-                TopBackendText.Text = "本地模式 · 配置大模型";
-                TopAiDot.Fill = (Brush)Application.Current.Resources["WarningTextBrush"];
-                ToolTipService.SetToolTip(TopServerBadge, "本地免后端单机运行中 · 点击配置 OpenAI 兼容大模型");
-            }
-
-            if (employee is not null)
-            {
-                string display = string.IsNullOrWhiteSpace(employee.DisplayName) ? "本地工作台" : employee.DisplayName;
-                TopEmployeeNameText.Text = display;
-                EmployeeInitialText.Text = display.Length > 0 ? display[..1].ToUpperInvariant() : "本";
-                FooterEmployeeText.Text = "单机免后端模式 · 本地全量存储";
-            }
-
+            FooterEmployeeText.Text = "单机免后端模式 · 本地全量存储";
             FooterOcrText.Text = AppServices.WeChat4Sync.WatchStatusText;
         }
 
@@ -285,7 +254,6 @@ namespace Client.Pages
                 "groups" => (typeof(GroupsPage), "微信 · 微信群聊"),
                 "wecom_contacts" => (typeof(WeComContactsPage), "微信 · 企微个人"),
                 "wecom_groups" => (typeof(WeComGroupsPage), "微信 · 企微群聊"),
-                "ai" => (typeof(AiAssistantPage), "监控 · AI 助手"),
                 "autoreply" => (typeof(AutoReplyPage), "监控 · 自动回复"),
                 "bridge" => (typeof(ConnectorBridgePage), "接口 · 智美 IM 连接器"),
                 _ => (typeof(WeChatSyncPage), "监控 · 双端实时监听")
@@ -331,7 +299,6 @@ namespace Client.Pages
 
             SetRailItemState(RailCustomersButton, RailCustomersIcon, RailCustomersLabel, _activeTag == "customers", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailGroupsButton, RailGroupsIcon, RailGroupsLabel, _activeTag == "groups", activeBg, activeFg, inactiveBg, inactiveFg);
-            SetRailItemState(RailAiButton, RailAiIcon, RailAiLabel, _activeTag == "ai", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailOcrButton, RailOcrIcon, RailOcrLabel, _activeTag == "ocr", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailAutoReplyButton, RailAutoReplyIcon, RailAutoReplyLabel, _activeTag == "autoreply", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailWeComContactsButton, RailWeComContactsIcon, RailWeComContactsLabel, _activeTag == "wecom_contacts", activeBg, activeFg, inactiveBg, inactiveFg);
@@ -362,9 +329,6 @@ namespace Client.Pages
 
         private void SettingsButton_Click(object sender, RoutedEventArgs e) =>
             _ = OpenSettingsDialogAsync("general");
-
-        private void OpenAiSettingsBadge_Click(object sender, RoutedEventArgs e) =>
-            _ = OpenSettingsDialogAsync("ai");
 
         public async Task OpenSettingsDialogAsync(string initialCategory = "general")
         {

@@ -286,12 +286,33 @@
                             BorderThickness="1"
                             CornerRadius="10">
                             <StackPanel Spacing="11">
-                                <Grid>
-                                    <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <Grid ColumnSpacing="14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
                                         <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="启用本地直连大模型" />
-                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="客户端直接调用 OpenAI 兼容接口（无需部署后端，密钥通过 Windows DPAPI 本地加密保存）" TextWrapping="Wrap" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="客户端直接调用 OpenAI 兼容接口（密钥通过 Windows DPAPI 本地加密保存）" TextWrapping="Wrap" />
                                     </StackPanel>
-                                    <ToggleSwitch x:Name="AiEnabledToggle" HorizontalAlignment="Right" MinWidth="0" OffContent="已关闭" OnContent="已启用" />
+                                    <ToggleSwitch
+                                        x:Name="AiEnabledToggle"
+                                        Grid.Column="1"
+                                        MinWidth="0"
+                                        Padding="0"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center"
+                                        OffContent="已关闭"
+                                        OnContent="已启用">
+                                        <ToggleSwitch.Resources>
+                                            <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="BrandPrimaryBrush" />
+                                            <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="BrandPrimaryHoverBrush" />
+                                            <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="BrandPrimaryPressedBrush" />
+                                            <StaticResource x:Key="ToggleSwitchStrokeOn" ResourceKey="BrandPrimaryBrush" />
+                                            <StaticResource x:Key="ToggleSwitchStrokeOnPointerOver" ResourceKey="BrandPrimaryHoverBrush" />
+                                            <StaticResource x:Key="ToggleSwitchStrokeOnPressed" ResourceKey="BrandPrimaryPressedBrush" />
+                                        </ToggleSwitch.Resources>
+                                    </ToggleSwitch>
                                 </Grid>
 
                                 <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
@@ -312,7 +333,7 @@
                                     <TextBox x:Name="AiBaseUrlBox" Grid.Row="0" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="例如 https://api.openai.com/v1 或兼容中转地址" Style="{StaticResource SoftTextBoxStyle}" />
 
                                     <TextBlock Grid.Row="1" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="API Key" />
-                                    <PasswordBox x:Name="AiApiKeyBox" Grid.Row="1" Grid.Column="1" PlaceholderText="输入 sk-... 密钥（仅本机 DPAPI 加密存储，不会明文写入日志）" />
+                                    <PasswordBox x:Name="AiApiKeyBox" Grid.Row="1" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="输入 sk-... 密钥（仅本机 DPAPI 加密存储，不会明文写入日志）" Style="{StaticResource SoftPasswordBoxStyle}" />
 
                                     <TextBlock Grid.Row="2" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="模型名称" />
                                     <TextBox x:Name="AiModelBox" Grid.Row="2" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="例如 gpt-4o-mini / deepseek-chat / qwen-plus" Style="{StaticResource SoftTextBoxStyle}" />
@@ -325,7 +346,7 @@
                                         Height="74"
                                         AcceptsReturn="True"
                                         FontSize="12"
-                                        PlaceholderText="定义 AI 助手的基础角色与回复口吻..."
+                                        PlaceholderText="定义群自动回复的基础角色与回复口吻..."
                                         Style="{StaticResource SoftTextBoxStyle}"
                                         TextWrapping="Wrap" />
                                 </Grid>
@@ -346,7 +367,7 @@
                                         x:Name="AiTestStatusText"
                                         FontSize="12"
                                         Foreground="{StaticResource TextSecondaryBrush}"
-                                        Text="填写接口地址、API Key 和模型后点击「保存并测试连通」即可直接使用 AI 助手与群自动回复。"
+                                        Text="填写接口地址、API Key 和模型后点击「保存并测试连通」即可直接使用群 @ AI 自动回复。"
                                         TextWrapping="Wrap" />
                                 </Border>
                             </StackPanel>
@@ -364,12 +385,16 @@
                             BorderThickness="1"
                             CornerRadius="10">
                             <StackPanel Spacing="10">
-                                <Grid>
-                                    <StackPanel Spacing="2">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="2">
                                         <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="全本地单机存储（无需后端服务）" />
-                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="所有客户档案、群聊记录、图片/语音缓存与大模型配置均安全保存在本机目录" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="所有客户档案、群聊记录、图片/语音缓存与大模型配置均安全保存在本机目录" TextWrapping="Wrap" />
                                     </StackPanel>
-                                    <Button Height="30" Padding="12,0" HorizontalAlignment="Right" VerticalAlignment="Center" Click="OpenDataDir_Click" Content="打开数据目录" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                    <Button Grid.Column="1" Height="30" Padding="12,0" HorizontalAlignment="Right" VerticalAlignment="Center" Click="OpenDataDir_Click" Content="打开数据目录" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                 </Grid>
 
                                 <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />

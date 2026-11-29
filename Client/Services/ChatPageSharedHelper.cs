@@ -2,7 +2,6 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Client.Dialogs;
 using Client.Models;
-using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -14,11 +13,10 @@ using Windows.Storage.Streams;
 namespace Client.Services
 {
     /// <summary>
-    /// Shared UI &amp; media helpers used by CustomersPage, GroupsPage, and AiAssistantPage:
+    /// Shared UI &amp; media helpers used by CustomersPage and GroupsPage:
     /// - ScrollViewer discovery &amp; near-bottom detection (non-disruptive incremental sync)
-    /// - Controlled-concurrency avatar &amp; chat image hydration (up to 4 parallel HTTP downloads)
+    /// - Controlled-concurrency avatar &amp; chat image hydration (up to 4 parallel local reads)
     /// - Unified bubble context-menu configuration, image viewer launch, clipboard copy, voice transcription
-    /// - Unified right-panel 3-tab visual state &amp; AI tool-trace summary formatting
     /// </summary>
     public static class ChatPageSharedHelper
     {
@@ -345,31 +343,6 @@ namespace Client.Services
             }
 
             return $"✓ 语音转文字已完成（{res.EngineLabel}）。";
-        }
-
-        public static void ApplyRightTabVisuals(
-            string activeTab,
-            FontIcon profileIcon, TextBlock profileText, Border profileLine,
-            FontIcon summaryIcon, TextBlock summaryText, Border summaryLine,
-            FontIcon chatIcon, TextBlock chatText, Border chatLine)
-        {
-            var activeFg = (Brush)Application.Current.Resources["BrandPrimaryBrush"];
-            var inactiveFg = (Brush)Application.Current.Resources["TextSecondaryBrush"];
-            var transparent = new SolidColorBrush(Colors.Transparent);
-
-            ApplyTabVisual(profileIcon, profileText, profileLine, activeTab == "profile", activeFg, inactiveFg, transparent);
-            ApplyTabVisual(summaryIcon, summaryText, summaryLine, activeTab == "summary", activeFg, inactiveFg, transparent);
-            ApplyTabVisual(chatIcon, chatText, chatLine, activeTab == "aichat", activeFg, inactiveFg, transparent);
-        }
-
-        private static void ApplyTabVisual(
-            FontIcon icon, TextBlock text, Border line,
-            bool active, Brush activeFg, Brush inactiveFg, Brush transparent)
-        {
-            icon.Foreground = active ? activeFg : inactiveFg;
-            text.Foreground = active ? activeFg : inactiveFg;
-            text.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-            line.Background = active ? activeFg : transparent;
         }
     }
 }

@@ -20,10 +20,7 @@ namespace Client.Services
         public bool WeChatSyncIncludeAvatars { get; set; } = true;
         public string LastWorkbenchSection { get; set; } = "customers";
         public long LastSelectedCustomerId { get; set; }
-        public string LastCustomerRightTab { get; set; } = "profile";
         public long LastSelectedGroupId { get; set; }
-        public string LastGroupRightTab { get; set; } = "profile";
-        public string LastAgentSessionId { get; set; } = string.Empty;
         public bool LocalBridgeEnabled { get; set; } = true;
         public int WeChatBridgePort { get; set; } = 8990;
         public string WeChatPushUrl { get; set; } = "http://127.0.0.1:9001";
@@ -60,12 +57,7 @@ namespace Client.Services
 
         private static readonly HashSet<string> ValidWorkbenchSections = new(StringComparer.OrdinalIgnoreCase)
         {
-            "customers", "groups", "ai", "ocr", "autoreply", "wecom_contacts", "wecom_groups", "bridge"
-        };
-
-        private static readonly HashSet<string> ValidRightTabs = new(StringComparer.OrdinalIgnoreCase)
-        {
-            "profile", "summary", "aichat"
+            "customers", "groups", "ocr", "autoreply", "wecom_contacts", "wecom_groups", "bridge"
         };
 
         private readonly object _saveLock = new();
@@ -122,9 +114,6 @@ namespace Client.Services
             }
             Current.CollapsedCustomerTags ??= [];
             Current.LastWorkbenchSection = NormalizeWorkbenchSection(Current.LastWorkbenchSection);
-            Current.LastCustomerRightTab = NormalizeRightTab(Current.LastCustomerRightTab);
-            Current.LastGroupRightTab = NormalizeRightTab(Current.LastGroupRightTab);
-            Current.LastAgentSessionId ??= string.Empty;
             if (Current.WeChatBridgePort is <= 0 or > 65535) Current.WeChatBridgePort = 8990;
             if (Current.WeComBridgePort is <= 0 or > 65535) Current.WeComBridgePort = 8989;
             if (string.IsNullOrWhiteSpace(Current.WeChatPushUrl)) Current.WeChatPushUrl = "http://127.0.0.1:9001";
@@ -146,11 +135,6 @@ namespace Client.Services
             !string.IsNullOrWhiteSpace(tag) && ValidWorkbenchSections.Contains(tag)
                 ? tag.ToLowerInvariant()
                 : "customers";
-
-        public static string NormalizeRightTab(string? tab) =>
-            !string.IsNullOrWhiteSpace(tab) && ValidRightTabs.Contains(tab)
-                ? tab.ToLowerInvariant()
-                : "profile";
 
         public void Save()
         {

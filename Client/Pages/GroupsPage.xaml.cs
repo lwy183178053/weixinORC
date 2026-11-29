@@ -26,12 +26,10 @@ namespace Client.Pages
         private readonly ObservableCollection<ChatBubbleItem> _currentMessages = [];
         private readonly ObservableCollection<GroupMemberDto> _currentMembers = [];
         private readonly HashSet<long> _locallyDeletedMessageIds = [];
-        private readonly EntityAiPanelController _aiPanel;
         private PendingChatImage? _pendingChatImage;
         private CancellationTokenSource? _chatImageHydrationCts;
         private CancellationTokenSource? _groupAvatarHydrationCts;
         private CancellationTokenSource? _memberAvatarHydrationCts;
-        private string _activeRightTab = "profile";
         private bool _hasLoadedOnce;
         private long _handledSyncRevision = -1;
         private int _unreadNewMessagesCount;
@@ -46,44 +44,8 @@ namespace Client.Pages
         {
             InitializeComponent();
             NavigationCacheMode = NavigationCacheMode.Required;
-            _activeRightTab = AppSettingsService.NormalizeRightTab(AppServices.Settings.Current.LastGroupRightTab);
             MessagesListView.ItemsSource = _currentMessages;
             GroupMembersListView.ItemsSource = _currentMembers;
-            _aiPanel = new EntityAiPanelController(
-                new EntityAiPanelControls
-                {
-                    SummaryErrorBanner = AiSummaryErrorBanner,
-                    SummaryErrorText = AiSummaryErrorText,
-                    SummaryNoticeText = AiSummaryNoticeText,
-                    SummaryEmptyPanel = AiSummaryEmptyPanel,
-                    SummaryResultScroll = AiSummaryResultScroll,
-                    SummaryFooterBar = AiSummaryFooterBar,
-                    SummaryLoadingPanel = AiSummaryLoadingPanel,
-                    SummarySpinner = AiSummarySpinner,
-                    SummaryMarkdownView = AiSummaryMarkdownView,
-                    SummaryTimeText = AiSummaryTimeText,
-                    ChatEmptyPanel = AiChatEmptyPanel,
-                    ChatListView = AiChatListView,
-                    ClearChatButton = ClearAiChatButton,
-                    PendingImagesScroll = AiChatPendingImagesScroll,
-                    PendingImagesItems = AiChatPendingImagesItems,
-                    ChatInputBox = AiChatInputBox,
-                    ChatSendButton = AiChatSendButton,
-                    ChatAttachButton = AiChatAttachButton,
-                    ChatSendIcon = AiChatSendIcon,
-                    ChatSendBusyRing = AiChatSendBusyRing
-                },
-                new EntityAiPanelHooks
-                {
-                    GetActiveEntityId = () => _selectedGroup?.Id,
-                    LoadWorkspace = id => AppServices.AiWorkspace.LoadGroup(id),
-                    SaveWorkspace = ws => AppServices.AiWorkspace.SaveGroup((GroupAiWorkspaceData)ws),
-                    SummarizeAsync = id => AppServices.Backend.SummarizeGroupWithAiAsync(id),
-                    ChatAsync = (id, history, prompt, imgs) => AppServices.Backend.GroupAiChatAsync(id, history, prompt, imgs),
-                    UpdateContextLabels = UpdateAiContextLabels,
-                    PendingThinkingText = "正在查阅群聊记录并分析...",
-                    LogPrefix = "群 AI"
-                });
             _ = ThreePaneResizeController.Attach(
                 RootThreePaneGrid,
                 LeftPaneColumn, LeftPaneSplitter,
@@ -109,7 +71,6 @@ namespace Client.Pages
             AppServices.WeChat4Sync.AccountsUpdated += OnWeChatAccountsUpdated;
             AppServices.WeChat4Sync.SessionStatesUpdated += OnWeChatSessionStatesUpdated;
             AppServices.GroupAutoReply.GroupAutoReplyToggled += OnExternalGroupAutoReplyToggled;
-            UpdateRightTabVisuals();
             UpdateDirectionToggleVisuals();
             ApplyLiveSessionStatesToGroups();
             if (AppServices.WeChat4Sync.KnownAccounts.Count == 0 && AppServices.Backend.IsAuthenticated)
@@ -262,7 +223,6 @@ namespace Client.Pages
 
         private void OnSettingsThemeChanged(bool _)
         {
-            UpdateRightTabVisuals();
             UpdateDirectionToggleVisuals();
             UpdateAutoReplyToggleVisual(_selectedGroup?.AutoReplyEnabled == true);
             ApplyLiveSessionStatesToGroups();
@@ -478,14 +438,12 @@ namespace Client.Pages
                     AppServices.Settings.Current.LastSelectedGroupId = selected.Id;
                     AppServices.Settings.Save();
                 }
-                _aiPanel.LoadForEntity(selected.Id);
                 try
                 {
                     await LoadGroupMembersAsync(selected);
                     await LoadGroupMessagesAsync(selected);
                 }
                 catch (Exception ex) { AppServices.Logs.Error("UI", $"加载群成员/群聊记录异常：{ex.Message}"); }
-                UpdateAiContextLabels();
             }
             else
             {
@@ -493,7 +451,6 @@ namespace Client.Pages
                 _currentMessages.Clear();
                 _nextOlderMessageCursor = 0;
                 LoadOlderMessagesBar.Visibility = Visibility.Collapsed;
-                _aiPanel.ClearForNoEntity();
                 MultiSelectMessagesButton.IsEnabled = false;
                 EmptyChatTitle.Text = "暂无群聊记录";
                 EmptyChatHint.Visibility = Visibility.Visible;
@@ -587,7 +544,7 @@ namespace Client.Pages
             EditGroupButton.IsEnabled = hasGroup;
             DeleteGroupButton.IsEnabled = hasGroup;
             EmptyDetailHint.Visibility = hasGroup ? Visibility.Collapsed : Visibility.Visible;
-            UpdateRightTabVisibility();
+            ProfileTabContainer.Visibility = hasGroup ? Visibility.Visible : Visibility.Collapsed;
             UpdateAutoReplyToggleVisual(g?.AutoReplyEnabled == true);
 
             if (g is null)
@@ -1148,7 +1105,6 @@ namespace Client.Pages
             {
                 StartMemberAvatarHydration(_currentMembers.ToList());
             }
-            UpdateAiContextLabels();
         }
 
         private void StartMemberAvatarHydration(List<GroupMemberDto> members)
@@ -1542,7 +1498,6 @@ namespace Client.Pages
                             MessagesListView.ScrollIntoView(anchor, ScrollIntoViewAlignment.Leading);
                         }
                     }
-                    UpdateAiContextLabels();
                 }
             }
             catch (Exception ex)
@@ -1653,7 +1608,6 @@ namespace Client.Pages
             {
                 SetMultiSelectMode(false);
             }
-            UpdateAiContextLabels();
         }
 
         private void SetMultiSelectMode(bool enabled)
@@ -2065,85 +2019,5 @@ namespace Client.Pages
         {
             WorkbenchPage.Current?.ShowToast(message, isError);
         }
-
-        // ---- Right Panel 3-Tab Switcher & Group AI Summary / AI Chat ----
-
-        private void RightTab_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button btn && btn.Tag is string tab)
-            {
-                string normalized = AppSettingsService.NormalizeRightTab(tab);
-                _activeRightTab = normalized;
-                if (!string.Equals(AppServices.Settings.Current.LastGroupRightTab, normalized, StringComparison.OrdinalIgnoreCase))
-                {
-                    AppServices.Settings.Current.LastGroupRightTab = normalized;
-                    AppServices.Settings.Save();
-                }
-                UpdateRightTabVisuals();
-                UpdateRightTabVisibility();
-            }
-        }
-
-        private void UpdateRightTabVisibility()
-        {
-            bool hasGroup = _selectedGroup is not null;
-            ProfileTabContainer.Visibility = hasGroup && _activeRightTab == "profile" ? Visibility.Visible : Visibility.Collapsed;
-            AiSummaryTabContainer.Visibility = hasGroup && _activeRightTab == "summary" ? Visibility.Visible : Visibility.Collapsed;
-            AiChatTabContainer.Visibility = hasGroup && _activeRightTab == "aichat" ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        private void UpdateRightTabVisuals() =>
-            ChatPageSharedHelper.ApplyRightTabVisuals(
-                _activeRightTab,
-                RightTabProfileIcon, RightTabProfileText, RightTabProfileLine,
-                RightTabSummaryIcon, RightTabSummaryText, RightTabSummaryLine,
-                RightTabChatIcon, RightTabChatText, RightTabChatLine);
-
-        private void UpdateAiContextLabels()
-        {
-            if (_selectedGroup is null) return;
-            int memberCount = Math.Max(_currentMembers.Count, _selectedGroup.MemberCount);
-            int msgCount = _currentMessages.Count;
-            AiSummaryContextText.Text = $"{memberCount} 位成员 · {msgCount} 条对话";
-            AiChatContextTitle.Text = $"{_selectedGroup.DisplayName} · {msgCount} 条对话";
-        }
-
-        private async void GenerateAiSummaryButton_Click(object sender, RoutedEventArgs e) =>
-            await _aiPanel.GenerateSummaryAsync();
-
-        private void CopyAiSummaryButton_Click(object sender, RoutedEventArgs e) =>
-            _aiPanel.CopySummary();
-
-        private void CopyAiChatMessageMenuItem_Click(object sender, RoutedEventArgs e) =>
-            _aiPanel.CopyChatMessage(sender);
-
-        private async void AiQuickPrompt_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button btn && btn.Content is string prompt)
-            {
-                await _aiPanel.SendMessageAsync(prompt);
-            }
-        }
-
-        private async void UploadGroupAiImage_Click(object sender, RoutedEventArgs e) =>
-            await _aiPanel.UploadImageAsync();
-
-        private async void PasteGroupAiImage_Click(object sender, RoutedEventArgs e) =>
-            await _aiPanel.PasteClipboardImageAsync();
-
-        private async void AiChatInputBox_Paste(object sender, TextControlPasteEventArgs e) =>
-            await _aiPanel.HandleInputPasteAsync(e);
-
-        private void RemoveGroupAiImage_Click(object sender, RoutedEventArgs e) =>
-            _aiPanel.RemovePendingImage(sender);
-
-        private async void AiChatSendButton_Click(object sender, RoutedEventArgs e) =>
-            await _aiPanel.SendMessageAsync(AiChatInputBox.Text);
-
-        private async void AiChatInputBox_KeyDown(object sender, KeyRoutedEventArgs e) =>
-            await _aiPanel.HandleInputKeyDownAsync(e);
-
-        private void ClearAiChatButton_Click(object sender, RoutedEventArgs e) =>
-            _aiPanel.ClearChat();
     }
 }

@@ -43,7 +43,6 @@ namespace Client.Services
         }
 
         public string BaseUrl => "local://workbench";
-        public string AdminWebUrl => string.Empty;
         public string? AccessToken => "local-single-exe";
         public EmployeeIdentity CurrentEmployee { get; private set; } = new()
         {
@@ -72,23 +71,6 @@ namespace Client.Services
                 DisplayName = name
             };
         }
-
-        public Task<ApiResult<string>> CheckHealthAsync(CancellationToken ct = default) =>
-            Task.FromResult(ApiResult<string>.Ok("本地单机引擎运行正常", HttpStatusCode.OK));
-
-        public Task<ApiResult<LoginResponse>> LoginAsync(string account, string password, CancellationToken ct = default)
-        {
-            RefreshLocalIdentity(string.IsNullOrWhiteSpace(account) ? null : account);
-            return Task.FromResult(ApiResult<LoginResponse>.Ok(new LoginResponse
-            {
-                Token = "local-single-exe",
-                ExpiresAt = DateTimeOffset.UtcNow.AddYears(10),
-                Employee = CurrentEmployee
-            }));
-        }
-
-        public Task<ApiResult<bool>> LogoutAsync(CancellationToken ct = default) =>
-            Task.FromResult(ApiResult<bool>.Ok(true));
 
         // ---- Customers ----
 
@@ -268,24 +250,7 @@ namespace Client.Services
                 return dto is not null ? ApiResult<GroupMessageDto>.Ok(dto) : ApiResult<GroupMessageDto>.Fail("未找到群消息。", HttpStatusCode.NotFound);
             }, ct);
 
-        // ---- Direct Local AI Gateway (Zero Go Backend, Zero Knowledge Base) ----
-
-        public Task<ApiResult<AiStatusResponse>> GetAiStatusAsync(CancellationToken ct = default) =>
-            Task.FromResult(ApiResult<AiStatusResponse>.Ok(DirectAi.GetStatus()));
-
-        public Task<ApiResult<AiCustomerSummaryResponse>> SummarizeCustomerWithAiAsync(long customerId, CancellationToken ct = default) =>
-            DirectAi.SummarizeCustomerAsync(customerId, ct);
-
-        public Task<ApiResult<AiChatResponse>> CustomerAiChatAsync(
-            long customerId, IEnumerable<AiChatTurnDto> history, string message, IEnumerable<string>? images = null, CancellationToken ct = default) =>
-            DirectAi.CustomerChatAsync(customerId, history, message, images, ct);
-
-        public Task<ApiResult<AiCustomerSummaryResponse>> SummarizeGroupWithAiAsync(long groupId, CancellationToken ct = default) =>
-            DirectAi.SummarizeGroupAsync(groupId, ct);
-
-        public Task<ApiResult<AiChatResponse>> GroupAiChatAsync(
-            long groupId, IEnumerable<AiChatTurnDto> history, string message, IEnumerable<string>? images = null, CancellationToken ct = default) =>
-            DirectAi.GroupChatAsync(groupId, history, message, images, ct);
+        // ---- Direct Local AI Gateway (Group Auto-Reply & Voice Transcription) ----
 
         public Task<ApiResult<AiChatResponse>> GenerateGroupAutoReplyAsync(
             long groupId,
@@ -297,10 +262,6 @@ namespace Client.Services
             IEnumerable<string>? images = null,
             CancellationToken ct = default) =>
             DirectAi.GenerateGroupAutoReplyAsync(groupId, senderName, triggerMessage, customPrompt, maxReplyChars, examples, images, ct);
-
-        public Task<ApiResult<AiChatResponse>> AgentAiChatAsync(
-            IEnumerable<AiChatTurnDto> history, string message, IEnumerable<string>? images = null, CancellationToken ct = default) =>
-            DirectAi.AgentChatAsync(history, message, images, ct);
 
         public Task<ApiResult<AiTranscribeResponse>> TranscribeChatAudioAsync(string audioUrl, CancellationToken ct = default) =>
             DirectAi.TranscribeAudioAsync(audioUrl, ct);

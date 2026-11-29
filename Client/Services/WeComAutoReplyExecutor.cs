@@ -918,7 +918,6 @@ namespace Client.Services
             var rect = new Win32WindowHelper.RECT { Left = left, Top = top, Right = left + width, Bottom = top + height };
             using var bmp = await Task.Run(() => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height), ct);
             var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
-            AppServices.Logs.Info("OCR", $"[{label}] {ocr.ImageWidth}x{ocr.ImageHeight}, {ocr.Lines.Count} 行, {ocr.ElapsedMilliseconds} ms");
             return (ocr, rect);
         }
 
@@ -989,12 +988,6 @@ namespace Client.Services
                     bestWeightedScore = weighted;
                     bestLine = line;
                 }
-            }
-
-            if (bestLine is null)
-            {
-                string preview = string.Join(" | ", lines.Take(10).Select(l => $"{l.Text.Trim()}@{l.Bounds.Y:F0}"));
-                AppServices.Logs.Info("OCR", $"企微搜索下拉暂未命中「{expectedTitle}」(识别={preview})");
             }
 
             return bestLine;

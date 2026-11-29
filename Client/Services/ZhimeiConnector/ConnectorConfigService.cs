@@ -49,12 +49,15 @@ namespace Client.Services.ZhimeiConnector
     public sealed class ConnectorConfigService
     {
         private readonly object _lock = new();
+        private string _verifiedOrgName = string.Empty;
 
         public LocalConnectorConfig Local { get; private set; } = new();
         public string ConfigFilePath { get; }
 
         // Compile-time baked organization settings (immutable at runtime!)
-        public string OrgName => BuildInjectedOrgConfig.OrgName;
+        public string OrgName => !string.IsNullOrWhiteSpace(_verifiedOrgName)
+            ? _verifiedOrgName
+            : BuildInjectedOrgConfig.OrgName;
         public string OrgLicense => BuildInjectedOrgConfig.OrgLicense;
         public string ImWsUrl => BuildInjectedOrgConfig.ImWsUrl;
         public string ImHttpBaseUrl => BuildInjectedOrgConfig.ImHttpBaseUrl.TrimEnd('/');
@@ -62,6 +65,15 @@ namespace Client.Services.ZhimeiConnector
             ? "1.3.0"
             : BuildInjectedOrgConfig.ConnectorVersion;
         public bool HasValidOrgLicense => !string.IsNullOrWhiteSpace(OrgLicense);
+
+        public void SetVerifiedOrgName(string? serverOrgName)
+        {
+            string clean = (serverOrgName ?? string.Empty).Trim();
+            if (!string.IsNullOrWhiteSpace(clean))
+            {
+                _verifiedOrgName = clean;
+            }
+        }
 
         public bool HasAnyConfiguredLicense => Local.WeChat.IsConfigured || Local.WeCom.IsConfigured;
 

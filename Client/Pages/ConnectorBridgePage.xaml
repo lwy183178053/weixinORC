@@ -38,11 +38,11 @@
                         <TextBlock
                             FontSize="12"
                             Foreground="{StaticResource TextMutedBrush}"
-                            Text="每台设备可绑定 1 个个人微信与 1 个企业微信（指定单个企业）License；与本地自动回复并行时优先执行 IM 下行指令" />
+                            Text="双端聊天记录、头像与自动同意好友默认后台开启；每台设备可绑定 1 个个人微信与 1 个企业微信（指定企业）License" />
                     </StackPanel>
                 </StackPanel>
 
-                <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="10">
+                <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="8">
                     <CheckBox
                         x:Name="MinimizeToTrayCheck"
                         MinWidth="0"
@@ -51,6 +51,27 @@
                         Content="关闭时最小化到托盘"
                         FontSize="12"
                         Unchecked="MinimizeToTrayCheck_Changed" />
+                    <Button
+                        x:Name="RelaunchAdminButton"
+                        Height="30"
+                        Padding="11,0"
+                        Click="RelaunchAdminButton_Click"
+                        Content="以管理员重启"
+                        FontSize="12"
+                        Style="{StaticResource DangerOutlineButtonStyle}"
+                        Visibility="Collapsed" />
+                    <Button
+                        Height="30"
+                        Padding="11,0"
+                        Click="OpenLogsButton_Click"
+                        FontSize="12"
+                        Style="{StaticResource SecondaryOutlineButtonStyle}"
+                        ToolTipService.ToolTip="在设置中查看统一运行日志">
+                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <FontIcon FontSize="11.5" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE756;" />
+                            <TextBlock Text="运行日志" />
+                        </StackPanel>
+                    </Button>
                     <Button
                         Height="30"
                         Padding="11,0"
@@ -118,30 +139,36 @@
                         </Grid>
                     </Border>
 
-                    <!-- 2. Side-by-Side Dual Personal License Cards (Personal WeChat | Enterprise WeCom) -->
+                    <!-- 2. Side-by-Side Dual Account & Personal License Cards -->
                     <Grid ColumnSpacing="16">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
 
-                        <!-- LEFT CARD: Personal WeChat Channel -->
+                        <!-- LEFT CARD: Personal WeChat Account & Channel -->
                         <Border
                             Grid.Column="0"
-                            Padding="18,16"
+                            Padding="20,18"
                             Background="{StaticResource AppSurfaceBrush}"
                             BorderBrush="{StaticResource AppBorderBrush}"
                             BorderThickness="1"
                             CornerRadius="12">
-                            <StackPanel Spacing="13">
+                            <StackPanel Spacing="14">
                                 <!-- Card Header -->
                                 <Grid ColumnSpacing="8">
                                     <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <Border Width="30" Height="30" Background="{StaticResource SuccessBgBrush}" CornerRadius="8">
                                             <FontIcon FontSize="14" Foreground="{StaticResource SuccessTextBrush}" Glyph="&#xE8BD;" />
                                         </Border>
-                                        <TextBlock FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="个人微信通道" />
-                                        <Border x:Name="WxStateBadge" Padding="7,2" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
+                                        <TextBlock FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="个人微信" />
+                                        <Border x:Name="WxLoginBadge" Padding="8,2" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
+                                            <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                <Ellipse x:Name="WxLoginDot" Width="6" Height="6" Fill="{StaticResource TextMutedBrush}" />
+                                                <TextBlock x:Name="WxLoginBadgeText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="检测中" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border x:Name="WxStateBadge" Padding="8,2" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
                                             <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
                                                 <Ellipse x:Name="WxStateDot" Width="6" Height="6" Fill="{StaticResource TextMutedBrush}" />
                                                 <TextBlock x:Name="WxStateText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未配置" />
@@ -163,31 +190,70 @@
 
                                 <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
 
-                                <!-- Local Login Detection Strip (Must log in before configuring!) -->
+                                <!-- Rich Logged-in Account Identity Block (Avatar + Nickname + 微信号 + wxid) -->
                                 <Border
-                                    x:Name="WxLoginStatusBorder"
-                                    Padding="11,9"
+                                    x:Name="WxAccountCardBorder"
+                                    Padding="12,11"
                                     Background="{StaticResource AppSurfaceAltBrush}"
                                     BorderBrush="{StaticResource AppBorderSubtleBrush}"
                                     BorderThickness="1"
-                                    CornerRadius="9">
-                                    <Grid ColumnSpacing="10">
+                                    CornerRadius="10">
+                                    <Grid ColumnSpacing="13">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="52" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
+
                                         <Border
-                                            x:Name="WxLoginIconBox"
+                                            x:Name="WxAvatarContainer"
                                             Grid.Column="0"
-                                            Width="32"
-                                            Height="32"
-                                            Background="{StaticResource AppInputBgBrush}"
-                                            CornerRadius="8">
-                                            <FontIcon x:Name="WxLoginIcon" FontSize="14" Foreground="{StaticResource TextMutedBrush}" Glyph="&#xE77B;" />
+                                            Width="52"
+                                            Height="52"
+                                            VerticalAlignment="Center"
+                                            Background="{StaticResource BrandSoftBgBrush}"
+                                            BorderBrush="{StaticResource AppBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="11">
+                                            <Grid>
+                                                <TextBlock
+                                                    x:Name="WxAvatarInitialText"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center"
+                                                    FontSize="19"
+                                                    FontWeight="Bold"
+                                                    Foreground="{StaticResource BrandPrimaryBrush}"
+                                                    Text="微" />
+                                                <Image
+                                                    x:Name="WxAvatarImage"
+                                                    Stretch="UniformToFill"
+                                                    Visibility="Collapsed" />
+                                            </Grid>
                                         </Border>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
-                                            <TextBlock x:Name="WxLoginTitleText" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="正在检测本机个人微信登录状态..." TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="WxLoginSubText" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="请确保电脑已登录个人微信后再配置个人 License" TextTrimming="CharacterEllipsis" />
+
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                                            <TextBlock
+                                                x:Name="WxAccountNameText"
+                                                FontSize="15"
+                                                FontWeight="Bold"
+                                                Foreground="{StaticResource TextPrimaryBrush}"
+                                                IsTextSelectionEnabled="True"
+                                                Text="正在检测个人微信登录..."
+                                                TextTrimming="CharacterEllipsis" />
+                                            <TextBlock
+                                                x:Name="WxAliasText"
+                                                FontSize="12"
+                                                Foreground="{StaticResource TextSecondaryBrush}"
+                                                IsTextSelectionEnabled="True"
+                                                Text="请先在电脑登录个人微信后再配置个人 License"
+                                                TextTrimming="CharacterEllipsis" />
+                                            <TextBlock
+                                                x:Name="WxIdText"
+                                                FontFamily="Consolas"
+                                                FontSize="11.5"
+                                                Foreground="{StaticResource TextMutedBrush}"
+                                                IsTextSelectionEnabled="True"
+                                                TextTrimming="CharacterEllipsis"
+                                                Visibility="Collapsed" />
                                         </StackPanel>
                                     </Grid>
                                 </Border>
@@ -276,23 +342,29 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- RIGHT CARD: Enterprise WeCom Channel -->
+                        <!-- RIGHT CARD: Enterprise WeCom Account & Channel -->
                         <Border
                             Grid.Column="1"
-                            Padding="18,16"
+                            Padding="20,18"
                             Background="{StaticResource AppSurfaceBrush}"
                             BorderBrush="{StaticResource AppBorderBrush}"
                             BorderThickness="1"
                             CornerRadius="12">
-                            <StackPanel Spacing="13">
+                            <StackPanel Spacing="14">
                                 <!-- Card Header -->
                                 <Grid ColumnSpacing="8">
                                     <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <Border Width="30" Height="30" Background="{StaticResource InfoBgBrush}" CornerRadius="8">
                                             <FontIcon FontSize="14" Foreground="{StaticResource InfoTextBrush}" Glyph="&#xE731;" />
                                         </Border>
-                                        <TextBlock FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="企业微信通道" />
-                                        <Border x:Name="WcStateBadge" Padding="7,2" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
+                                        <TextBlock FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="企业微信" />
+                                        <Border x:Name="WcLoginBadge" Padding="8,2" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
+                                            <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                <Ellipse x:Name="WcLoginDot" Width="6" Height="6" Fill="{StaticResource TextMutedBrush}" />
+                                                <TextBlock x:Name="WcLoginBadgeText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="检测中" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border x:Name="WcStateBadge" Padding="8,2" Background="{StaticResource AppInputBgBrush}" CornerRadius="9">
                                             <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
                                                 <Ellipse x:Name="WcStateDot" Width="6" Height="6" Fill="{StaticResource TextMutedBrush}" />
                                                 <TextBlock x:Name="WcStateText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未配置" />
@@ -314,31 +386,70 @@
 
                                 <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
 
-                                <!-- Local Login Detection Strip -->
+                                <!-- Rich Logged-in Enterprise Account Identity Block (Avatar/Logo + Corp + Name + AccountId) -->
                                 <Border
-                                    x:Name="WcLoginStatusBorder"
-                                    Padding="11,9"
+                                    x:Name="WcAccountCardBorder"
+                                    Padding="12,11"
                                     Background="{StaticResource AppSurfaceAltBrush}"
                                     BorderBrush="{StaticResource AppBorderSubtleBrush}"
                                     BorderThickness="1"
-                                    CornerRadius="9">
-                                    <Grid ColumnSpacing="10">
+                                    CornerRadius="10">
+                                    <Grid ColumnSpacing="13">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="52" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
+
                                         <Border
-                                            x:Name="WcLoginIconBox"
+                                            x:Name="WcAvatarContainer"
                                             Grid.Column="0"
-                                            Width="32"
-                                            Height="32"
-                                            Background="{StaticResource AppInputBgBrush}"
-                                            CornerRadius="8">
-                                            <FontIcon x:Name="WcLoginIcon" FontSize="14" Foreground="{StaticResource TextMutedBrush}" Glyph="&#xE731;" />
+                                            Width="52"
+                                            Height="52"
+                                            VerticalAlignment="Center"
+                                            Background="{StaticResource InfoBgBrush}"
+                                            BorderBrush="{StaticResource InfoBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="11">
+                                            <Grid>
+                                                <TextBlock
+                                                    x:Name="WcAvatarInitialText"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center"
+                                                    FontSize="19"
+                                                    FontWeight="Bold"
+                                                    Foreground="{StaticResource InfoTextBrush}"
+                                                    Text="企" />
+                                                <Image
+                                                    x:Name="WcAvatarImage"
+                                                    Stretch="UniformToFill"
+                                                    Visibility="Collapsed" />
+                                            </Grid>
                                         </Border>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
-                                            <TextBlock x:Name="WcLoginTitleText" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="正在检测本机企业微信登录状态..." TextTrimming="CharacterEllipsis" />
-                                            <TextBlock x:Name="WcLoginSubText" FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="1 个个人 License 绑定 1 个指定企业空间" TextTrimming="CharacterEllipsis" />
+
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                                            <TextBlock
+                                                x:Name="WcCorpTitleText"
+                                                FontSize="15"
+                                                FontWeight="Bold"
+                                                Foreground="{StaticResource TextPrimaryBrush}"
+                                                IsTextSelectionEnabled="True"
+                                                Text="正在检测企业微信登录..."
+                                                TextTrimming="CharacterEllipsis" />
+                                            <TextBlock
+                                                x:Name="WcUserNameText"
+                                                FontSize="12"
+                                                Foreground="{StaticResource TextSecondaryBrush}"
+                                                IsTextSelectionEnabled="True"
+                                                Text="请先在电脑登录企业微信后再配置个人 License"
+                                                TextTrimming="CharacterEllipsis" />
+                                            <TextBlock
+                                                x:Name="WcAccountIdText"
+                                                FontFamily="Consolas"
+                                                FontSize="11.5"
+                                                Foreground="{StaticResource TextMutedBrush}"
+                                                IsTextSelectionEnabled="True"
+                                                TextTrimming="CharacterEllipsis"
+                                                Visibility="Collapsed" />
                                         </StackPanel>
                                     </Grid>
                                 </Border>
@@ -439,61 +550,6 @@
                             </StackPanel>
                         </Border>
                     </Grid>
-
-                    <!-- 3. Unified Dual-Channel Live Logs -->
-                    <Border
-                        Background="{StaticResource AppSurfaceBrush}"
-                        BorderBrush="{StaticResource AppBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="12">
-                        <Grid>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="*" />
-                            </Grid.RowDefinitions>
-
-                            <Border Grid.Row="0" Padding="16,10" BorderBrush="{StaticResource AppBorderSubtleBrush}" BorderThickness="0,0,0,1">
-                                <Grid ColumnSpacing="10">
-                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <FontIcon FontSize="13" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE756;" />
-                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="接口通道运行日志" />
-                                    </StackPanel>
-
-                                    <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal" Spacing="6">
-                                        <Button x:Name="FilterAllLogsBtn" Height="25" Padding="9,0" Click="LogFilter_Click" Content="全部" FontSize="11" Tag="all" Style="{StaticResource PrimaryVioletButtonStyle}" />
-                                        <Button x:Name="FilterWxLogsBtn" Height="25" Padding="9,0" Click="LogFilter_Click" Content="个人微信" FontSize="11" Tag="个微" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                        <Button x:Name="FilterWcLogsBtn" Height="25" Padding="9,0" Click="LogFilter_Click" Content="企业微信" FontSize="11" Tag="企微" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                        <Button Height="25" Padding="9,0" Click="ExportLogsButton_Click" Content="导出" FontSize="11" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                        <Button Height="25" Padding="9,0" Click="ClearLogsButton_Click" Content="清空" FontSize="11" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    </StackPanel>
-                                </Grid>
-                            </Border>
-
-                            <ListView
-                                x:Name="LogsListView"
-                                Grid.Row="1"
-                                MinHeight="170"
-                                MaxHeight="300"
-                                Padding="14,8"
-                                SelectionMode="None">
-                                <ListView.ItemContainerTransitions>
-                                    <TransitionCollection />
-                                </ListView.ItemContainerTransitions>
-                                <ListView.ItemContainerStyle>
-                                    <Style TargetType="ListViewItem">
-                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                        <Setter Property="Padding" Value="0,2" />
-                                        <Setter Property="MinHeight" Value="0" />
-                                    </Style>
-                                </ListView.ItemContainerStyle>
-                                <ListView.ItemTemplate>
-                                    <DataTemplate x:DataType="x:String">
-                                        <TextBlock FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="{x:Bind}" TextWrapping="Wrap" />
-                                    </DataTemplate>
-                                </ListView.ItemTemplate>
-                            </ListView>
-                        </Grid>
-                    </Border>
                 </StackPanel>
             </Grid>
         </ScrollViewer>

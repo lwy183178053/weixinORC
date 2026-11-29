@@ -154,8 +154,6 @@ namespace Client.Services
                 });
             }
 
-            AppServices.Logs.Success("OCR", $"图片识别完成 ({skBitmap.Width}x{skBitmap.Height})，提取 {lines.Count} 行文本，耗时 {sw.ElapsedMilliseconds} ms。");
-
             return new OcrRecognitionResult
             {
                 EngineId = Id,

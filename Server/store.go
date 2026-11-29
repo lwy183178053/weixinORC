@@ -183,10 +183,10 @@ func NewStore(dataDir string) (*Store, error) {
 		groups:     make(map[string]*GroupRecord),
 	}
 
-	s.load()
+	hadStateFile := s.load()
 
-	// Seed default test organization & sample licenses on very first boot so testing is 1-click ready
-	if len(s.orgs) == 0 {
+	// Seed default test organization & sample licenses ONLY on very first boot (never re-seed after admin deletes all orgs)
+	if !hadStateFile && len(s.orgs) == 0 {
 		org := &OrgRecord{
 			OrgLicense: "ORG_ZHIMEI_TEST_2026",
 			OrgName:    "智美测试机构",
@@ -227,14 +227,14 @@ func randomHex(nBytes int) string {
 	return strings.ToUpper(hex.EncodeToString(b))
 }
 
-func (s *Store) load() {
+func (s *Store) load() bool {
 	raw, err := os.ReadFile(s.statePath)
 	if err != nil {
-		return
+		return false
 	}
 	var ps persistedState
 	if err := json.Unmarshal(raw, &ps); err != nil {
-		return
+		return true
 	}
 	if ps.NextThirdAccountID > s.nextAcctID {
 		s.nextAcctID = ps.NextThirdAccountID
@@ -248,6 +248,7 @@ func (s *Store) load() {
 	if ps.Files != nil {
 		s.files = ps.Files
 	}
+	return true
 }
 
 func (s *Store) saveLocked() {
@@ -321,6 +322,15 @@ func (s *Store) SetOrgDisabled(orgLicense string, disabled bool) bool {
 	if disabled {
 		for key, sess := range s.sessions {
 			if strings.EqualFold(sess.OrgLicense, org.OrgLicense) {
+				_ = sendEnvelope(sess.WS, wsEnvelope{
+					Type:      "auth_failed",
+					MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+					Timestamp: nowISO(),
+					Data: map[string]any{
+						"error_code": 2001,
+						"reason":     "所属机构授权已被停用，请联系管理员",
+					},
+				})
 				_ = sess.WS.CloseWithReason(4001, "organization disabled")
 				delete(s.sessions, key)
 			}
@@ -345,12 +355,23 @@ func (s *Store) DeleteOrg(orgLicense string) bool {
 	removedLics := 0
 	for key, lic := range s.licenses {
 		if strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
-			if sess, alive := s.sessions[key]; alive {
-				_ = sess.WS.CloseWithReason(4001, "organization deleted")
-				delete(s.sessions, key)
-			}
 			delete(s.licenses, key)
 			removedLics++
+		}
+	}
+	for key, sess := range s.sessions {
+		if strings.EqualFold(sess.OrgLicense, org.OrgLicense) {
+			_ = sendEnvelope(sess.WS, wsEnvelope{
+				Type:      "auth_failed",
+				MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+				Timestamp: nowISO(),
+				Data: map[string]any{
+					"error_code": 2001,
+					"reason":     "所属机构授权已被服务端删除，无法继续使用",
+				},
+			})
+			_ = sess.WS.CloseWithReason(4001, "organization deleted")
+			delete(s.sessions, key)
 		}
 	}
 	delete(s.orgs, orgLicense)
@@ -450,6 +471,24 @@ func (s *Store) DeletePersonalLicense(personalLicense string) bool {
 	s.saveLocked()
 	s.addEventLocked("WARN", "LICENSE", "", fmt.Sprintf("已删除个人 License：%s", personalLicense), "")
 	return true
+}
+
+// VerifyOrg implements POST /api/v1/license/org/verify (mandatory startup org-auth gate).
+func (s *Store) VerifyOrg(orgLicense string) (int, string, *OrgRecord) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	orgKey := strings.TrimSpace(orgLicense)
+	if orgKey == "" {
+		return 2001, "客户端未配置有效的机构 License", nil
+	}
+	org, ok := s.orgs[orgKey]
+	if !ok {
+		return 2001, "机构授权不存在或已被服务端删除，无法使用本客户端", nil
+	}
+	if org.Disabled {
+		return 2001, "所属机构授权已被停用，请联系管理员", org
+	}
+	return 0, "OK", org
 }
 
 // InspectLicense implements POST /api/v1/license/status validation.

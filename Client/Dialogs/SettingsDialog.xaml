@@ -22,13 +22,13 @@
         <KeyboardAccelerator Key="Escape" Invoked="CloseAccelerator_Invoked" />
     </ContentDialog.KeyboardAccelerators>
 
-    <Grid Width="760" Height="540">
+    <Grid Width="820" Height="560">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="156" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <!-- Left Navigation Sidebar (3 Sections: 通用 / 大模型 / 存储与日志) -->
+        <!-- Left Navigation Sidebar (4 Sections: 通用 / 大模型 / 本地存储 / 运行日志) -->
         <Border
             Grid.Column="0"
             Padding="12,18,12,16"
@@ -91,7 +91,24 @@
                     Tag="storage">
                     <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
                         <FontIcon x:Name="NavStorageIcon" FontSize="14" Glyph="&#xEDA2;" />
-                        <TextBlock x:Name="NavStorageText" FontSize="13" Text="存储与日志" />
+                        <TextBlock x:Name="NavStorageText" FontSize="13" Text="本地存储" />
+                    </StackPanel>
+                </Button>
+
+                <Button
+                    x:Name="NavLogsButton"
+                    Height="36"
+                    Padding="10,0"
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Left"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    Click="NavCategory_Click"
+                    CornerRadius="8"
+                    Tag="logs">
+                    <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+                        <FontIcon x:Name="NavLogsIcon" FontSize="14" Glyph="&#xE756;" />
+                        <TextBlock x:Name="NavLogsText" FontSize="13" Text="运行日志" />
                     </StackPanel>
                 </Button>
             </StackPanel>
@@ -106,23 +123,9 @@
 
             <!-- Top Header Bar -->
             <Grid Grid.Row="0" Padding="24,18,16,12">
-                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                    <Button
-                        x:Name="BackToStorageButton"
-                        Width="28"
-                        Height="28"
-                        Padding="0"
-                        VerticalAlignment="Center"
-                        Click="BackToStorageButton_Click"
-                        Style="{StaticResource DialogCloseButtonStyle}"
-                        ToolTipService.ToolTip="返回存储与日志"
-                        Visibility="Collapsed">
-                        <FontIcon FontSize="12" Glyph="&#xE72B;" />
-                    </Button>
-                    <StackPanel Spacing="2">
-                        <TextBlock x:Name="SectionTitleText" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="通用" />
-                        <TextBlock x:Name="SectionSubtitleText" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="工作台基础偏好配置" />
-                    </StackPanel>
+                <StackPanel Spacing="2" VerticalAlignment="Center">
+                    <TextBlock x:Name="SectionTitleText" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="通用" />
+                    <TextBlock x:Name="SectionSubtitleText" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="工作台基础偏好配置" />
                 </StackPanel>
 
                 <Button
@@ -272,6 +275,35 @@
                                     <Button Grid.Column="1" Height="34" Padding="14,0" Click="SaveOperatorName_Click" Content="保存" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                 </Grid>
                             </StackPanel>
+                        </Border>
+
+                        <!-- Friend Auto-Accept OCR (Default ON, Zero-Config Toggle) -->
+                        <Border
+                            Padding="16"
+                            Background="{StaticResource AppSurfaceBrush}"
+                            BorderBrush="{StaticResource AppBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10">
+                            <Grid ColumnSpacing="14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="3">
+                                    <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="自动同意微信好友申请（OCR）" />
+                                    <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="默认自动开启，后台持续监听个人微信新好友申请并自动通过，通过后自动增量同步联系人" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ToggleSwitch
+                                    x:Name="AutoAcceptFriendToggle"
+                                    Grid.Column="1"
+                                    MinWidth="0"
+                                    Padding="0"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center"
+                                    OffContent="已关闭"
+                                    OnContent="已开启"
+                                    Toggled="AutoAcceptFriendToggle_Toggled" />
+                            </Grid>
                         </Border>
 
                         <!-- Built-in Virtual Sound Card (WeChat 4.x Native Voice) -->
@@ -446,7 +478,7 @@
                     </StackPanel>
                 </ScrollViewer>
 
-                <!-- 3. LOCAL STORAGE & LOGS PANEL -->
+                <!-- 3. LOCAL STORAGE PANEL -->
                 <ScrollViewer x:Name="StoragePanel" Visibility="Collapsed">
                     <StackPanel Spacing="14">
                         <Border
@@ -462,7 +494,7 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Spacing="2">
-                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="全本地单机存储（无需后端服务）" />
+                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="全本地单机存储（默认自动同步双端记录与头像）" />
                                         <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="所有客户档案、群聊记录、图片/语音缓存与大模型配置均安全保存在本机目录" TextWrapping="Wrap" />
                                     </StackPanel>
                                     <Button Grid.Column="1" Height="30" Padding="12,0" HorizontalAlignment="Right" VerticalAlignment="Center" Click="OpenDataDir_Click" Content="打开数据目录" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
@@ -477,34 +509,10 @@
                                 </StackPanel>
                             </StackPanel>
                         </Border>
-
-                        <Border
-                            Padding="16,13"
-                            Background="{StaticResource AppSurfaceBrush}"
-                            BorderBrush="{StaticResource AppBorderBrush}"
-                            BorderThickness="1"
-                            CornerRadius="10">
-                            <Grid ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel VerticalAlignment="Center" Spacing="2">
-                                    <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="运行日志" />
-                                    <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="查看微信监控、OCR 识别、大模型调用与连接器运行输出" />
-                                </StackPanel>
-                                <Button Grid.Column="1" Height="32" Padding="12,0" Click="OpenLogsSubView_Click" Style="{StaticResource SecondaryOutlineButtonStyle}">
-                                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                        <FontIcon FontSize="12.5" Glyph="&#xE756;" />
-                                        <TextBlock FontSize="12" Text="查看运行日志" />
-                                    </StackPanel>
-                                </Button>
-                            </Grid>
-                        </Border>
                     </StackPanel>
                 </ScrollViewer>
 
-                <!-- 4. INLINE LOGS SUB-VIEW -->
+                <!-- 4. UNIFIED LOGS PANEL (Single Central Log Stream for Entire App) -->
                 <Grid x:Name="LogsPanel" RowSpacing="10" Visibility="Collapsed">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -520,7 +528,7 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <ComboBox x:Name="LogLevelFilterCombo" Grid.Column="0" Width="78" Height="30" FontSize="11.5" SelectedIndex="0" SelectionChanged="LogFilter_Changed">
+                        <ComboBox x:Name="LogLevelFilterCombo" Grid.Column="0" Width="76" Height="30" FontSize="11.5" SelectedIndex="0" SelectionChanged="LogFilter_Changed">
                             <ComboBoxItem Content="全部" Tag="all" />
                             <ComboBoxItem Content="信息" Tag="info" />
                             <ComboBoxItem Content="成功" Tag="ok" />
@@ -528,22 +536,21 @@
                             <ComboBoxItem Content="错误" Tag="err" />
                         </ComboBox>
 
-                        <ComboBox x:Name="LogModuleFilterCombo" Grid.Column="1" Width="104" Height="30" FontSize="11.5" SelectedIndex="0" SelectionChanged="LogFilter_Changed">
-                            <ComboBoxItem Content="全部模块" Tag="all" />
-                            <ComboBoxItem Content="自动回复" Tag="REPLY" />
-                            <ComboBoxItem Content="微信操控" Tag="AUTO" />
-                            <ComboBoxItem Content="鼠标点击" Tag="CLICK" />
-                            <ComboBoxItem Content="文字识别" Tag="OCR" />
-                            <ComboBoxItem Content="微信监听" Tag="WX4" />
-                            <ComboBoxItem Content="窗口管理" Tag="WIN" />
-                            <ComboBoxItem Content="AI 引擎" Tag="AI" />
-                            <ComboBoxItem Content="系统与界面" Tag="SYS_GROUP" />
+                        <ComboBox x:Name="LogModuleFilterCombo" Grid.Column="1" Width="114" Height="30" FontSize="11.5" SelectedIndex="0" SelectionChanged="LogFilter_Changed">
+                            <ComboBoxItem Content="全部分类" Tag="all" />
+                            <ComboBoxItem Content="接口通道" Tag="im" />
+                            <ComboBoxItem Content="自动回复" Tag="autoreply" />
+                            <ComboBoxItem Content="双端同步" Tag="sync" />
+                            <ComboBoxItem Content="好友通过" Tag="friend" />
+                            <ComboBoxItem Content="操控与语音" Tag="automation" />
+                            <ComboBoxItem Content="系统" Tag="system" />
                         </ComboBox>
 
                         <TextBox x:Name="LogSearchBox" Grid.Column="2" Height="30" Padding="9,4" FontSize="12" PlaceholderText="筛选关键字..." Style="{StaticResource SoftTextBoxStyle}" TextChanged="LogSearchBox_TextChanged" />
 
                         <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="5">
                             <Button Height="30" Padding="8,0" Click="RunSelfCheck_Click" Content="自检" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                            <Button Height="30" Padding="8,0" Click="ExportLogs_Click" Content="导出" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" ToolTipService.ToolTip="导出当前筛选日志为本地 .log 文件" />
                             <Button Height="30" Padding="8,0" Click="OpenLogFolder_Click" Content="目录" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" ToolTipService.ToolTip="打开本地日志文件目录" />
                             <Button Height="30" Padding="8,0" Click="CopyLogs_Click" Content="复制" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                             <Button Height="30" Padding="8,0" Click="ClearLogs_Click" Content="清空" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />

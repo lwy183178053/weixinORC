@@ -48,6 +48,7 @@ namespace Client.Services.ZhimeiConnector
 
         public event Action? StateChanged;
         public event Action<ConnectorLogEntry>? LogAdded;
+        public event Action<string>? OrgRevoked;
 
         public ZhimeiImConnectorService()
         {
@@ -58,6 +59,8 @@ namespace Client.Services.ZhimeiConnector
             WeCom.StateChanged += () => StateChanged?.Invoke();
             WeChat.LogAdded += OnChannelLogAdded;
             WeCom.LogAdded += OnChannelLogAdded;
+            WeChat.OrgRevoked += reason => OrgRevoked?.Invoke(reason);
+            WeCom.OrgRevoked += reason => OrgRevoked?.Invoke(reason);
         }
 
         public ZhimeiPlatformChannel GetChannel(string platform) =>
@@ -351,6 +354,11 @@ namespace Client.Services.ZhimeiConnector
                 Message = message
             };
             OnChannelLogAdded(entry);
+
+            if (level == "ERR") AppServices.Logs.Error($"IM-{category}", message);
+            else if (level == "WARN") AppServices.Logs.Warn($"IM-{category}", message);
+            else if (level == "OK") AppServices.Logs.Success($"IM-{category}", message);
+            else AppServices.Logs.Info($"IM-{category}", message);
         }
 
         private static SlotPrecheckResult Fail(string platform, string key, string message) => new()

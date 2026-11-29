@@ -153,7 +153,6 @@ namespace Client.Services
                 if (alreadyInGroup && !searchBarIdle)
                 {
                     // Right header matches target group, but search box may have stale text/dropdown -> press ESC once & re-check
-                    AppServices.Logs.Info("AUTO", $"右侧已是目标群「{detectedHeader}」，但搜索栏似有残留内容，先按 ESC 收起后核验...");
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
                     await Task.Delay(180 + slowPad, ct);
                     topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "收起搜索框后快检", ct);
@@ -170,8 +169,6 @@ namespace Client.Services
                     // FAST PATH: already in target group with clean UI -> zero search clicks needed!
                     var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(hwnd, rawRect, scale, ct);
                     sw.Stop();
-                    AppServices.Logs.Success("AUTO",
-                        $"免搜索直达：微信已处于目标群「{detectedHeader}」（耗时 {sw.ElapsedMilliseconds} ms，输入框=({inX},{inY})）。");
                     return new PreparedGroupSession
                     {
                         Success = true,
@@ -197,7 +194,6 @@ namespace Client.Services
                 // dismiss with ESC and, if still missing「搜索」, click the left-rail「聊天」icon before locating search bar.
                 if (!searchBarIdle)
                 {
-                    AppServices.Logs.Info("AUTO", "检测到微信搜索栏可能有残留或未在聊天页，先按 ESC 清理后再定位搜索栏。");
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
                     await Task.Delay(170 + slowPad, ct);
                     var cleanTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "清理搜索栏后重定位", ct);
@@ -235,7 +231,6 @@ namespace Client.Services
                         rawRect = latestRect;
                     }
 
-                    AppServices.Logs.Info("AUTO", $"第 {round}/{maxSwitchRounds} 轮切群尝试：点击搜索栏 ({searchX},{searchY}) 并输入「{cleanGroup}」");
                     Win32WindowHelper.LeftClickAt(searchX, searchY, hwnd, $"点击微信搜索栏(第{round}轮)");
                     await Task.Delay(120 + slowPad, ct);
 
@@ -266,9 +261,6 @@ namespace Client.Services
                     double targetImgX = matchedGroup.Bounds.X + matchedGroup.Bounds.Width * 0.5 + dx * scale;
                     double targetImgY = matchedGroup.Bounds.Y + matchedGroup.Bounds.Height * 0.5 + dy * scale;
                     var (grpClickX, grpClickY) = ImageToScreen(dropdownRect, dropdownOcr, targetImgX, targetImgY);
-
-                    AppServices.Logs.Info("AUTO",
-                        $"已确认下拉框出现群聊「{matchedGroup.Text}」(匹配分={matchedGroup.Score:F2}, 群聊栏目={(matchedGroup.InsideGroupSection ? "是" : "顶部区")}) -> 执行第 {round} 轮点击 ({grpClickX},{grpClickY})");
 
                     var clickDiag = Win32WindowHelper.LeftClickAt(
                         grpClickX,
@@ -1548,14 +1540,12 @@ namespace Client.Services
                         rawRect.Top + rawRect.Height * 0.72,
                         sendY - 36 * scale));
 
-                    AppServices.Logs.Info("AUTO", $"区域 OCR 已定位「发送」按钮 ({sendX},{sendY})，推算消息输入框坐标 ({inputX},{inputY})");
                     return (inputX, inputY, sendX, sendY, true);
                 }
             }
 
             int fbInputX = rawRect.Left + (int)Math.Round(rawRect.Width * 0.58);
             int fbInputY = rawRect.Top + (int)Math.Round(rawRect.Height * 0.84);
-            AppServices.Logs.Info("AUTO", $"未识别到「发送」文字按钮，使用比例定位消息输入框 ({fbInputX},{fbInputY})");
             return (fbInputX, fbInputY, 0, 0, false);
         }
 
@@ -1606,9 +1596,6 @@ namespace Client.Services
                 {
                     return (ocr, cropRect, match);
                 }
-
-                AppServices.Logs.Info("OCR",
-                    $"第 {poll + 1}/{pollDelaysMs.Length} 次等待下拉框确认：尚未稳定出现目标群「{cleanGroup}」（下拉可见={(match?.ConfirmedDropdownVisible == true ? "是" : "否")}），继续等待...");
             }
 
             return (null, default, null);
@@ -1790,7 +1777,6 @@ namespace Client.Services
                 () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height),
                 ct);
             var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
-            AppServices.Logs.Info("OCR", $"[{stageLabel}] 区域识别完成：{ocr.ImageWidth}x{ocr.ImageHeight}，{ocr.Lines.Count} 行文本，耗时 {ocr.ElapsedMilliseconds} ms");
             return (ocr, cropRect);
         }
 
@@ -1825,7 +1811,6 @@ namespace Client.Services
                 double cy = candidate.Bounds.Y + candidate.Bounds.Height * 0.5;
                 var (sx, sy) = ImageToScreen(topRect, topOcr, cx, cy);
                 var (_, bottomSy) = ImageToScreen(topRect, topOcr, cx, candidate.Bounds.Y + candidate.Bounds.Height);
-                AppServices.Logs.Info("OCR", $"已通过顶部区域 OCR 定位搜索栏「{candidate.Text}」 -> 屏幕 ({sx},{sy})");
                 return (sx, sy, bottomSy);
             }
 
@@ -1836,7 +1821,6 @@ namespace Client.Services
             int fsx = rawRect.Left + (int)Math.Round(Math.Clamp(rawRect.Width * 0.18, minXClamp, maxXClamp));
             int fsy = rawRect.Top + (int)Math.Round(Math.Clamp(rawRect.Height * 0.08, minYClamp, maxYClamp));
             int fBottom = fsy + (int)Math.Round(18 * scale);
-            AppServices.Logs.Info("OCR", $"顶部未直接识别到「搜索」占位字，回退比例定位搜索栏 -> 屏幕 ({fsx},{fsy})");
             return (fsx, fsy, fBottom);
         }
 
@@ -1886,8 +1870,6 @@ namespace Client.Services
             bool dropdownVisible = groupHeader is not null || otherHeaders.Count > 0;
             if (!dropdownVisible)
             {
-                string preview = string.Join(" | ", dropdownLines.Take(8).Select(l => $"{l.Text}@{l.Bounds.Y:F0}"));
-                AppServices.Logs.Info("OCR", $"尚未检测到搜索下拉框栏目头（当前左侧识别：{preview}）");
                 return null;
             }
 
@@ -1900,7 +1882,6 @@ namespace Client.Services
                 bandTop = groupHeader.Bounds.Y + groupHeader.Bounds.Height * 0.6;
                 var nextHeader = otherHeaders.FirstOrDefault(h => h.Bounds.Y > groupHeader.Bounds.Y + 6);
                 bandBottom = nextHeader is not null ? nextHeader.Bounds.Y - 4 : leftOcr.ImageHeight * 0.92;
-                AppServices.Logs.Info("OCR", $"搜索下拉框已确认出现「群聊」栏目：Y=[{bandTop:F0}..{bandBottom:F0}]");
             }
             else
             {
@@ -1909,7 +1890,6 @@ namespace Client.Services
                 var firstBadHeader = otherHeaders
                     .FirstOrDefault(h => h.Text.Contains("网络", StringComparison.Ordinal) || h.Text.Contains("聊天记录", StringComparison.Ordinal));
                 bandBottom = firstBadHeader is not null ? firstBadHeader.Bounds.Y - 4 : leftOcr.ImageHeight * 0.72;
-                AppServices.Logs.Info("OCR", $"搜索下拉框已出现，限定顶部结果区 Y=[{bandTop:F0}..{bandBottom:F0}]");
             }
 
             string targetNorm = NormalizeGroupTitle(targetGroupName);

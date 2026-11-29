@@ -73,6 +73,7 @@ namespace Client.Pages
 
         private void WorkbenchPage_Unloaded(object sender, RoutedEventArgs e)
         {
+            if (ReferenceEquals(Current, this)) Current = null;
             AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeChat4Sync.AutoSyncStatusChanged -= OnAutoSyncStatusChanged;
             _toastDismissCts?.Cancel();
@@ -274,9 +275,8 @@ namespace Client.Pages
                     "groups" => (typeof(GroupsPage), "微信 · 微信群聊"),
                     "wecom_contacts" => (typeof(WeComContactsPage), "微信 · 企微个人"),
                     "wecom_groups" => (typeof(WeComGroupsPage), "微信 · 企微群聊"),
-                    "autoreply" => (typeof(AutoReplyPage), "监控 · 自动回复"),
-                    "bridge" => (typeof(ConnectorBridgePage), "接口 · 智美 IM 接口服务"),
-                    _ => (typeof(WeChatSyncPage), "监控 · 双端实时监听")
+                    "autoreply" => (typeof(AutoReplyPage), "服务 · 自动回复"),
+                    _ => (typeof(ConnectorBridgePage), "服务 · 智美 IM 接口服务")
                 };
 
                 if (WorkspaceFrame.CurrentSourcePageType != pageType)
@@ -355,7 +355,6 @@ namespace Client.Pages
 
             SetRailItemState(RailCustomersButton, RailCustomersIcon, RailCustomersLabel, _activeTag == "customers", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailGroupsButton, RailGroupsIcon, RailGroupsLabel, _activeTag == "groups", activeBg, activeFg, inactiveBg, inactiveFg);
-            SetRailItemState(RailOcrButton, RailOcrIcon, RailOcrLabel, _activeTag == "ocr", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailAutoReplyButton, RailAutoReplyIcon, RailAutoReplyLabel, _activeTag == "autoreply", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailWeComContactsButton, RailWeComContactsIcon, RailWeComContactsLabel, _activeTag == "wecom_contacts", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailWeComGroupsButton, RailWeComGroupsIcon, RailWeComGroupsLabel, _activeTag == "wecom_groups", activeBg, activeFg, inactiveBg, inactiveFg);

@@ -12,14 +12,30 @@ namespace Client.Services
         Error
     }
 
+    /// <summary>
+    /// Canonical top-level log categories displayed and filtered inside Settings -> 运行日志.
+    /// Every module tag emitted anywhere in the client maps to exactly one category here.
+    /// </summary>
+    public enum AppLogCategory
+    {
+        Im,         // 接口通道（个微/企微 WS、授权绑定、上下行与同步）
+        AutoReply,  // 自动回复（触发、AI 生成、生图）
+        Sync,       // 双端同步（个微/企微数据库与监听）
+        Friend,     // 好友通过（OCR 自动同意好友）
+        Automation, // 操控与语音（OCR/RPA 外发、虚拟声卡）
+        System      // 系统（启动、设置、托盘、异常）
+    }
+
     public sealed class AppLogEntry
     {
         public DateTime Timestamp { get; init; } = DateTime.Now;
         public AppLogLevel Level { get; init; } = AppLogLevel.Info;
         public string Module { get; init; } = "SYS";
+        public AppLogCategory Category { get; init; } = AppLogCategory.System;
+        public string CategoryLabel => AppLogService.GetCategoryLabel(Category);
         public string Message { get; init; } = string.Empty;
 
-        public string TimeText => Timestamp.ToString("HH:mm:ss.fff");
+        public string TimeText => Timestamp.ToString("HH:mm:ss");
 
         public string LevelTag => Level switch
         {
@@ -29,16 +45,16 @@ namespace Client.Services
             _ => "INFO"
         };
 
-        public string FormattedLine => $"[{TimeText}] [{LevelTag}] [{Module,-5}] {Message}";
-        public string FileLine => $"[{Timestamp:yyyy-MM-dd HH:mm:ss.fff}] [{LevelTag}] [{Module,-5}] {Message}";
+        public string FormattedLine => $"[{TimeText}] [{LevelTag}] [{CategoryLabel}] {Message}";
+        public string FileLine => $"[{Timestamp:yyyy-MM-dd HH:mm:ss.fff}] [{LevelTag}] [{CategoryLabel}/{Module}] {Message}";
     }
 
     /// <summary>
-    /// Centralized diagnostic log service:
-    /// - Keeps a 2,000-entry in-memory ring buffer for instant UI inspection &amp; filtering
-    /// - Persists daily rolling UTF-8 log files under %LocalAppData%\weixinORC\logs\app-YYYY-MM-DD.log
-    ///   via a non-blocking background writer (auto-retains 14 days)
-    /// - Standardized module tags: SYS, AUTH, API, WX4, REPLY, AUTO, OCR, CLICK, WIN, AI, UI
+    /// Centralized diagnostic log service (single source of truth for the entire application):
+    /// - Maps all module tags into 6 clean categories defined in one place
+    /// - Suppresses back-to-back duplicate Info spam within 3 seconds
+    /// - Keeps a 2,000-entry in-memory ring buffer rendered directly inside Settings -> 运行日志
+    /// - Persists daily rolling UTF-8 log files under %LocalAppData%\weixinORC\logs\app-YYYY-MM-DD.log (14-day retention)
     /// </summary>
     public sealed class AppLogService
     {
@@ -49,6 +65,8 @@ namespace Client.Services
         private readonly LinkedList<AppLogEntry> _entries = new();
         private readonly ConcurrentQueue<string> _fileQueue = new();
         private readonly AutoResetEvent _fileWake = new(false);
+        private string _lastInfoDedupeKey = string.Empty;
+        private DateTime _lastInfoDedupeTime = DateTime.MinValue;
 
         public string LogDirectory { get; }
         public string CurrentLogFilePath => Path.Combine(LogDirectory, $"app-{DateTime.Now:yyyy-MM-dd}.log");
@@ -77,7 +95,60 @@ namespace Client.Services
             writerThread.Start();
 
             _ = Task.Run(PruneOldLogFiles);
-            Info("SYS", $"=== 智美员工工作台日志启动 (PID={Environment.ProcessId}, 日志目录={LogDirectory}) ===");
+            Info("SYS", $"智美工作台已启动（PID={Environment.ProcessId}）");
+        }
+
+        public static AppLogCategory ResolveCategory(string? rawModule)
+        {
+            string m = (rawModule ?? string.Empty).Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(m)) return AppLogCategory.System;
+
+            if (m.StartsWith("IM", StringComparison.Ordinal) ||
+                m is "WS" or "LICENSE" or "BIND" or "BRIDGE-WX" or "IM-DOWN")
+            {
+                return AppLogCategory.Im;
+            }
+            if (m is "REPLY" or "AGENT" or "AI" or "IMG")
+            {
+                return AppLogCategory.AutoReply;
+            }
+            if (m.StartsWith("WX4", StringComparison.Ordinal) || m == "WECOM")
+            {
+                return AppLogCategory.Sync;
+            }
+            if (m == "FRIEND")
+            {
+                return AppLogCategory.Friend;
+            }
+            if (m is "AUTO" or "WECOM-RPA" or "OCR" or "CLICK" or "VOICE" or "AUDIO" or "WIN" or "WIN32" or "OUTBOUND")
+            {
+                return AppLogCategory.Automation;
+            }
+            return AppLogCategory.System;
+        }
+
+        public static string GetCategoryLabel(AppLogCategory category) => category switch
+        {
+            AppLogCategory.Im => "接口通道",
+            AppLogCategory.AutoReply => "自动回复",
+            AppLogCategory.Sync => "双端同步",
+            AppLogCategory.Friend => "好友通过",
+            AppLogCategory.Automation => "操控与语音",
+            _ => "系统"
+        };
+
+        public static bool TryParseCategoryTag(string? tag, out AppLogCategory category)
+        {
+            switch ((tag ?? string.Empty).Trim().ToLowerInvariant())
+            {
+                case "im": category = AppLogCategory.Im; return true;
+                case "autoreply": category = AppLogCategory.AutoReply; return true;
+                case "sync": category = AppLogCategory.Sync; return true;
+                case "friend": category = AppLogCategory.Friend; return true;
+                case "automation": category = AppLogCategory.Automation; return true;
+                case "system": category = AppLogCategory.System; return true;
+                default: category = AppLogCategory.System; return false;
+            }
         }
 
         public void Info(string module, string message) => Write(AppLogLevel.Info, module, message);
@@ -93,16 +164,34 @@ namespace Client.Services
             }
 
             string normalizedMessage = message.Replace("\r\n", " | ").Replace('\n', ' ').Trim();
+            string cleanModule = string.IsNullOrWhiteSpace(module) ? "SYS" : module.Trim().ToUpperInvariant();
+            AppLogCategory category = ResolveCategory(cleanModule);
+            DateTime now = DateTime.Now;
+
             var entry = new AppLogEntry
             {
-                Timestamp = DateTime.Now,
+                Timestamp = now,
                 Level = level,
-                Module = string.IsNullOrWhiteSpace(module) ? "SYS" : module.Trim().ToUpperInvariant(),
+                Module = cleanModule,
+                Category = category,
                 Message = normalizedMessage
             };
 
             lock (_gate)
             {
+                // Suppress rapid consecutive duplicate Info lines (3s window) to keep logs concise
+                if (level == AppLogLevel.Info)
+                {
+                    string dedupeKey = $"{category}|{normalizedMessage}";
+                    if (string.Equals(dedupeKey, _lastInfoDedupeKey, StringComparison.Ordinal) &&
+                        (now - _lastInfoDedupeTime).TotalSeconds < 3.0)
+                    {
+                        return;
+                    }
+                    _lastInfoDedupeKey = dedupeKey;
+                    _lastInfoDedupeTime = now;
+                }
+
                 _entries.AddLast(entry);
                 while (_entries.Count > MaxEntries)
                 {
@@ -113,7 +202,6 @@ namespace Client.Services
             _fileQueue.Enqueue(entry.FileLine);
             _fileWake.Set();
 
-            // Never allow a UI subscriber exception (e.g. cross-thread access) to break background callers logging messages
             var handlers = LogAdded;
             if (handlers is not null)
             {
@@ -138,11 +226,26 @@ namespace Client.Services
             }
         }
 
+        public string ExportToFile(IEnumerable<AppLogEntry>? subset = null)
+        {
+            Directory.CreateDirectory(LogDirectory);
+            string path = Path.Combine(LogDirectory, $"export-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+            var items = subset?.ToList() ?? GetSnapshot();
+            var sb = new StringBuilder(items.Count * 96);
+            foreach (var item in items)
+            {
+                sb.AppendLine(item.FileLine);
+            }
+            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            return path;
+        }
+
         public void Clear()
         {
             lock (_gate)
             {
                 _entries.Clear();
+                _lastInfoDedupeKey = string.Empty;
             }
 
             var handlers = LogsCleared;
@@ -223,7 +326,6 @@ namespace Client.Services
                 }
                 catch
                 {
-                    // Never crash application due to transient file lock
                 }
             }
         }
@@ -234,7 +336,7 @@ namespace Client.Services
             {
                 if (!Directory.Exists(LogDirectory)) return;
                 DateTime cutoff = DateTime.Now.AddDays(-RetentionDays);
-                foreach (string file in Directory.EnumerateFiles(LogDirectory, "app-*.log"))
+                foreach (string file in Directory.EnumerateFiles(LogDirectory, "*.log"))
                 {
                     try
                     {

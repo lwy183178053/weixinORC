@@ -19,6 +19,46 @@ func decodeJSONBody(r *http.Request, dst any) error {
 	return dec.Decode(dst)
 }
 
+// POST /api/v1/license/org/verify
+// Client startup gate: verifies compile-time organization license before entering the workbench.
+func (app *App) handleOrgVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "method not allowed"})
+		return
+	}
+	var req struct {
+		OrgLicense       string `json:"org_license"`
+		ConnectorVersion string `json:"connector_version"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error_code": 2305, "message": "无效的 JSON 请求体"})
+		return
+	}
+
+	code, msg, org := app.store.VerifyOrg(req.OrgLicense)
+	if code != 0 || org == nil {
+		app.store.AddEvent("WARN", "ORG", "", fmt.Sprintf("客户端启动机构认证被拒（code=%d）：%s", code, msg), maskKey(req.OrgLicense))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":     false,
+			"error_code":  code,
+			"message":     msg,
+			"org_license": strings.TrimSpace(req.OrgLicense),
+		})
+		return
+	}
+
+	app.store.AddEvent("OK", "ORG", "", fmt.Sprintf("客户端启动机构认证通过：%s（%s）", org.OrgName, maskKey(org.OrgLicense)), req.ConnectorVersion)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":     true,
+		"error_code":  0,
+		"message":     "OK",
+		"org_license": org.OrgLicense,
+		"org_name":    org.OrgName,
+		"note":        org.Note,
+		"disabled":    org.Disabled,
+	})
+}
+
 // POST /api/v1/license/status
 // Connector checks whether a personal license is valid and whether it is already bound.
 func (app *App) handleLicenseStatus(w http.ResponseWriter, r *http.Request) {

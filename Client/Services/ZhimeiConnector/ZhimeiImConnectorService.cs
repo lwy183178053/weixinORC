@@ -42,7 +42,10 @@ namespace Client.Services.ZhimeiConnector
         byte[]? AvatarBytes,
         int Pid,
         string Message,
-        string CorpName = "");
+        string CorpName = "",
+        string Alias = "",
+        string Phone = "",
+        string CorpLogoUrl = "");
 
     /// <summary>
     /// Single-platform Zhimei IM WebSocket Channel ("wechat" or "wechat_work").
@@ -144,6 +147,7 @@ namespace Client.Services.ZhimeiConnector
 
         public event Action? StateChanged;
         public event Action<ConnectorLogEntry>? LogAdded;
+        public event Action<string>? OrgRevoked;
 
         public IReadOnlyList<ConnectorLogEntry> GetRecentLogs()
         {
@@ -400,6 +404,10 @@ namespace Client.Services.ZhimeiConnector
                         if (bindRes.ErrorCode is 2001 or 2002 or 2003 or 2005)
                         {
                             SetState(ImConnectorState.AuthBlocked);
+                            if (bindRes.ErrorCode == 2001)
+                            {
+                                OrgRevoked?.Invoke(bindRes.Message);
+                            }
                             return;
                         }
                         await DelayWithJitterAsync(ComputeBackoffSec(++attempt), rng, ct);
@@ -422,8 +430,6 @@ namespace Client.Services.ZhimeiConnector
                         orgLicenceFieldName: "org_license",
                         avatarUrl: BoundAccountAvatarUrl,
                         avatarFieldName: "avatar_url");
-
-                    AddLog("INFO", "WS", $"正在握手连接：{ZhimeiImProtocol.MaskAuthUrlForLog(fullWsUrl)}");
 
                     using var ws = new ClientWebSocket();
                     ws.Options.KeepAliveInterval = TimeSpan.Zero; // Explicit protocol ping/pong
@@ -449,6 +455,10 @@ namespace Client.Services.ZhimeiConnector
                         if (auth.IsFatalStop)
                         {
                             SetState(ImConnectorState.AuthBlocked);
+                            if (auth.ErrorCode == 2001)
+                            {
+                                OrgRevoked?.Invoke(auth.Message);
+                            }
                             return;
                         }
 
@@ -630,7 +640,10 @@ namespace Client.Services.ZhimeiConnector
                             null,
                             pid,
                             "OK",
-                            exact.CorpName);
+                            exact.CorpName,
+                            exact.SelfUser.Account,
+                            exact.SelfUser.Phone,
+                            exact.CorpLogoUrl);
                     }
                 }
 
@@ -650,7 +663,10 @@ namespace Client.Services.ZhimeiConnector
                     null,
                     pid,
                     "OK",
-                    primary.CorpName);
+                    primary.CorpName,
+                    primary.SelfUser.Account,
+                    primary.SelfUser.Phone,
+                    primary.CorpLogoUrl);
             }
             else
             {
@@ -694,7 +710,10 @@ namespace Client.Services.ZhimeiConnector
                     avatarUrl,
                     avatarBytes,
                     pid,
-                    "OK");
+                    "OK",
+                    string.Empty,
+                    reader.SelfContact?.Alias ?? string.Empty,
+                    reader.SelfContact?.Phone ?? string.Empty);
             }
         }
 
@@ -795,9 +814,6 @@ namespace Client.Services.ZhimeiConnector
                     }
                     case "message_sent":
                     {
-                        var data = root.TryGetProperty("data", out var d) ? d : root;
-                        string oid = ZhimeiImProtocol.GetStr(data, "original_message_id");
-                        AddLog("OK", "ACK", $"上行消息已落库确认：{oid}");
                         return;
                     }
                     case "message_failed":
@@ -806,6 +822,19 @@ namespace Client.Services.ZhimeiConnector
                         string oid = ZhimeiImProtocol.GetStr(data, "original_message_id");
                         string err = ZhimeiImProtocol.GetStr(data, "error_message", "unknown");
                         AddLog("WARN", "ACK", $"上行消息落库失败：{oid} ({err})");
+                        return;
+                    }
+                    case "auth_failed":
+                    {
+                        var data = root.TryGetProperty("data", out var d) ? d : root;
+                        int errCode = ZhimeiImProtocol.GetInt(data, "error_code");
+                        string reason = ZhimeiImProtocol.GetStr(data, "reason", ZhimeiImProtocol.GetStr(data, "message", "机构授权已失效"));
+                        AddLog("ERR", "AUTH", $"服务端终止授权（code={errCode}）：{reason}");
+                        if (errCode == 2001)
+                        {
+                            SetState(ImConnectorState.AuthBlocked);
+                            OrgRevoked?.Invoke(reason);
+                        }
                         return;
                     }
                 }
@@ -828,8 +857,6 @@ namespace Client.Services.ZhimeiConnector
                     _downlinkChannel?.Writer.TryWrite(downlink);
                     return;
                 }
-
-                AddLog("INFO", "WS", $"收到未处理帧 type={type}");
             }
             catch (Exception ex)
             {
@@ -1001,9 +1028,9 @@ namespace Client.Services.ZhimeiConnector
                 _lastReportedReady = ready;
                 _lastReportedReadyReason = cleanReason;
                 _lastReadySentUtc = DateTimeOffset.UtcNow;
-                if (changed)
+                if (changed && !ready)
                 {
-                    AddLog(ready ? "OK" : "WARN", "HEALTH", $"已上报 wechat_ready_changed(ready={ready}, reason={cleanReason})");
+                    AddLog("WARN", "HEALTH", $"运行环境暂不可用（{cleanReason}），已上报暂停接收下行任务。");
                 }
                 StateChanged?.Invoke();
             }
@@ -1520,7 +1547,6 @@ namespace Client.Services.ZhimeiConnector
                     _wxGroupSnapshots[g.Username] = (g.GroupName, g.Members.Select(m => m.Username).ToHashSet(StringComparer.OrdinalIgnoreCase));
                 }
                 _wxBaselineReady = true;
-                AddLog("INFO", "UP", $"个微上行基线水位已锁定（{_wxSessionWatermark.Count} 个会话，历史消息不回流）。");
                 return;
             }
 
@@ -1546,7 +1572,6 @@ namespace Client.Services.ZhimeiConnector
                     string mappedContentType = MapWeChatKindToProtocolType(m.Kind);
                     if (m.IsOutgoing && TryConsumeOutboundEcho("wechat", sessionKey, mappedContentType, m.Content))
                     {
-                        AddLog("INFO", "UP", $"已过滤本机下行回流消息：wechat:{sessionKey} ({mappedContentType})");
                         continue; // Anti-echo: suppress RPA-sent text/image/voice/file messages from looping back to AI
                     }
 
@@ -1779,7 +1804,6 @@ namespace Client.Services.ZhimeiConnector
                             (TryConsumeOutboundEcho("wechat_work", m.ConversationId, contentType, m.Content) ||
                              TryConsumeOutboundEcho("wechat_work", extId, contentType, m.Content)))
                         {
-                            AddLog("INFO", "UP", $"已过滤本机下行回流消息：wechat_work:{extId} ({contentType})");
                             return; // Anti-echo
                         }
 
@@ -2397,10 +2421,11 @@ namespace Client.Services.ZhimeiConnector
             }
             LogAdded?.Invoke(entry);
 
-            if (level == "ERR") AppServices.Logs.Error($"IM-{PlatformTag}-{category}", message);
-            else if (level == "WARN") AppServices.Logs.Warn($"IM-{PlatformTag}-{category}", message);
-            else if (level == "OK") AppServices.Logs.Success($"IM-{PlatformTag}-{category}", message);
-            else AppServices.Logs.Info($"IM-{PlatformTag}-{category}", message);
+            string prefixed = $"[{PlatformTag}] {message}";
+            if (level == "ERR") AppServices.Logs.Error($"IM-{PlatformTag}-{category}", prefixed);
+            else if (level == "WARN") AppServices.Logs.Warn($"IM-{PlatformTag}-{category}", prefixed);
+            else if (level == "OK") AppServices.Logs.Success($"IM-{PlatformTag}-{category}", prefixed);
+            else AppServices.Logs.Info($"IM-{PlatformTag}-{category}", prefixed);
         }
 
         public void Dispose()

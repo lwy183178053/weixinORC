@@ -78,6 +78,7 @@ func main() {
 	})
 
 	// Connector Protocol Endpoints (Client -> Mock IM Server)
+	mux.HandleFunc("/api/v1/license/org/verify", app.handleOrgVerify)
 	mux.HandleFunc("/api/v1/license/status", app.handleLicenseStatus)
 	mux.HandleFunc("/api/v1/license/bind", app.handleLicenseBind)
 	mux.HandleFunc("/platform/ws", app.handlePlatformWS)

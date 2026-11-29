@@ -540,7 +540,6 @@ namespace Client.Services
                             {
                                 string btnText = verifyBtn.Text.Trim();
                                 var (vx, vy) = ImageCenterToScreen(midSnap.Value.CropRect, midSnap.Value.Ocr, verifyBtn.Bounds);
-                                AppServices.Logs.Info("FRIEND", $"在详情页识别到操作按钮「{btnText}」，准备点击 ({vx},{vy})");
                                 Win32WindowHelper.LeftClickAt(vx, vy, hwnd, $"点击详情页「{btnText}」");
                                 await Task.Delay(520, ct);
                                 verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 1800, allowProactiveAdd: cfg.AutoAcceptIncludeExpired, ct);
@@ -931,9 +930,6 @@ namespace Client.Services
                 .OrderBy(l => l.Bounds.Y)
                 .ToList();
 
-            string bandPreview = string.Join(" | ", bandLines.Take(12).Select(l => $"{l.Text.Trim()}@{l.Bounds.X:F0},{l.Bounds.Y:F0}"));
-            AppServices.Logs.Info("FRIEND", $"「新的朋友」区域 OCR ({bandLines.Count} 行, Y=[{bandTop:F0}..{bandBottom:F0}]): {bandPreview}");
-
             double rightMinX = ocr.ImageWidth * 0.48;
 
             var statusLines = bandLines
@@ -1044,7 +1040,6 @@ namespace Client.Services
 
             string btnText = actionBtn.Text.Trim();
             var (vx, vy) = ImageCenterToScreen(midSnap.Value.CropRect, midSnap.Value.Ocr, actionBtn.Bounds);
-            AppServices.Logs.Info("FRIEND", $"右侧详情页已展示待处理申请「{requesterName}」，直接点击「{btnText}」({vx},{vy})");
             Win32WindowHelper.LeftClickAt(vx, vy, mainHwnd, $"点击右侧详情页「{btnText}」");
             await Task.Delay(520, ct);
 
@@ -1309,7 +1304,6 @@ namespace Client.Services
 
                         if (p.Rect.Height >= 240 && LooksLikeVerifyFriendPopup(ocr, allowProactiveAdd))
                         {
-                            AppServices.Logs.Info("OCR", $"已识别浮动「通过朋友验证」弹窗：{p.ClassName} ({p.Rect.Width}x{p.Rect.Height})");
                             return (p.Hwnd, p.Rect, ocr);
                         }
                     }
@@ -1338,7 +1332,6 @@ namespace Client.Services
 
                         if (LooksLikeVerifyFriendPopup(ocr, allowProactiveAdd))
                         {
-                            AppServices.Logs.Info("OCR", "已在扩展桌面区域识别到「通过朋友验证」弹窗。");
                             return (nint.Zero, expandedRect, ocr);
                         }
                     }
@@ -1564,7 +1557,6 @@ namespace Client.Services
                 () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height),
                 ct);
             var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
-            AppServices.Logs.Info("OCR", $"[好友验证-{stageLabel}] {ocr.ImageWidth}x{ocr.ImageHeight}, {ocr.Lines.Count}行, {ocr.ElapsedMilliseconds}ms");
             return (ocr, cropRect);
         }
 

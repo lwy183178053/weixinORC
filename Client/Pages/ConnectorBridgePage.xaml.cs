@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+using System.Diagnostics;
 using Client.Services;
 using Client.Services.ZhimeiConnector;
 using Microsoft.UI.Dispatching;
@@ -11,11 +11,13 @@ namespace Client.Pages
 {
     public sealed partial class ConnectorBridgePage : Page
     {
-        private readonly ObservableCollection<string> _visibleLogs = [];
+        private readonly Dictionary<string, ImageSource> _wxAvatarCache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ImageSource> _wcAvatarCache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _hydratingAvatarKeys = new(StringComparer.OrdinalIgnoreCase);
+
         private DispatcherQueueTimer? _loginPollTimer;
         private PlatformIdentity? _detectedWx;
         private PlatformIdentity? _detectedWc;
-        private string _logFilterTag = "all";
         private string _wxUiError = string.Empty;
         private string _wcUiError = string.Empty;
         private string _selectedWeComAccountId = string.Empty;
@@ -30,7 +32,6 @@ namespace Client.Pages
         {
             InitializeComponent();
             NavigationCacheMode = NavigationCacheMode.Required;
-            LogsListView.ItemsSource = _visibleLogs;
             Loaded += ConnectorBridgePage_Loaded;
             Unloaded += ConnectorBridgePage_Unloaded;
         }
@@ -45,7 +46,6 @@ namespace Client.Pages
             _isInitializingUi = false;
 
             RefreshOrgBanner();
-            RebuildLogsList();
             RefreshAllCards();
             await DetectBothLocalLoginsAsync(allowHeavyRefresh: false);
 
@@ -68,7 +68,6 @@ namespace Client.Pages
         {
             AppServices.Settings.ThemeChanged += OnThemeChanged;
             AppServices.ZhimeiConnector.StateChanged += OnConnectorStateChanged;
-            AppServices.ZhimeiConnector.LogAdded += OnConnectorLogAdded;
             AppServices.WeChat4Sync.AccountsUpdated += OnLocalAccountsChanged;
             AppServices.WeComSync.AccountsUpdated += OnLocalAccountsChanged;
         }
@@ -77,7 +76,6 @@ namespace Client.Pages
         {
             AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.ZhimeiConnector.StateChanged -= OnConnectorStateChanged;
-            AppServices.ZhimeiConnector.LogAdded -= OnConnectorLogAdded;
             AppServices.WeChat4Sync.AccountsUpdated -= OnLocalAccountsChanged;
             AppServices.WeComSync.AccountsUpdated -= OnLocalAccountsChanged;
         }
@@ -85,39 +83,6 @@ namespace Client.Pages
         private void OnThemeChanged(bool _) => DispatcherQueue.TryEnqueue(RefreshAllCards);
         private void OnConnectorStateChanged() => DispatcherQueue.TryEnqueue(RefreshAllCards);
         private void OnLocalAccountsChanged() => DispatcherQueue.TryEnqueue(() => _ = DetectBothLocalLoginsAsync(allowHeavyRefresh: false));
-
-        private void OnConnectorLogAdded(ConnectorLogEntry entry)
-        {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (_logFilterTag != "all" && !string.Equals(entry.PlatformTag, _logFilterTag, StringComparison.Ordinal))
-                {
-                    return;
-                }
-                if (_visibleLogs.Count == 1 && _visibleLogs[0].StartsWith("暂无接口运行日志", StringComparison.Ordinal))
-                {
-                    _visibleLogs.Clear();
-                }
-                _visibleLogs.Insert(0, entry.FormattedLine);
-                while (_visibleLogs.Count > 240) _visibleLogs.RemoveAt(_visibleLogs.Count - 1);
-            });
-        }
-
-        private void RebuildLogsList()
-        {
-            _visibleLogs.Clear();
-            foreach (var entry in AppServices.ZhimeiConnector.GetRecentLogs())
-            {
-                if (_logFilterTag == "all" || string.Equals(entry.PlatformTag, _logFilterTag, StringComparison.Ordinal))
-                {
-                    _visibleLogs.Add(entry.FormattedLine);
-                }
-            }
-            if (_visibleLogs.Count == 0)
-            {
-                _visibleLogs.Add("暂无接口运行日志。填入个人 License 完成绑定并启动后将实时展示连接与上下行记录。");
-            }
-        }
 
         private async Task DetectBothLocalLoginsAsync(bool allowHeavyRefresh = false)
         {
@@ -224,6 +189,7 @@ namespace Client.Pages
         {
             var im = AppServices.ZhimeiConnector;
             RefreshOrgBanner();
+            RelaunchAdminButton.Visibility = AppServices.WeChat4Sync.LastSyncNeedsAdmin ? Visibility.Visible : Visibility.Collapsed;
 
             // Overall Header Status
             bool anyRunning = im.WeChat.State == ImConnectorState.Running || im.WeCom.State == ImConnectorState.Running;
@@ -236,20 +202,18 @@ namespace Client.Pages
             OverallStatusText.Foreground = (Brush)Application.Current.Resources[
                 anyRunning ? "SuccessTextBrush" : (anyBlocked ? "DangerTextBrush" : "BrandPrimaryBrush")];
 
-            RefreshPlatformCard(
+            RefreshWeChatIdentityCard();
+            RefreshWeComIdentityCard();
+
+            RefreshChannelLicenseSection(
                 channel: im.WeChat,
-                detected: _detectedWx,
+                loggedIn: _detectedWx?.Found == true,
                 isBusy: _wxBusy,
                 uiError: _wxUiError,
                 stateBadge: WxStateBadge,
                 stateDot: WxStateDot,
                 stateText: WxStateText,
                 startStopButton: WxStartStopButton,
-                loginBorder: WxLoginStatusBorder,
-                loginIconBox: WxLoginIconBox,
-                loginIcon: WxLoginIcon,
-                loginTitle: WxLoginTitleText,
-                loginSub: WxLoginSubText,
                 inputPanel: WxInputPanel,
                 inputBox: WxLicenseInputBox,
                 activateButton: WxActivateButton,
@@ -261,20 +225,15 @@ namespace Client.Pages
                 errorBorder: WxErrorBorder,
                 errorText: WxErrorText);
 
-            RefreshPlatformCard(
+            RefreshChannelLicenseSection(
                 channel: im.WeCom,
-                detected: _detectedWc,
+                loggedIn: _detectedWc?.Found == true,
                 isBusy: _wcBusy,
                 uiError: _wcUiError,
                 stateBadge: WcStateBadge,
                 stateDot: WcStateDot,
                 stateText: WcStateText,
                 startStopButton: WcStartStopButton,
-                loginBorder: WcLoginStatusBorder,
-                loginIconBox: WcLoginIconBox,
-                loginIcon: WcLoginIcon,
-                loginTitle: WcLoginTitleText,
-                loginSub: WcLoginSubText,
                 inputPanel: WcInputPanel,
                 inputBox: WcLicenseInputBox,
                 activateButton: WcActivateButton,
@@ -287,20 +246,275 @@ namespace Client.Pages
                 errorText: WcErrorText);
         }
 
-        private void RefreshPlatformCard(
+        private void RefreshWeChatIdentityCard()
+        {
+            var detected = _detectedWx;
+            var onlineDto = AppServices.WeChat4Sync.CurrentOnlineAccount;
+            bool loggedIn = detected?.Found == true;
+
+            SetOnlinePill(WxLoginBadge, WxLoginDot, WxLoginBadgeText, loggedIn);
+
+            if (loggedIn && detected is not null)
+            {
+                string displayName = !string.IsNullOrWhiteSpace(detected.DisplayName)
+                    ? detected.DisplayName
+                    : (!string.IsNullOrWhiteSpace(onlineDto?.DisplayName) ? onlineDto.DisplayName : detected.ThirdPartyUserId);
+                string alias = !string.IsNullOrWhiteSpace(detected.Alias)
+                    ? detected.Alias
+                    : (onlineDto?.Alias ?? string.Empty);
+                string wxid = detected.ThirdPartyUserId;
+                string initial = GetAvatarInitial(displayName, "微");
+
+                WxAccountNameText.Text = displayName;
+
+                if (!string.IsNullOrWhiteSpace(alias))
+                {
+                    WxAliasText.Text = $"微信号：{alias}";
+                    WxAliasText.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    WxAliasText.Visibility = Visibility.Collapsed;
+                }
+
+                WxIdText.Text = $"wxid：{wxid}";
+                WxIdText.Visibility = Visibility.Visible;
+
+                WxAccountCardBorder.BorderBrush = (Brush)Application.Current.Resources["AppBorderBrush"];
+
+                // Resolve avatar image (cached -> CurrentOnlineAccount.AvatarImage -> async local DB / HTTP hydration)
+                ImageSource? avatar = null;
+                if (_wxAvatarCache.TryGetValue(wxid, out var cached))
+                {
+                    avatar = cached;
+                }
+                else if (onlineDto?.AvatarImage is not null &&
+                         (string.IsNullOrWhiteSpace(onlineDto.WechatId) ||
+                          string.Equals(onlineDto.WechatId, wxid, StringComparison.OrdinalIgnoreCase)))
+                {
+                    avatar = onlineDto.AvatarImage;
+                    _wxAvatarCache[wxid] = avatar;
+                }
+
+                ApplyAvatar(WxAvatarImage, WxAvatarInitialText, avatar, initial);
+                if (avatar is null)
+                {
+                    string avatarUrl = !string.IsNullOrWhiteSpace(detected.AvatarUrl)
+                        ? detected.AvatarUrl
+                        : (onlineDto?.AvatarUrl ?? string.Empty);
+                    EnsureWeChatAvatarHydrated(wxid, avatarUrl, detected.AvatarBytes);
+                }
+            }
+            else
+            {
+                WxAccountNameText.Text = "未检测到个人微信登录";
+                WxAliasText.Text = detected?.Message ?? "请先在电脑登录个人微信后再配置个人 License";
+                WxAliasText.Visibility = Visibility.Visible;
+                WxIdText.Visibility = Visibility.Collapsed;
+                WxAccountCardBorder.BorderBrush = (Brush)Application.Current.Resources["AppBorderSubtleBrush"];
+                ApplyAvatar(WxAvatarImage, WxAvatarInitialText, null, "微");
+            }
+        }
+
+        private void RefreshWeComIdentityCard()
+        {
+            var detected = _detectedWc;
+            bool loggedIn = detected?.Found == true;
+
+            SetOnlinePill(WcLoginBadge, WcLoginDot, WcLoginBadgeText, loggedIn);
+
+            if (loggedIn && detected is not null)
+            {
+                string corpName = detected.CorpName;
+                string userName = detected.DisplayName;
+                string accountId = detected.ThirdPartyUserId;
+
+                string primaryTitle = !string.IsNullOrWhiteSpace(corpName) ? corpName : userName;
+                string initial = GetAvatarInitial(primaryTitle, "企");
+
+                WcCorpTitleText.Text = primaryTitle;
+
+                string subLine = !string.IsNullOrWhiteSpace(corpName) ? userName : string.Empty;
+                if (!string.IsNullOrWhiteSpace(detected.Phone))
+                {
+                    subLine = string.IsNullOrWhiteSpace(subLine)
+                        ? detected.Phone
+                        : $"{subLine} · {detected.Phone}";
+                }
+                if (!string.IsNullOrWhiteSpace(subLine))
+                {
+                    WcUserNameText.Text = subLine;
+                    WcUserNameText.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    WcUserNameText.Visibility = Visibility.Collapsed;
+                }
+
+                WcAccountIdText.Text = $"企微 ID：{accountId}";
+                WcAccountIdText.Visibility = Visibility.Visible;
+
+                WcAccountCardBorder.BorderBrush = (Brush)Application.Current.Resources["AppBorderBrush"];
+
+                _wcAvatarCache.TryGetValue(accountId, out var avatar);
+                ApplyAvatar(WcAvatarImage, WcAvatarInitialText, avatar, initial);
+                if (avatar is null)
+                {
+                    string avatarUrl = !string.IsNullOrWhiteSpace(detected.AvatarUrl)
+                        ? detected.AvatarUrl
+                        : detected.CorpLogoUrl;
+                    if (!string.IsNullOrWhiteSpace(avatarUrl))
+                    {
+                        EnsureWeComAvatarHydrated(accountId, avatarUrl);
+                    }
+                }
+            }
+            else
+            {
+                WcCorpTitleText.Text = "未检测到企业微信登录";
+                WcUserNameText.Text = detected?.Message ?? "请先在电脑登录企业微信后再配置个人 License";
+                WcUserNameText.Visibility = Visibility.Visible;
+                WcAccountIdText.Visibility = Visibility.Collapsed;
+                WcAccountCardBorder.BorderBrush = (Brush)Application.Current.Resources["AppBorderSubtleBrush"];
+                ApplyAvatar(WcAvatarImage, WcAvatarInitialText, null, "企");
+            }
+        }
+
+        private void EnsureWeChatAvatarHydrated(string wxid, string avatarUrl, byte[]? prefetchedBytes)
+        {
+            if (string.IsNullOrWhiteSpace(wxid)) return;
+            string key = "wx:" + wxid;
+            if (!_hydratingAvatarKeys.Add(key)) return;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    byte[]? bytes = prefetchedBytes;
+                    if (bytes is null or { Length: 0 })
+                    {
+                        var reader = AppServices.WeChat4Sync.ActiveReader;
+                        if (reader is not null)
+                        {
+                            bytes = await reader.TryGetAvatarBytesAsync(wxid);
+                        }
+                    }
+                    if (bytes is null or { Length: 0 } && !string.IsNullOrWhiteSpace(avatarUrl))
+                    {
+                        bytes = await AppServices.Backend.DownloadAvatarBytesAsync(avatarUrl);
+                    }
+                    if (bytes is null or { Length: 0 }) return;
+
+                    DispatcherQueue.TryEnqueue(async () =>
+                    {
+                        try
+                        {
+                            var img = await ChatImageHelper.BytesToBitmapImageAsync(bytes);
+                            if (img is not null)
+                            {
+                                _wxAvatarCache[wxid] = img;
+                                if (_detectedWx?.Found == true &&
+                                    string.Equals(_detectedWx.ThirdPartyUserId, wxid, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    ApplyAvatar(WxAvatarImage, WxAvatarInitialText, img, GetAvatarInitial(_detectedWx.DisplayName, "微"));
+                                }
+                            }
+                        }
+                        catch { }
+                    });
+                }
+                catch { }
+                finally
+                {
+                    DispatcherQueue.TryEnqueue(() => _hydratingAvatarKeys.Remove(key));
+                }
+            });
+        }
+
+        private void EnsureWeComAvatarHydrated(string accountId, string avatarUrl)
+        {
+            if (string.IsNullOrWhiteSpace(accountId) || string.IsNullOrWhiteSpace(avatarUrl)) return;
+            string key = "wc:" + accountId;
+            if (!_hydratingAvatarKeys.Add(key)) return;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    byte[]? bytes = await AppServices.Backend.DownloadAvatarBytesAsync(avatarUrl);
+                    if (bytes is null or { Length: 0 }) return;
+
+                    DispatcherQueue.TryEnqueue(async () =>
+                    {
+                        try
+                        {
+                            var img = await ChatImageHelper.BytesToBitmapImageAsync(bytes);
+                            if (img is not null)
+                            {
+                                _wcAvatarCache[accountId] = img;
+                                if (_detectedWc?.Found == true &&
+                                    string.Equals(_detectedWc.ThirdPartyUserId, accountId, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string title = !string.IsNullOrWhiteSpace(_detectedWc.CorpName) ? _detectedWc.CorpName : _detectedWc.DisplayName;
+                                    ApplyAvatar(WcAvatarImage, WcAvatarInitialText, img, GetAvatarInitial(title, "企"));
+                                }
+                            }
+                        }
+                        catch { }
+                    });
+                }
+                catch { }
+                finally
+                {
+                    DispatcherQueue.TryEnqueue(() => _hydratingAvatarKeys.Remove(key));
+                }
+            });
+        }
+
+        private static void SetOnlinePill(Border badge, Microsoft.UI.Xaml.Shapes.Ellipse dot, TextBlock label, bool online)
+        {
+            badge.Background = (Brush)Application.Current.Resources[online ? "SuccessBgBrush" : "AppInputBgBrush"];
+            dot.Fill = (Brush)Application.Current.Resources[online ? "SuccessTextBrush" : "TextMutedBrush"];
+            label.Foreground = (Brush)Application.Current.Resources[online ? "SuccessTextBrush" : "TextSecondaryBrush"];
+            label.Text = online ? "在线" : "未登录";
+        }
+
+        private static void ApplyAvatar(Image imgControl, TextBlock initialControl, ImageSource? img, string initial)
+        {
+            if (!string.Equals(initialControl.Text, initial, StringComparison.Ordinal))
+            {
+                initialControl.Text = initial;
+            }
+            if (img is not null)
+            {
+                if (!ReferenceEquals(imgControl.Source, img)) imgControl.Source = img;
+                imgControl.Visibility = Visibility.Visible;
+                initialControl.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                if (imgControl.Source is not null) imgControl.Source = null;
+                imgControl.Visibility = Visibility.Collapsed;
+                initialControl.Visibility = Visibility.Visible;
+            }
+        }
+
+        private static string GetAvatarInitial(string? name, string fallback)
+        {
+            string trimmed = (name ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(trimmed)) return fallback;
+            return trimmed[..1].ToUpperInvariant();
+        }
+
+        private void RefreshChannelLicenseSection(
             ZhimeiPlatformChannel channel,
-            PlatformIdentity? detected,
+            bool loggedIn,
             bool isBusy,
             string uiError,
             Border stateBadge,
             Microsoft.UI.Xaml.Shapes.Ellipse stateDot,
             TextBlock stateText,
             Button startStopButton,
-            Border loginBorder,
-            Border loginIconBox,
-            FontIcon loginIcon,
-            TextBlock loginTitle,
-            TextBlock loginSub,
             StackPanel inputPanel,
             TextBox inputBox,
             Button activateButton,
@@ -314,10 +528,9 @@ namespace Client.Pages
         {
             var slot = channel.Slot;
             bool configured = slot.IsConfigured;
-            bool loggedIn = detected?.Found == true;
             bool hasOrg = channel.Config.HasValidOrgLicense;
 
-            // 1. State Pill & Start/Stop Button
+            // 1. Channel State Pill & Start/Stop Button
             string pillText = configured ? channel.StateText : "未配置";
             string fgKey = channel.State switch
             {
@@ -342,39 +555,7 @@ namespace Client.Pages
             startStopButton.Content = channel.IsRunning ? "停止" : "启动";
             startStopButton.IsEnabled = !isBusy && (channel.IsRunning || (loggedIn && hasOrg));
 
-            // 2. Local Login Detection Strip
-            if (loggedIn && detected is not null)
-            {
-                loginBorder.Background = (Brush)Application.Current.Resources["SuccessBgBrush"];
-                loginBorder.BorderBrush = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                loginIconBox.Background = (Brush)Application.Current.Resources["AppSurfaceBrush"];
-                loginIcon.Foreground = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                loginTitle.Text = channel.Platform == "wechat_work" && !string.IsNullOrWhiteSpace(detected.CorpName)
-                    ? $"已登录：{detected.DisplayName} · {detected.CorpName}"
-                    : $"已登录：{detected.DisplayName}";
-                if (channel.Platform == "wechat_work")
-                {
-                    int liveCount = AppServices.WeComSync.LiveLoggedInAccounts.Count;
-                    loginSub.Text = liveCount > 1
-                        ? $"检测到 {liveCount} 个在线企业，请在下方选择要与本 License 绑定的单个企业"
-                        : "已检测到当前电脑版企业微信，该 License 将永久绑定此企业";
-                }
-                else
-                {
-                    loginSub.Text = "已检测到当前电脑版个人微信，可进行 License 校验与绑定";
-                }
-            }
-            else
-            {
-                loginBorder.Background = (Brush)Application.Current.Resources["AppSurfaceAltBrush"];
-                loginBorder.BorderBrush = (Brush)Application.Current.Resources["AppBorderBrush"];
-                loginIconBox.Background = (Brush)Application.Current.Resources["AppInputBgBrush"];
-                loginIcon.Foreground = (Brush)Application.Current.Resources["TextMutedBrush"];
-                loginTitle.Text = $"未检测到{channel.PlatformDisplayName}登录";
-                loginSub.Text = detected?.Message ?? $"请先在电脑登录{channel.PlatformDisplayName}后再配置个人 License";
-            }
-
-            // 3. Input Panel vs Bound Panel
+            // 2. Input Panel vs Bound Panel
             inputPanel.Visibility = configured ? Visibility.Collapsed : Visibility.Visible;
             boundPanel.Visibility = configured ? Visibility.Visible : Visibility.Collapsed;
 
@@ -413,7 +594,7 @@ namespace Client.Pages
                 syncNowButton.IsEnabled = channel.State == ImConnectorState.Running;
             }
 
-            // 4. Inline Error Strip
+            // 3. Inline Error Strip
             string effectiveErr = !string.IsNullOrWhiteSpace(uiError) ? uiError : channel.LastError;
             if (!string.IsNullOrWhiteSpace(effectiveErr))
             {
@@ -544,6 +725,16 @@ namespace Client.Pages
                     infoStack.Children.Add(new TextBlock { Text = $"绑定企业：{id.CorpName}", FontSize = 12.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
                 }
                 infoStack.Children.Add(new TextBlock { Text = $"目标账号：{id.DisplayName}", FontSize = 12.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                if (pre.Platform != "wechat_work" && !string.IsNullOrWhiteSpace(id.Alias))
+                {
+                    infoStack.Children.Add(new TextBlock { Text = $"微信号：{id.Alias}", FontSize = 12 });
+                }
+                infoStack.Children.Add(new TextBlock
+                {
+                    Text = $"{(pre.Platform == "wechat_work" ? "企微 ID" : "wxid")}：{id.ThirdPartyUserId}",
+                    FontSize = 12,
+                    FontFamily = new FontFamily("Consolas")
+                });
                 infoStack.Children.Add(new TextBlock { Text = $"个人 License：{ConnectorConfigService.MaskSecret(pre.PersonalLicense)}", FontSize = 12, FontFamily = new FontFamily("Consolas") });
                 infoBox.Child = infoStack;
                 content.Children.Add(infoBox);
@@ -666,7 +857,10 @@ namespace Client.Pages
             }
         }
 
-        // ---- Header & Logs Actions ----
+        // ---- Header Actions ----
+
+        private void OpenLogsButton_Click(object sender, RoutedEventArgs e) =>
+            _ = WorkbenchPage.Current?.OpenSettingsDialogAsync("logs");
 
         private async void RefreshDetectionButton_Click(object sender, RoutedEventArgs e)
         {
@@ -685,35 +879,18 @@ namespace Client.Pages
             AppServices.ZhimeiConnector.Config.Save();
         }
 
-        private void LogFilter_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is not Button btn || btn.Tag is not string tag) return;
-            _logFilterTag = tag;
-
-            var primary = (Style)Application.Current.Resources["PrimaryVioletButtonStyle"];
-            var secondary = (Style)Application.Current.Resources["SecondaryOutlineButtonStyle"];
-            FilterAllLogsBtn.Style = tag == "all" ? primary : secondary;
-            FilterWxLogsBtn.Style = tag == "个微" ? primary : secondary;
-            FilterWcLogsBtn.Style = tag == "企微" ? primary : secondary;
-            RebuildLogsList();
-        }
-
-        private void ClearLogsButton_Click(object sender, RoutedEventArgs e)
-        {
-            AppServices.ZhimeiConnector.ClearLogs();
-            RebuildLogsList();
-        }
-
-        private void ExportLogsButton_Click(object sender, RoutedEventArgs e)
+        private void RelaunchAdminButton_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                string path = AppServices.ZhimeiConnector.ExportLogsToFile();
-                WorkbenchPage.Current?.ShowToast($"✓ 日志已导出至：{path}");
+                string? exePath = Environment.ProcessPath;
+                if (string.IsNullOrWhiteSpace(exePath)) return;
+                Process.Start(new ProcessStartInfo { FileName = exePath, UseShellExecute = true, Verb = "runas" });
+                Application.Current.Exit();
             }
             catch (Exception ex)
             {
-                WorkbenchPage.Current?.ShowToast($"导出日志失败：{ex.Message}", isError: true);
+                WorkbenchPage.Current?.ShowToast($"管理员重启失败：{ex.Message}", isError: true);
             }
         }
     }

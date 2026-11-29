@@ -1111,11 +1111,7 @@ namespace Client.Services
                 sentDown, sentUp, lastErr);
 
             string prefix = string.IsNullOrWhiteSpace(debugLabel) ? "点击" : debugLabel;
-            if (sentDown == 1 && sentUp == 1 && hitTarget)
-            {
-                AppServices.Logs.Info("CLICK", $"{prefix} | {diag.Summary}");
-            }
-            else
+            if (sentDown != 1 || sentUp != 1 || !hitTarget)
             {
                 AppServices.Logs.Warn("CLICK", $"{prefix} [异常] | {diag.Summary}");
                 if ((sentDown != 1 || sentUp != 1) && expectedTargetHwnd != nint.Zero)

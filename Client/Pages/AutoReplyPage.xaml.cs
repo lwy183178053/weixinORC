@@ -1,6 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
-using Client.Dialogs;
 using Client.Models;
 using Client.Services;
 using Client.Services.WeComDb;
@@ -8,7 +6,6 @@ using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
-using Windows.ApplicationModel.DataTransfer;
 
 namespace Client.Pages
 {
@@ -20,7 +17,6 @@ namespace Client.Pages
         private readonly List<(WeComAccountSnapshot Account, WeComGroup Group)> _activeWeComGroups = [];
         private readonly ObservableCollection<AutoReplyExampleItem> _examples = [];
         private readonly ObservableCollection<AutoReplyExecutionRecord> _records = [];
-        private readonly ObservableCollection<CompactLogRow> _diagLogs = [];
 
         private string _activeSubTab = "groups";
         private string? _editingExampleId;
@@ -34,7 +30,6 @@ namespace Client.Pages
             ManagedGroupsListView.ItemsSource = _managedGroups;
             ExamplesListView.ItemsSource = _examples;
             RecordsListView.ItemsSource = _records;
-            DiagLogsListView.ItemsSource = _diagLogs;
             Loaded += AutoReplyPage_Loaded;
             Unloaded += AutoReplyPage_Unloaded;
         }
@@ -53,8 +48,6 @@ namespace Client.Pages
             AppServices.GroupAutoReply.WeComGroupAutoReplyToggled -= OnWeComGroupAutoReplyToggled;
             AppServices.Backend.DirectAi.SettingsChanged -= OnAiConfigChanged;
             AppServices.AutoReplyAgent.ConfigChanged -= OnAiConfigChanged;
-            AppServices.Logs.LogAdded -= OnLogAdded;
-            AppServices.Logs.LogsCleared -= OnLogsCleared;
 
             AppServices.Settings.ThemeChanged += OnThemeChanged;
             AppServices.WeChat4Sync.AccountsUpdated += OnAccountsUpdated;
@@ -66,12 +59,9 @@ namespace Client.Pages
             AppServices.GroupAutoReply.WeComGroupAutoReplyToggled += OnWeComGroupAutoReplyToggled;
             AppServices.Backend.DirectAi.SettingsChanged += OnAiConfigChanged;
             AppServices.AutoReplyAgent.ConfigChanged += OnAiConfigChanged;
-            AppServices.Logs.LogAdded += OnLogAdded;
-            AppServices.Logs.LogsCleared += OnLogsCleared;
 
             LoadConfigIntoUi();
             ReloadRecords();
-            ReloadDiagLogs();
             SelectSubTab(_activeSubTab);
             await RefreshManagedGroupsAsync();
             UpdateHeaderAndCapabilityPills();
@@ -89,8 +79,6 @@ namespace Client.Pages
             AppServices.GroupAutoReply.WeComGroupAutoReplyToggled -= OnWeComGroupAutoReplyToggled;
             AppServices.Backend.DirectAi.SettingsChanged -= OnAiConfigChanged;
             AppServices.AutoReplyAgent.ConfigChanged -= OnAiConfigChanged;
-            AppServices.Logs.LogAdded -= OnLogAdded;
-            AppServices.Logs.LogsCleared -= OnLogsCleared;
         }
 
         private void OnAccountsUpdated()
@@ -109,7 +97,6 @@ namespace Client.Pages
                 foreach (var r in _allManagedGroups) r.NotifyVisualsChanged();
                 UpdateSubTabVisuals();
                 UpdateHeaderAndCapabilityPills();
-                ReloadDiagLogs();
             });
         }
 
@@ -988,7 +975,7 @@ namespace Client.Pages
         }
 
         // =========================================================================
-        // TAB 5: Execution Records & Structured Diagnostic Logs
+        // TAB 5: Execution Records (Unified system logs live in Settings -> 运行日志)
         // =========================================================================
 
         private void ReloadRecords()
@@ -1005,105 +992,15 @@ namespace Client.Pages
             EmptyRecordsHint.Visibility = _records.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
+        private void OpenSystemLogsButton_Click(object sender, RoutedEventArgs e) =>
+            _ = WorkbenchPage.Current?.OpenSettingsDialogAsync("logs");
+
         private void ClearRecordsButton_Click(object sender, RoutedEventArgs e)
         {
             AppServices.GroupAutoReply.ClearRecentRecords();
             _records.Clear();
             UpdateRecordsEmptyState();
         }
-
-        private void OnLogAdded(object? sender, AppLogEntry entry)
-        {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (!MatchesDiagFilter(entry)) return;
-                _diagLogs.Insert(0, new CompactLogRow(entry));
-                while (_diagLogs.Count > 400) _diagLogs.RemoveAt(_diagLogs.Count - 1);
-            });
-        }
-
-        private void OnLogsCleared(object? sender, EventArgs e) => DispatcherQueue.TryEnqueue(() => _diagLogs.Clear());
-
-        private void ReloadDiagLogs()
-        {
-            _diagLogs.Clear();
-            var all = AppServices.Logs.GetSnapshot();
-            for (int i = all.Count - 1; i >= 0 && _diagLogs.Count < 400; i--)
-            {
-                if (MatchesDiagFilter(all[i])) _diagLogs.Add(new CompactLogRow(all[i]));
-            }
-        }
-
-        private bool MatchesDiagFilter(AppLogEntry entry)
-        {
-            string levelTag = ((DiagLevelCombo?.SelectedItem as ComboBoxItem)?.Tag as string) ?? "all";
-            if (levelTag != "all")
-            {
-                bool lvlOk = levelTag switch
-                {
-                    "info" => entry.Level == AppLogLevel.Info,
-                    "ok" => entry.Level == AppLogLevel.Success,
-                    "warn" => entry.Level == AppLogLevel.Warning,
-                    "err" => entry.Level == AppLogLevel.Error,
-                    _ => true
-                };
-                if (!lvlOk) return false;
-            }
-
-            string modTag = ((DiagModuleCombo?.SelectedItem as ComboBoxItem)?.Tag as string) ?? "AUTOREPLY_CHAIN";
-            if (modTag == "AUTOREPLY_CHAIN")
-            {
-                if (entry.Module is not ("REPLY" or "AGENT" or "IMG" or "VOICE" or "AUTO" or "WECOM-RPA" or "OCR" or "CLICK" or "AI" or "WX4" or "WECOM"))
-                    return false;
-            }
-            else if (modTag != "all" && !string.Equals(entry.Module, modTag, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            string q = DiagSearchBox?.Text.Trim() ?? string.Empty;
-            if (!string.IsNullOrEmpty(q) &&
-                !entry.Message.Contains(q, StringComparison.OrdinalIgnoreCase) &&
-                !entry.Module.Contains(q, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-            return true;
-        }
-
-        private void DiagLogFilter_Changed(object sender, SelectionChangedEventArgs e)
-        {
-            if (!_isInitializingUi) ReloadDiagLogs();
-        }
-
-        private void DiagSearchBox_TextChanged(object sender, TextChangedEventArgs e)
-        {
-            if (!_isInitializingUi) ReloadDiagLogs();
-        }
-
-        private void OpenLogFolderButton_Click(object sender, RoutedEventArgs e)
-        {
-            try
-            {
-                string dir = AppServices.Logs.LogDirectory;
-                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                {
-                    Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
-                }
-            }
-            catch { }
-        }
-
-        private void CopyDiagLogsButton_Click(object sender, RoutedEventArgs e)
-        {
-            string text = string.Join(Environment.NewLine, _diagLogs.Take(200).Select(r => $"[{r.TimeLabel}] [{r.LevelLabel}] [{r.ModuleLabel}] {r.Message}"));
-            var dp = new DataPackage();
-            dp.SetText(text);
-            Clipboard.SetContent(dp);
-            ShowBanner($"已复制 {_diagLogs.Count} 条诊断日志。", isError: false);
-        }
-
-        private void ClearDiagLogsButton_Click(object sender, RoutedEventArgs e) => AppServices.Logs.Clear();
 
         // ---- Small Helpers ----
 

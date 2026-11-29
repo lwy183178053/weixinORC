@@ -17,7 +17,7 @@ namespace Client.Dialogs
             Entry = entry;
             TimeLabel = entry.TimeText;
             LevelLabel = entry.LevelTag;
-            ModuleLabel = $"[{entry.Module}]";
+            ModuleLabel = $"[{entry.CategoryLabel}]";
             Message = entry.Message;
 
             string brushKey = entry.Level switch
@@ -46,6 +46,7 @@ namespace Client.Dialogs
         private string _activeSection = "general";
         private bool _logsSubscribed;
         private bool _isLoadingVCardUi;
+        private bool _isLoadingGeneralUi;
 
         public SettingsDialog(string initialCategory = "general")
         {
@@ -65,8 +66,17 @@ namespace Client.Dialogs
         {
             AppServices.Settings.ThemeChanged += Settings_ThemeChanged;
 
-            // Load general operator name & built-in virtual sound card status
-            LocalOperatorNameBox.Text = AppServices.Settings.Current.LocalOperatorName;
+            // Load general operator name, friend auto-accept toggle & built-in virtual sound card status
+            _isLoadingGeneralUi = true;
+            try
+            {
+                LocalOperatorNameBox.Text = AppServices.Settings.Current.LocalOperatorName;
+                AutoAcceptFriendToggle.IsOn = AppServices.Settings.Current.AutoAcceptFriendEnabled;
+            }
+            finally
+            {
+                _isLoadingGeneralUi = false;
+            }
             RefreshVirtualAudioCardUi();
 
             // Load direct LLM settings
@@ -129,6 +139,13 @@ namespace Client.Dialogs
             AppServices.Settings.Save();
             AppServices.Backend.RefreshLocalIdentity(name);
             AppServices.Logs.Success("SYS", $"已更新本地工作台昵称为「{name}」。");
+        }
+
+        private void AutoAcceptFriendToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingGeneralUi) return;
+            bool enabled = AutoAcceptFriendToggle.IsOn;
+            AppServices.FriendAutoAccept.ConfigureEnabled(enabled);
         }
 
         // ==================== Built-in Virtual Sound Card (Settings -> General) ====================
@@ -325,13 +342,12 @@ namespace Client.Dialogs
             AiPanel.Visibility = tag == "ai" ? Visibility.Visible : Visibility.Collapsed;
             StoragePanel.Visibility = tag == "storage" ? Visibility.Visible : Visibility.Collapsed;
             LogsPanel.Visibility = isLogs ? Visibility.Visible : Visibility.Collapsed;
-            BackToStorageButton.Visibility = isLogs ? Visibility.Visible : Visibility.Collapsed;
 
             (SectionTitleText.Text, SectionSubtitleText.Text) = tag switch
             {
                 "ai" => ("大模型直连配置", "客户端直接调用 OpenAI 兼容接口，无需独立后端服务"),
-                "storage" => ("本地存储与日志", "本机 SQLite 存档位置、媒体缓存与实时运行日志"),
-                "logs" => ("运行日志", "轻量实时日志流，支持筛选、环境自检与一键复制"),
+                "storage" => ("本地存储", "本机 SQLite 存档位置与媒体缓存统计"),
+                "logs" => ("运行日志", "全系统统一日志面板，按分类集中查看、筛选与导出"),
                 _ => ("通用", "工作台基础偏好配置")
             };
 
@@ -359,7 +375,8 @@ namespace Client.Dialogs
 
             SetNavState(NavGeneralButton, NavGeneralIcon, NavGeneralText, _activeSection == "general", activeBg, activeFg, inactiveBg, inactiveFg);
             SetNavState(NavAiButton, NavAiIcon, NavAiText, _activeSection == "ai", activeBg, activeFg, inactiveBg, inactiveFg);
-            SetNavState(NavStorageButton, NavStorageIcon, NavStorageText, _activeSection is "storage" or "logs", activeBg, activeFg, inactiveBg, inactiveFg);
+            SetNavState(NavStorageButton, NavStorageIcon, NavStorageText, _activeSection == "storage", activeBg, activeFg, inactiveBg, inactiveFg);
+            SetNavState(NavLogsButton, NavLogsIcon, NavLogsText, _activeSection == "logs", activeBg, activeFg, inactiveBg, inactiveFg);
         }
 
         private static void SetNavState(Button btn, FontIcon icon, TextBlock text, bool active, Brush activeBg, Brush activeFg, Brush inactiveBg, Brush inactiveFg)
@@ -460,9 +477,6 @@ namespace Client.Dialogs
             }
         }
 
-        private void OpenLogsSubView_Click(object sender, RoutedEventArgs e) => SelectCategory("logs");
-        private void BackToStorageButton_Click(object sender, RoutedEventArgs e) => SelectCategory("storage");
-
         private void SubscribeLogs()
         {
             if (_logsSubscribed) return;
@@ -533,18 +547,16 @@ namespace Client.Dialogs
             if (!levelOk) return false;
 
             string modTag = (LogModuleFilterCombo?.SelectedItem as ComboBoxItem)?.Tag as string ?? "all";
-            if (modTag != "all")
+            if (modTag != "all" && AppLogService.TryParseCategoryTag(modTag, out var expectedCat))
             {
-                bool modOk = modTag == "SYS_GROUP"
-                    ? entry.Module is "SYS" or "UI" or "AUTH" or "WX" or "WIN32" or "TRAY"
-                    : string.Equals(entry.Module, modTag, StringComparison.OrdinalIgnoreCase);
-                if (!modOk) return false;
+                if (entry.Category != expectedCat) return false;
             }
 
             string query = LogSearchBox.Text.Trim();
             if (string.IsNullOrEmpty(query)) return true;
 
             return entry.Message.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || entry.CategoryLabel.Contains(query, StringComparison.OrdinalIgnoreCase)
                 || entry.Module.Contains(query, StringComparison.OrdinalIgnoreCase)
                 || entry.LevelTag.Contains(query, StringComparison.OrdinalIgnoreCase);
         }
@@ -569,16 +581,23 @@ namespace Client.Dialogs
         {
             try
             {
-                AppServices.Logs.Info("SYS", $"开始执行本地单机环境自检...（日志：{AppServices.Logs.CurrentLogFilePath}）");
+                AppServices.Logs.Info("SYS", $"开始执行本地环境自检...（日志文件：{AppServices.Logs.CurrentLogFilePath}）");
                 var (c, g, cm, gm) = AppServices.Backend.Store.GetWorkspaceCounts();
                 AppServices.Logs.Success("SYS", $"本地 SQLite 数据库正常（客户 {c} · 群聊 {g} · 消息 {cm + gm}）。");
 
                 var procs = Client.Services.WeChat4Db.WeChat4Paths.FindWeixinProcesses();
                 var dirs = Client.Services.WeChat4Db.WeChat4Paths.ListAccountDirs();
                 if (procs.Count > 0 && dirs.Count > 0)
-                    AppServices.Logs.Success("WX4", $"个人微信环境正常（进程 {procs.Count} 个，本地账号目录 {dirs.Count} 个）。");
+                    AppServices.Logs.Success("WX4", $"个人微信环境正常（进程 {procs.Count} 个，账号目录 {dirs.Count} 个）。");
                 else
                     AppServices.Logs.Warn("WX4", $"未发现运行中的个人微信或账号目录（进程 {procs.Count}、目录 {dirs.Count}）。");
+
+                int wecomPid = Client.Services.WeComDb.WeComPaths.GetPrimaryWXWorkPid();
+                int liveWeComCount = AppServices.WeComSync.LiveLoggedInAccounts.Count;
+                if (wecomPid > 0)
+                    AppServices.Logs.Success("WECOM", $"企业微信环境正常（PID={wecomPid}，已识别在线企业 {liveWeComCount} 个）。");
+                else
+                    AppServices.Logs.Warn("WECOM", "未检测到运行中的企业微信客户端。");
 
                 var desk = WindowsSessionGuard.CheckInteractiveStatus();
                 if (desk.IsInteractive)
@@ -590,6 +609,8 @@ namespace Client.Dialogs
                     AppServices.Logs.Success("OCR", $"本地识别引擎就绪（{AppServices.Ocr.RapidEngine.AvailabilityNote}）。");
                 else
                     AppServices.Logs.Error("OCR", AppServices.Ocr.RapidEngine.AvailabilityNote);
+
+                AppServices.Logs.Info("IM", $"接口通道状态：个微={AppServices.ZhimeiConnector.WeChat.StateText} · 企微={AppServices.ZhimeiConnector.WeCom.StateText}");
 
                 if (AppServices.Backend.DirectAi.IsConfigured)
                 {
@@ -605,6 +626,21 @@ namespace Client.Dialogs
             catch (Exception ex)
             {
                 AppServices.Logs.Error("SYS", $"自检异常：{ex.Message}");
+            }
+        }
+
+        private void ExportLogs_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string path = AppServices.Logs.ExportToFile(_visibleLogs.Select(x => x.Entry));
+                LogCopyFeedbackText.Text = $"已导出：{Path.GetFileName(path)}";
+                LogCopyFeedbackText.Visibility = Visibility.Visible;
+            }
+            catch (Exception ex)
+            {
+                LogCopyFeedbackText.Text = $"导出失败：{ex.Message}";
+                LogCopyFeedbackText.Visibility = Visibility.Visible;
             }
         }
 

@@ -4,6 +4,18 @@ using System.Text.Json;
 
 namespace Client.Services.ZhimeiConnector
 {
+    public sealed class OrgVerifyResult
+    {
+        public bool Success { get; init; }
+        public int ErrorCode { get; init; }
+        public string Message { get; init; } = string.Empty;
+        public string OrgName { get; init; } = string.Empty;
+        public string OrgLicense { get; init; } = string.Empty;
+        public bool Disabled { get; init; }
+        public bool IsNetworkError { get; init; }
+        public bool IsOrgRevoked => !Success && !IsNetworkError && ErrorCode == 2001;
+    }
+
     public sealed class LicenseStatusResult
     {
         public bool Success { get; init; }
@@ -29,6 +41,120 @@ namespace Client.Services.ZhimeiConnector
     public static class ZhimeiLicenseClient
     {
         private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+
+        public static async Task<OrgVerifyResult> VerifyOrgAsync(
+            string httpBaseUrl,
+            string orgLicense,
+            string connectorVersion = "1.3.0",
+            CancellationToken ct = default)
+        {
+            string baseUrl = (httpBaseUrl ?? string.Empty).Trim().TrimEnd('/');
+            string cleanOrg = (orgLicense ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                return new OrgVerifyResult
+                {
+                    Success = false,
+                    ErrorCode = 2001,
+                    Message = "客户端未在编译配置中指定认证服务端地址，无法进行机构认证。"
+                };
+            }
+            if (string.IsNullOrWhiteSpace(cleanOrg))
+            {
+                return new OrgVerifyResult
+                {
+                    Success = false,
+                    ErrorCode = 2001,
+                    Message = "客户端未在编译配置中注入有效的机构 License，无法使用本软件。"
+                };
+            }
+
+            string url = $"{baseUrl}/api/v1/license/org/verify";
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                using var ms = new MemoryStream();
+                using (var w = new Utf8JsonWriter(ms))
+                {
+                    w.WriteStartObject();
+                    w.WriteString("org_license", cleanOrg);
+                    w.WriteString("connector_version", string.IsNullOrWhiteSpace(connectorVersion) ? "1.3.0" : connectorVersion.Trim());
+                    w.WriteEndObject();
+                }
+
+                using var content = new ByteArrayContent(ms.ToArray());
+                content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                using var resp = await Http.PostAsync(url, content, timeoutCts.Token);
+                string body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
+
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return new OrgVerifyResult
+                    {
+                        Success = false,
+                        ErrorCode = (int)resp.StatusCode,
+                        IsNetworkError = (int)resp.StatusCode >= 500,
+                        Message = $"机构认证服务返回异常（HTTP {(int)resp.StatusCode}）：{TrimSnippet(body)}"
+                    };
+                }
+
+                using var doc = JsonDocument.Parse(body);
+                var r = doc.RootElement;
+                var d = r.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Object ? dataEl : r;
+                bool ok = !r.TryGetProperty("success", out var okEl) || okEl.ValueKind != JsonValueKind.False;
+                int errCode = ZhimeiImProtocol.GetInt(d, "error_code", ZhimeiImProtocol.GetInt(r, "error_code"));
+                string msg = ZhimeiImProtocol.GetStr(d, "message", ZhimeiImProtocol.GetStr(r, "message", ZhimeiImProtocol.GetStr(d, "reason")));
+                string orgName = ZhimeiImProtocol.GetStr(d, "org_name", ZhimeiImProtocol.GetStr(r, "org_name"));
+                bool disabled = ZhimeiImProtocol.GetBool(d, "disabled", ZhimeiImProtocol.GetBool(r, "disabled"));
+
+                if (!ok || errCode > 0 || disabled)
+                {
+                    return new OrgVerifyResult
+                    {
+                        Success = false,
+                        ErrorCode = errCode > 0 ? errCode : 2001,
+                        OrgLicense = cleanOrg,
+                        OrgName = orgName,
+                        Disabled = disabled,
+                        Message = !string.IsNullOrWhiteSpace(msg)
+                            ? msg
+                            : (disabled ? "所属机构授权已被停用，请联系管理员。" : "机构授权不存在或已被服务端删除，无法使用本客户端。")
+                    };
+                }
+
+                return new OrgVerifyResult
+                {
+                    Success = true,
+                    ErrorCode = 0,
+                    OrgLicense = cleanOrg,
+                    OrgName = orgName,
+                    Message = string.IsNullOrWhiteSpace(msg) ? "机构认证通过" : msg
+                };
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                return new OrgVerifyResult
+                {
+                    Success = false,
+                    IsNetworkError = true,
+                    Message = $"连接认证服务器超时（{baseUrl}），请检查网络连接或确认服务端运行正常。"
+                };
+            }
+            catch (Exception ex)
+            {
+                return new OrgVerifyResult
+                {
+                    Success = false,
+                    IsNetworkError = true,
+                    Message = $"无法连接认证服务器（{baseUrl}）：{ex.Message}"
+                };
+            }
+        }
 
         public static async Task<LicenseStatusResult> InspectStatusAsync(
             string httpBaseUrl,

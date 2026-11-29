@@ -1,6 +1,8 @@
 using Client.Pages;
 using Client.Services;
+using Client.Services.ZhimeiConnector;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media.Animation;
@@ -11,6 +13,8 @@ namespace Client
 {
     public sealed partial class MainWindow : Window
     {
+        private const int AuthLogicalWidth = 420;
+        private const int AuthLogicalHeight = 520;
         private const int DefaultLogicalWidth = 1440;
         private const int DefaultLogicalHeight = 900;
         private const int MinLogicalWidth = 1120;
@@ -21,8 +25,11 @@ namespace Client
         private int _appliedMinOuterH;
         private bool _isClosed;
         private bool _forceExit;
+        private bool _isOrgAuthenticated;
+        private bool _trayInitialized;
         private int _transitionVersion;
         private Storyboard? _revealStoryboard;
+        private DispatcherQueueTimer? _orgPatrolTimer;
 
         public static MainWindow? Instance { get; private set; }
 
@@ -35,7 +42,8 @@ namespace Client
 
             AppWindow.Closing += (_, args) =>
             {
-                if (!_forceExit && AppServices.ZhimeiConnector.Config.Local.MinimizeToTrayOnClose)
+                // On the org-auth gate, closing the window ALWAYS exits cleanly (never hides to tray).
+                if (!_forceExit && _isOrgAuthenticated && AppServices.ZhimeiConnector.Config.Local.MinimizeToTrayOnClose)
                 {
                     args.Cancel = true;
                     MinimizeToTray();
@@ -45,6 +53,8 @@ namespace Client
             Closed += (_, _) =>
             {
                 _isClosed = true;
+                _orgPatrolTimer?.Stop();
+                AppServices.ZhimeiConnector.OrgRevoked -= OnOrgRevokedRuntime;
                 AppServices.ZhimeiConnector.StateChanged -= OnConnectorStateChangedForTray;
                 try { AppServices.ZhimeiConnector.Dispose(); } catch { }
                 try { AppServices.Tray.Dispose(); } catch { }
@@ -59,26 +69,31 @@ namespace Client
             RootFrame.ContentTransitions = [];
 
             ConfigureTitleBar();
-            InitializeSystemTray();
             AppServices.Settings.ApplyTheme(AppServices.Settings.IsDarkMode, save: false);
             AppWindow.Changed += AppWindow_Changed;
+            AppServices.ZhimeiConnector.OrgRevoked += OnOrgRevokedRuntime;
 
-            AppServices.Logs.Info("SYS", $"单机免后端模式启动完成，直接进入工作台 ({DefaultLogicalWidth}x{DefaultLogicalHeight})。");
-            EnterWorkbench();
+            // Mandatory compact startup org-auth gate: cannot enter workbench until org license verifies online!
+            EnterOrgAuthGate();
         }
 
         private void InitializeSystemTray()
         {
+            if (_trayInitialized) return;
+            _trayInitialized = true;
+
             string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
             AppServices.Tray.IsConnectorRunningProvider = () => AppServices.ZhimeiConnector.IsRunning;
             AppServices.Tray.ShowWindowRequested += RestoreFromTray;
             AppServices.Tray.OpenConnectorPageRequested += () =>
             {
+                if (!_isOrgAuthenticated) return;
                 RestoreFromTray();
                 DispatcherQueue.TryEnqueue(() => WorkbenchPage.Current?.OpenConnectorPanel());
             };
             AppServices.Tray.ToggleConnectorRequested += () =>
             {
+                if (!_isOrgAuthenticated) return;
                 if (AppServices.ZhimeiConnector.IsRunning)
                 {
                     AppServices.ZhimeiConnector.StopAll("tray_menu_stop");
@@ -90,14 +105,119 @@ namespace Client
             };
             AppServices.Tray.ExitRequested += () =>
             {
-                DispatcherQueue.TryEnqueue(() =>
-                {
-                    _forceExit = true;
-                    Close();
-                });
+                DispatcherQueue.TryEnqueue(ForceExit);
             };
             AppServices.Tray.Initialize(iconPath, "智美 AI 微信连接器（待机）");
             AppServices.ZhimeiConnector.StateChanged += OnConnectorStateChangedForTray;
+        }
+
+        public void ForceExit()
+        {
+            _forceExit = true;
+            Close();
+        }
+
+        private void OnOrgRevokedRuntime(string reason)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed || !_isOrgAuthenticated) return;
+                RevokeOrgAndReturnToAuthGate(reason);
+            });
+        }
+
+        private void StartOrgRevocationPatrol()
+        {
+            if (_orgPatrolTimer is null)
+            {
+                _orgPatrolTimer = DispatcherQueue.CreateTimer();
+                _orgPatrolTimer.Interval = TimeSpan.FromMinutes(3);
+                _orgPatrolTimer.Tick += async (_, _) =>
+                {
+                    if (_isClosed || !_isOrgAuthenticated) return;
+                    try
+                    {
+                        var cfg = AppServices.ZhimeiConnector.Config;
+                        var res = await ZhimeiLicenseClient.VerifyOrgAsync(
+                            cfg.ImHttpBaseUrl,
+                            cfg.OrgLicense,
+                            cfg.ConnectorVersion);
+                        if (!_isClosed && _isOrgAuthenticated && res.IsOrgRevoked)
+                        {
+                            AppServices.Logs.Error("IM", $"运行期巡检发现机构授权已被删除或停用：{res.Message}");
+                            RevokeOrgAndReturnToAuthGate(res.Message);
+                        }
+                    }
+                    catch { }
+                };
+            }
+            _orgPatrolTimer.Start();
+        }
+
+        private void RevokeOrgAndReturnToAuthGate(string reason)
+        {
+            _isOrgAuthenticated = false;
+            _orgPatrolTimer?.Stop();
+
+            try { AppServices.ZhimeiConnector.StopAll("org_revoked"); } catch { }
+            try { AppServices.FriendAutoAccept.StopWatching(); } catch { }
+
+            try
+            {
+                AppWindow.Show();
+                if (AppWindow.Presenter is OverlappedPresenter p && p.State == OverlappedPresenterState.Minimized)
+                {
+                    p.Restore();
+                }
+                Activate();
+            }
+            catch { }
+
+            EnterOrgAuthGate(string.IsNullOrWhiteSpace(reason) ? "所属机构授权已被服务端删除或停用，无法继续使用。" : reason);
+        }
+
+        private void EnterOrgAuthGate(string? revokedReason = null)
+        {
+            _isOrgAuthenticated = false;
+            int version = ++_transitionVersion;
+
+            bool cloaked = BeginCloakedTransition();
+            ApplyCompactAuthConstraints();
+            ResizeClientAndCenter(AuthLogicalWidth, AuthLogicalHeight);
+            RootFrame.Navigate(typeof(OrgAuthPage), revokedReason, new SuppressNavigationTransitionInfo());
+            RootFrame.BackStack.Clear();
+            _ = FinishCloakedTransitionAsync(version, AuthLogicalWidth, AuthLogicalHeight, cloaked, logEnterWorkbench: false);
+        }
+
+        public void OnOrgAuthenticatedAndEnterWorkbench()
+        {
+            if (_isClosed || _isOrgAuthenticated) return;
+            _isOrgAuthenticated = true;
+            InitializeSystemTray();
+            StartOrgRevocationPatrol();
+            EnterWorkbench();
+        }
+
+        private void ApplyCompactAuthConstraints()
+        {
+            if (AppWindow.Presenter is not OverlappedPresenter presenter)
+            {
+                return;
+            }
+
+            if (presenter.State == OverlappedPresenterState.Maximized)
+            {
+                presenter.Restore();
+            }
+
+            _lastAppliedDpi = Win32WindowHelper.GetDpiForWindow(AppServices.MainWindowHandle);
+            _appliedMinOuterW = 0;
+            _appliedMinOuterH = 0;
+            presenter.PreferredMinimumWidth = null;
+            presenter.PreferredMinimumHeight = null;
+            presenter.IsResizable = false;
+            presenter.IsMaximizable = false;
+            presenter.IsMinimizable = true;
         }
 
         private void OnConnectorStateChangedForTray()
@@ -132,7 +252,7 @@ namespace Client
                         p.Restore();
                     }
                     Activate();
-                    ApplyWindowConstraints();
+                    if (_isOrgAuthenticated) ApplyWindowConstraints();
                     Win32WindowHelper.EnsureWindowTrulyActive(AppServices.MainWindowHandle);
                 }
                 catch { }
@@ -147,10 +267,19 @@ namespace Client
                 uint dpi = Win32WindowHelper.GetDpiForWindow(AppServices.MainWindowHandle);
                 if (dpi > 0 && dpi != _lastAppliedDpi)
                 {
-                    ApplyWindowConstraints();
+                    if (_isOrgAuthenticated)
+                    {
+                        ApplyWindowConstraints();
+                    }
+                    else
+                    {
+                        ApplyCompactAuthConstraints();
+                        ResizeClientAndCenter(AuthLogicalWidth, AuthLogicalHeight);
+                    }
                 }
 
-                if (args.DidSizeChange &&
+                if (_isOrgAuthenticated &&
+                    args.DidSizeChange &&
                     AppWindow.Presenter is OverlappedPresenter p &&
                     p.State == OverlappedPresenterState.Restored &&
                     _appliedMinOuterW > 0 && _appliedMinOuterH > 0)
@@ -265,12 +394,18 @@ namespace Client
 
         public void EnterWorkbench()
         {
+            if (!_isOrgAuthenticated)
+            {
+                EnterOrgAuthGate();
+                return;
+            }
             int version = ++_transitionVersion;
 
             bool cloaked = BeginCloakedTransition();
             ApplyWindowConstraints();
             ResizeClientAndCenter(DefaultLogicalWidth, DefaultLogicalHeight);
             RootFrame.Navigate(typeof(WorkbenchPage), null, new SuppressNavigationTransitionInfo());
+            RootFrame.BackStack.Clear();
             _ = FinishCloakedTransitionAsync(version, DefaultLogicalWidth, DefaultLogicalHeight, cloaked, logEnterWorkbench: true);
         }
 

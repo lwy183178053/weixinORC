@@ -1,0 +1,254 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="Client.Pages.OrgAuthPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d">
+
+    <Grid Background="{StaticResource AppCanvasBgBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="38" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Row 0: Custom Draggable Title Bar (Native Minimize / Close buttons on right) -->
+        <Grid
+            x:Name="OrgAuthDragRegion"
+            Grid.Row="0"
+            Padding="14,0,104,0"
+            Background="Transparent">
+            <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                <Image Width="16" Height="16" Source="ms-appx:///Assets/AppIcon.png" />
+                <TextBlock
+                    FontSize="12"
+                    FontWeight="SemiBold"
+                    Foreground="{StaticResource TextSecondaryBrush}"
+                    Text="智美工作台 · 机构认证" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Row 1: Compact Centered Auth Gate Content -->
+        <ScrollViewer
+            Grid.Row="1"
+            HorizontalScrollBarVisibility="Disabled"
+            HorizontalScrollMode="Disabled"
+            VerticalScrollBarVisibility="Auto">
+            <StackPanel Padding="28,12,28,18" Spacing="18" VerticalAlignment="Center">
+
+                <!-- Brand Header -->
+                <StackPanel HorizontalAlignment="Center" Spacing="9">
+                    <Border
+                        Width="60"
+                        Height="60"
+                        HorizontalAlignment="Center"
+                        Background="{StaticResource AppSurfaceBrush}"
+                        BorderBrush="{StaticResource BrandSoftBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="16">
+                        <Image Width="38" Height="38" Source="ms-appx:///Assets/AppIcon.png" />
+                    </Border>
+                    <StackPanel HorizontalAlignment="Center" Spacing="3">
+                        <TextBlock
+                            HorizontalAlignment="Center"
+                            FontSize="20"
+                            FontWeight="Bold"
+                            Foreground="{StaticResource TextPrimaryBrush}"
+                            Text="智美工作台" />
+                        <TextBlock
+                            HorizontalAlignment="Center"
+                            FontSize="12"
+                            Foreground="{StaticResource TextMutedBrush}"
+                            Text="启动机构授权安全验证 · 认证通过后进入" />
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- Compile-Time Organization Snapshot Card -->
+                <Border
+                    Padding="14,12"
+                    Background="{StaticResource AppSurfaceBrush}"
+                    BorderBrush="{StaticResource AppBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12">
+                    <StackPanel Spacing="7">
+                        <Grid ColumnSpacing="8">
+                            <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="所属机构" />
+                            <TextBlock
+                                x:Name="OrgNameText"
+                                HorizontalAlignment="Right"
+                                FontSize="12.5"
+                                FontWeight="SemiBold"
+                                Foreground="{StaticResource TextPrimaryBrush}"
+                                Text="-"
+                                TextTrimming="CharacterEllipsis" />
+                        </Grid>
+                        <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+                        <Grid ColumnSpacing="8">
+                            <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="机构授权" />
+                            <TextBlock
+                                x:Name="OrgLicenseText"
+                                HorizontalAlignment="Right"
+                                FontFamily="Consolas"
+                                FontSize="11.5"
+                                Foreground="{StaticResource TextSecondaryBrush}"
+                                Text="-" />
+                        </Grid>
+                        <Grid ColumnSpacing="8">
+                            <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="认证服务" />
+                            <TextBlock
+                                x:Name="ServerUrlText"
+                                HorizontalAlignment="Right"
+                                FontFamily="Consolas"
+                                FontSize="11"
+                                Foreground="{StaticResource TextMutedBrush}"
+                                Text="-"
+                                TextTrimming="CharacterEllipsis" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- State 1: Verifying -->
+                <Border
+                    x:Name="VerifyingPanel"
+                    Padding="18,22"
+                    Background="{StaticResource AppSurfaceBrush}"
+                    BorderBrush="{StaticResource BrandSoftBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12">
+                    <StackPanel HorizontalAlignment="Center" Spacing="12">
+                        <ProgressRing
+                            x:Name="VerifyProgressRing"
+                            Width="30"
+                            Height="30"
+                            HorizontalAlignment="Center"
+                            IsActive="True" />
+                        <StackPanel HorizontalAlignment="Center" Spacing="4">
+                            <TextBlock
+                                x:Name="VerifyingTitleText"
+                                HorizontalAlignment="Center"
+                                FontSize="13.5"
+                                FontWeight="SemiBold"
+                                Foreground="{StaticResource TextPrimaryBrush}"
+                                Text="正在连接服务器进行机构认证..." />
+                            <TextBlock
+                                x:Name="VerifyingSubText"
+                                HorizontalAlignment="Center"
+                                FontSize="11.5"
+                                Foreground="{StaticResource TextMutedBrush}"
+                                Text="联网后自动完成校验，认证通过即进入工作台" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- State 2: Authenticated -->
+                <Border
+                    x:Name="SuccessPanel"
+                    Padding="18,22"
+                    Background="{StaticResource SuccessBgBrush}"
+                    BorderBrush="{StaticResource SuccessTextBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Visibility="Collapsed">
+                    <StackPanel HorizontalAlignment="Center" Spacing="9">
+                        <Border
+                            Width="36"
+                            Height="36"
+                            HorizontalAlignment="Center"
+                            Background="{StaticResource AppSurfaceBrush}"
+                            CornerRadius="18">
+                            <FontIcon FontSize="16" Foreground="{StaticResource SuccessTextBrush}" Glyph="&#xE73E;" />
+                        </Border>
+                        <StackPanel HorizontalAlignment="Center" Spacing="3">
+                            <TextBlock
+                                HorizontalAlignment="Center"
+                                FontSize="14"
+                                FontWeight="Bold"
+                                Foreground="{StaticResource SuccessTextBrush}"
+                                Text="机构认证通过" />
+                            <TextBlock
+                                x:Name="SuccessSubText"
+                                HorizontalAlignment="Center"
+                                FontSize="12"
+                                Foreground="{StaticResource TextSecondaryBrush}"
+                                Text="正在为您打开智美工作台..." />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- State 3: Failed / Blocked (Cannot Enter App) -->
+                <StackPanel x:Name="FailedPanel" Spacing="12" Visibility="Collapsed">
+                    <Border
+                        x:Name="ErrorCardBorder"
+                        Padding="15,13"
+                        Background="{StaticResource DangerBgBrush}"
+                        BorderBrush="{StaticResource DangerBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12">
+                        <StackPanel Spacing="7">
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <FontIcon
+                                    x:Name="ErrorIcon"
+                                    FontSize="15"
+                                    Foreground="{StaticResource DangerTextBrush}"
+                                    Glyph="&#xEA39;" />
+                                <TextBlock
+                                    x:Name="ErrorTitleText"
+                                    FontSize="13.5"
+                                    FontWeight="Bold"
+                                    Foreground="{StaticResource DangerTextBrush}"
+                                    Text="机构认证未通过" />
+                            </StackPanel>
+                            <TextBlock
+                                x:Name="ErrorDetailText"
+                                FontSize="12"
+                                Foreground="{StaticResource TextPrimaryBrush}"
+                                Text="无法连接认证服务器，请检查网络或服务端状态。"
+                                TextWrapping="Wrap" />
+                            <TextBlock
+                                x:Name="AutoRetryHintText"
+                                FontSize="11.5"
+                                Foreground="{StaticResource TextMutedBrush}"
+                                Text="联网后将自动重试，或点击下方按钮立即重试"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+
+                    <Button
+                        x:Name="RetryButton"
+                        Height="38"
+                        HorizontalAlignment="Stretch"
+                        Click="RetryButton_Click"
+                        Content="重试认证"
+                        FontSize="13"
+                        Style="{StaticResource PrimaryVioletButtonStyle}" />
+
+                    <Button
+                        Height="34"
+                        HorizontalAlignment="Stretch"
+                        Click="ExitButton_Click"
+                        Content="关闭并退出"
+                        FontSize="12"
+                        Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Row 2: Subtle Footer -->
+        <Grid Grid.Row="2" Padding="18,8,18,12">
+            <TextBlock
+                x:Name="VersionText"
+                VerticalAlignment="Center"
+                FontSize="11"
+                Foreground="{StaticResource TextMutedBrush}"
+                Text="智美 AI 微信连接器" />
+            <TextBlock
+                HorizontalAlignment="Right"
+                VerticalAlignment="Center"
+                FontSize="11"
+                Foreground="{StaticResource TextMutedBrush}"
+                Text="需通过机构认证方可使用" />
+        </Grid>
+    </Grid>
+</Page>

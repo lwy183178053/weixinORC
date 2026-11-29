@@ -448,8 +448,24 @@
       <!-- 6. Protocol Docs -->
       <section class="page" id="page-docs">
         <div class="card">
-          <div class="card-hdr"><div><h3 class="card-title">1. 两级 License 查询与首次永久绑定接口（HTTP · 联调契约）</h3><div class="card-sub">客户端在建立 WebSocket 前调用；甲方提供正式路径与字段后，仅需替换客户端 ZhimeiLicenseClient 适配层</div></div></div>
-          <p><b>① 查询个人 License 绑定状态：</b><code>POST /api/v1/license/status</code></p>
+          <div class="card-hdr"><div><h3 class="card-title">1. 两级 License 机构认证、查询与首次永久绑定接口（HTTP · 联调契约）</h3><div class="card-sub">客户端启动时强制先通过机构认证才允许进入主界面；甲方提供正式路径与字段后，仅需替换客户端 ZhimeiLicenseClient 适配层</div></div></div>
+          <p><b>① 启动强制机构认证（未联网或机构被删除/停用则拦在启动认证窗口）：</b><code>POST /api/v1/license/org/verify</code></p>
+          <pre class="code-block">// Request
+{
+  "org_license": "ORG_ZHIMEI_TEST_2026",
+  "connector_version": "1.3.0"
+}
+
+// Response (通过 / 已被删除或停用返回 success=false, error_code=2001)
+{
+  "success": true,
+  "error_code": 0,
+  "message": "OK",
+  "org_license": "ORG_ZHIMEI_TEST_2026",
+  "org_name": "智美测试机构",
+  "disabled": false
+}</pre>
+          <p style="margin-top:14px;"><b>② 查询个人 License 绑定状态：</b><code>POST /api/v1/license/status</code></p>
           <pre class="code-block">// Request
 {
   "org_license": "ORG_ZHIMEI_TEST_2026",
@@ -467,7 +483,7 @@
   "bound_user_id": "",         // 已绑定的 wx_id 或 企微 user_id
   "bound_display_name": ""
 }</pre>
-          <p style="margin-top:14px;"><b>② 首次永久绑定（已绑定则返回 2005/2006 拒绝改绑）：</b><code>POST /api/v1/license/bind</code></p>
+          <p style="margin-top:14px;"><b>③ 首次永久绑定（已绑定则返回 2005/2006 拒绝改绑）：</b><code>POST /api/v1/license/bind</code></p>
           <pre class="code-block">// Request
 {
   "org_license": "ORG_ZHIMEI_TEST_2026",

@@ -23,7 +23,8 @@ namespace Client.Services
         public string WeComAccountDir { get; set; } = string.Empty;
         public List<string> ImportedWeComContactKeys { get; set; } = [];
         public List<string> ImportedWeComGroupKeys { get; set; } = [];
-        public bool AutoAcceptFriendEnabled { get; set; } = false;
+        public bool AutoAcceptFriendEnabled { get; set; } = true;
+        public bool AutoAcceptDefaultMigrated { get; set; } = false;
         public string AutoAcceptTriggerMode { get; set; } = "smart";
         public string AutoAcceptRemarkPrefix { get; set; } = string.Empty;
         public string AutoAcceptAutoTag { get; set; } = string.Empty;
@@ -52,7 +53,7 @@ namespace Client.Services
 
         private static readonly HashSet<string> ValidWorkbenchSections = new(StringComparer.OrdinalIgnoreCase)
         {
-            "customers", "groups", "ocr", "autoreply", "wecom_contacts", "wecom_groups", "bridge"
+            "customers", "groups", "autoreply", "wecom_contacts", "wecom_groups", "bridge"
         };
 
         private readonly object _saveLock = new();
@@ -116,12 +117,29 @@ namespace Client.Services
             Current.AutoAcceptAutoTag ??= string.Empty;
             Current.AutoAcceptKeywordFilter ??= string.Empty;
             if (Current.AutoAcceptTotalAcceptedCount < 0) Current.AutoAcceptTotalAcceptedCount = 0;
+
+            // One-time upgrade so auto-sync (chat/images/avatars) & friend auto-accept OCR default ON out of the box
+            if (!Current.AutoAcceptDefaultMigrated)
+            {
+                Current.WeChatAutoSyncEnabled = true;
+                Current.WeChatSyncIncludeImages = true;
+                Current.WeChatSyncIncludeAvatars = true;
+                Current.AutoAcceptFriendEnabled = true;
+                Current.AutoAcceptDefaultMigrated = true;
+                Save();
+            }
         }
 
-        public static string NormalizeWorkbenchSection(string? tag) =>
-            !string.IsNullOrWhiteSpace(tag) && ValidWorkbenchSections.Contains(tag)
+        public static string NormalizeWorkbenchSection(string? tag)
+        {
+            if (string.Equals(tag, "ocr", StringComparison.OrdinalIgnoreCase))
+            {
+                return "bridge";
+            }
+            return !string.IsNullOrWhiteSpace(tag) && ValidWorkbenchSections.Contains(tag)
                 ? tag.ToLowerInvariant()
                 : "customers";
+        }
 
         public void Save()
         {

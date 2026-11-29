@@ -143,7 +143,7 @@
                                 </StackPanel>
                             </Button>
 
-                            <!-- Section 2: 监控与自动回复（双端监听 + 自动回复） -->
+                            <!-- Section 2: 服务（自动回复 + 智美 IM 接口服务） -->
                             <Border Width="28" Height="1" Margin="0,4,0,2" Background="{StaticResource AppBorderBrush}" />
                             <TextBlock
                                 Margin="0,0,0,1"
@@ -151,48 +151,26 @@
                                 FontSize="9.5"
                                 FontWeight="SemiBold"
                                 Foreground="{StaticResource TextMutedBrush}"
-                                Text="监 控" />
-
-                            <Button
-                                x:Name="RailOcrButton"
-                                Click="RailNav_Click"
-                                Style="{StaticResource RailButtonStyle}"
-                                Tag="ocr"
-                                ToolTipService.ToolTip="个人微信与企业微信并列实时监听总览">
-                                <StackPanel HorizontalAlignment="Center" Spacing="2">
-                                    <FontIcon x:Name="RailOcrIcon" FontSize="14.5" Glyph="&#xE895;" />
-                                    <TextBlock x:Name="RailOcrLabel" HorizontalAlignment="Center" FontSize="9.5" Text="双端监听" />
-                                </StackPanel>
-                            </Button>
+                                Text="服 务" />
 
                             <Button
                                 x:Name="RailAutoReplyButton"
                                 Click="RailNav_Click"
                                 Style="{StaticResource RailButtonStyle}"
                                 Tag="autoreply"
-                                ToolTipService.ToolTip="群 @ AI 自动回复配置与日志">
+                                ToolTipService.ToolTip="双端群 @ AI 自动回复配置与执行记录">
                                 <StackPanel HorizontalAlignment="Center" Spacing="2">
                                     <FontIcon x:Name="RailAutoReplyIcon" FontSize="14.5" Glyph="&#xE97A;" />
                                     <TextBlock x:Name="RailAutoReplyLabel" HorizontalAlignment="Center" FontSize="9.5" Text="自动回复" />
                                 </StackPanel>
                             </Button>
 
-                            <!-- Section 3: 智美 IM 接口服务 -->
-                            <Border Width="28" Height="1" Margin="0,4,0,2" Background="{StaticResource AppBorderBrush}" />
-                            <TextBlock
-                                Margin="0,0,0,1"
-                                HorizontalAlignment="Center"
-                                FontSize="9.5"
-                                FontWeight="SemiBold"
-                                Foreground="{StaticResource TextMutedBrush}"
-                                Text="接 口" />
-
                             <Button
                                 x:Name="RailBridgeButton"
                                 Click="RailNav_Click"
                                 Style="{StaticResource RailButtonStyle}"
                                 Tag="bridge"
-                                ToolTipService.ToolTip="智美 IM 接口服务（个人微信 / 企业微信 License 绑定与双通道运行状态）">
+                                ToolTipService.ToolTip="智美 IM 接口服务（双端在线账号详情、License 绑定与通道状态）">
                                 <StackPanel HorizontalAlignment="Center" Spacing="2">
                                     <FontIcon x:Name="RailBridgeIcon" FontSize="14.5" Glyph="&#xE968;" />
                                     <TextBlock x:Name="RailBridgeLabel" HorizontalAlignment="Center" FontSize="9.5" Text="接口服务" />

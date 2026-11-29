@@ -15,15 +15,22 @@ namespace Client.Pages
 {
     public sealed partial class ConnectorBridgePage : Page
     {
+        private sealed record SimTargetOption(string ExternalId, string DisplayLabel, bool IsGroup);
+
         private static readonly HttpClient ProbeHttp = new() { Timeout = TimeSpan.FromSeconds(8) };
 
         private readonly ObservableCollection<string> _imLogs = [];
         private readonly List<ConnectorLogEntry> _allImLogEntries = [];
+        private readonly ObservableCollection<MockImTrafficItem> _simTraffic = [];
+        private readonly List<MockImTrafficItem> _allSimTraffic = [];
+
         private List<WeComAccountSnapshot> _wecomAccounts = [];
-        private List<WeChat4Group> _taskBGroups = [];
-        private string _lastTaskAMarkdown = string.Empty;
-        private string _quickDownMediaPath = string.Empty;
-        private bool _quickDownMediaIsAudio;
+        private List<SimTargetOption> _simUpTargetOptions = [];
+        private List<SimTargetOption> _simDownTargetOptions = [];
+
+        private string _simUpMediaPath = string.Empty;
+        private string _simDownMediaPath = string.Empty;
+        private string _lastPendingDownlinkId = string.Empty;
         private int _activeTabIndex;
         private bool _isInitializingUi;
         private bool _hasLoadedConfigIntoFields;
@@ -33,21 +40,15 @@ namespace Client.Pages
             InitializeComponent();
             NavigationCacheMode = NavigationCacheMode.Required;
             ImLogListView.ItemsSource = _imLogs;
+            SimTrafficListView.ItemsSource = _simTraffic;
             Loaded += ConnectorBridgePage_Loaded;
             Unloaded += ConnectorBridgePage_Unloaded;
         }
 
         private async void ConnectorBridgePage_Loaded(object sender, RoutedEventArgs e)
         {
-            AppServices.Settings.ThemeChanged -= OnThemeChanged;
-            AppServices.WeComSync.AccountsUpdated -= OnWeComUpdated;
-            AppServices.ZhimeiConnector.StateChanged -= OnImStateChanged;
-            AppServices.ZhimeiConnector.LogAdded -= OnImLogAdded;
-
-            AppServices.Settings.ThemeChanged += OnThemeChanged;
-            AppServices.WeComSync.AccountsUpdated += OnWeComUpdated;
-            AppServices.ZhimeiConnector.StateChanged += OnImStateChanged;
-            AppServices.ZhimeiConnector.LogAdded += OnImLogAdded;
+            UnsubscribeEvents();
+            SubscribeEvents();
 
             if (!_hasLoadedConfigIntoFields)
             {
@@ -56,32 +57,70 @@ namespace Client.Pages
             }
 
             LoadExistingImLogs();
+            LoadExistingSimTraffic();
             SwitchTab(_activeTabIndex);
             RefreshUiState();
+            RefreshSimUiState();
+            PopulateSimTargets();
 
-            if (AppServices.WeComSync.LoadedAccounts.Count == 0)
+            if (AppServices.WeComSync.LoadedAccounts.Count == 0 || AppServices.WeChat4Sync.ActiveReader is null)
             {
-                await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: false);
+                await Task.WhenAll(
+                    AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: false),
+                    AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false));
                 RefreshUiState();
+                PopulateSimTargets();
             }
         }
 
-        private void ConnectorBridgePage_Unloaded(object sender, RoutedEventArgs e)
+        private void ConnectorBridgePage_Unloaded(object sender, RoutedEventArgs e) => UnsubscribeEvents();
+
+        private void SubscribeEvents()
+        {
+            AppServices.Settings.ThemeChanged += OnThemeChanged;
+            AppServices.WeComSync.AccountsUpdated += OnWeComUpdated;
+            AppServices.ZhimeiConnector.StateChanged += OnImStateChanged;
+            AppServices.ZhimeiConnector.LogAdded += OnImLogAdded;
+            AppServices.MockImServer.StateChanged += OnSimServerStateChanged;
+            AppServices.MockImServer.TrafficAdded += OnSimTrafficAdded;
+            AppServices.MockImServer.DownlinkReceiptReceived += OnSimDownlinkReceipt;
+        }
+
+        private void UnsubscribeEvents()
         {
             AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated -= OnWeComUpdated;
             AppServices.ZhimeiConnector.StateChanged -= OnImStateChanged;
             AppServices.ZhimeiConnector.LogAdded -= OnImLogAdded;
+            AppServices.MockImServer.StateChanged -= OnSimServerStateChanged;
+            AppServices.MockImServer.TrafficAdded -= OnSimTrafficAdded;
+            AppServices.MockImServer.DownlinkReceiptReceived -= OnSimDownlinkReceipt;
         }
 
         private void OnThemeChanged(bool _) => DispatcherQueue.TryEnqueue(() =>
         {
             UpdateTabVisuals();
             RefreshUiState();
+            RefreshSimUiState();
         });
 
-        private void OnWeComUpdated() => DispatcherQueue.TryEnqueue(RefreshUiState);
-        private void OnImStateChanged() => DispatcherQueue.TryEnqueue(RefreshUiState);
+        private void OnWeComUpdated() => DispatcherQueue.TryEnqueue(() =>
+        {
+            RefreshUiState();
+            PopulateSimTargets();
+        });
+
+        private void OnImStateChanged() => DispatcherQueue.TryEnqueue(() =>
+        {
+            RefreshUiState();
+            RefreshSimUiState();
+        });
+
+        private void OnSimServerStateChanged() => DispatcherQueue.TryEnqueue(() =>
+        {
+            RefreshUiState();
+            RefreshSimUiState();
+        });
 
         private void OnImLogAdded(ConnectorLogEntry entry)
         {
@@ -92,6 +131,38 @@ namespace Client.Pages
                 ApplyImLogFilter();
             });
         }
+
+        private void OnSimTrafficAdded(MockImTrafficItem item)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                _allSimTraffic.Insert(0, item);
+                while (_allSimTraffic.Count > 240) _allSimTraffic.RemoveAt(_allSimTraffic.Count - 1);
+                ApplySimTrafficFilter(autoSelectLatest: true);
+            });
+        }
+
+        private void OnSimDownlinkReceipt(MockDownlinkReceiptEvent ev)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!string.IsNullOrEmpty(_lastPendingDownlinkId) &&
+                    string.Equals(_lastPendingDownlinkId, ev.OriginalMessageId, StringComparison.OrdinalIgnoreCase))
+                {
+                    SimDownResultText.Text = ev.Success
+                        ? $"✓ 收到回执 message_connector_sent（耗时 {ev.ElapsedMs} ms）"
+                        : $"✕ 收到失败回执：{ev.ErrorMessage}";
+                    SimDownResultText.Foreground = (Brush)Application.Current.Resources[ev.Success ? "SuccessTextBrush" : "DangerTextBrush"];
+                    WorkbenchPage.Current?.ShowToast(
+                        ev.Success ? $"✓ 模拟下行送达确认（{ev.ElapsedMs} ms）" : $"模拟下行失败：{ev.ErrorMessage}",
+                        isError: !ev.Success);
+                }
+            });
+        }
+
+        // =========================================================================
+        // Logs & Traffic Filtering
+        // =========================================================================
 
         private void LoadExistingImLogs()
         {
@@ -121,7 +192,7 @@ namespace Client.Pages
             if (_imLogs.Count == 0)
             {
                 _imLogs.Add(filter == "ALL"
-                    ? "暂无连接器日志。填入账号 licence 保存并点击右上角「运行连接器」即可建立智美 IM WebSocket 直连。"
+                    ? "暂无接口运行日志。填入账号 licence 保存并点击右上角「启动接口」，或切换至「模拟测试系统」进行本地联调。"
                     : $"当前筛选（{filter}）下暂无日志记录。");
             }
         }
@@ -130,6 +201,75 @@ namespace Client.Pages
         {
             if (!_isInitializingUi) ApplyImLogFilter();
         }
+
+        private void LoadExistingSimTraffic()
+        {
+            _allSimTraffic.Clear();
+            foreach (var item in AppServices.MockImServer.GetTrafficSnapshot())
+            {
+                _allSimTraffic.Add(item);
+            }
+            ApplySimTrafficFilter(autoSelectLatest: true);
+        }
+
+        private void ApplySimTrafficFilter(bool autoSelectLatest = false)
+        {
+            string filter = ((SimTrafficFilterCombo?.SelectedItem as ComboBoxItem)?.Tag as string) ?? "ALL";
+            bool showHb = SimShowHeartbeatCheck?.IsChecked == true;
+            string? prevSelectedId = (SimTrafficListView.SelectedItem as MockImTrafficItem)?.Id;
+
+            _simTraffic.Clear();
+            foreach (var item in _allSimTraffic)
+            {
+                if (!showHb && item.IsHeartbeat) continue;
+                if (filter != "ALL" && !string.Equals(item.Direction, filter, StringComparison.OrdinalIgnoreCase)) continue;
+                _simTraffic.Add(item);
+                if (_simTraffic.Count >= 180) break;
+            }
+
+            bool hasAny = _simTraffic.Count > 0;
+            EmptySimTrafficHint.Visibility = hasAny ? Visibility.Collapsed : Visibility.Visible;
+            SimTrafficListView.Visibility = hasAny ? Visibility.Visible : Visibility.Collapsed;
+
+            if (!hasAny)
+            {
+                SelectedPacketHeaderText.Text = "协议 JSON 报文详情（点击左侧任意记录查看）";
+                SelectedPacketJsonText.Text = "{}";
+                return;
+            }
+
+            MockImTrafficItem? target = null;
+            if (!autoSelectLatest && !string.IsNullOrEmpty(prevSelectedId))
+            {
+                target = _simTraffic.FirstOrDefault(x => x.Id == prevSelectedId);
+            }
+            target ??= _simTraffic[0];
+            SimTrafficListView.SelectedItem = target;
+            ShowPacketInspector(target);
+        }
+
+        private void SimTrafficFilter_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_isInitializingUi) ApplySimTrafficFilter(autoSelectLatest: false);
+        }
+
+        private void SimTrafficListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (SimTrafficListView.SelectedItem is MockImTrafficItem item)
+            {
+                ShowPacketInspector(item);
+            }
+        }
+
+        private void ShowPacketInspector(MockImTrafficItem item)
+        {
+            SelectedPacketHeaderText.Text = $"[{item.TimeLabel}] {item.DirectionBadge} · {item.FrameType}";
+            SelectedPacketJsonText.Text = string.IsNullOrWhiteSpace(item.PrettyJson) ? "{}" : item.PrettyJson;
+        }
+
+        // =========================================================================
+        // Config <-> UI State Refresh
+        // =========================================================================
 
         private void LoadConnectorConfigIntoUi()
         {
@@ -143,6 +283,7 @@ namespace Client.Pages
 
                 ImPlatformCombo.SelectedIndex = cfgSvc.EffectivePlatform == "wechat_work" ? 1 : 0;
                 ImPlatformCombo.IsEnabled = preset.PlatformMode is not ("wechat" or "wechat_work");
+                SimPlatformCombo.SelectedIndex = cfgSvc.EffectivePlatform == "wechat_work" ? 1 : 0;
 
                 ImConnectorKeyBox.Password = local.ConnectorKey;
                 ImOrgLicenceBox.Password = local.OrgLicenceOverride;
@@ -171,10 +312,9 @@ namespace Client.Pages
                 var im = AppServices.ZhimeiConnector;
                 var res = Application.Current.Resources;
 
-                // Header status & badges
                 string dotBrushKey = im.State switch
                 {
-                    ImConnectorState.Running => "SuccessTextBrush",
+                    ImConnectorState.Running => im.IsSimulationMode ? "InfoTextBrush" : "SuccessTextBrush",
                     ImConnectorState.AuthBlocked => "DangerTextBrush",
                     ImConnectorState.PausedByEnvironment or ImConnectorState.Reconnecting => "WarningTextBrush",
                     ImConnectorState.CheckingAccount or ImConnectorState.Connecting or ImConnectorState.Authenticating => "BrandPrimaryBrush",
@@ -182,7 +322,7 @@ namespace Client.Pages
                 };
                 string badgeBgKey = im.State switch
                 {
-                    ImConnectorState.Running => "SuccessBgBrush",
+                    ImConnectorState.Running => im.IsSimulationMode ? "InfoBgBrush" : "SuccessBgBrush",
                     ImConnectorState.AuthBlocked => "DangerBgBrush",
                     ImConnectorState.PausedByEnvironment or ImConnectorState.Reconnecting => "WarningBgBrush",
                     ImConnectorState.CheckingAccount or ImConnectorState.Connecting or ImConnectorState.Authenticating => "BrandSoftBgBrush",
@@ -198,10 +338,19 @@ namespace Client.Pages
                     ? $"心跳：{im.LastPongUtc.Value.ToLocalTime():HH:mm:ss}"
                     : "心跳：--";
 
-                ImRunStopButton.Content = im.IsRunning ? "■ 停止连接器" : "▶ 运行连接器";
-                ImRunStopButton.Style = (Style)res[im.IsRunning ? "DangerOutlineButtonStyle" : "PrimaryVioletButtonStyle"];
+                if (im.IsRunning)
+                {
+                    ImRunStopButton.Content = im.IsSimulationMode ? "■ 停止模拟" : "■ 停止接口";
+                    ImRunStopButton.Style = (Style)res["DangerOutlineButtonStyle"];
+                }
+                else
+                {
+                    ImRunStopButton.Content = "▶ 启动接口";
+                    ImRunStopButton.Style = (Style)res["PrimaryVioletButtonStyle"];
+                }
 
-                // Alert banner
+                SimActiveNoticeBanner.Visibility = im.IsSimulationMode && im.IsRunning ? Visibility.Visible : Visibility.Collapsed;
+
                 if (!string.IsNullOrWhiteSpace(im.LastError) &&
                     im.State is ImConnectorState.AuthBlocked or ImConnectorState.PausedByEnvironment or ImConnectorState.Reconnecting)
                 {
@@ -213,13 +362,12 @@ namespace Client.Pages
                     ImAlertBanner.Visibility = Visibility.Collapsed;
                 }
 
-                // Bound account & metrics
                 string platLabel = im.BoundPlatform == "wechat_work" ? "企业微信" : "个人微信";
                 string dispName = !string.IsNullOrWhiteSpace(im.BoundAccountName)
                     ? im.BoundAccountName
                     : (!string.IsNullOrWhiteSpace(im.Config.Local.LastBoundDisplayName)
                         ? $"{im.Config.Local.LastBoundDisplayName}（上次绑定）"
-                        : "尚未绑定（点击右上角「运行连接器」自动采集校验）");
+                        : "尚未绑定（点击右上角「启动接口」自动采集校验）");
                 BoundAccountNameText.Text = dispName;
 
                 string boundId = !string.IsNullOrWhiteSpace(im.BoundAccountId)
@@ -247,7 +395,6 @@ namespace Client.Pages
                 MetricDownOkText.Text = im.DownlinkExecutedCount.ToString();
                 MetricDownFailText.Text = im.DownlinkFailedCount.ToString();
 
-                // Local desktop clients summary
                 var wxProcs = WeChat4Paths.FindWeixinProcesses();
                 var wxReader = AppServices.WeChat4Sync.ActiveReader;
                 string wxId = AppServices.WeChat4Sync.ActiveOwnerWxid;
@@ -285,19 +432,73 @@ namespace Client.Pages
             }
         }
 
-        // ==================== Sub-Tab Switching ====================
+        private void RefreshSimUiState()
+        {
+            var sim = AppServices.MockImServer;
+            var im = AppServices.ZhimeiConnector;
+            var res = Application.Current.Resources;
+
+            bool simActive = sim.IsRunning && im.IsSimulationMode && im.IsRunning;
+            bool simConnected = simActive && sim.IsClientConnected;
+
+            if (simConnected)
+            {
+                SimServerDot.Fill = (Brush)res["SuccessTextBrush"];
+                SimServerBadge.Background = (Brush)res["SuccessBgBrush"];
+                SimServerBadgeText.Foreground = (Brush)res["SuccessTextBrush"];
+                SimServerBadgeText.Text = $"已模拟接入 (127.0.0.1:{sim.Port})";
+                SimServerEndpointText.Text =
+                    $"WS: {sim.WsUrl} · 账号: {(string.IsNullOrWhiteSpace(sim.SyncedProfileName) ? sim.ConnectedAccountId : sim.SyncedProfileName)} · 心跳 {sim.HeartbeatCount} 次 · 文件上传 {sim.UploadedFilesCount} 次";
+            }
+            else if (sim.IsRunning)
+            {
+                SimServerDot.Fill = (Brush)res["BrandPrimaryBrush"];
+                SimServerBadge.Background = (Brush)res["BrandSoftBgBrush"];
+                SimServerBadgeText.Foreground = (Brush)res["BrandPrimaryBrush"];
+                SimServerBadgeText.Text = $"建连中 (127.0.0.1:{sim.Port})";
+                SimServerEndpointText.Text = $"本地模拟服务端已监听 127.0.0.1:{sim.Port}，正在等待连接器完成握手认证...";
+            }
+            else
+            {
+                SimServerDot.Fill = (Brush)res["TextMutedBrush"];
+                SimServerBadge.Background = (Brush)res["AppInputBgBrush"];
+                SimServerBadgeText.Foreground = (Brush)res["TextSecondaryBrush"];
+                SimServerBadgeText.Text = "未启动";
+                SimServerEndpointText.Text = "内置本地环回 WebSocket + /files/upload 模拟服务端，无需改动正式 config.json 即可完整验证认证、同步、上行与下行回执。";
+            }
+
+            SimStartStopButton.Content = sim.IsRunning ? "■ 停止模拟接入" : "▶ 启动模拟接入";
+            SimStartStopButton.Style = (Style)res[sim.IsRunning ? "DangerOutlineButtonStyle" : "PrimaryVioletButtonStyle"];
+            SimPlatformCombo.IsEnabled = !sim.IsRunning;
+
+            SimStatContactsText.Text = sim.SyncedContactsCount.ToString();
+            SimStatGroupsText.Text = sim.SyncedGroupsCount.ToString();
+            SimStatUpMsgText.Text = sim.UpstreamMessageCount.ToString();
+            SimStatDownOkText.Text = sim.DownlinkAckOkCount.ToString();
+            SimStatDownFailText.Text = sim.DownlinkAckFailCount.ToString();
+
+            SimCmdProfileBtn.IsEnabled = simConnected;
+            SimCmdGroupsBtn.IsEnabled = simConnected;
+            SimCmdContactsBtn.IsEnabled = simConnected;
+            SimCmdMembersBtn.IsEnabled = simConnected;
+            SendSimUpButton.IsEnabled = simConnected;
+            SendSimDownButton.IsEnabled = simConnected;
+        }
+
+        // =========================================================================
+        // 2-Tab Navigation
+        // =========================================================================
 
         private void SwitchTab(int index)
         {
-            _activeTabIndex = index;
-            DirectImPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
-            VerifyPanel.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
-            PolicyPanel.Visibility = index == 2 ? Visibility.Visible : Visibility.Collapsed;
-
+            _activeTabIndex = index == 1 ? 1 : 0;
+            StartupPanel.Visibility = _activeTabIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            TestSystemPanel.Visibility = _activeTabIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
             UpdateTabVisuals();
-            if (index == 1 && _taskBGroups.Count == 0)
+            if (_activeTabIndex == 1)
             {
-                PopulateTaskBGroupsFromActiveReader();
+                PopulateSimTargets();
+                RefreshSimUiState();
             }
         }
 
@@ -307,9 +508,8 @@ namespace Client.Pages
             var inactiveFg = (Brush)Application.Current.Resources["TextSecondaryBrush"];
             var transparent = new SolidColorBrush(Colors.Transparent);
 
-            SetTabStyle(TabDirectImIcon, TabDirectImText, TabDirectImLine, _activeTabIndex == 0, activeFg, inactiveFg, transparent);
-            SetTabStyle(TabVerifyIcon, TabVerifyText, TabVerifyLine, _activeTabIndex == 1, activeFg, inactiveFg, transparent);
-            SetTabStyle(TabPolicyIcon, TabPolicyText, TabPolicyLine, _activeTabIndex == 2, activeFg, inactiveFg, transparent);
+            SetTabStyle(TabStartupIcon, TabStartupText, TabStartupLine, _activeTabIndex == 0, activeFg, inactiveFg, transparent);
+            SetTabStyle(TabTestSystemIcon, TabTestSystemText, TabTestSystemLine, _activeTabIndex == 1, activeFg, inactiveFg, transparent);
         }
 
         private static void SetTabStyle(FontIcon icon, TextBlock text, Border line, bool active, Brush activeFg, Brush inactiveFg, Brush transparent)
@@ -320,12 +520,13 @@ namespace Client.Pages
             line.Background = active ? activeFg : transparent;
         }
 
-        private void SwitchTabDirectIm_Click(object sender, RoutedEventArgs e) => SwitchTab(0);
-        private void SwitchTabVerify_Click(object sender, RoutedEventArgs e) => SwitchTab(1);
-        private void SwitchTabPolicy_Click(object sender, RoutedEventArgs e) => SwitchTab(2);
+        private void SwitchTabStartup_Click(object sender, RoutedEventArgs e) => SwitchTab(0);
+        private void SwitchTabTestSystem_Click(object sender, RoutedEventArgs e) => SwitchTab(1);
         private void OpenApiDocsButton_Click(object sender, RoutedEventArgs e) => WorkbenchPage.Current?.SwitchSection("apidocs");
 
-        // ==================== Tab 1: Zhimei IM Connector Actions ====================
+        // =========================================================================
+        // Tab 1: Production Interface Startup & Config Actions
+        // =========================================================================
 
         private void SaveConnectorConfig_Click(object sender, RoutedEventArgs e)
         {
@@ -352,7 +553,7 @@ namespace Client.Pages
 
             cfgSvc.Save();
             RefreshUiState();
-            WorkbenchPage.Current?.ShowToast($"✓ 已保存连接器配置至 config.json（licence={ConnectorConfigService.MaskSecret(local.ConnectorKey)}）");
+            WorkbenchPage.Current?.ShowToast($"✓ 已保存接口配置至 config.json（licence={ConnectorConfigService.MaskSecret(local.ConnectorKey)}）");
         }
 
         private void RestoreDefaultEndpoints_Click(object sender, RoutedEventArgs e)
@@ -431,6 +632,7 @@ namespace Client.Pages
             if (AppServices.ZhimeiConnector.IsRunning)
             {
                 AppServices.ZhimeiConnector.Stop("user_clicked_stop");
+                AppServices.MockImServer.Stop();
             }
             else
             {
@@ -438,6 +640,7 @@ namespace Client.Pages
                 AppServices.ZhimeiConnector.Start();
             }
             RefreshUiState();
+            RefreshSimUiState();
         }
 
         private async void ManualImSyncButton_Click(object sender, RoutedEventArgs e)
@@ -465,7 +668,7 @@ namespace Client.Pages
             string joined = string.Join(Environment.NewLine, _imLogs);
             if (Win32WindowHelper.SetClipboardUnicodeText(joined))
             {
-                WorkbenchPage.Current?.ShowToast($"✓ 已复制 {_imLogs.Count} 条连接器日志");
+                WorkbenchPage.Current?.ShowToast($"✓ 已复制 {_imLogs.Count} 条接口日志");
             }
         }
 
@@ -485,6 +688,7 @@ namespace Client.Pages
 
             var (ok, msg) = await AppServices.WeComSync.SwitchPrimaryAccountAsync(target.AccountId);
             RefreshUiState();
+            PopulateSimTargets();
             WorkbenchPage.Current?.ShowToast(ok ? $"✓ 已将企微主企业切换为「{target.CorpName}」" : msg, isError: !ok);
         }
 
@@ -497,8 +701,8 @@ namespace Client.Pages
                 await Task.WhenAll(
                     AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: true),
                     AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true));
-                PopulateTaskBGroupsFromActiveReader();
                 RefreshUiState();
+                PopulateSimTargets();
                 WorkbenchPage.Current?.ShowToast("✓ 双端只读快照已刷新");
             }
             finally
@@ -507,192 +711,403 @@ namespace Client.Pages
             }
         }
 
-        // ==================== Tab 2: Quick Downlink & Task A/B Verification ====================
+        // =========================================================================
+        // Tab 2: Simulation Test System (Start/Stop, Commands, Upstream, Downlink)
+        // =========================================================================
 
-        private void PickQuickDownImage_Click(object sender, RoutedEventArgs e)
+        private string SelectedSimPlatform =>
+            ((SimPlatformCombo?.SelectedItem as ComboBoxItem)?.Tag as string) == "wechat_work" ? "wechat_work" : "wechat";
+
+        private void SimPlatformCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            string? path = Win32WindowHelper.PickImageFilePath(AppServices.MainWindowHandle);
-            if (string.IsNullOrWhiteSpace(path)) return;
-            _quickDownMediaPath = path;
-            _quickDownMediaIsAudio = false;
-            QuickDownMediaPathBox.Text = $"[图片] {path}";
+            if (!_isInitializingUi) PopulateSimTargets();
         }
 
-        private void PickQuickDownAudio_Click(object sender, RoutedEventArgs e)
+        private void SimStartStopButton_Click(object sender, RoutedEventArgs e)
         {
-            string? path = Win32WindowHelper.PickAudioFilePath(AppServices.MainWindowHandle);
-            if (string.IsNullOrWhiteSpace(path)) return;
-            _quickDownMediaPath = path;
-            _quickDownMediaIsAudio = true;
-            QuickDownMediaPathBox.Text = $"[语音] {path}";
-        }
-
-        private void ClearQuickDownMedia_Click(object sender, RoutedEventArgs e)
-        {
-            _quickDownMediaPath = string.Empty;
-            _quickDownMediaIsAudio = false;
-            QuickDownMediaPathBox.Text = string.Empty;
-        }
-
-        private async void RunQuickDownButton_Click(object sender, RoutedEventArgs e)
-        {
-            string target = QuickDownTargetBox.Text.Trim();
-            string text = QuickDownTextBox.Text.Trim();
-            if (string.IsNullOrWhiteSpace(target))
+            if (AppServices.MockImServer.IsRunning)
             {
-                WorkbenchPage.Current?.ShowToast("请先输入目标联系人或群聊名称 / ID", isError: true);
-                return;
+                AppServices.ZhimeiConnector.Stop("user_stopped_simulation");
+                AppServices.MockImServer.Stop();
+                WorkbenchPage.Current?.ShowToast("已停止本地模拟测试系统");
             }
-            if (string.IsNullOrWhiteSpace(text) && string.IsNullOrWhiteSpace(_quickDownMediaPath))
+            else
             {
-                WorkbenchPage.Current?.ShowToast("请填写消息文案或选择一张图片/一段语音", isError: true);
-                return;
-            }
-
-            bool isWeCom = ((QuickDownPlatformCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "wecom";
-            bool isGroup = ((QuickDownTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group";
-
-            RunQuickDownButton.IsEnabled = false;
-            QuickDownStatusText.Text = "正在通过统一 OCR 管线模拟下行发送（按 ESC 中止）...";
-            try
-            {
-                var res = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
+                if (!AppServices.MockImServer.Start(out string err))
                 {
-                    Platform = isWeCom ? ImPlatform.WeCom : ImPlatform.WeChat,
-                    IsGroup = isGroup,
-                    TargetId = target,
-                    SearchKey = target,
-                    DisplayName = target,
-                    CorpName = isWeCom ? (AppServices.WeComSync.ActiveReader?.SelfCorpName ?? string.Empty) : string.Empty,
-                    Text = text,
-                    FilePaths = !_quickDownMediaIsAudio && !string.IsNullOrWhiteSpace(_quickDownMediaPath) ? [_quickDownMediaPath] : [],
-                    VoiceAudioPath = _quickDownMediaIsAudio && !string.IsNullOrWhiteSpace(_quickDownMediaPath) ? _quickDownMediaPath : null,
-                    AutoSend = true,
-                    VerifyWal = true,
-                    CallerTag = "TEST-DOWNLINK"
-                });
-
-                QuickDownStatusText.Text = res.Success
-                    ? $"✓ 发送成功（{res.ElapsedMs} ms）：{res.Message}"
-                    : $"✕ 发送失败：{res.Message}";
-                WorkbenchPage.Current?.ShowToast(res.Success ? $"✓ {res.Message}" : res.Message, isError: !res.Success);
+                    WorkbenchPage.Current?.ShowToast(err, isError: true);
+                    return;
+                }
+                string plat = SelectedSimPlatform;
+                AppServices.ZhimeiConnector.StartSimulated(
+                    AppServices.MockImServer.WsUrl,
+                    AppServices.MockImServer.HttpBaseUrl,
+                    plat);
+                WorkbenchPage.Current?.ShowToast($"✓ 已启动本地模拟接入（{(plat == "wechat_work" ? "企业微信" : "个人微信")}），等待自动握手与初始同步...");
             }
-            catch (Exception ex)
-            {
-                QuickDownStatusText.Text = $"✕ 异常：{ex.Message}";
-                WorkbenchPage.Current?.ShowToast($"模拟下行异常：{ex.Message}", isError: true);
-            }
-            finally
-            {
-                RunQuickDownButton.IsEnabled = true;
-            }
+            RefreshUiState();
+            RefreshSimUiState();
         }
 
-        private async void RunTaskAButton_Click(object sender, RoutedEventArgs e)
+        private async void SimCmdProfile_Click(object sender, RoutedEventArgs e)
         {
-            RunTaskAButton.IsEnabled = false;
-            TaskAReportText.Text = "正在解密并核查个人微信 4.x 与企业微信双端群成员原生 ID、分类及好友关联...";
-            try
-            {
-                var report = await ConnectorVerificationService.RunTaskAGroupMemberAuditAsync(forceRefresh: true);
-                _lastTaskAMarkdown = report.MarkdownSummary;
-                TaskAReportText.Text = report.MarkdownSummary;
-                PopulateTaskBGroupsFromActiveReader();
-                RefreshUiState();
-                WorkbenchPage.Current?.ShowToast("✓ 任务 A 双端群成员核查完成");
-            }
-            catch (Exception ex)
-            {
-                TaskAReportText.Text = $"任务 A 执行失败：{ex.Message}";
-                WorkbenchPage.Current?.ShowToast($"任务 A 失败：{ex.Message}", isError: true);
-            }
-            finally
-            {
-                RunTaskAButton.IsEnabled = true;
-            }
+            var (ok, msg) = await AppServices.MockImServer.PushSystemCommandAsync("sync_account_profile");
+            WorkbenchPage.Current?.ShowToast(msg, isError: !ok);
         }
 
-        private void CopyTaskAReportButton_Click(object sender, RoutedEventArgs e)
+        private async void SimCmdGroups_Click(object sender, RoutedEventArgs e)
         {
-            if (string.IsNullOrWhiteSpace(_lastTaskAMarkdown))
-            {
-                WorkbenchPage.Current?.ShowToast("请先点击「运行核查」生成报告", isError: true);
-                return;
-            }
-            if (Win32WindowHelper.SetClipboardUnicodeText(_lastTaskAMarkdown))
-            {
-                WorkbenchPage.Current?.ShowToast("✓ 已复制脱敏任务 A 实测报告（Markdown）");
-            }
+            var (ok, msg) = await AppServices.MockImServer.PushSystemCommandAsync("sync_group_list");
+            WorkbenchPage.Current?.ShowToast(msg, isError: !ok);
         }
 
-        private async void ReloadTaskBGroupsButton_Click(object sender, RoutedEventArgs e)
+        private async void SimCmdContacts_Click(object sender, RoutedEventArgs e)
         {
-            await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true);
-            PopulateTaskBGroupsFromActiveReader();
-            WorkbenchPage.Current?.ShowToast($"✓ 已刷新个人微信群列表（共 {_taskBGroups.Count} 个，其中企微外部群 {_taskBGroups.Count(g => g.IsWeComGroup)} 个）");
+            var (ok, msg) = await AppServices.MockImServer.PushSystemCommandAsync("sync_contacts");
+            WorkbenchPage.Current?.ShowToast(msg, isError: !ok);
         }
 
-        private void PopulateTaskBGroupsFromActiveReader()
+        private async void SimCmdMembers_Click(object sender, RoutedEventArgs e)
         {
-            var reader = AppServices.WeChat4Sync.ActiveReader;
-            _taskBGroups = reader is null
-                ? []
-                : reader.Groups
-                    .OrderByDescending(g => g.IsWeComGroup)
-                    .ThenByDescending(g => g.HasWeComMembers)
-                    .ThenByDescending(g => g.LastMessageTime)
-                    .ToList();
-
-            TaskBGroupCombo.Items.Clear();
-            foreach (var g in _taskBGroups)
+            string groupId = string.Empty;
+            if (((SimDownTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group" &&
+                !string.IsNullOrWhiteSpace(SimDownTargetIdBox.Text))
             {
-                string tag = g.IsWeComGroup ? "[企微外部群 @im.chatroom] " : g.HasWeComMembers ? "[含企微成员] " : "[普通群] ";
-                TaskBGroupCombo.Items.Add($"{tag}{g.GroupName} ({g.MemberCount}人) — {g.Username}");
+                groupId = SimDownTargetIdBox.Text.Trim();
             }
-        }
-
-        private void TaskBGroupCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            int idx = TaskBGroupCombo.SelectedIndex;
-            if (idx >= 0 && idx < _taskBGroups.Count)
+            else if (((SimUpTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group" &&
+                     !string.IsNullOrWhiteSpace(SimUpTargetIdBox.Text))
             {
-                TaskBTargetInputBox.Text = _taskBGroups[idx].Username;
+                groupId = SimUpTargetIdBox.Text.Trim();
             }
-        }
-
-        private async void RunTaskBProbeButton_Click(object sender, RoutedEventArgs e)
-        {
-            string target = TaskBTargetInputBox.Text.Trim();
-            if (string.IsNullOrWhiteSpace(target))
+            else
             {
-                WorkbenchPage.Current?.ShowToast("请先选择或填写要测试的个人微信群名 / 群 ID", isError: true);
+                // Auto-pick first group of active platform for convenience
+                var firstGroup = BuildTargetOptions(SelectedSimPlatform, isGroup: true).FirstOrDefault();
+                groupId = firstGroup?.ExternalId ?? string.Empty;
+            }
+
+            if (string.IsNullOrWhiteSpace(groupId))
+            {
+                WorkbenchPage.Current?.ShowToast("请先在下方选择一个群聊或输入群 ID（如 xxx@chatroom / R:xxx）", isError: true);
                 return;
             }
 
-            RunTaskBProbeButton.IsEnabled = false;
-            TaskBResultText.Text = $"正在对「{target}」执行任务 B 模拟下行定位与发送（随时按 ESC 中止）...";
+            var (ok, msg) = await AppServices.MockImServer.PushSystemCommandAsync("sync_group_members", groupId);
+            WorkbenchPage.Current?.ShowToast(msg, isError: !ok);
+        }
+
+        private async void ReloadSimTargets_Click(object sender, RoutedEventArgs e)
+        {
+            await Task.WhenAll(
+                AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true),
+                AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: true));
+            PopulateSimTargets();
+            WorkbenchPage.Current?.ShowToast("✓ 已刷新测试目标列表");
+        }
+
+        private void PopulateSimTargets()
+        {
+            if (SimUpTargetCombo is null || SimDownTargetCombo is null) return;
+            string plat = SelectedSimPlatform;
+            bool upIsGroup = ((SimUpTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group";
+            bool downIsGroup = ((SimDownTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group";
+
+            _isInitializingUi = true;
             try
             {
-                var res = await ConnectorVerificationService.RunTaskBWeComGroupSendProbeAsync(
-                    groupUsernameOrName: target,
-                    testText: TaskBMessageBox.Text,
-                    optionalAtMemberName: TaskBAtMemberBox.Text);
+                _simUpTargetOptions = BuildTargetOptions(plat, upIsGroup);
+                FillTargetCombo(SimUpTargetCombo, _simUpTargetOptions);
 
-                TaskBResultText.Text =
-                    $"判定结果：{res.StageDiagnosis}\n" +
-                    $"数据库命中：{(res.FoundInDb ? "是" : "否")} | 群 ID：{(string.IsNullOrWhiteSpace(res.GroupUsername) ? "--" : res.GroupUsername)} | 群类型：{(res.IsWeComGroup ? "企微外部群(@im.chatroom)" : res.HasWeComMembers ? "含企微成员群" : "普通微信群")}\n" +
-                    $"成员数：{res.MemberCount} | 成员快照完整：{(res.IsFullSnapshot ? "是" : "否")} | WAL 落库确权：{(res.VerifiedWal ? "已确认" : "待人工核对")} | 耗时：{res.ElapsedMs} ms\n" +
-                    $"执行明细：{res.DetailMessage}";
-                WorkbenchPage.Current?.ShowToast(res.SendSuccess ? "✓ 任务 B 模拟下行已发出" : "任务 B 未能发出，请查看诊断结论", isError: !res.SendSuccess);
-            }
-            catch (Exception ex)
-            {
-                TaskBResultText.Text = $"任务 B 执行异常：{ex.Message}";
+                _simDownTargetOptions = BuildTargetOptions(plat, downIsGroup);
+                FillTargetCombo(SimDownTargetCombo, _simDownTargetOptions);
             }
             finally
             {
-                RunTaskBProbeButton.IsEnabled = true;
+                _isInitializingUi = false;
             }
+        }
+
+        private static List<SimTargetOption> BuildTargetOptions(string platform, bool isGroup)
+        {
+            var list = new List<SimTargetOption>();
+            if (platform == "wechat_work")
+            {
+                var r = AppServices.WeComSync.ActiveReader;
+                if (r is not null)
+                {
+                    if (isGroup)
+                    {
+                        foreach (var g in r.Groups.OrderByDescending(x => x.LastMessageTime).Take(120))
+                        {
+                            string tag = g.IsExternalGroup ? "[外部群] " : "[内部群] ";
+                            list.Add(new SimTargetOption(g.ConversationId, $"{tag}{g.DisplayName} ({g.Members.Count}人)", true));
+                        }
+                    }
+                    else
+                    {
+                        foreach (var u in r.Users.Take(150))
+                        {
+                            string tag = u.IsExternal ? "[外部] " : "[内部] ";
+                            list.Add(new SimTargetOption(u.UserId, $"{tag}{u.DisplayName} ({u.UserId})", false));
+                        }
+                    }
+                }
+            }
+            else
+            {
+                var r = AppServices.WeChat4Sync.ActiveReader;
+                if (r is not null)
+                {
+                    if (isGroup)
+                    {
+                        foreach (var g in r.Groups
+                            .OrderByDescending(x => x.IsWeComGroup)
+                            .ThenByDescending(x => x.LastMessageTime)
+                            .Take(120))
+                        {
+                            string tag = g.IsWeComGroup ? "[企微外部群] " : g.HasWeComMembers ? "[含企微成员] " : "[微信群] ";
+                            list.Add(new SimTargetOption(g.Username, $"{tag}{g.GroupName} ({g.MemberCount}人)", true));
+                        }
+                    }
+                    else
+                    {
+                        foreach (var f in r.Friends.Take(150))
+                        {
+                            string tag = f.IsWeComContact ? "[企微好友] " : "";
+                            list.Add(new SimTargetOption(f.Username, $"{tag}{f.DisplayName} ({f.Username})", false));
+                        }
+                    }
+                }
+            }
+            return list;
+        }
+
+        private static void FillTargetCombo(ComboBox combo, List<SimTargetOption> options)
+        {
+            combo.Items.Clear();
+            foreach (var opt in options)
+            {
+                combo.Items.Add(opt.DisplayLabel);
+            }
+        }
+
+        private void SimUpTargetTypeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isInitializingUi) return;
+            PopulateSimTargets();
+        }
+
+        private void SimUpTargetCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isInitializingUi) return;
+            int idx = SimUpTargetCombo.SelectedIndex;
+            if (idx >= 0 && idx < _simUpTargetOptions.Count)
+            {
+                SimUpTargetIdBox.Text = _simUpTargetOptions[idx].ExternalId;
+            }
+        }
+
+        private void SimUpContentTypeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (SimUpTextBox is null || SimUpMediaRow is null) return;
+            string ct = ((SimUpContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "text";
+            bool isText = ct == "text";
+            SimUpTextBox.Visibility = isText ? Visibility.Visible : Visibility.Collapsed;
+            SimUpMediaRow.Visibility = isText ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void PickSimUpFile_Click(object sender, RoutedEventArgs e)
+        {
+            string ct = ((SimUpContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "file";
+            string? path = ct switch
+            {
+                "image" => Win32WindowHelper.PickImageFilePath(AppServices.MainWindowHandle),
+                "audio" => Win32WindowHelper.PickAudioFilePath(AppServices.MainWindowHandle),
+                _ => Win32WindowHelper.PickAnyFilePath(AppServices.MainWindowHandle)
+            };
+            if (string.IsNullOrWhiteSpace(path)) return;
+            _simUpMediaPath = path;
+            SimUpMediaPathBox.Text = path;
+        }
+
+        private void ClearSimUpFile_Click(object sender, RoutedEventArgs e)
+        {
+            _simUpMediaPath = string.Empty;
+            SimUpMediaPathBox.Text = string.Empty;
+        }
+
+        private async void SendSimUpButton_Click(object sender, RoutedEventArgs e)
+        {
+            string targetId = SimUpTargetIdBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(targetId))
+            {
+                targetId = ((SimUpTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group"
+                    ? "sim_group_demo@chatroom"
+                    : "sim_customer_demo";
+                SimUpTargetIdBox.Text = targetId;
+            }
+
+            string targetType = ((SimUpTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "person";
+            string senderType = ((SimUpSenderTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "customer";
+            string contentType = ((SimUpContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "text";
+
+            SendSimUpButton.IsEnabled = false;
+            SimUpResultText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
+            SimUpResultText.Text = "正在封装上行协议帧并发送至模拟 IM 服务端...";
+            try
+            {
+                var (ok, msg) = await AppServices.ZhimeiConnector.SendSimulatedUpstreamMessageAsync(
+                    externalId: targetId,
+                    targetType: targetType,
+                    contentType: contentType,
+                    textContent: SimUpTextBox.Text,
+                    localFilePath: contentType == "text" ? null : _simUpMediaPath,
+                    senderType: senderType);
+
+                SimUpResultText.Foreground = (Brush)Application.Current.Resources[ok ? "SuccessTextBrush" : "DangerTextBrush"];
+                SimUpResultText.Text = ok ? $"✓ {msg}" : $"✕ {msg}";
+                WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
+            }
+            catch (Exception ex)
+            {
+                SimUpResultText.Foreground = (Brush)Application.Current.Resources["DangerTextBrush"];
+                SimUpResultText.Text = $"✕ 上行测试异常：{ex.Message}";
+                WorkbenchPage.Current?.ShowToast($"上行测试异常：{ex.Message}", isError: true);
+            }
+            finally
+            {
+                RefreshSimUiState();
+            }
+        }
+
+        private void SimDownTargetTypeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (SimDownAtBox is null || SimDownAtCol is null) return;
+            bool isGroup = ((SimDownTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) == "group";
+            SimDownAtBox.Visibility = isGroup ? Visibility.Visible : Visibility.Collapsed;
+            SimDownAtCol.Width = isGroup ? new GridLength(165) : new GridLength(0);
+            if (!_isInitializingUi) PopulateSimTargets();
+        }
+
+        private void SimDownTargetCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isInitializingUi) return;
+            int idx = SimDownTargetCombo.SelectedIndex;
+            if (idx >= 0 && idx < _simDownTargetOptions.Count)
+            {
+                SimDownTargetIdBox.Text = _simDownTargetOptions[idx].ExternalId;
+            }
+        }
+
+        private void SimDownContentTypeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (SimDownTextBox is null || SimDownMediaRow is null) return;
+            string ct = ((SimDownContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "text";
+            bool isText = ct == "text";
+            SimDownTextBox.Visibility = isText ? Visibility.Visible : Visibility.Collapsed;
+            SimDownMediaRow.Visibility = isText ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void PickSimDownFile_Click(object sender, RoutedEventArgs e)
+        {
+            string ct = ((SimDownContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "file";
+            string? path = ct switch
+            {
+                "image" => Win32WindowHelper.PickImageFilePath(AppServices.MainWindowHandle),
+                "audio" => Win32WindowHelper.PickAudioFilePath(AppServices.MainWindowHandle),
+                _ => Win32WindowHelper.PickAnyFilePath(AppServices.MainWindowHandle)
+            };
+            if (string.IsNullOrWhiteSpace(path)) return;
+            _simDownMediaPath = path;
+            SimDownMediaPathBox.Text = path;
+        }
+
+        private void ClearSimDownFile_Click(object sender, RoutedEventArgs e)
+        {
+            _simDownMediaPath = string.Empty;
+            SimDownMediaPathBox.Text = string.Empty;
+        }
+
+        private async void SendSimDownButton_Click(object sender, RoutedEventArgs e)
+        {
+            string targetId = SimDownTargetIdBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(targetId))
+            {
+                WorkbenchPage.Current?.ShowToast("请先选择或填写下行目标联系人 / 群聊 ID 或名称", isError: true);
+                return;
+            }
+
+            string targetType = ((SimDownTargetTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "person";
+            string contentType = ((SimDownContentTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "text";
+            var atList = new List<string>();
+            if (targetType == "group" && !string.IsNullOrWhiteSpace(SimDownAtBox.Text))
+            {
+                foreach (string part in SimDownAtBox.Text.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string s = part.Trim();
+                    if (!string.IsNullOrWhiteSpace(s)) atList.Add(s);
+                }
+            }
+
+            SendSimDownButton.IsEnabled = false;
+            SimDownResultText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
+            SimDownResultText.Text = "模拟服务端正在通过 WS 下发任务（按 ESC 可中止 OCR 发送）...";
+            try
+            {
+                var (ok, origId, msg) = await AppServices.MockImServer.PushDownlinkMessageAsync(
+                    externalId: targetId,
+                    targetType: targetType,
+                    contentType: contentType,
+                    textContent: SimDownTextBox.Text,
+                    localMediaFilePath: contentType == "text" ? null : _simDownMediaPath,
+                    atList: atList);
+
+                if (ok)
+                {
+                    _lastPendingDownlinkId = origId;
+                    SimDownResultText.Foreground = (Brush)Application.Current.Resources["BrandPrimaryBrush"];
+                    SimDownResultText.Text = $"⏳ 已下发 {origId}，等待连接器执行 OCR 发送并回执...";
+                    WorkbenchPage.Current?.ShowToast($"已下发下行测试任务 {origId}");
+                }
+                else
+                {
+                    SimDownResultText.Foreground = (Brush)Application.Current.Resources["DangerTextBrush"];
+                    SimDownResultText.Text = $"✕ {msg}";
+                    WorkbenchPage.Current?.ShowToast(msg, isError: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                SimDownResultText.Foreground = (Brush)Application.Current.Resources["DangerTextBrush"];
+                SimDownResultText.Text = $"✕ 下发异常：{ex.Message}";
+                WorkbenchPage.Current?.ShowToast($"模拟下发异常：{ex.Message}", isError: true);
+            }
+            finally
+            {
+                RefreshSimUiState();
+            }
+        }
+
+        private void CopySelectedPacketJson_Click(object sender, RoutedEventArgs e)
+        {
+            string json = SelectedPacketJsonText.Text;
+            if (string.IsNullOrWhiteSpace(json) || json == "{}")
+            {
+                WorkbenchPage.Current?.ShowToast("当前没有可复制的协议报文", isError: true);
+                return;
+            }
+            if (Win32WindowHelper.SetClipboardUnicodeText(json))
+            {
+                WorkbenchPage.Current?.ShowToast("✓ 已复制选中协议报文 JSON");
+            }
+        }
+
+        private void ClearSimTraffic_Click(object sender, RoutedEventArgs e)
+        {
+            AppServices.MockImServer.ClearTraffic();
+            _allSimTraffic.Clear();
+            ApplySimTrafficFilter(autoSelectLatest: false);
         }
     }
 }

@@ -27,7 +27,9 @@
 
 ### 5. 智美 IM 连接器、内置协议文档与统一外发管线
 - **唯一 OCR/RPA 外发入口 (`ImOutboundService`)**：智美 IM WebSocket 下行、双端自动回复与 4 个聊天页全部经由统一调度中心与全局唯一桌面互斥锁执行，彻底移除历史 8989/8990 本地双端口中转，消除多套适配逻辑与并发抢鼠键冲突。
-- **智美 IM 直连 (`ConnectorBridgePage`)**：支持机构级 `org_preset.json` + 员工账号级 `config.json`（`connector_key`）二级授权、账号绑定校验、端点连通性检测、心跳保活与断线重连、文件上传/下行收发（微信下行 `audio` 自动发原生语音条）、统一 OCR 下行模拟测试台、Task A/B 验证台、托盘静默运行与 Windows 锁屏/RDP 保护。
+- **智美 IM 接口服务 (`ConnectorBridgePage`)**：精简为**「接口启动」**与**「模拟测试系统」**两大板块：
+  - **接口启动**：支持机构级 `org_preset.json` + 员工账号级 `config.json`（`connector_key`）二级授权、账号绑定校验、端点测连通、心跳保活与断线重连、企微主企业切换、实时脱敏日志、托盘静默运行与锁屏/RDP 保护。
+  - **模拟测试系统**：内置零依赖本地环回模拟智美 IM 服务端（`LocalMockImServerService`，支持 WebSocket + `/files/upload` + 媒体下载），不改动正式 `config.json` 即可一键模拟接入，完整联调服务端同步指令、上行文本/图片/语音/文件上报与 ACK、下行文本/图片/语音/文件/@群成员 OCR 发送与送达回执，并提供实时协议抓包与 JSON 检查器。
 - **内置接口文档 (`ApiDocsPage`)**：左侧「接口 → 接口文档」提供 8 章完整智美 IM 直连协议速查（鉴权错误码、信封心跳、上行消息、联系人/群同步、平台事件、下行回执与文件上传），支持关键词搜索与一键复制 JSON / Markdown。
 
 ---
@@ -101,7 +103,7 @@ weixinORC/
 │   └── Services/
 │       ├── WeChat4Db/               # 微信 4.x SQLCipher4 只读解密、WAL 合并与媒体/SILK 解码
 │       ├── WeComDb/                 # 企业微信 4.x/5.x 多企业只读解密与会话解析
-│       ├── ZhimeiConnector/         # 智美 IM WS 协议、二级配置与联调验证服务
+│       ├── ZhimeiConnector/         # 智美 IM WS 协议、二级配置与内置模拟 IM 测试服务端
 │       ├── ImOutboundService.cs     # 全局唯一 OCR/RPA 下行与外发调度中心（单互斥锁）
 │       ├── AutoReplyAgentService.cs # 本地多模态自动回复 Agent（独立生图/TTS/离线语音）
 │       ├── VirtualAudioVoiceService.cs # 内置声卡加载、默认麦自动切回、灌流与麦克风录音

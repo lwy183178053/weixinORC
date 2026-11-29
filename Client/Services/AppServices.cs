@@ -16,6 +16,7 @@ namespace Client.Services
         public static WeChat4SyncService WeChat4Sync { get; } = new();
         public static WeComSyncService WeComSync { get; } = new();
         public static ZhimeiImConnectorService ZhimeiConnector { get; } = new();
+        public static LocalMockImServerService MockImServer { get; } = new();
         public static SystemTrayService Tray { get; } = new();
         public static GroupAutoReplyService GroupAutoReply { get; } = new();
         public static AutoReplyAgentService AutoReplyAgent { get; } = new();

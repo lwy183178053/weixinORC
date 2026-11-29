@@ -211,6 +211,12 @@ namespace Client.Services
                 "音频文件 (*.wav;*.mp3;*.m4a;*.silk;*.amr;*.ogg;*.aac;*.wma)\0*.wav;*.mp3;*.m4a;*.silk;*.amr;*.ogg;*.aac;*.wma\0所有文件 (*.*)\0*.*\0\0",
                 "选择要发送为微信语音的音频文件");
 
+        internal static string? PickAnyFilePath(nint ownerHwnd) =>
+            PickFilePath(
+                ownerHwnd,
+                "所有文件 (*.*)\0*.*\0常用文档 (*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.txt;*.zip)\0*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.txt;*.zip\0图片文件 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0\0",
+                "选择要测试发送的本地文件");
+
         internal static string? PickExecutableFilePath(nint ownerHwnd) =>
             PickFilePath(
                 ownerHwnd,

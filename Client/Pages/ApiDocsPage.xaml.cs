@@ -772,6 +772,8 @@ namespace Client.Pages
                 "downlink", "07", "下行指令与发送回执", "IM → OCR → 回执",
                 "服务端向连接器下发 type=message 下行指令后，本机通过单一串行网关 ImOutboundService 自动定位微信/企微窗口完成发送，并回传 message_connector_sent 或 message_connector_failed。",
                 [
+                    "单一全局 RPA 串行网关：下行发送、自动回复与工作台手发共享唯一锁，杜绝键鼠/剪贴板互踩。",
+                    "桌面状态与草稿防呆：检测到 Windows 锁屏/RDP 断开时自动暂停；目标输入框存在人工未发送草稿时自动跳过绝不覆盖。",
                     "文本支持群内真实 @（at_list 自动反查群成员昵称并在输入框触发 @ 弹窗 OCR 核验）。",
                     "图片/文件/视频先下载至本地临时目录，通过剪贴板 CF_HDROP 粘贴发送并做 WAL 落库确权。",
                     "语音 (content_type=audio)：个人微信 4.x 就绪内置 VB-CABLE 虚拟声卡时自动临时切麦→灌流→发原生绿色语音条→还原原麦克风；企微或无虚拟声卡自动降级发音频文件。"

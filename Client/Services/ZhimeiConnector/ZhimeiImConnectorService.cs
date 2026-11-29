@@ -80,10 +80,15 @@ namespace Client.Services.ZhimeiConnector
         private bool _hasSentInitialReady;
         private bool _lastReportedReady;
         private string _lastReportedReadyReason = string.Empty;
+        private string _simWsUrl = string.Empty;
+        private string _simHttpBaseUrl = string.Empty;
+        private string _simPlatform = "wechat";
         private bool _disposed;
 
         public ConnectorConfigService Config { get; } = new();
 
+        public bool IsSimulationMode { get; private set; }
+        public bool IsUsingOfflineMockIdentity { get; private set; }
         public ImConnectorState State { get; private set; } = ImConnectorState.Stopped;
         public bool IsRunning => State is not (ImConnectorState.Stopped or ImConnectorState.AuthBlocked);
         public string ConnectorId { get; private set; } = string.Empty;
@@ -102,13 +107,19 @@ namespace Client.Services.ZhimeiConnector
         public long DownlinkExecutedCount { get; private set; }
         public long DownlinkFailedCount { get; private set; }
 
+        private string EffectiveRunPlatform => IsSimulationMode ? _simPlatform : Config.EffectivePlatform;
+        private string EffectiveRunWsUrl => IsSimulationMode ? _simWsUrl : Config.EffectiveImWsUrl;
+        private string EffectiveRunHttpBaseUrl => IsSimulationMode ? _simHttpBaseUrl : Config.EffectiveImHttpBaseUrl;
+        private string EffectiveRunConnectorKey => IsSimulationMode ? "sim_local_test_key" : Config.Local.ConnectorKey;
+        private string EffectiveRunOrgLicence => IsSimulationMode ? "sim_local_org_key" : Config.EffectiveOrgLicence;
+
         public string StateText => State switch
         {
             ImConnectorState.Stopped => "已停止",
             ImConnectorState.CheckingAccount => "检测登录账号中...",
-            ImConnectorState.Connecting => "连接智美 IM 中...",
+            ImConnectorState.Connecting => IsSimulationMode ? "连接模拟 IM 中..." : "连接智美 IM 中...",
             ImConnectorState.Authenticating => "授权校验中...",
-            ImConnectorState.Running => "运行中（已连智美 IM）",
+            ImConnectorState.Running => IsSimulationMode ? "模拟联调中（本地模拟 IM）" : "运行中（已连智美 IM）",
             ImConnectorState.PausedByEnvironment => "已暂停（桌面锁屏/窗口不可用）",
             ImConnectorState.AuthBlocked => "授权拦截已停用",
             ImConnectorState.Reconnecting => "断线重连中...",
@@ -154,6 +165,11 @@ namespace Client.Services.ZhimeiConnector
 
         public void Start()
         {
+            if (IsSimulationMode)
+            {
+                Stop("switch_to_production");
+            }
+
             lock (_lifecycleLock)
             {
                 if (_disposed) return;
@@ -168,6 +184,10 @@ namespace Client.Services.ZhimeiConnector
                     return;
                 }
 
+                IsSimulationMode = false;
+                IsUsingOfflineMockIdentity = false;
+                _simWsUrl = string.Empty;
+                _simHttpBaseUrl = string.Empty;
                 LastError = string.Empty;
                 BoundPlatform = Config.EffectivePlatform;
                 _wxBaselineReady = false;
@@ -186,6 +206,201 @@ namespace Client.Services.ZhimeiConnector
                 _ = Task.Run(() => RunMainReconnectLoopAsync(ct), ct);
             }
         }
+
+        public void StartSimulated(string wsUrl, string httpBaseUrl, string platform)
+        {
+            if (IsRunning)
+            {
+                Stop("switch_to_simulation");
+            }
+
+            lock (_lifecycleLock)
+            {
+                if (_disposed) return;
+                if (_runCts is not null && !_runCts.IsCancellationRequested) return;
+
+                IsSimulationMode = true;
+                IsUsingOfflineMockIdentity = false;
+                _simWsUrl = (wsUrl ?? string.Empty).Trim();
+                _simHttpBaseUrl = (httpBaseUrl ?? string.Empty).Trim().TrimEnd('/');
+                _simPlatform = ConnectorConfigService.NormalizePlatform(platform);
+                LastError = string.Empty;
+                BoundPlatform = _simPlatform;
+                _wxBaselineReady = false;
+                _wxSessionWatermark.Clear();
+                _wxGroupSnapshots.Clear();
+                _runCts = new CancellationTokenSource();
+                var ct = _runCts.Token;
+
+                AppServices.WeComSync.EventDetected -= OnWeComEventDetected;
+                AppServices.WeComSync.EventDetected += OnWeComEventDetected;
+
+                SetState(ImConnectorState.CheckingAccount);
+                AddLog("INFO", "SIM",
+                    $"启动本地模拟接入联调（平台={BoundPlatform}，目标={_simWsUrl}，不修改生产 config.json）");
+
+                _ = Task.Run(() => RunMainReconnectLoopAsync(ct), ct);
+            }
+        }
+
+        public async Task<(bool Ok, string Message)> SendSimulatedUpstreamMessageAsync(
+            string externalId,
+            string targetType,
+            string contentType,
+            string textContent,
+            string? localFilePath,
+            string senderType,
+            string? senderExternalId = null,
+            IReadOnlyList<string>? atList = null,
+            CancellationToken ct = default)
+        {
+            if (!IsSimulationMode)
+            {
+                return (false, "仅允许在「模拟测试系统」模式下发送模拟上行消息，避免污染正式生产服务端。");
+            }
+            var ws = _activeSocket;
+            if (ws is null || ws.State != WebSocketState.Open || State != ImConnectorState.Running)
+            {
+                return (false, "模拟连接器尚未建连成功，请先启动模拟接入。");
+            }
+
+            string cleanExt = (externalId ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(cleanExt))
+            {
+                return (false, "请选择或填写会话目标 ID（external_id）。");
+            }
+
+            string cleanTargetType = string.Equals(targetType, "group", StringComparison.OrdinalIgnoreCase) ? "group" : "person";
+            string cleanContentType = (contentType ?? "text").Trim().ToLowerInvariant();
+            if (cleanContentType is not ("text" or "image" or "audio" or "file" or "video"))
+            {
+                cleanContentType = "text";
+            }
+
+            string finalContent = (textContent ?? string.Empty).Trim();
+            ImUploadFileResult? uploaded = null;
+
+            if (cleanContentType != "text")
+            {
+                if (string.IsNullOrWhiteSpace(localFilePath) || !File.Exists(localFilePath))
+                {
+                    return (false, $"当前上行类型为 {cleanContentType}，请先选择一个本地测试文件。");
+                }
+                byte[] bytes = await File.ReadAllBytesAsync(localFilePath, ct);
+                string fileName = Path.GetFileName(localFilePath);
+                uploaded = await UploadFileBytesAsync(bytes, fileName, GuessUploadMime(fileName), ct);
+                if (!uploaded.Success)
+                {
+                    return (false, $"模拟上行文件上传失败：{uploaded.ErrorMessage}");
+                }
+                finalContent = uploaded.FileUrl;
+            }
+            else if (string.IsNullOrWhiteSpace(finalContent))
+            {
+                return (false, "请输入要模拟上行的文本消息内容。");
+            }
+
+            string cleanSenderType = string.Equals(senderType, "user", StringComparison.OrdinalIgnoreCase) ? "user" : "customer";
+            string msgId = $"sim_up_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+
+            // Best-effort attach real local contact_info if available for realistic payload
+            Action<Utf8JsonWriter>? writeContact = null;
+            if (cleanTargetType == "person")
+            {
+                if (BoundPlatform == "wechat_work")
+                {
+                    var peer = AppServices.WeComSync.ActiveReader?.FindUser(cleanExt);
+                    if (peer is not null)
+                    {
+                        writeContact = w =>
+                        {
+                            w.WriteStartObject();
+                            w.WriteString("name", peer.Name);
+                            w.WriteString("remark", peer.Remark);
+                            w.WriteString("notes", peer.Description);
+                            w.WriteString("avatar_url", peer.AvatarUrl);
+                            w.WriteString("phone", peer.Phone);
+                            w.WriteNumber("gender", peer.Gender);
+                            w.WriteEndObject();
+                        };
+                    }
+                }
+                else
+                {
+                    var peer = AppServices.WeChat4Sync.ActiveReader?.FindContact(cleanExt);
+                    if (peer is not null)
+                    {
+                        writeContact = w =>
+                        {
+                            w.WriteStartObject();
+                            w.WriteString("name", peer.NickName);
+                            w.WriteString("remark", peer.Remark);
+                            w.WriteString("notes", peer.Description);
+                            w.WriteString("avatar_url", peer.AvatarUrl);
+                            w.WriteString("phone", peer.Phone);
+                            w.WriteNumber("gender", peer.Gender == "男" ? 1 : peer.Gender == "女" ? 2 : 0);
+                            w.WriteEndObject();
+                        };
+                    }
+                }
+            }
+
+            byte[] frame = ZhimeiImProtocol.BuildUpstreamMessage(
+                externalId: cleanExt,
+                targetType: cleanTargetType,
+                content: finalContent,
+                contentType: cleanContentType,
+                thirdPartyMsgId: msgId,
+                senderType: cleanSenderType,
+                senderExternalId: cleanTargetType == "group" ? (string.IsNullOrWhiteSpace(senderExternalId) ? "sim_member_001" : senderExternalId.Trim()) : null,
+                atList: atList,
+                timestamp: DateTimeOffset.UtcNow,
+                writeContactInfo: writeContact,
+                writeContentAttributes: uploaded is null || !uploaded.Success ? null : w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteString("file_url", uploaded.FileUrl);
+                    w.WriteString("original_filename", uploaded.OriginalFilename);
+                    w.WriteNumber("file_size", uploaded.FileSize);
+                    w.WriteString("file_category", uploaded.FileCategory);
+                    w.WriteEndObject();
+                },
+                writeExtra: w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteBoolean("simulated_test", true);
+                    w.WriteString("platform", BoundPlatform);
+                    w.WriteEndObject();
+                },
+                connectorId: ConnectorId,
+                thirdAccountId: ActiveThirdAccountId);
+
+            if (!await SendWsFrameSafeAsync(ws, frame, ct))
+            {
+                return (false, "发送模拟上行 WebSocket 帧失败。");
+            }
+
+            UpstreamSentCount++;
+            AddLog("OK", "SIM-UP", $"已发送模拟上行消息 id={msgId} ({cleanContentType}) -> {cleanTargetType}:{cleanExt}");
+            StateChanged?.Invoke();
+            return (true, uploaded is not null
+                ? $"已上传文件并推送模拟上行消息 {msgId}，请查看下方抓包与服务端 ACK。"
+                : $"已推送模拟上行消息 {msgId}，请查看下方抓包与服务端 ACK。");
+        }
+
+        private static string GuessUploadMime(string fileName) =>
+            Path.GetExtension(fileName).ToLowerInvariant() switch
+            {
+                ".jpg" or ".jpeg" => "image/jpeg",
+                ".png" => "image/png",
+                ".gif" => "image/gif",
+                ".wav" => "audio/wav",
+                ".mp3" => "audio/mpeg",
+                ".m4a" => "audio/mp4",
+                ".mp4" => "video/mp4",
+                ".pdf" => "application/pdf",
+                _ => "application/octet-stream"
+            };
 
         public void Stop(string reason = "connector_stopped")
         {
@@ -220,9 +435,16 @@ namespace Client.Services.ZhimeiConnector
             try { cts?.Cancel(); } catch { }
             try { cts?.Dispose(); } catch { }
 
+            bool wasSim = IsSimulationMode;
+            IsSimulationMode = false;
+            IsUsingOfflineMockIdentity = false;
             ConnectorId = string.Empty;
             LastPingRttMs = -1;
             _lastReportedReady = false;
+            if (wasSim && AppServices.MockImServer.IsRunning)
+            {
+                try { AppServices.MockImServer.Stop(); } catch { }
+            }
             SetState(ImConnectorState.Stopped);
             AddLog("INFO", "SYS", $"连接器已停止（{reason}）。");
         }
@@ -289,9 +511,9 @@ namespace Client.Services.ZhimeiConnector
                         }
                     }
 
-                    // Step 2: Optional independent pre-auth HTTP check (if configured by client)
-                    int effectiveThirdAccountId = Config.Local.ThirdAccountId;
-                    string preAuthUrl = Config.EffectivePreAuthHttpUrl;
+                    // Step 2: Optional independent pre-auth HTTP check (skipped in local simulation mode)
+                    int effectiveThirdAccountId = IsSimulationMode ? 99001 : Config.Local.ThirdAccountId;
+                    string preAuthUrl = IsSimulationMode ? string.Empty : Config.EffectivePreAuthHttpUrl;
                     if (!string.IsNullOrWhiteSpace(preAuthUrl))
                     {
                         var pre = await RunOptionalPreAuthHttpAsync(preAuthUrl, identity, BoundAccountAvatarUrl, ct);
@@ -316,14 +538,14 @@ namespace Client.Services.ZhimeiConnector
                     // Step 3: Open WebSocket & authenticate (Chapter 3.1)
                     SetState(attempt == 0 ? ImConnectorState.Connecting : ImConnectorState.Reconnecting);
                     string fullWsUrl = ZhimeiImProtocol.BuildAuthWebSocketUrl(
-                        baseWsUrl: Config.EffectiveImWsUrl,
+                        baseWsUrl: EffectiveRunWsUrl,
                         thirdAccountId: effectiveThirdAccountId,
-                        connectorKey: Config.Local.ConnectorKey,
+                        connectorKey: EffectiveRunConnectorKey,
                         thirdPartyUserId: BoundAccountId,
                         platform: BoundPlatform,
                         version: Config.OrgPreset.ConnectorVersion,
                         connectorInstanceId: Config.Local.ConnectorInstanceId,
-                        orgLicence: Config.EffectiveOrgLicence,
+                        orgLicence: EffectiveRunOrgLicence,
                         orgLicenceFieldName: Config.OrgPreset.OrgLicenceFieldName,
                         avatarUrl: BoundAccountAvatarUrl,
                         avatarFieldName: Config.OrgPreset.AvatarFieldName);
@@ -361,15 +583,18 @@ namespace Client.Services.ZhimeiConnector
                         continue;
                     }
 
-                    // Auth succeeded! Persist binding metadata cleanly
+                    // Auth succeeded! Persist binding metadata cleanly (never overwrite production config.json in simulation mode)
                     attempt = 0;
                     ConnectorId = auth.ConnectorId;
                     ActiveThirdAccountId = auth.ThirdAccountId > 0 ? auth.ThirdAccountId : effectiveThirdAccountId;
-                    if (ActiveThirdAccountId > 0) Config.Local.ThirdAccountId = ActiveThirdAccountId;
-                    Config.Local.LastBoundThirdPartyUserId = BoundAccountId;
-                    Config.Local.LastBoundDisplayName = BoundAccountName;
-                    Config.Local.LastBoundAvatarUrl = BoundAccountAvatarUrl;
-                    Config.Save();
+                    if (!IsSimulationMode)
+                    {
+                        if (ActiveThirdAccountId > 0) Config.Local.ThirdAccountId = ActiveThirdAccountId;
+                        Config.Local.LastBoundThirdPartyUserId = BoundAccountId;
+                        Config.Local.LastBoundDisplayName = BoundAccountName;
+                        Config.Local.LastBoundAvatarUrl = BoundAccountAvatarUrl;
+                        Config.Save();
+                    }
 
                     lock (_lifecycleLock) _activeSocket = ws;
                     _lastPongReceivedUtc = DateTimeOffset.UtcNow;
@@ -497,7 +722,8 @@ namespace Client.Services.ZhimeiConnector
 
         private async Task<PlatformIdentity> CollectCurrentPlatformIdentityAsync(CancellationToken ct)
         {
-            string platform = Config.EffectivePlatform;
+            string platform = EffectiveRunPlatform;
+            PlatformIdentity resolved;
             if (platform == "wechat_work")
             {
                 int pid = WeComPaths.GetPrimaryWXWorkPid();
@@ -505,24 +731,27 @@ namespace Client.Services.ZhimeiConnector
                 var reader = AppServices.WeComSync.ActiveReader;
                 if (reader is null || string.IsNullOrWhiteSpace(reader.AccountId))
                 {
-                    return new PlatformIdentity(false, platform, "", "", "", null, pid,
+                    resolved = new PlatformIdentity(false, platform, "", "", "", null, pid,
                         pid > 0 ? "企业微信已运行，但尚未读取到已登录账号资料（请等待加载或刷新）。" : "未检测到运行中的企业微信（WXWork.exe），请先登录企业微信。");
                 }
-                if (pid <= 0)
+                else if (pid <= 0)
                 {
-                    return new PlatformIdentity(false, platform, reader.AccountId, reader.SelfUser?.DisplayName ?? reader.AccountId,
+                    resolved = new PlatformIdentity(false, platform, reader.AccountId, reader.SelfUser?.DisplayName ?? reader.AccountId,
                         reader.SelfUser?.AvatarUrl ?? string.Empty, null, 0,
                         "未检测到运行中的企业微信进程，请先启动并登录企业微信。");
                 }
-                return new PlatformIdentity(
-                    true,
-                    platform,
-                    reader.AccountId,
-                    reader.SelfUser?.DisplayName ?? reader.AccountId,
-                    reader.SelfUser?.AvatarUrl ?? string.Empty,
-                    null,
-                    pid,
-                    "OK");
+                else
+                {
+                    resolved = new PlatformIdentity(
+                        true,
+                        platform,
+                        reader.AccountId,
+                        reader.SelfUser?.DisplayName ?? reader.AccountId,
+                        reader.SelfUser?.AvatarUrl ?? string.Empty,
+                        null,
+                        pid,
+                        "OK");
+                }
             }
             else
             {
@@ -530,35 +759,60 @@ namespace Client.Services.ZhimeiConnector
                 int pid = procs.Count > 0 ? procs[0].Pid : 0;
                 if (pid <= 0)
                 {
-                    return new PlatformIdentity(false, platform, "", "", "", null, 0,
+                    resolved = new PlatformIdentity(false, platform, "", "", "", null, 0,
                         "未检测到运行中的个人微信进程（Weixin.exe），请先登录个人微信。");
                 }
-
-                var snap = await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false, ct: ct);
-                var reader = AppServices.WeChat4Sync.ActiveReader;
-                if (!snap.Success || reader is null || string.IsNullOrWhiteSpace(reader.SelfWxid))
+                else
                 {
-                    return new PlatformIdentity(false, platform, "", "", "", null, pid,
-                        $"个人微信已运行 (PID={pid})，但尚未解析到登录账号 wx_id：{snap.ErrorMessage}");
-                }
+                    var snap = await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false, ct: ct);
+                    var reader = AppServices.WeChat4Sync.ActiveReader;
+                    if (!snap.Success || reader is null || string.IsNullOrWhiteSpace(reader.SelfWxid))
+                    {
+                        resolved = new PlatformIdentity(false, platform, "", "", "", null, pid,
+                            $"个人微信已运行 (PID={pid})，但尚未解析到登录账号 wx_id：{snap.ErrorMessage}");
+                    }
+                    else
+                    {
+                        string avatarUrl = reader.SelfContact?.AvatarUrl ?? string.Empty;
+                        byte[]? avatarBytes = null;
+                        if (string.IsNullOrWhiteSpace(avatarUrl))
+                        {
+                            try { avatarBytes = await reader.TryGetAvatarBytesAsync(reader.SelfWxid, ct); } catch { }
+                        }
 
-                string avatarUrl = reader.SelfContact?.AvatarUrl ?? string.Empty;
-                byte[]? avatarBytes = null;
-                if (string.IsNullOrWhiteSpace(avatarUrl))
-                {
-                    try { avatarBytes = await reader.TryGetAvatarBytesAsync(reader.SelfWxid, ct); } catch { }
+                        resolved = new PlatformIdentity(
+                            true,
+                            platform,
+                            reader.SelfWxid,
+                            reader.SelfContact?.DisplayName ?? reader.SelfWxid,
+                            avatarUrl,
+                            avatarBytes,
+                            pid,
+                            "OK");
+                    }
                 }
-
-                return new PlatformIdentity(
-                    true,
-                    platform,
-                    reader.SelfWxid,
-                    reader.SelfContact?.DisplayName ?? reader.SelfWxid,
-                    avatarUrl,
-                    avatarBytes,
-                    pid,
-                    "OK");
             }
+
+            if (resolved.Found)
+            {
+                IsUsingOfflineMockIdentity = false;
+                return resolved;
+            }
+
+            // In simulation mode, fall back gracefully to a protocol-only mock identity when desktop WeChat/WeCom isn't running
+            if (IsSimulationMode)
+            {
+                IsUsingOfflineMockIdentity = true;
+                string fallbackId = !string.IsNullOrWhiteSpace(resolved.ThirdPartyUserId)
+                    ? resolved.ThirdPartyUserId
+                    : (platform == "wechat_work" ? "sim_wecom_user_001" : "sim_wxid_local_001");
+                string fallbackName = !string.IsNullOrWhiteSpace(resolved.DisplayName)
+                    ? $"{resolved.DisplayName}（离线模拟）"
+                    : (platform == "wechat_work" ? "模拟企微测试号（未运行企微）" : "模拟微信测试号（未运行微信）");
+                return new PlatformIdentity(true, platform, fallbackId, fallbackName, resolved.AvatarUrl, null, 0, "SIM_OFFLINE");
+            }
+
+            return resolved;
         }
 
         private async Task<(bool Allowed, int ThirdAccountId, bool IsFatal, string Message)> RunOptionalPreAuthHttpAsync(
@@ -806,7 +1060,13 @@ namespace Client.Services.ZhimeiConnector
             var identity = await CollectCurrentPlatformIdentityAsync(ct);
             TargetProcessPid = identity.Pid;
 
-            // 1. Check if WeChat/WeCom exited
+            // 1. Check if WeChat/WeCom exited (or pure protocol simulation when client not running)
+            if (IsSimulationMode && IsUsingOfflineMockIdentity)
+            {
+                EnvironmentStatusText = "纯协议模拟模式（未检测到桌面微信/企微；协议收发正常，真机 OCR 下行需先登录客户端）";
+                await EmitReadyStateIfNeededAsync(ws, ready: false, reason: "sim_client_not_running", ct);
+                return;
+            }
             if (!identity.Found)
             {
                 EnvironmentStatusText = identity.Message;
@@ -1779,7 +2039,7 @@ namespace Client.Services.ZhimeiConnector
                 return new ImUploadFileResult { Success = false, ErrorMessage = $"文件超过上限 {Config.Local.MaxUploadFileMb} MB" };
             }
 
-            string uploadUrl = Config.EffectiveImHttpBaseUrl + "/files/upload";
+            string uploadUrl = EffectiveRunHttpBaseUrl + "/files/upload";
             try
             {
                 using var form = new MultipartFormDataContent();

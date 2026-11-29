@@ -48,6 +48,7 @@ namespace Client
                 _isClosed = true;
                 AppServices.ZhimeiConnector.StateChanged -= OnConnectorStateChangedForTray;
                 try { AppServices.ZhimeiConnector.Dispose(); } catch { }
+                try { AppServices.MockImServer.Dispose(); } catch { }
                 try { AppServices.Tray.Dispose(); } catch { }
                 try { AppServices.WeComSync.Dispose(); } catch { }
                 try { VoicePlaybackService.Shared.Dispose(); } catch { }

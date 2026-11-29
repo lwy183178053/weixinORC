@@ -5,7 +5,6 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-    xmlns:models="using:Client.Models"
     mc:Ignorable="d">
 
     <Grid Background="{StaticResource AppCanvasBgBrush}">
@@ -35,7 +34,7 @@
                                 <TextBlock x:Name="StatusBadgeText" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="检测中" />
                             </Border>
                         </StackPanel>
-                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="个人微信与企业微信实时状态与同步控制" />
+                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="启动即自动监听个人微信与企业微信实时消息" />
                     </StackPanel>
                 </StackPanel>
 
@@ -49,18 +48,6 @@
                         FontSize="12"
                         Style="{StaticResource DangerOutlineButtonStyle}"
                         Visibility="Collapsed" />
-                    <Button
-                        x:Name="SyncBothButton"
-                        Height="32"
-                        Padding="14,0"
-                        Click="SyncBothButton_Click"
-                        FontSize="12"
-                        Style="{StaticResource PrimaryVioletButtonStyle}">
-                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                            <FontIcon FontSize="12.5" Foreground="#FFFFFF" Glyph="&#xE895;" />
-                            <TextBlock Text="刷新同步双端" />
-                        </StackPanel>
-                    </Button>
                 </StackPanel>
             </Grid>
         </Border>
@@ -108,15 +95,6 @@
                                             </StackPanel>
                                         </Border>
                                     </StackPanel>
-
-                                    <ToggleSwitch
-                                        x:Name="AutoWatchToggle"
-                                        MinWidth="0"
-                                        HorizontalAlignment="Right"
-                                        VerticalAlignment="Center"
-                                        OffContent="暂停"
-                                        OnContent="监听中"
-                                        Toggled="AutoWatchToggle_Toggled" />
                                 </Grid>
 
                                 <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
@@ -201,15 +179,6 @@
                                             </StackPanel>
                                         </Border>
                                     </StackPanel>
-
-                                    <ToggleSwitch
-                                        x:Name="WeComWatchToggle"
-                                        MinWidth="0"
-                                        HorizontalAlignment="Right"
-                                        VerticalAlignment="Center"
-                                        OffContent="暂停"
-                                        OnContent="监听中"
-                                        Toggled="WeComWatchToggle_Toggled" />
                                 </Grid>
 
                                 <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
@@ -234,8 +203,7 @@
 
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                                         <TextBlock x:Name="WeComPrimaryNameText" FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="等待识别企业微信" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock x:Name="WeComPrimarySubText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="自动读取本机企业微信全部企业空间" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock x:Name="WeComCorpsSummaryText" FontSize="11" Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock x:Name="WeComPrimarySubText" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="登录电脑企业微信后自动识别并监听" TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
                                 </Grid>
 
@@ -265,159 +233,7 @@
                         </Border>
                     </Grid>
 
-                    <!-- Row 2: Side-by-Side Account & Enterprise Directories -->
-                    <Grid ColumnSpacing="14">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
-
-                        <!-- Left: Linked Personal WeChat Accounts -->
-                        <Border
-                            Grid.Column="0"
-                            Background="{StaticResource AppSurfaceBrush}"
-                            BorderBrush="{StaticResource AppBorderBrush}"
-                            BorderThickness="1"
-                            CornerRadius="10">
-                            <Grid>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
-
-                                <Border Grid.Row="0" Padding="14,10" BorderBrush="{StaticResource AppBorderSubtleBrush}" BorderThickness="0,0,0,1">
-                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <FontIcon FontSize="13" Foreground="{StaticResource SuccessTextBrush}" Glyph="&#xE77B;" />
-                                        <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="已关联个人微信号" />
-                                        <Border Padding="6,1" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="8">
-                                            <TextBlock x:Name="LinkedAccountsCountText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="0" />
-                                        </Border>
-                                    </StackPanel>
-                                </Border>
-
-                                <Grid Grid.Row="1">
-                                    <TextBlock
-                                        x:Name="EmptyAccountsHint"
-                                        Margin="14,18"
-                                        HorizontalAlignment="Center"
-                                        FontSize="12"
-                                        Foreground="{StaticResource TextMutedBrush}"
-                                        Text="暂未关联个人微信账号，点击右上角「刷新同步双端」即可自动登记。"
-                                        TextAlignment="Center"
-                                        TextWrapping="Wrap" />
-
-                                    <ListView
-                                        x:Name="LinkedAccountsListView"
-                                        MaxHeight="220"
-                                        Padding="10,6"
-                                        SelectionMode="None"
-                                        Visibility="Collapsed">
-                                        <ListView.ItemContainerTransitions>
-                                            <TransitionCollection />
-                                        </ListView.ItemContainerTransitions>
-                                        <ListView.ItemContainerStyle>
-                                            <Style TargetType="ListViewItem">
-                                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                                <Setter Property="Padding" Value="0,3" />
-                                                <Setter Property="MinHeight" Value="0" />
-                                            </Style>
-                                        </ListView.ItemContainerStyle>
-                                        <ListView.ItemTemplate>
-                                            <DataTemplate x:DataType="models:WeChatAccountDto">
-                                                <Border Padding="10,8" Background="{StaticResource AppSurfaceAltBrush}" BorderBrush="{StaticResource AppBorderSubtleBrush}" BorderThickness="1" CornerRadius="8">
-                                                    <Grid ColumnSpacing="10">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="34" />
-                                                            <ColumnDefinition Width="*" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <Border Grid.Column="0" Width="34" Height="34" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="7">
-                                                            <Grid>
-                                                                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="13" FontWeight="Bold" Foreground="{StaticResource BrandPrimaryBrush}" Text="{x:Bind AvatarInitial}" Visibility="{x:Bind AvatarInitialVisibility, Mode=OneWay}" />
-                                                                <Image Source="{x:Bind AvatarImage, Mode=OneWay}" Stretch="UniformToFill" Visibility="{x:Bind AvatarImageVisibility, Mode=OneWay}" />
-                                                            </Grid>
-                                                        </Border>
-                                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-                                                            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                                                <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="{x:Bind DisplayName}" TextTrimming="CharacterEllipsis" />
-                                                                <Border Padding="5,1" Background="{x:Bind StatusBadgeBgBrush, Mode=OneWay}" CornerRadius="6">
-                                                                    <TextBlock FontSize="10" FontWeight="SemiBold" Foreground="{x:Bind StatusBadgeFgBrush, Mode=OneWay}" Text="{x:Bind StatusLabel}" />
-                                                                </Border>
-                                                            </StackPanel>
-                                                            <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind CountsSummary}" TextTrimming="CharacterEllipsis" />
-                                                        </StackPanel>
-                                                    </Grid>
-                                                </Border>
-                                            </DataTemplate>
-                                        </ListView.ItemTemplate>
-                                    </ListView>
-                                </Grid>
-                            </Grid>
-                        </Border>
-
-                        <!-- Right: Discovered WeCom Enterprise Spaces -->
-                        <Border
-                            Grid.Column="1"
-                            Background="{StaticResource AppSurfaceBrush}"
-                            BorderBrush="{StaticResource AppBorderBrush}"
-                            BorderThickness="1"
-                            CornerRadius="10">
-                            <Grid>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
-
-                                <Border Grid.Row="0" Padding="14,10" BorderBrush="{StaticResource AppBorderSubtleBrush}" BorderThickness="0,0,0,1">
-                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <FontIcon FontSize="13" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE731;" />
-                                        <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="已识别企业微信空间" />
-                                        <Border Padding="6,1" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="8">
-                                            <TextBlock x:Name="WeComCorpsCountText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="0" />
-                                        </Border>
-                                    </StackPanel>
-                                </Border>
-
-                                <Grid Grid.Row="1">
-                                    <TextBlock
-                                        x:Name="EmptyWeComCorpsHint"
-                                        Margin="14,18"
-                                        HorizontalAlignment="Center"
-                                        FontSize="12"
-                                        Foreground="{StaticResource TextMutedBrush}"
-                                        Text="暂未读取到企业微信空间，确认企业微信已登录后点击右上角「刷新同步双端」。"
-                                        TextAlignment="Center"
-                                        TextWrapping="Wrap" />
-
-                                    <ListView
-                                        x:Name="WeComCorpsListView"
-                                        MaxHeight="220"
-                                        Padding="10,6"
-                                        SelectionMode="None"
-                                        Visibility="Collapsed">
-                                        <ListView.ItemContainerTransitions>
-                                            <TransitionCollection />
-                                        </ListView.ItemContainerTransitions>
-                                        <ListView.ItemContainerStyle>
-                                            <Style TargetType="ListViewItem">
-                                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                                <Setter Property="Padding" Value="0,3" />
-                                                <Setter Property="MinHeight" Value="0" />
-                                            </Style>
-                                        </ListView.ItemContainerStyle>
-                                        <ListView.ItemTemplate>
-                                            <DataTemplate x:DataType="x:String">
-                                                <Border Padding="10,8" Background="{StaticResource AppSurfaceAltBrush}" BorderBrush="{StaticResource AppBorderSubtleBrush}" BorderThickness="1" CornerRadius="8">
-                                                    <TextBlock FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" Text="{x:Bind}" TextWrapping="Wrap" />
-                                                </Border>
-                                            </DataTemplate>
-                                        </ListView.ItemTemplate>
-                                    </ListView>
-                                </Grid>
-                            </Grid>
-                        </Border>
-                    </Grid>
-
-                    <!-- Row 3: Auto-Accept WeChat Friend Requests (OCR + Win32 RPA) -->
+                    <!-- Row 2: Auto-Accept WeChat Friend Requests (OCR + Win32 RPA) -->
                     <Border
                         Padding="18,15"
                         Background="{StaticResource AppSurfaceBrush}"
@@ -455,19 +271,6 @@
                                 </StackPanel>
 
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                    <Button
-                                        x:Name="RunAutoAcceptNowButton"
-                                        Height="30"
-                                        Padding="12,0"
-                                        Click="RunAutoAcceptNowButton_Click"
-                                        FontSize="12"
-                                        Style="{StaticResource SecondaryOutlineButtonStyle}"
-                                        ToolTipService.ToolTip="立即唤起电脑微信，通过 OCR 检查「新的朋友」并自动同意申请">
-                                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                            <FontIcon FontSize="11.5" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE768;" />
-                                            <TextBlock Text="立即检测并同意" />
-                                        </StackPanel>
-                                    </Button>
                                     <ToggleSwitch
                                         x:Name="AutoAcceptFriendToggle"
                                         MinWidth="0"

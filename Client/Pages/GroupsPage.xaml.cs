@@ -26,7 +26,6 @@ namespace Client.Pages
         private readonly ObservableCollection<ChatBubbleItem> _currentMessages = [];
         private readonly ObservableCollection<GroupMemberDto> _currentMembers = [];
         private readonly List<GroupMemberDto> _allCurrentMembers = [];
-        private readonly HashSet<long> _locallyDeletedMessageIds = [];
         private PendingChatImage? _pendingChatImage;
         private CancellationTokenSource? _chatImageHydrationCts;
         private CancellationTokenSource? _groupAvatarHydrationCts;
@@ -35,7 +34,6 @@ namespace Client.Pages
         private long _handledSyncRevision = -1;
         private int _unreadNewMessagesCount;
         private bool _isGroupMultiSelectMode;
-        private bool _isMultiSelectMode;
         private long _nextOlderMessageCursor;
         private bool _isLoadingOlderMessages;
 
@@ -72,10 +70,6 @@ namespace Client.Pages
             AppServices.GroupAutoReply.GroupAutoReplyToggled += OnExternalGroupAutoReplyToggled;
             ApplyLiveSessionStatesToGroups();
             SyncAutoReplyStatesFromService();
-            if (AppServices.WeChat4Sync.KnownAccounts.Count == 0 && AppServices.Backend.IsAuthenticated)
-            {
-                _ = AppServices.WeChat4Sync.RefreshMonitoredCountsAsync();
-            }
             ChatPageSharedHelper.AttachScrollNearBottomWatcher(MessagesListView, ClearNewMessagesJumpHint);
         }
 
@@ -206,34 +200,6 @@ namespace Client.Pages
             {
                 await LoadGroupMembersAsync(_selectedGroup);
                 await RefreshGroupMessagesIncrementallyAsync(_selectedGroup);
-            }
-        }
-
-        private async void SyncActiveGroupsNowButton_Click(object sender, RoutedEventArgs e)
-        {
-            SyncActiveGroupsNowButton.IsEnabled = false;
-            try
-            {
-                ShowDetailStatus("正在同步已导入群聊的最新群消息、群成员与群头像...");
-                var (ok, msg, _) = await AppServices.WeChat4Sync.SyncImportedTargetsAsync(
-                    syncCustomers: false,
-                    syncGroups: true);
-                _handledSyncRevision = AppServices.WeChat4Sync.SyncRevision;
-                await RefreshAfterSyncAsync();
-                if (!ok)
-                {
-                    ShowDetailStatus(msg, isError: true);
-                    return;
-                }
-                ShowDetailStatus($"✓ {msg}");
-            }
-            catch (Exception ex)
-            {
-                ShowDetailStatus($"同步群聊失败：{ex.Message}", isError: true);
-            }
-            finally
-            {
-                SyncActiveGroupsNowButton.IsEnabled = true;
             }
         }
 
@@ -454,7 +420,6 @@ namespace Client.Pages
 
         private async Task ActivateSelectedGroupAsync(GroupDto? selected)
         {
-            SetMultiSelectMode(false);
             ClearPendingChatImage();
             ClearNewMessagesJumpHint();
             if (MemberSearchBox is not null && !string.IsNullOrEmpty(MemberSearchBox.Text))
@@ -484,7 +449,6 @@ namespace Client.Pages
                 _currentMessages.Clear();
                 _nextOlderMessageCursor = 0;
                 LoadOlderMessagesBar.Visibility = Visibility.Collapsed;
-                MultiSelectMessagesButton.IsEnabled = false;
                 EmptyChatTitle.Text = "暂无群聊记录";
                 EmptyChatHint.Visibility = Visibility.Visible;
             }
@@ -588,35 +552,26 @@ namespace Client.Pages
                 return;
             }
 
-            string ownerWeChatLabel = !string.IsNullOrWhiteSpace(g.OwnerWxid)
-                ? AppServices.WeChat4Sync.ResolveAccountDisplayName(g.OwnerWxid)
-                : string.Empty;
-
             ActiveGroupTitle.Text = g.DisplayTitleWithCount;
-            string ownerMetaSuffix = (AppServices.WeChat4Sync.KnownAccounts.Count >= 2 && !string.IsNullOrWhiteSpace(ownerWeChatLabel))
-                ? $" · 所属微信：{ownerWeChatLabel}"
-                : string.Empty;
             ActiveGroupMeta.Text = string.IsNullOrWhiteSpace(g.Note)
-                ? $"群组 ID #{g.Id} · 成员 {g.MemberCount} 人" + (!string.IsNullOrWhiteSpace(g.MyNickname) ? $" · 我在本群：{g.MyNickname}" : "") + ownerMetaSuffix
-                : g.Note + ownerMetaSuffix;
+                ? $"成员 {g.MemberCount} 人" + (!string.IsNullOrWhiteSpace(g.MyNickname) ? $" · 我在本群：{g.MyNickname}" : "")
+                : g.Note;
 
             DetailAvatarText.Text = g.AvatarInitial;
             ApplyDetailGroupAvatarVisual(g);
             DetailHeaderNameText.Text = g.DisplayName;
             DetailHeaderCountText.Text = $"成员人数：{(g.MemberCount > 0 ? $"{g.MemberCount} 人" : "未填写")}";
-            DetailHeaderKeyText.Text = !string.IsNullOrWhiteSpace(g.MyNickname)
-                ? $"我在本群：{g.MyNickname}"
-                : $"群标识：{(string.IsNullOrWhiteSpace(g.GroupKey) ? "-" : g.GroupKey)}";
-            if (!string.IsNullOrWhiteSpace(ownerWeChatLabel))
+            if (!string.IsNullOrWhiteSpace(g.MyNickname))
             {
-                DetailHeaderOwnerWeChatText.Text = $"所属微信：{ownerWeChatLabel}";
-                DetailHeaderOwnerWeChatText.Visibility = Visibility.Visible;
+                DetailHeaderKeyText.Text = $"我在本群：{g.MyNickname}";
+                DetailHeaderKeyText.Visibility = Visibility.Visible;
             }
             else
             {
-                DetailHeaderOwnerWeChatText.Visibility = Visibility.Collapsed;
+                DetailHeaderKeyText.Text = string.Empty;
+                DetailHeaderKeyText.Visibility = Visibility.Collapsed;
             }
-            ViewMembersText.Text = string.IsNullOrWhiteSpace(g.MembersText) ? "暂无已建档成员，点击顶部「刷新同步」即可拉取群成员。" : g.MembersText;
+            ViewMembersText.Text = string.IsNullOrWhiteSpace(g.MembersText) ? "暂无已建档成员，待后台自动同步后将展示群成员。" : g.MembersText;
 
             if (!string.IsNullOrWhiteSpace(g.Announcement))
             {
@@ -630,16 +585,15 @@ namespace Client.Pages
 
             UpdateGroupWelcomeSummaryUi(g);
 
-            DetailGroupKeyMetaText.Text = $"group_key: {(string.IsNullOrWhiteSpace(g.GroupKey) ? $"#{g.Id}" : g.GroupKey)}";
             if (string.IsNullOrWhiteSpace(g.Note))
             {
                 ViewGroupNoteText.Text = string.Empty;
-                ViewGroupNoteText.Visibility = Visibility.Collapsed;
+                ViewGroupNoteCard.Visibility = Visibility.Collapsed;
             }
             else
             {
-                ViewGroupNoteText.Text = $"备注：{g.Note}";
-                ViewGroupNoteText.Visibility = Visibility.Visible;
+                ViewGroupNoteText.Text = g.Note;
+                ViewGroupNoteCard.Visibility = Visibility.Visible;
             }
         }
 
@@ -1086,7 +1040,7 @@ namespace Client.Pages
             else if (!hasAny && _selectedGroup is not null)
             {
                 ViewMembersText.Text = string.IsNullOrWhiteSpace(_selectedGroup.MembersText)
-                    ? "暂无已建档成员，点击顶部「刷新同步」即可拉取群成员。"
+                    ? "暂无已建档成员，待后台自动同步后将展示群成员。"
                     : _selectedGroup.MembersText;
             }
         }
@@ -1284,13 +1238,11 @@ namespace Client.Pages
             if (_selectedGroup?.Id != group.Id) return;
 
             _currentMessages.Clear();
-            SetMultiSelectMode(false);
 
             if (!res.IsSuccess || res.Data is null)
             {
                 EmptyChatTitle.Text = $"加载群消息失败：{res.ErrorMessage}";
                 EmptyChatHint.Visibility = Visibility.Visible;
-                MultiSelectMessagesButton.IsEnabled = false;
                 return;
             }
 
@@ -1299,7 +1251,6 @@ namespace Client.Pages
 
             foreach (var m in res.Data.Items.AsEnumerable().Reverse())
             {
-                if (_locallyDeletedMessageIds.Contains(m.Id)) continue;
                 _currentMessages.Add(BuildGroupBubbleItem(m));
             }
 
@@ -1340,8 +1291,6 @@ namespace Client.Pages
 
             foreach (var m in res.Data.Items.AsEnumerable().Reverse())
             {
-                if (_locallyDeletedMessageIds.Contains(m.Id)) continue;
-
                 if (existingById.TryGetValue(m.Id, out var existing))
                 {
                     if (!string.IsNullOrWhiteSpace(m.Content) && !string.Equals(existing.Content, m.Content, StringComparison.Ordinal))
@@ -1433,8 +1382,7 @@ namespace Client.Pages
                 AudioUrl = m.AudioUrl,
                 VideoUrl = m.VideoUrl,
                 TimeLabel = m.TimeLabel,
-                IsOutgoing = m.IsOutgoing,
-                IsSelectionMode = _isMultiSelectMode
+                IsOutgoing = m.IsOutgoing
             };
         }
 
@@ -1464,7 +1412,7 @@ namespace Client.Pages
                     var olderBubbles = new List<ChatBubbleItem>();
                     foreach (var m in res.Data.Items.AsEnumerable().Reverse())
                     {
-                        if (_locallyDeletedMessageIds.Contains(m.Id) || existingIds.Contains(m.Id)) continue;
+                        if (existingIds.Contains(m.Id)) continue;
                         olderBubbles.Add(BuildGroupBubbleItem(m));
                     }
 
@@ -1545,7 +1493,7 @@ namespace Client.Pages
                 var olderBubbles = new List<ChatBubbleItem>();
                 foreach (var m in res.Data.Items.AsEnumerable().Reverse())
                 {
-                    if (_locallyDeletedMessageIds.Contains(m.Id) || existingIds.Contains(m.Id)) continue;
+                    if (existingIds.Contains(m.Id)) continue;
                     olderBubbles.Add(BuildGroupBubbleItem(m));
                 }
                 for (int i = 0; i < olderBubbles.Count; i++)
@@ -1587,80 +1535,31 @@ namespace Client.Pages
             bool hasMessages = _currentMessages.Count > 0;
             EmptyChatTitle.Text = $"「{groupName}」暂无群聊记录";
             EmptyChatHint.Visibility = hasMessages ? Visibility.Collapsed : Visibility.Visible;
-            MultiSelectMessagesButton.IsEnabled = hasMessages;
-            if (!hasMessages && _isMultiSelectMode)
-            {
-                SetMultiSelectMode(false);
-            }
-        }
-
-        private void SetMultiSelectMode(bool enabled)
-        {
-            _isMultiSelectMode = enabled;
-            MessagesListView.IsItemClickEnabled = enabled;
-            MessageMultiSelectBar.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
-            MultiSelectMessagesButton.Content = enabled ? "取消多选" : "多选";
-            foreach (var item in _currentMessages)
-            {
-                item.IsSelectionMode = enabled;
-                if (!enabled) item.IsSelected = false;
-            }
-            UpdateMultiSelectSummary();
-        }
-
-        private void UpdateMultiSelectSummary()
-        {
-            int selectedCount = _currentMessages.Count(m => m.IsSelected);
-            SelectedMessagesCountText.Text = $"已选 {selectedCount} 条消息";
-            DeleteSelectedMessagesButton.IsEnabled = selectedCount > 0;
-            DeleteSelectedMessagesButton.Content = selectedCount > 0 ? $"删除所选 ({selectedCount})" : "删除所选";
-            SelectAllMessagesButton.Content = _currentMessages.Count > 0 && selectedCount == _currentMessages.Count ? "取消全选" : "全选";
-        }
-
-        private void MultiSelectMessagesButton_Click(object sender, RoutedEventArgs e) =>
-            SetMultiSelectMode(!_isMultiSelectMode);
-
-        private void ExitMultiSelectButton_Click(object sender, RoutedEventArgs e) =>
-            SetMultiSelectMode(false);
-
-        private void SelectAllMessagesButton_Click(object sender, RoutedEventArgs e)
-        {
-            bool selectAll = _currentMessages.Any(m => !m.IsSelected);
-            foreach (var item in _currentMessages) item.IsSelected = selectAll;
-            UpdateMultiSelectSummary();
-        }
-
-        private void BubbleCheckBox_Click(object sender, RoutedEventArgs e) =>
-            UpdateMultiSelectSummary();
-
-        private void MessagesListView_ItemClick(object sender, ItemClickEventArgs e)
-        {
-            if (!_isMultiSelectMode || e.ClickedItem is not ChatBubbleItem item) return;
-            item.IsSelected = !item.IsSelected;
-            UpdateMultiSelectSummary();
         }
 
         private async void ChatBubbleImage_Click(object sender, RoutedEventArgs e)
         {
             if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            if (_isMultiSelectMode)
-            {
-                item.IsSelected = !item.IsSelected;
-                UpdateMultiSelectSummary();
-                return;
-            }
             await ChatPageSharedHelper.OpenBubbleImageViewerAsync(item, _selectedGroup?.DisplayName, "群聊图片");
         }
 
-        private void BubbleContextFlyout_Opening(object sender, object e) =>
-            ChatPageSharedHelper.ConfigureBubbleContextFlyout(sender);
+        private void BubbleBorder_ContextRequested(UIElement sender, ContextRequestedEventArgs args) =>
+            ChatPageSharedHelper.ShowBubbleContextMenu(
+                sender,
+                args,
+                onTranscribeVoiceAsync: TranscribeVoiceBubbleAsync,
+                onStatus: msg =>
+                {
+                    ComposerHintText.Text = msg;
+                    WorkbenchPage.Current?.ShowToast(msg, isError: msg.StartsWith("复制失败", StringComparison.Ordinal));
+                });
 
-        private async void TranscribeVoiceBubbleMenuItem_Click(object sender, RoutedEventArgs e)
+        private async Task TranscribeVoiceBubbleAsync(ChatBubbleItem item)
         {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
             var group = _selectedGroup;
             ComposerHintText.Text = "正在将语音转为文字...";
-            ComposerHintText.Text = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(
+            WorkbenchPage.Current?.ShowToast("正在将语音转为文字...");
+            string resultMsg = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(
                 item,
                 group is not null
                     ? async mergedContent =>
@@ -1676,157 +1575,8 @@ namespace Client.Pages
                             : (false, patchRes.ErrorMessage);
                     }
                     : null);
-        }
-
-        private async void EditBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            var group = _selectedGroup;
-            var res = await ChatBubbleEditorHelper.ShowAsync(
-                XamlRoot,
-                title: "编辑群聊消息",
-                primaryButtonText: "保存修改",
-                initialIsOutgoing: item.IsOutgoing,
-                initialContent: item.Content,
-                isGroupChat: true,
-                initialSenderName: item.SenderName,
-                initialImageUrl: item.ImageUrl,
-                initialImagePreview: item.BubbleImage,
-                initialImageBytes: item.BubbleImageBytes);
-            if (!res.Confirmed) return;
-
-            string finalImageUrl = res.ImageRemoved ? string.Empty : item.ImageUrl;
-            ImageSource? finalPreview = res.ImageRemoved ? null : item.BubbleImage;
-            byte[]? finalBytes = res.ImageRemoved ? null : item.BubbleImageBytes;
-
-            if (res.NewImageBytes is { Length: > 0 })
-            {
-                var upRes = await AppServices.Backend.UploadChatImageAsync(res.NewImageBytes);
-                if (!upRes.IsSuccess || upRes.Data is null || string.IsNullOrWhiteSpace(upRes.Data.ImageUrl))
-                {
-                    ComposerHintText.Text = $"上传图片失败：{upRes.ErrorMessage}";
-                    return;
-                }
-                finalImageUrl = upRes.Data.ImageUrl;
-                finalPreview = res.ImagePreview;
-                finalBytes = res.NewImageBytes;
-            }
-
-            item.IsOutgoing = res.IsOutgoing;
-            item.SenderName = res.SenderName;
-            item.Content = res.Content;
-            item.ImageUrl = finalImageUrl;
-            item.BubbleImageBytes = finalBytes;
-            item.BubbleImage = finalPreview;
-
-            if (item.Id > 0 && group is not null)
-            {
-                string dir = res.IsOutgoing ? "outgoing" : "incoming";
-                string senderName = res.IsOutgoing
-                    ? (AppServices.Backend.CurrentEmployee?.DisplayName ?? "我")
-                    : res.SenderName;
-                _ = await AppServices.Backend.UpdateGroupMessageAsync(group.Id, item.Id, senderName, dir, res.Content, finalImageUrl);
-            }
-            ComposerHintText.Text = "已修改该条群聊消息。";
-        }
-
-        private async void InsertAboveBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem anchor) return;
-            await InsertGroupBubbleRelativeToAsync(anchor, insertAfter: false);
-        }
-
-        private async void InsertBelowBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem anchor) return;
-            await InsertGroupBubbleRelativeToAsync(anchor, insertAfter: true);
-        }
-
-        private async Task InsertGroupBubbleRelativeToAsync(ChatBubbleItem anchor, bool insertAfter)
-        {
-            var group = _selectedGroup;
-            if (group is null) return;
-
-            var res = await ChatBubbleEditorHelper.ShowAsync(
-                XamlRoot,
-                title: insertAfter ? "在下方插入群聊消息" : "在上方插入群聊消息",
-                primaryButtonText: "确认插入",
-                initialIsOutgoing: anchor.IsOutgoing,
-                initialContent: string.Empty,
-                isGroupChat: true,
-                initialSenderName: anchor.SenderName);
-            if (!res.Confirmed) return;
-
-            int idx = _currentMessages.IndexOf(anchor);
-            if (idx < 0) return;
-
-            string uploadedUrl = string.Empty;
-            if (res.NewImageBytes is { Length: > 0 })
-            {
-                var upRes = await AppServices.Backend.UploadChatImageAsync(res.NewImageBytes);
-                if (upRes.IsSuccess && upRes.Data is not null)
-                {
-                    uploadedUrl = upRes.Data.ImageUrl;
-                }
-            }
-
-            string initial = !string.IsNullOrWhiteSpace(res.SenderName) ? res.SenderName[..1].ToUpperInvariant() : "群";
-            var newBubble = new ChatBubbleItem
-            {
-                Id = 0,
-                SenderName = res.SenderName,
-                SenderInitial = initial,
-                Content = res.Content,
-                ImageUrl = uploadedUrl,
-                BubbleImageBytes = res.NewImageBytes,
-                BubbleImage = res.ImagePreview,
-                TimeLabel = string.IsNullOrWhiteSpace(anchor.TimeLabel) ? DateTime.Now.ToString("HH:mm") : anchor.TimeLabel,
-                IsOutgoing = res.IsOutgoing,
-                IsSelectionMode = _isMultiSelectMode
-            };
-
-            _currentMessages.Insert(insertAfter ? idx + 1 : idx, newBubble);
-            RefreshMessageListEmptyState(group.DisplayName);
-            ComposerHintText.Text = insertAfter ? "已在下方插入 1 条群聊消息。" : "已在上方插入 1 条群聊消息。";
-        }
-
-        private async void CopyBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            ComposerHintText.Text = await ChatPageSharedHelper.CopyBubbleToClipboardAsync(item);
-        }
-
-        private void MultiSelectFromBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            if (!_isMultiSelectMode) SetMultiSelectMode(true);
-            item.IsSelected = true;
-            UpdateMultiSelectSummary();
-        }
-
-        private void DeleteBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            RemoveBubblesFromUi([item]);
-        }
-
-        private void DeleteSelectedMessagesButton_Click(object sender, RoutedEventArgs e)
-        {
-            var targets = _currentMessages.Where(m => m.IsSelected).ToList();
-            if (targets.Count == 0) return;
-            RemoveBubblesFromUi(targets);
-            SetMultiSelectMode(false);
-        }
-
-        private void RemoveBubblesFromUi(List<ChatBubbleItem> targets)
-        {
-            foreach (var item in targets)
-            {
-                if (item.Id > 0) _locallyDeletedMessageIds.Add(item.Id);
-                _currentMessages.Remove(item);
-            }
-            RefreshMessageListEmptyState(_selectedGroup?.DisplayName ?? string.Empty);
-            ComposerHintText.Text = $"已移除 {targets.Count} 条群聊记录（待接入服务端删除接口后同步持久化）。";
+            ComposerHintText.Text = resultMsg;
+            WorkbenchPage.Current?.ShowToast(resultMsg, isError: !resultMsg.StartsWith("✓", StringComparison.Ordinal));
         }
 
         private async void MessageInputBox_KeyDown(object sender, KeyRoutedEventArgs e)

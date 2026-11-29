@@ -107,7 +107,6 @@ namespace Client.Pages
         {
             if (_isLoading) return;
             _isLoading = true;
-            ReloadChatButton.IsEnabled = false;
             try
             {
                 await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh);
@@ -121,7 +120,6 @@ namespace Client.Pages
             finally
             {
                 _isLoading = false;
-                ReloadChatButton.IsEnabled = true;
             }
         }
 
@@ -498,11 +496,6 @@ namespace Client.Pages
             if (string.IsNullOrWhiteSpace(ProfilePhoneText.Text)) ProfilePhoneText.Text = "-";
             ProfileDescText.Text = string.IsNullOrWhiteSpace(u.Description) ? "-" : u.Description;
 
-            ProfileUserIdText.Text = $"user_id: {u.UserId}";
-            ProfileCorpIdText.Text = $"corp_id: {(string.IsNullOrWhiteSpace(u.CorpId) ? u.OwnerCorpId : u.CorpId)}";
-            ProfileConvIdText.Text = $"conv_id: {(string.IsNullOrWhiteSpace(u.ConversationId) ? "-" : u.ConversationId)}";
-            ProfileStatsText.Text = $"本地消息: {u.MessageCount} 条";
-
             LoadConversationMessages(u);
         }
 
@@ -548,6 +541,17 @@ namespace Client.Pages
                         item.Content = string.Empty;
                     }
                     catch { }
+                }
+                else if (m.Kind == "audio")
+                {
+                    if (!string.IsNullOrWhiteSpace(m.LocalFilePath) && File.Exists(m.LocalFilePath))
+                    {
+                        item.AudioUrl = m.LocalFilePath;
+                    }
+                    if (string.IsNullOrWhiteSpace(item.Content) || item.Content == "[语音]")
+                    {
+                        item.Content = "🎤 [语音]";
+                    }
                 }
 
                 _messages.Add(item);
@@ -626,20 +630,19 @@ namespace Client.Pages
 
         private void SearchBox_TextChanged(object sender, TextChangedEventArgs e) => RebuildRows();
 
-        private async void RefreshButton_Click(object sender, RoutedEventArgs e)
-        {
-            await LoadAllAccountsAsync(forceRefresh: true);
-            if (_selectedUser is not null) LoadConversationMessages(_selectedUser);
-        }
-
         // ---- Bubble Context Menu & Image Viewer ----
 
-        private async void CopyMessageMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            string status = await ChatPageSharedHelper.CopyBubbleToClipboardAsync(item);
-            WorkbenchPage.Current?.ShowToast(status);
-        }
+        private void BubbleBorder_ContextRequested(UIElement sender, ContextRequestedEventArgs args) =>
+            ChatPageSharedHelper.ShowBubbleContextMenu(
+                sender,
+                args,
+                onTranscribeVoiceAsync: async item =>
+                {
+                    WorkbenchPage.Current?.ShowToast("正在将语音转为文字...");
+                    string resultMsg = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(item, persistMergedContentAsync: null);
+                    WorkbenchPage.Current?.ShowToast(resultMsg, isError: !resultMsg.StartsWith("✓", StringComparison.Ordinal));
+                },
+                onStatus: msg => WorkbenchPage.Current?.ShowToast(msg, isError: msg.StartsWith("复制失败", StringComparison.Ordinal)));
 
         private void BubbleImage_Click(object sender, RoutedEventArgs e)
         {

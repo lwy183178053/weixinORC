@@ -128,7 +128,7 @@ namespace Client.Services
             {
                 _lastDbWatchFingerprint = string.Empty;
                 _lastFriendTicketFingerprint = string.Empty;
-                StartWatching();
+                StartWatching(runInitialPass: true);
             }
             else
             {
@@ -152,7 +152,7 @@ namespace Client.Services
             }
         }
 
-        public void StartWatching()
+        public void StartWatching(bool runInitialPass = false)
         {
             lock (_stateLock)
             {
@@ -168,9 +168,11 @@ namespace Client.Services
                 try
                 {
                     // Silently establish baseline on startup — NEVER pop open WeChat unprompted when no new request arrived!
+                    // When the user explicitly toggles the switch ON (runInitialPass=true), run one pass automatically once ready.
                     _lastDbWatchFingerprint = ComputeContactDbWriteFingerprint();
                     _lastFriendTicketFingerprint = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
                         refreshIfChanged: false, ct: cts.Token) ?? string.Empty;
+                    bool pendingInitialPass = runInitialPass;
 
                     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
                     DateTimeOffset lastRunUtc = DateTimeOffset.MinValue;
@@ -191,9 +193,9 @@ namespace Client.Services
                             continue;
                         }
 
-                        bool shouldRun = false;
+                        bool shouldRun = pendingInitialPass;
                         string mode = cfg.AutoAcceptTriggerMode ?? "smart";
-                        if (string.Equals(mode, "smart", StringComparison.OrdinalIgnoreCase))
+                        if (!shouldRun && string.Equals(mode, "smart", StringComparison.OrdinalIgnoreCase))
                         {
                             string fp = ComputeContactDbWriteFingerprint();
                             if (string.IsNullOrEmpty(_lastDbWatchFingerprint) && !string.IsNullOrEmpty(fp))
@@ -238,7 +240,7 @@ namespace Client.Services
                                 }
                             }
                         }
-                        else
+                        else if (!shouldRun)
                         {
                             int intervalSec = mode switch
                             {
@@ -262,8 +264,9 @@ namespace Client.Services
                             }
                         }
 
+                        pendingInitialPass = false;
                         lastRunUtc = DateTimeOffset.UtcNow;
-                        await RunPassInternalAsync(isManual: false, cts.Token);
+                        await RunPassInternalAsync(cts.Token);
 
                         // Refresh baselines after our own pass so accepting a friend doesn't self-retrigger
                         _lastDbWatchFingerprint = ComputeContactDbWriteFingerprint();
@@ -293,9 +296,6 @@ namespace Client.Services
             UpdateStatus("自动同意好友：已关闭");
         }
 
-        public Task<FriendAutoAcceptPassResult> RunOnceNowAsync(CancellationToken ct = default) =>
-            RunPassInternalAsync(isManual: true, ct);
-
         private string BuildIdleStatusLabel()
         {
             string mode = AppServices.Settings.Current.AutoAcceptTriggerMode ?? "smart";
@@ -308,9 +308,9 @@ namespace Client.Services
             };
         }
 
-        private async Task<FriendAutoAcceptPassResult> RunPassInternalAsync(bool isManual, CancellationToken ct)
+        private async Task<FriendAutoAcceptPassResult> RunPassInternalAsync(CancellationToken ct)
         {
-            if (!await _execGate.WaitAsync(isManual ? TimeSpan.FromSeconds(2) : TimeSpan.Zero, ct))
+            if (!await _execGate.WaitAsync(TimeSpan.Zero, ct))
             {
                 return new FriendAutoAcceptPassResult { Success = false, Message = "已有一次好友申请检测正在执行中，请稍候。" };
             }
@@ -326,14 +326,6 @@ namespace Client.Services
 
             int acceptedCount = 0;
             int skippedCount = 0;
-
-            if (isManual)
-            {
-                lock (_stateLock)
-                {
-                    _recentAttemptedKeys.Clear();
-                }
-            }
 
             try
             {
@@ -357,10 +349,6 @@ namespace Client.Services
 
                 if (!ensured.Success || ensured.Window is null)
                 {
-                    if (isManual)
-                    {
-                        RecordEntry(new FriendAutoAcceptRecord { Succeeded = false, ActionSummary = ensured.Message });
-                    }
                     return new FriendAutoAcceptPassResult { Success = false, Message = ensured.Message };
                 }
 
@@ -401,10 +389,6 @@ namespace Client.Services
                 if (!onContactsTab)
                 {
                     string err = "未能通过 OCR 确认进入微信「通讯录」页签，请检查微信主窗口是否被遮挡。";
-                    if (isManual)
-                    {
-                        RecordEntry(new FriendAutoAcceptRecord { Succeeded = false, ActionSummary = err });
-                    }
                     return new FriendAutoAcceptPassResult { Success = false, Message = err };
                 }
 

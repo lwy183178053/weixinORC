@@ -317,19 +317,6 @@
                                 <TextBlock Text="查找记录" />
                             </StackPanel>
                         </Button>
-                        <Button
-                            x:Name="ReloadChatButton"
-                            Height="30"
-                            Padding="11,0"
-                            Click="RefreshButton_Click"
-                            FontSize="12"
-                            Style="{StaticResource SecondaryOutlineButtonStyle}"
-                            ToolTipService.ToolTip="刷新同步">
-                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                <FontIcon FontSize="12" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE895;" />
-                                <TextBlock Text="刷新同步" />
-                            </StackPanel>
-                        </Button>
                     </StackPanel>
                 </Grid>
             </Border>
@@ -371,16 +358,9 @@
                                         </Grid>
                                     </Border>
                                     <StackPanel Grid.Column="1" HorizontalAlignment="Left" MaxWidth="460" Spacing="3">
-                                        <Border Padding="12,9" Background="{StaticResource ChatIncomingBgBrush}" BorderBrush="{StaticResource ChatIncomingBorderBrush}" BorderThickness="1" CornerRadius="4,10,10,10">
-                                            <Border.ContextFlyout>
-                                                <MenuFlyout>
-                                                    <MenuFlyoutItem Click="CopyMessageMenuItem_Click" Text="复制">
-                                                        <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
-                                                    </MenuFlyoutItem>
-                                                </MenuFlyout>
-                                            </Border.ContextFlyout>
+                                        <Border Padding="12,9" Background="{StaticResource ChatIncomingBgBrush}" BorderBrush="{StaticResource ChatIncomingBorderBrush}" BorderThickness="1" ContextRequested="BubbleBorder_ContextRequested" CornerRadius="4,10,10,10">
                                             <StackPanel Spacing="6">
-                                                <controls:WeChatMessageContentView IsOutgoing="False" Text="{x:Bind Content, Mode=OneWay}" Visibility="{x:Bind ContentVisibility, Mode=OneWay}" />
+                                                <controls:WeChatMessageContentView AudioUrl="{x:Bind AudioUrl, Mode=OneWay}" IsOutgoing="False" Text="{x:Bind Content, Mode=OneWay}" Visibility="{x:Bind ContentOrAudioVisibility, Mode=OneWay}" />
                                                 <Button Padding="0" Background="Transparent" BorderThickness="0" Click="BubbleImage_Click" CornerRadius="6" Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}">
                                                     <Image MaxWidth="260" MaxHeight="220" Source="{x:Bind BubbleImage, Mode=OneWay}" Stretch="Uniform" />
                                                 </Button>
@@ -397,16 +377,9 @@
                                         <ColumnDefinition Width="34" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" HorizontalAlignment="Right" MaxWidth="460" Spacing="3">
-                                        <Border Padding="12,9" Background="{StaticResource ChatOutgoingBgBrush}" CornerRadius="10,4,10,10">
-                                            <Border.ContextFlyout>
-                                                <MenuFlyout>
-                                                    <MenuFlyoutItem Click="CopyMessageMenuItem_Click" Text="复制">
-                                                        <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
-                                                    </MenuFlyoutItem>
-                                                </MenuFlyout>
-                                            </Border.ContextFlyout>
+                                        <Border Padding="12,9" Background="{StaticResource ChatOutgoingBgBrush}" ContextRequested="BubbleBorder_ContextRequested" CornerRadius="10,4,10,10">
                                             <StackPanel Spacing="6">
-                                                <controls:WeChatMessageContentView IsOutgoing="True" Text="{x:Bind Content, Mode=OneWay}" Visibility="{x:Bind ContentVisibility, Mode=OneWay}" />
+                                                <controls:WeChatMessageContentView AudioUrl="{x:Bind AudioUrl, Mode=OneWay}" IsOutgoing="True" Text="{x:Bind Content, Mode=OneWay}" Visibility="{x:Bind ContentOrAudioVisibility, Mode=OneWay}" />
                                                 <Button Padding="0" Background="Transparent" BorderThickness="0" Click="BubbleImage_Click" CornerRadius="6" Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}">
                                                     <Image MaxWidth="260" MaxHeight="220" Source="{x:Bind BubbleImage, Mode=OneWay}" Stretch="Uniform" />
                                                 </Button>
@@ -652,19 +625,6 @@
                                 <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="客户描述" />
                                 <TextBlock x:Name="ProfileDescText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="-" TextWrapping="Wrap" />
                             </Grid>
-
-                            <Border Height="1" Margin="0,3" Background="{StaticResource AppBorderSubtleBrush}" />
-
-                            <!-- Bottom Tinted Metadata Card (Matches CustomersPage bottom card) -->
-                            <Border Padding="14" Background="{StaticResource BrandCardTintBrush}" BorderBrush="{StaticResource BrandSoftBorderBrush}" BorderThickness="1" CornerRadius="10">
-                                <StackPanel Spacing="7">
-                                    <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="标识与会话" />
-                                    <TextBlock x:Name="ProfileUserIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="user_id: -" TextWrapping="Wrap" />
-                                    <TextBlock x:Name="ProfileCorpIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="corp_id: -" TextWrapping="Wrap" />
-                                    <TextBlock x:Name="ProfileConvIdText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="conv_id: -" TextWrapping="Wrap" />
-                                    <TextBlock x:Name="ProfileStatsText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="本地消息: 0" />
-                                </StackPanel>
-                            </Border>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>

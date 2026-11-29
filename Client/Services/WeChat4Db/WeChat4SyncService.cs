@@ -43,7 +43,6 @@ namespace Client.Services.WeChat4Db
 
         public WeChat4Reader? ActiveReader => _activeReader;
         public WeChat4AccountDir? ActiveAccount => _activeAccount;
-        public IReadOnlyList<WeChatAccountDto> KnownAccounts => _knownAccounts;
         public WeChatAccountDto? CurrentOnlineAccount =>
             (_activeAccount is not null
                 ? _knownAccounts.FirstOrDefault(a => string.Equals(a.WechatId, _activeAccount.Wxid, StringComparison.OrdinalIgnoreCase))
@@ -1334,7 +1333,7 @@ namespace Client.Services.WeChat4Db
                 var synced = await SyncSelfWeChatAccountUnlockedAsync(_activeReader, ct, force: true);
                 await RefreshKnownAccountsInternalAsync(ct);
 
-                if (switched && AppServices.Settings.Current.WeChatAutoSyncEnabled)
+                if (switched)
                 {
                     RestartFileWatcher();
                 }
@@ -1584,26 +1583,15 @@ namespace Client.Services.WeChat4Db
 
         // ---- File-Change-Driven Targeted Auto Watcher ----
 
-        public void ConfigureAutoWatch(bool enabled)
-        {
-            AppServices.Settings.Current.WeChatAutoSyncEnabled = enabled;
-            AppServices.Settings.Save();
-
-            if (enabled)
-            {
-                RestartFileWatcher();
-            }
-            else
-            {
-                StopAutoSyncTimer();
-                UpdateWatchStatus("微信自动监听：已暂停");
-                RecordActivity("已暂停微信文件变化自动监听。");
-            }
-        }
-
         public void StartAutoSyncIfConfigured()
         {
-            if (AppServices.Settings.Current.WeChatAutoSyncEnabled && !IsFileWatcherRunning)
+            if (!AppServices.Settings.Current.WeChatAutoSyncEnabled)
+            {
+                AppServices.Settings.Current.WeChatAutoSyncEnabled = true;
+                AppServices.Settings.Save();
+            }
+
+            if (!IsFileWatcherRunning)
             {
                 RestartFileWatcher();
             }
@@ -1646,6 +1634,25 @@ namespace Client.Services.WeChat4Db
             if (account is null || !Directory.Exists(account.DbStoragePath))
             {
                 UpdateWatchStatus("微信自动监听：等待检测到电脑微信");
+                var waitCts = new CancellationTokenSource();
+                _watcherCts = waitCts;
+                _patrolTask = Task.Run(async () =>
+                {
+                    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+                    try
+                    {
+                        while (await timer.WaitForNextTickAsync(waitCts.Token))
+                        {
+                            var found = ResolveTargetAccount(AppServices.Settings.Current.WeChatSyncAccountDir, preferMostRecentLocal: true);
+                            if (found is not null && Directory.Exists(found.DbStoragePath))
+                            {
+                                RestartFileWatcher();
+                                return;
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) { }
+                }, waitCts.Token);
                 return;
             }
 
@@ -1680,10 +1687,17 @@ namespace Client.Services.WeChat4Db
             _patrolTask = Task.Run(async () =>
             {
                 await RefreshMonitoredCountsAsync();
-                // Auto-identify current WeChat self profile & avatar once on startup so WeChatSyncPage shows real profile immediately
+                // Auto-identify current WeChat self profile & sync imported targets once on startup
                 if (WeChat4Paths.FindWeixinProcesses().Count > 0)
                 {
-                    try { await DetectAndSyncCurrentWeChatAccountAsync(forceReload: false, ct: cts.Token); }
+                    try
+                    {
+                        var (detected, _, _) = await DetectAndSyncCurrentWeChatAccountAsync(forceReload: false, ct: cts.Token);
+                        if (detected && AppServices.Backend.IsAuthenticated)
+                        {
+                            await SyncImportedTargetsAsync(syncCustomers: true, syncGroups: true, isBackgroundAuto: true, ct: cts.Token);
+                        }
+                    }
                     catch { }
                 }
 
@@ -1693,6 +1707,19 @@ namespace Client.Services.WeChat4Db
                     while (await timer.WaitForNextTickAsync(cts.Token))
                     {
                         if (!AppServices.Backend.IsAuthenticated) continue;
+
+                        if (_activeReader is null && WeChat4Paths.FindWeixinProcesses().Count > 0)
+                        {
+                            try
+                            {
+                                var (detected, _, _) = await DetectAndSyncCurrentWeChatAccountAsync(forceReload: false, ct: cts.Token);
+                                if (detected)
+                                {
+                                    await SyncImportedTargetsAsync(syncCustomers: true, syncGroups: true, isBackgroundAuto: true, ct: cts.Token);
+                                }
+                            }
+                            catch { }
+                        }
 
                         // Check whether the user switched to another WeChat account on this PC
                         var newestLocal = WeChat4Paths.ListAccountDirs().FirstOrDefault();

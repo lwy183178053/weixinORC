@@ -13,7 +13,7 @@ namespace Client.Controls
 {
     /// <summary>
     /// WeChat-style rich message bubble renderer for WinUI 3:
-    /// - Full mouse text selection &amp; copy (IsTextSelectionEnabled = true)
+    /// - Unified bubble-level right-click menu (disables per-TextBlock selection flyout)
     /// - Clickable URLs that open in the system default browser
     /// - WeChat-style Link cards, Mini-Program cards, File cards, Transfer/Red-Packet cards,
     ///   Merged Forward cards, Quote reply strips, and playable Voice message bars.
@@ -39,7 +39,7 @@ namespace Client.Controls
         [GeneratedRegex(@"https?://[^\s<>""'\]）)】]+", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
         private static partial Regex UrlRegex();
 
-        [GeneratedRegex(@"^🎤\s*\[语音(?:\s*(\d+)""?)?\](.*)$", RegexOptions.Singleline | RegexOptions.Compiled)]
+        [GeneratedRegex(@"^(?:🎤\s*)?\[语音(?:\s*(\d+)""?)?\](.*)$", RegexOptions.Singleline | RegexOptions.Compiled)]
         private static partial Regex VoiceRegex();
 
         private readonly StackPanel _rootPanel = new() { Spacing = 6 };
@@ -227,7 +227,7 @@ namespace Client.Controls
                 FontSize = fontSize,
                 Foreground = foreground ?? TextBrush,
                 TextWrapping = TextWrapping.Wrap,
-                IsTextSelectionEnabled = true,
+                IsTextSelectionEnabled = false,
                 LineHeight = fontSize * 1.48
             };
 
@@ -358,7 +358,7 @@ namespace Client.Controls
                 TextWrapping = TextWrapping.Wrap,
                 MaxLines = 2,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                IsTextSelectionEnabled = true
+                IsTextSelectionEnabled = false
             });
             if (!string.IsNullOrWhiteSpace(desc))
             {
@@ -370,7 +370,7 @@ namespace Client.Controls
                     TextWrapping = TextWrapping.Wrap,
                     MaxLines = 2,
                     TextTrimming = TextTrimming.CharacterEllipsis,
-                    IsTextSelectionEnabled = true
+                    IsTextSelectionEnabled = false
                 });
             }
 
@@ -435,7 +435,7 @@ namespace Client.Controls
             {
                 var hintText = new TextBlock
                 {
-                    Text = "点击「立即同步」可补全链接",
+                    Text = "链接待自动同步补全",
                     FontSize = 10.5,
                     VerticalAlignment = VerticalAlignment.Center,
                     Foreground = GetBrush("TextMutedBrush", Color.FromArgb(255, 143, 149, 158))
@@ -499,7 +499,7 @@ namespace Client.Controls
                 FontWeight = FontWeights.SemiBold,
                 Foreground = GetBrush("TextPrimaryBrush", Color.FromArgb(255, 31, 35, 41)),
                 TextWrapping = TextWrapping.Wrap,
-                IsTextSelectionEnabled = true
+                IsTextSelectionEnabled = false
             });
 
             stack.Children.Add(new Border
@@ -557,7 +557,7 @@ namespace Client.Controls
                 FontWeight = FontWeights.SemiBold,
                 Foreground = GetBrush("TextPrimaryBrush", Color.FromArgb(255, 31, 35, 41)),
                 TextWrapping = TextWrapping.Wrap,
-                IsTextSelectionEnabled = true,
+                IsTextSelectionEnabled = false,
                 VerticalAlignment = VerticalAlignment.Center
             };
             var iconBox = new Border
@@ -618,7 +618,7 @@ namespace Client.Controls
                 FontWeight = FontWeights.SemiBold,
                 Foreground = new SolidColorBrush(Colors.White),
                 TextWrapping = TextWrapping.Wrap,
-                IsTextSelectionEnabled = true
+                IsTextSelectionEnabled = false
             });
             textStack.Children.Add(new TextBlock
             {
@@ -654,7 +654,7 @@ namespace Client.Controls
                 FontWeight = FontWeights.SemiBold,
                 Foreground = GetBrush("TextPrimaryBrush", Color.FromArgb(255, 31, 35, 41)),
                 TextWrapping = TextWrapping.Wrap,
-                IsTextSelectionEnabled = true
+                IsTextSelectionEnabled = false
             });
             foreach (var preview in lines.Skip(1).Take(4))
             {
@@ -665,7 +665,7 @@ namespace Client.Controls
                     Foreground = GetBrush("TextMutedBrush", Color.FromArgb(255, 143, 149, 158)),
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     MaxLines = 1,
-                    IsTextSelectionEnabled = true
+                    IsTextSelectionEnabled = false
                 });
             }
             stack.Children.Add(new Border
@@ -704,7 +704,7 @@ namespace Client.Controls
                     TextWrapping = TextWrapping.Wrap,
                     MaxLines = 3,
                     TextTrimming = TextTrimming.CharacterEllipsis,
-                    IsTextSelectionEnabled = true
+                    IsTextSelectionEnabled = false
                 }
             };
             _rootPanel.Children.Add(quoteBox);
@@ -774,7 +774,7 @@ namespace Client.Controls
                 IsEnabled = hasAudio,
                 Content = row
             };
-            ToolTipService.SetToolTip(playBtn, hasAudio ? "点击播放 / 停止语音 · 右键可转文字" : "点击顶部「刷新同步」尝试获取该条语音音频");
+            ToolTipService.SetToolTip(playBtn, hasAudio ? "点击播放 / 停止语音 · 右键可转文字" : "语音音频待自动同步落盘后即可播放");
 
             _voicePlayButton = playBtn;
             _voicePlayIcon = icon;
@@ -859,7 +859,7 @@ namespace Client.Controls
                 FontSize = 13,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = TextBrush,
-                IsTextSelectionEnabled = true
+                IsTextSelectionEnabled = false
             });
             textStack.Children.Add(new TextBlock
             {

@@ -5,9 +5,12 @@ using Client.Models;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 
 namespace Client.Services
@@ -232,22 +235,57 @@ namespace Client.Services
             return tcs.Task;
         }
 
-        public static void ConfigureBubbleContextFlyout(object sender)
+        /// <summary>
+        /// Displays a unified right-click menu on any chat bubble across all 4 chat pages:
+        /// - Always includes「复制」(copies text, voice transcript, or image bitmap directly)
+        /// - For voice bubbles, also includes「语音转文字 / 重新转文字」
+        /// </summary>
+        public static void ShowBubbleContextMenu(
+            UIElement sender,
+            ContextRequestedEventArgs args,
+            Func<ChatBubbleItem, Task>? onTranscribeVoiceAsync = null,
+            Action<string>? onStatus = null)
         {
-            if (sender is not MenuFlyout flyout ||
-                flyout.Target is not FrameworkElement target ||
+            if (sender is not FrameworkElement target ||
                 target.DataContext is not ChatBubbleItem item)
             {
                 return;
             }
 
-            foreach (var mi in flyout.Items.OfType<MenuFlyoutItem>())
+            args.Handled = true;
+
+            var flyout = new MenuFlyout();
+
+            var copyItem = new MenuFlyoutItem
             {
-                if (mi.Tag as string == "VoiceTranscribe")
+                Text = "复制",
+                Icon = new FontIcon { Glyph = "\uE8C8" }
+            };
+            copyItem.Click += async (_, _) =>
+            {
+                string status = await CopyBubbleToClipboardAsync(item);
+                onStatus?.Invoke(status);
+            };
+            flyout.Items.Add(copyItem);
+
+            if (item.IsVoiceMessage && onTranscribeVoiceAsync is not null)
+            {
+                var transcribeItem = new MenuFlyoutItem
                 {
-                    mi.Visibility = item.VoiceTranscribeMenuVisibility;
-                    mi.Text = VoiceTranscriptionService.HasSavedTranscript(item.Content) ? "重新转文字" : "语音转文字";
-                }
+                    Text = VoiceTranscriptionService.HasSavedTranscript(item.Content) ? "重新转文字" : "语音转文字",
+                    Icon = new FontIcon { Glyph = "\uE8C1" }
+                };
+                transcribeItem.Click += async (_, _) => await onTranscribeVoiceAsync(item);
+                flyout.Items.Add(transcribeItem);
+            }
+
+            if (args.TryGetPosition(target, out var pos))
+            {
+                flyout.ShowAt(target, new FlyoutShowOptions { Position = pos });
+            }
+            else
+            {
+                flyout.ShowAt(target);
             }
         }
 
@@ -277,28 +315,101 @@ namespace Client.Services
         {
             try
             {
-                var pkg = new DataPackage();
+                // 1. Image bubble: always copy the actual image bitmap directly (never placeholder text like "[图片]")
+                if (item.HasImage && !item.IsVideoMessage && !item.HasVideo)
+                {
+                    byte[]? bytes = item.BubbleImageBytes;
+                    if ((bytes is null || bytes.Length == 0) && !string.IsNullOrWhiteSpace(item.ImageUrl))
+                    {
+                        bytes = await AppServices.Backend.DownloadChatImageBytesAsync(item.ImageUrl);
+                        if (bytes is { Length: > 0 })
+                        {
+                            item.BubbleImageBytes = bytes;
+                        }
+                    }
+
+                    if (bytes is { Length: > 0 })
+                    {
+                        await CopyImageBytesToClipboardAsync(bytes);
+                        return "已复制图片到剪贴板。";
+                    }
+                }
+
+                // 2. Voice bubble: copy clean transcript if already transcribed
+                if (item.IsVoiceMessage)
+                {
+                    string transcript = VoiceTranscriptionService.TryExtractTranscript(item.Content);
+                    string textToCopy = !string.IsNullOrWhiteSpace(transcript) ? transcript : item.Content;
+                    if (!string.IsNullOrWhiteSpace(textToCopy))
+                    {
+                        var pkg = new DataPackage();
+                        pkg.SetText(textToCopy);
+                        Clipboard.SetContent(pkg);
+                        Clipboard.Flush();
+                        return !string.IsNullOrWhiteSpace(transcript)
+                            ? "已复制语音转文字内容。"
+                            : "已复制该条消息内容。";
+                    }
+                    return "该条语音尚未转文字，请右键选择「语音转文字」。";
+                }
+
+                // 3. Standard text / card / video bubble
                 if (!string.IsNullOrWhiteSpace(item.Content))
                 {
+                    var pkg = new DataPackage();
                     pkg.SetText(item.Content);
                     Clipboard.SetContent(pkg);
+                    Clipboard.Flush();
                     return "已复制该条消息内容。";
                 }
-                if (item.BubbleImageBytes is { Length: > 0 } bytes)
+
+                if (item.BubbleImageBytes is { Length: > 0 } fallbackBytes)
                 {
-                    var stream = new InMemoryRandomAccessStream();
-                    await stream.WriteAsync(bytes.AsBuffer());
-                    stream.Seek(0);
-                    pkg.SetBitmap(RandomAccessStreamReference.CreateFromStream(stream));
-                    Clipboard.SetContent(pkg);
-                    return "已复制该条消息图片。";
+                    await CopyImageBytesToClipboardAsync(fallbackBytes);
+                    return "已复制图片到剪贴板。";
                 }
+
                 return "该条消息暂无可复制的内容。";
             }
             catch (Exception ex)
             {
                 return $"复制失败：{ex.Message}";
             }
+        }
+
+        public static async Task CopyImageBytesToClipboardAsync(byte[] imageBytes)
+        {
+            var outputStream = new InMemoryRandomAccessStream();
+            bool encoded = false;
+            try
+            {
+                using var inputStream = new InMemoryRandomAccessStream();
+                await inputStream.WriteAsync(imageBytes.AsBuffer());
+                inputStream.Seek(0);
+                var decoder = await BitmapDecoder.CreateAsync(inputStream);
+                using var softwareBitmap = await decoder.GetSoftwareBitmapAsync();
+                var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, outputStream);
+                encoder.SetSoftwareBitmap(softwareBitmap);
+                await encoder.FlushAsync();
+                outputStream.Seek(0);
+                encoded = true;
+            }
+            catch
+            {
+                outputStream.Size = 0;
+                outputStream.Seek(0);
+            }
+
+            if (!encoded)
+            {
+                await outputStream.WriteAsync(imageBytes.AsBuffer());
+                outputStream.Seek(0);
+            }
+
+            var pkg = new DataPackage();
+            pkg.SetBitmap(RandomAccessStreamReference.CreateFromStream(outputStream));
+            Clipboard.SetContent(pkg);
+            Clipboard.Flush();
         }
 
         public static (bool Ok, string ErrorMessage) CopyTextToClipboard(string text)
@@ -308,6 +419,7 @@ namespace Client.Services
                 var pkg = new DataPackage();
                 pkg.SetText(text);
                 Clipboard.SetContent(pkg);
+                Clipboard.Flush();
                 return (true, string.Empty);
             }
             catch (Exception ex)
@@ -322,7 +434,7 @@ namespace Client.Services
         {
             if (string.IsNullOrWhiteSpace(item.AudioUrl))
             {
-                return "该条语音暂无音频文件，请先点击顶部「刷新同步」。";
+                return "该条语音音频尚未落盘，请稍候自动同步完成后再试。";
             }
 
             var res = await VoiceTranscriptionService.TranscribeAsync(item.AudioUrl);

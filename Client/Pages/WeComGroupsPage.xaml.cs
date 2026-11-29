@@ -120,7 +120,6 @@ namespace Client.Pages
         {
             if (_isLoading) return;
             _isLoading = true;
-            ReloadChatButton.IsEnabled = false;
             try
             {
                 await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh);
@@ -134,7 +133,6 @@ namespace Client.Pages
             finally
             {
                 _isLoading = false;
-                ReloadChatButton.IsEnabled = true;
             }
         }
 
@@ -485,7 +483,7 @@ namespace Client.Pages
             ActiveGroupTitle.Text = g.DisplayName;
             ActiveCorpBadgeText.Text = g.OwnerCorpName;
             ActiveCorpBadge.Visibility = Visibility.Visible;
-            ActiveGroupMeta.Text = $"{g.Members.Count} 人 · {g.ConversationId}";
+            ActiveGroupMeta.Text = $"{g.Members.Count} 人";
             ActiveGroupMeta.Visibility = Visibility.Visible;
 
             SendMessageButton.IsEnabled = true;
@@ -503,7 +501,6 @@ namespace Client.Pages
             ApplyDetailGroupAvatarVisual(row.AvatarImage ?? (_groupAvatarCache.TryGetValue(row.ItemKey, out var cachedAv) ? cachedAv : null));
             ProfileGroupNameText.Text = g.DisplayName;
             ProfileOwnerCorpText.Text = $"归属企业：{g.OwnerCorpName}";
-            ProfileRoomIdText.Text = $"chat_room_id: {g.ConversationId}";
             ProfileStatsText.Text = $"成员人数：{g.Members.Count} 人 · 本地消息 {g.MessageCount} 条";
 
             if (!string.IsNullOrWhiteSpace(g.Announcement))
@@ -656,7 +653,6 @@ namespace Client.Pages
                 {
                     UserId = m.UserId,
                     DisplayName = m.DisplayName,
-                    SubText = m.UserId,
                     RoleText = isOwner ? "群主" : (m.IsAdmin ? "管理员" : string.Empty),
                     AvatarUrl = m.AvatarUrl,
                     AvatarImage = cachedMemberImg
@@ -807,6 +803,17 @@ namespace Client.Pages
                     }
                     catch { }
                 }
+                else if (m.Kind == "audio")
+                {
+                    if (!string.IsNullOrWhiteSpace(m.LocalFilePath) && File.Exists(m.LocalFilePath))
+                    {
+                        item.AudioUrl = m.LocalFilePath;
+                    }
+                    if (string.IsNullOrWhiteSpace(item.Content) || item.Content == "[语音]")
+                    {
+                        item.Content = "🎤 [语音]";
+                    }
+                }
 
                 _messages.Add(item);
             }
@@ -881,20 +888,19 @@ namespace Client.Pages
         private void SearchBox_TextChanged(object sender, TextChangedEventArgs e) => RebuildRows();
         private void MemberSearchBox_TextChanged(object sender, TextChangedEventArgs e) => RebuildMembersList();
 
-        private async void RefreshButton_Click(object sender, RoutedEventArgs e)
-        {
-            await LoadAllAccountsAsync(forceRefresh: true);
-            if (_selectedGroup is not null) LoadGroupMessages(_selectedGroup);
-        }
-
         // ---- Bubble Context Menu & Image Viewer ----
 
-        private async void CopyMessageMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            string status = await ChatPageSharedHelper.CopyBubbleToClipboardAsync(item);
-            WorkbenchPage.Current?.ShowToast(status);
-        }
+        private void BubbleBorder_ContextRequested(UIElement sender, ContextRequestedEventArgs args) =>
+            ChatPageSharedHelper.ShowBubbleContextMenu(
+                sender,
+                args,
+                onTranscribeVoiceAsync: async item =>
+                {
+                    WorkbenchPage.Current?.ShowToast("正在将语音转为文字...");
+                    string resultMsg = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(item, persistMergedContentAsync: null);
+                    WorkbenchPage.Current?.ShowToast(resultMsg, isError: !resultMsg.StartsWith("✓", StringComparison.Ordinal));
+                },
+                onStatus: msg => WorkbenchPage.Current?.ShowToast(msg, isError: msg.StartsWith("复制失败", StringComparison.Ordinal)));
 
         private void BubbleImage_Click(object sender, RoutedEventArgs e)
         {

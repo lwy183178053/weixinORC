@@ -260,7 +260,7 @@ namespace Client.Services.WeComDb
             {
                 try
                 {
-                    await EnsureReadyAsync(forceRefresh: true, ct: cts.Token);
+                    await EnsureAllAccountsReadyAsync(forceRefresh: true, ct: cts.Token);
                     AttachFileWatcher();
                     _wasProcessRunning = WeComPaths.FindWXWorkProcesses().Count > 0;
 
@@ -309,9 +309,9 @@ namespace Client.Services.WeComDb
                             }
 
                             await RefreshUnlockedAsync(forceRefresh: justRestarted, emitEvents: !justRestarted, cts.Token);
-                            if (justRestarted)
+                            if (justRestarted || LoadedAccounts.Count == 0)
                             {
-                                await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, cts.Token);
+                                await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: justRestarted, cts.Token);
                                 AccountsUpdated?.Invoke();
                             }
                         }

@@ -29,19 +29,6 @@ namespace Client.Pages
         private readonly ObservableCollection<CustomerListRow> _customerRows = [];
         private readonly HashSet<string> _collapsedTags = new(StringComparer.CurrentCultureIgnoreCase);
         private readonly HashSet<long> _selectedCustomerIds = [];
-        private sealed record LocalBubbleEdit(bool IsOutgoing, string Content, string ImageUrl, ImageSource? ImagePreview, byte[]? ImageBytes);
-        private sealed record LocalBubbleInsert(long AnchorMessageId, Guid AnchorLocalKey, bool InsertAfter, ChatBubbleItem Item);
-
-        private static readonly HashSet<long> SessionDeletedMessageIds = [];
-        private static readonly Dictionary<long, LocalBubbleEdit> SessionEditedMessages = [];
-        private static readonly Dictionary<long, List<LocalBubbleInsert>> SessionInsertedMessages = [];
-
-        public static void ClearSessionLocalState()
-        {
-            SessionDeletedMessageIds.Clear();
-            SessionEditedMessages.Clear();
-            SessionInsertedMessages.Clear();
-        }
 
         private readonly ObservableCollection<ChatBubbleItem> _currentMessages = [];
         private PendingChatImage? _pendingChatImage;
@@ -51,7 +38,6 @@ namespace Client.Pages
         private long _handledSyncRevision = -1;
         private int _unreadNewMessagesCount;
         private bool _isCustomerMultiSelectMode;
-        private bool _isMultiSelectMode;
         private long _nextOlderMessageCursor;
         private bool _isLoadingOlderMessages;
 
@@ -89,10 +75,6 @@ namespace Client.Pages
             AppServices.WeChat4Sync.AccountsUpdated += OnWeChatAccountsUpdated;
             AppServices.WeChat4Sync.SessionStatesUpdated += OnWeChatSessionStatesUpdated;
             ApplyLiveSessionStatesToCustomers();
-            if (AppServices.WeChat4Sync.KnownAccounts.Count == 0 && AppServices.Backend.IsAuthenticated)
-            {
-                _ = AppServices.WeChat4Sync.RefreshMonitoredCountsAsync();
-            }
             ChatPageSharedHelper.AttachScrollNearBottomWatcher(MessagesListView, ClearNewMessagesJumpHint);
         }
 
@@ -197,34 +179,6 @@ namespace Client.Pages
             if (_selectedCustomer is not null)
             {
                 await RefreshCustomerMessagesIncrementallyAsync(_selectedCustomer);
-            }
-        }
-
-        private async void SyncTagsNowButton_Click(object sender, RoutedEventArgs e)
-        {
-            SyncTagsNowButton.IsEnabled = false;
-            try
-            {
-                ShowProfileStatus("正在同步已导入客户的最新微信资料与聊天记录...");
-                var (ok, msg, _) = await AppServices.WeChat4Sync.SyncImportedTargetsAsync(
-                    syncCustomers: true,
-                    syncGroups: false);
-                _handledSyncRevision = AppServices.WeChat4Sync.SyncRevision;
-                await RefreshAfterSyncAsync();
-                if (!ok)
-                {
-                    ShowProfileStatus(msg, isError: true);
-                    return;
-                }
-                ShowProfileStatus($"✓ {msg}");
-            }
-            catch (Exception ex)
-            {
-                ShowProfileStatus($"同步失败：{ex.Message}", isError: true);
-            }
-            finally
-            {
-                SyncTagsNowButton.IsEnabled = true;
             }
         }
 
@@ -572,7 +526,6 @@ namespace Client.Pages
 
         private async Task ActivateSelectedCustomerAsync(CustomerDto? selected)
         {
-            SetMultiSelectMode(false);
             ClearPendingChatImage();
             ClearNewMessagesJumpHint();
             UpdateSelectedCustomerUi();
@@ -592,7 +545,6 @@ namespace Client.Pages
                 _currentMessages.Clear();
                 _nextOlderMessageCursor = 0;
                 LoadOlderMessagesBar.Visibility = Visibility.Collapsed;
-                MultiSelectMessagesButton.IsEnabled = false;
                 EmptyChatTitle.Text = "暂无聊天记录";
                 EmptyChatHint.Visibility = Visibility.Visible;
             }
@@ -772,10 +724,6 @@ namespace Client.Pages
                 return;
             }
 
-            string ownerWeChatLabel = !string.IsNullOrWhiteSpace(c.OwnerWxid)
-                ? AppServices.WeChat4Sync.ResolveAccountDisplayName(c.OwnerWxid)
-                : string.Empty;
-
             ActiveCustomerTitle.Text = c.DisplayName;
             string singleLineRemark = c.WechatRemark.Replace("\r", " ").Replace("\n", " ").Trim();
             string cleanNickname = c.WechatName.Trim();
@@ -784,10 +732,9 @@ namespace Client.Pages
                 string.IsNullOrWhiteSpace(singleLineRemark) || string.IsNullOrWhiteSpace(cleanNickname) || singleLineRemark.Equals(cleanNickname, StringComparison.OrdinalIgnoreCase) ? "" : $"昵称: {cleanNickname}",
                 string.IsNullOrWhiteSpace(c.WechatAccount) ? "" : $"微信号: {c.WechatAccount}",
                 string.IsNullOrWhiteSpace(c.Region) ? "" : $"地区: {c.Region}",
-                string.IsNullOrWhiteSpace(c.Phone) ? "" : $"电话: {c.Phone}",
-                (AppServices.WeChat4Sync.KnownAccounts.Count >= 2 && !string.IsNullOrWhiteSpace(ownerWeChatLabel)) ? $"所属微信: {ownerWeChatLabel}" : ""
+                string.IsNullOrWhiteSpace(c.Phone) ? "" : $"电话: {c.Phone}"
             }.Where(s => s.Length > 0);
-            ActiveCustomerMeta.Text = metaParts.Any() ? string.Join("  ·  ", metaParts) : $"客户 ID #{c.Id}";
+            ActiveCustomerMeta.Text = metaParts.Any() ? string.Join("  ·  ", metaParts) : string.Empty;
 
             ProfileAvatarText.Text = c.AvatarInitial;
             ApplyProfileAvatarVisual(c);
@@ -837,15 +784,6 @@ namespace Client.Pages
             ViewPhoneText.Text = string.IsNullOrWhiteSpace(c.Phone) ? "-" : c.Phone;
             ViewSignatureText.Text = string.IsNullOrWhiteSpace(c.Signature) ? "-" : c.Signature;
             ViewAddedDateText.Text = string.IsNullOrWhiteSpace(c.AddedDate) ? "-" : c.AddedDate;
-            if (!string.IsNullOrWhiteSpace(ownerWeChatLabel))
-            {
-                ViewOwnerWeChatText.Text = ownerWeChatLabel;
-                ViewOwnerWeChatRow.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                ViewOwnerWeChatRow.Visibility = Visibility.Collapsed;
-            }
 
             ViewFollowStatusText.Text = string.IsNullOrWhiteSpace(c.FollowStatus) ? "未设置" : c.FollowStatus;
             ViewTagsText.Text = string.IsNullOrWhiteSpace(c.Tags) ? "-" : c.Tags;
@@ -1072,13 +1010,11 @@ namespace Client.Pages
             if (_selectedCustomer?.Id != customer.Id) return;
 
             _currentMessages.Clear();
-            SetMultiSelectMode(false);
 
             if (!res.IsSuccess || res.Data is null)
             {
                 EmptyChatTitle.Text = $"加载消息失败：{res.ErrorMessage}";
                 EmptyChatHint.Visibility = Visibility.Visible;
-                MultiSelectMessagesButton.IsEnabled = false;
                 return;
             }
 
@@ -1087,22 +1023,7 @@ namespace Client.Pages
 
             foreach (var m in res.Data.Items.AsEnumerable().Reverse())
             {
-                if (SessionDeletedMessageIds.Contains(m.Id)) continue;
                 _currentMessages.Add(BuildCustomerBubbleItem(customer, m));
-            }
-
-            // Re-apply session-local inserted bubbles around their anchors
-            if (SessionInsertedMessages.TryGetValue(customer.Id, out var inserts))
-            {
-                foreach (var ins in inserts)
-                {
-                    int anchorIdx = FindAnchorIndex(ins.AnchorMessageId, ins.AnchorLocalKey);
-                    int targetIdx = anchorIdx >= 0
-                        ? (ins.InsertAfter ? anchorIdx + 1 : anchorIdx)
-                        : _currentMessages.Count;
-                    targetIdx = Math.Clamp(targetIdx, 0, _currentMessages.Count);
-                    _currentMessages.Insert(targetIdx, ins.Item);
-                }
             }
 
             StartChatImageHydration(_currentMessages.ToList());
@@ -1142,26 +1063,21 @@ namespace Client.Pages
 
             foreach (var m in res.Data.Items.AsEnumerable().Reverse())
             {
-                if (SessionDeletedMessageIds.Contains(m.Id)) continue;
-
                 if (existingById.TryGetValue(m.Id, out var existing))
                 {
                     // In-place media/content backfill without disturbing scroll position
-                    if (!SessionEditedMessages.ContainsKey(m.Id))
+                    if (!string.IsNullOrWhiteSpace(m.Content) && !string.Equals(existing.Content, m.Content, StringComparison.Ordinal))
                     {
-                        if (!string.IsNullOrWhiteSpace(m.Content) && !string.Equals(existing.Content, m.Content, StringComparison.Ordinal))
-                        {
-                            existing.Content = m.Content;
-                        }
-                        if (string.IsNullOrWhiteSpace(existing.AudioUrl) && !string.IsNullOrWhiteSpace(m.AudioUrl))
-                        {
-                            existing.AudioUrl = m.AudioUrl;
-                        }
-                        if (string.IsNullOrWhiteSpace(existing.ImageUrl) && !string.IsNullOrWhiteSpace(m.ImageUrl))
-                        {
-                            existing.ImageUrl = m.ImageUrl;
-                            bubblesToHydrate.Add(existing);
-                        }
+                        existing.Content = m.Content;
+                    }
+                    if (string.IsNullOrWhiteSpace(existing.AudioUrl) && !string.IsNullOrWhiteSpace(m.AudioUrl))
+                    {
+                        existing.AudioUrl = m.AudioUrl;
+                    }
+                    if (string.IsNullOrWhiteSpace(existing.ImageUrl) && !string.IsNullOrWhiteSpace(m.ImageUrl))
+                    {
+                        existing.ImageUrl = m.ImageUrl;
+                        bubblesToHydrate.Add(existing);
                     }
                     continue;
                 }
@@ -1223,37 +1139,19 @@ namespace Client.Pages
             }
         }
 
-        private ChatBubbleItem BuildCustomerBubbleItem(CustomerDto customer, MessageDto m)
-        {
-            bool isOutgoing = m.IsOutgoing;
-            string content = m.Content;
-            string imageUrl = m.ImageUrl;
-            ImageSource? cachedImg = null;
-            byte[]? cachedBytes = null;
-            if (SessionEditedMessages.TryGetValue(m.Id, out var patch))
-            {
-                isOutgoing = patch.IsOutgoing;
-                content = patch.Content;
-                imageUrl = patch.ImageUrl;
-                cachedImg = patch.ImagePreview;
-                cachedBytes = patch.ImageBytes;
-            }
-            return new ChatBubbleItem
+        private ChatBubbleItem BuildCustomerBubbleItem(CustomerDto customer, MessageDto m) =>
+            new()
             {
                 Id = m.Id,
                 SenderInitial = customer.AvatarInitial,
                 SenderAvatar = customer.AvatarImage,
-                Content = content,
-                ImageUrl = imageUrl,
+                Content = m.Content,
+                ImageUrl = m.ImageUrl,
                 AudioUrl = m.AudioUrl,
                 VideoUrl = m.VideoUrl,
-                BubbleImage = cachedImg,
-                BubbleImageBytes = cachedBytes,
                 TimeLabel = m.TimeLabel,
-                IsOutgoing = isOutgoing,
-                IsSelectionMode = _isMultiSelectMode
+                IsOutgoing = m.IsOutgoing
             };
-        }
 
         private void UpdateLoadOlderMessagesBar()
         {
@@ -1281,7 +1179,7 @@ namespace Client.Pages
                     var olderBubbles = new List<ChatBubbleItem>();
                     foreach (var m in res.Data.Items.AsEnumerable().Reverse())
                     {
-                        if (SessionDeletedMessageIds.Contains(m.Id) || existingIds.Contains(m.Id)) continue;
+                        if (existingIds.Contains(m.Id)) continue;
                         olderBubbles.Add(BuildCustomerBubbleItem(customer, m));
                     }
 
@@ -1363,7 +1261,7 @@ namespace Client.Pages
                 var olderBubbles = new List<ChatBubbleItem>();
                 foreach (var m in res.Data.Items.AsEnumerable().Reverse())
                 {
-                    if (SessionDeletedMessageIds.Contains(m.Id) || existingIds.Contains(m.Id)) continue;
+                    if (existingIds.Contains(m.Id)) continue;
                     olderBubbles.Add(BuildCustomerBubbleItem(customer, m));
                 }
                 for (int i = 0; i < olderBubbles.Count; i++)
@@ -1400,97 +1298,38 @@ namespace Client.Pages
             ChatPageSharedHelper.HydrateChatBubbleImagesConcurrentlyAsync(
                 bubbles, DispatcherQueue, ct, maxConcurrency: 4, logLabel: "聊天图片");
 
-        // ---- Chat Bubble Right-Click & Multi-Select Delete ----
+        // ---- Chat Bubble Right-Click Actions ----
 
         private void RefreshMessageListEmptyState(string customerName)
         {
             bool hasMessages = _currentMessages.Count > 0;
             EmptyChatTitle.Text = $"与「{customerName}」暂无聊天记录";
             EmptyChatHint.Visibility = hasMessages ? Visibility.Collapsed : Visibility.Visible;
-            MultiSelectMessagesButton.IsEnabled = hasMessages;
-            if (!hasMessages && _isMultiSelectMode)
-            {
-                SetMultiSelectMode(false);
-            }
-        }
-
-        private void SetMultiSelectMode(bool enabled)
-        {
-            _isMultiSelectMode = enabled;
-            MessagesListView.IsItemClickEnabled = enabled;
-            MessageMultiSelectBar.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
-            MultiSelectMessagesButton.Content = enabled ? "取消多选" : "多选";
-            foreach (var item in _currentMessages)
-            {
-                item.IsSelectionMode = enabled;
-                if (!enabled) item.IsSelected = false;
-            }
-            UpdateMultiSelectSummary();
-        }
-
-        private void UpdateMultiSelectSummary()
-        {
-            int selectedCount = _currentMessages.Count(m => m.IsSelected);
-            SelectedMessagesCountText.Text = $"已选 {selectedCount} 条消息";
-            DeleteSelectedMessagesButton.IsEnabled = selectedCount > 0;
-            DeleteSelectedMessagesButton.Content = selectedCount > 0 ? $"删除所选 ({selectedCount})" : "删除所选";
-            SelectAllMessagesButton.Content = _currentMessages.Count > 0 && selectedCount == _currentMessages.Count ? "取消全选" : "全选";
-        }
-
-        private void MultiSelectMessagesButton_Click(object sender, RoutedEventArgs e) =>
-            SetMultiSelectMode(!_isMultiSelectMode);
-
-        private void ExitMultiSelectButton_Click(object sender, RoutedEventArgs e) =>
-            SetMultiSelectMode(false);
-
-        private void SelectAllMessagesButton_Click(object sender, RoutedEventArgs e)
-        {
-            bool selectAll = _currentMessages.Any(m => !m.IsSelected);
-            foreach (var item in _currentMessages) item.IsSelected = selectAll;
-            UpdateMultiSelectSummary();
-        }
-
-        private void BubbleCheckBox_Click(object sender, RoutedEventArgs e) =>
-            UpdateMultiSelectSummary();
-
-        private void MessagesListView_ItemClick(object sender, ItemClickEventArgs e)
-        {
-            if (!_isMultiSelectMode || e.ClickedItem is not ChatBubbleItem item) return;
-            item.IsSelected = !item.IsSelected;
-            UpdateMultiSelectSummary();
-        }
-
-        private int FindAnchorIndex(long messageId, Guid localKey)
-        {
-            for (int i = 0; i < _currentMessages.Count; i++)
-            {
-                if (messageId > 0 && _currentMessages[i].Id == messageId) return i;
-                if (messageId == 0 && _currentMessages[i].LocalKey == localKey) return i;
-            }
-            return -1;
         }
 
         private async void ChatBubbleImage_Click(object sender, RoutedEventArgs e)
         {
             if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            if (_isMultiSelectMode)
-            {
-                item.IsSelected = !item.IsSelected;
-                UpdateMultiSelectSummary();
-                return;
-            }
             await ChatPageSharedHelper.OpenBubbleImageViewerAsync(item, _selectedCustomer?.DisplayName, "聊天图片");
         }
 
-        private void BubbleContextFlyout_Opening(object sender, object e) =>
-            ChatPageSharedHelper.ConfigureBubbleContextFlyout(sender);
+        private void BubbleBorder_ContextRequested(UIElement sender, ContextRequestedEventArgs args) =>
+            ChatPageSharedHelper.ShowBubbleContextMenu(
+                sender,
+                args,
+                onTranscribeVoiceAsync: TranscribeVoiceBubbleAsync,
+                onStatus: msg =>
+                {
+                    ComposerHintText.Text = msg;
+                    WorkbenchPage.Current?.ShowToast(msg, isError: msg.StartsWith("复制失败", StringComparison.Ordinal));
+                });
 
-        private async void TranscribeVoiceBubbleMenuItem_Click(object sender, RoutedEventArgs e)
+        private async Task TranscribeVoiceBubbleAsync(ChatBubbleItem item)
         {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
             var customer = _selectedCustomer;
             ComposerHintText.Text = "正在将语音转为文字...";
-            ComposerHintText.Text = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(
+            WorkbenchPage.Current?.ShowToast("正在将语音转为文字...");
+            string resultMsg = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(
                 item,
                 customer is not null
                     ? async mergedContent =>
@@ -1498,184 +1337,13 @@ namespace Client.Pages
                         string dir = item.IsOutgoing ? "outgoing" : "incoming";
                         var patchRes = await AppServices.Backend.UpdateCustomerMessageAsync(
                             customer.Id, item.Id, dir, mergedContent, item.ImageUrl);
-                        if (patchRes.IsSuccess)
-                        {
-                            SessionEditedMessages.Remove(item.Id);
-                            return (true, string.Empty);
-                        }
-                        return (false, patchRes.ErrorMessage);
+                        return patchRes.IsSuccess
+                            ? (true, string.Empty)
+                            : (false, patchRes.ErrorMessage);
                     }
                     : null);
-        }
-
-        private async void EditBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            var customer = _selectedCustomer;
-            var res = await ChatBubbleEditorHelper.ShowAsync(
-                XamlRoot,
-                title: "编辑对话消息",
-                primaryButtonText: "保存修改",
-                initialIsOutgoing: item.IsOutgoing,
-                initialContent: item.Content,
-                isGroupChat: false,
-                initialImageUrl: item.ImageUrl,
-                initialImagePreview: item.BubbleImage,
-                initialImageBytes: item.BubbleImageBytes);
-            if (!res.Confirmed) return;
-
-            string finalImageUrl = res.ImageRemoved ? string.Empty : item.ImageUrl;
-            ImageSource? finalPreview = res.ImageRemoved ? null : item.BubbleImage;
-            byte[]? finalBytes = res.ImageRemoved ? null : item.BubbleImageBytes;
-
-            if (res.NewImageBytes is { Length: > 0 })
-            {
-                var upRes = await AppServices.Backend.UploadChatImageAsync(res.NewImageBytes);
-                if (!upRes.IsSuccess || upRes.Data is null || string.IsNullOrWhiteSpace(upRes.Data.ImageUrl))
-                {
-                    ComposerHintText.Text = $"上传图片失败：{upRes.ErrorMessage}";
-                    return;
-                }
-                finalImageUrl = upRes.Data.ImageUrl;
-                finalPreview = res.ImagePreview;
-                finalBytes = res.NewImageBytes;
-            }
-
-            item.IsOutgoing = res.IsOutgoing;
-            item.Content = res.Content;
-            item.ImageUrl = finalImageUrl;
-            item.BubbleImageBytes = finalBytes;
-            item.BubbleImage = finalPreview;
-
-            if (item.Id > 0)
-            {
-                SessionEditedMessages[item.Id] = new LocalBubbleEdit(res.IsOutgoing, res.Content, finalImageUrl, finalPreview, finalBytes);
-                if (customer is not null)
-                {
-                    string dir = res.IsOutgoing ? "outgoing" : "incoming";
-                    var patchRes = await AppServices.Backend.UpdateCustomerMessageAsync(customer.Id, item.Id, dir, res.Content, finalImageUrl);
-                    if (patchRes.IsSuccess)
-                    {
-                        SessionEditedMessages.Remove(item.Id);
-                    }
-                }
-            }
-            ComposerHintText.Text = "已修改该条消息。";
-        }
-
-        private async void InsertAboveBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem anchor) return;
-            await InsertBubbleRelativeToAsync(anchor, insertAfter: false);
-        }
-
-        private async void InsertBelowBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem anchor) return;
-            await InsertBubbleRelativeToAsync(anchor, insertAfter: true);
-        }
-
-        private async Task InsertBubbleRelativeToAsync(ChatBubbleItem anchor, bool insertAfter)
-        {
-            var customer = _selectedCustomer;
-            if (customer is null) return;
-
-            var res = await ChatBubbleEditorHelper.ShowAsync(
-                XamlRoot,
-                title: insertAfter ? "在下方插入对话消息" : "在上方插入对话消息",
-                primaryButtonText: "确认插入",
-                initialIsOutgoing: anchor.IsOutgoing,
-                initialContent: string.Empty,
-                isGroupChat: false);
-            if (!res.Confirmed) return;
-
-            int idx = _currentMessages.IndexOf(anchor);
-            if (idx < 0) return;
-
-            string uploadedUrl = string.Empty;
-            if (res.NewImageBytes is { Length: > 0 })
-            {
-                var upRes = await AppServices.Backend.UploadChatImageAsync(res.NewImageBytes);
-                if (upRes.IsSuccess && upRes.Data is not null)
-                {
-                    uploadedUrl = upRes.Data.ImageUrl;
-                }
-            }
-
-            var newBubble = new ChatBubbleItem
-            {
-                Id = 0,
-                SenderInitial = customer.AvatarInitial,
-                SenderAvatar = customer.AvatarImage,
-                Content = res.Content,
-                ImageUrl = uploadedUrl,
-                BubbleImageBytes = res.NewImageBytes,
-                BubbleImage = res.ImagePreview,
-                TimeLabel = string.IsNullOrWhiteSpace(anchor.TimeLabel) ? DateTime.Now.ToString("HH:mm") : anchor.TimeLabel,
-                IsOutgoing = res.IsOutgoing,
-                IsSelectionMode = _isMultiSelectMode
-            };
-
-            int insertIdx = insertAfter ? idx + 1 : idx;
-            _currentMessages.Insert(insertIdx, newBubble);
-
-            if (!SessionInsertedMessages.TryGetValue(customer.Id, out var list))
-            {
-                list = [];
-                SessionInsertedMessages[customer.Id] = list;
-            }
-            list.Add(new LocalBubbleInsert(anchor.Id, anchor.LocalKey, insertAfter, newBubble));
-
-            RefreshMessageListEmptyState(customer.DisplayName);
-            ComposerHintText.Text = insertAfter ? "已在下方插入 1 条消息。" : "已在上方插入 1 条消息。";
-        }
-
-        private async void CopyBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            ComposerHintText.Text = await ChatPageSharedHelper.CopyBubbleToClipboardAsync(item);
-        }
-
-        private void MultiSelectFromBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            if (!_isMultiSelectMode) SetMultiSelectMode(true);
-            item.IsSelected = true;
-            UpdateMultiSelectSummary();
-        }
-
-        private void DeleteBubbleMenuItem_Click(object sender, RoutedEventArgs e)
-        {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            RemoveBubblesFromUi([item]);
-        }
-
-        private void DeleteSelectedMessagesButton_Click(object sender, RoutedEventArgs e)
-        {
-            var targets = _currentMessages.Where(m => m.IsSelected).ToList();
-            if (targets.Count == 0) return;
-            RemoveBubblesFromUi(targets);
-            SetMultiSelectMode(false);
-        }
-
-        private void RemoveBubblesFromUi(List<ChatBubbleItem> targets)
-        {
-            long? cid = _selectedCustomer?.Id;
-            foreach (var item in targets)
-            {
-                if (item.Id > 0)
-                {
-                    SessionDeletedMessageIds.Add(item.Id);
-                    SessionEditedMessages.Remove(item.Id);
-                }
-                else if (cid.HasValue && SessionInsertedMessages.TryGetValue(cid.Value, out var inserts))
-                {
-                    inserts.RemoveAll(x => x.Item.LocalKey == item.LocalKey);
-                }
-                _currentMessages.Remove(item);
-            }
-            RefreshMessageListEmptyState(_selectedCustomer?.DisplayName ?? string.Empty);
-            ComposerHintText.Text = $"已移除 {targets.Count} 条聊天记录。";
+            ComposerHintText.Text = resultMsg;
+            WorkbenchPage.Current?.ShowToast(resultMsg, isError: !resultMsg.StartsWith("✓", StringComparison.Ordinal));
         }
 
         private async void MessageInputBox_KeyDown(object sender, KeyRoutedEventArgs e)

@@ -353,20 +353,6 @@
                                 <TextBlock Text="查找记录" />
                             </StackPanel>
                         </Button>
-                        <Button
-                            x:Name="SyncActiveGroupsNowButton"
-                            Height="30"
-                            Padding="11,0"
-                            Click="SyncActiveGroupsNowButton_Click"
-                            FontSize="12"
-                            Style="{StaticResource SecondaryOutlineButtonStyle}"
-                            ToolTipService.ToolTip="同步已导入群聊的最新群消息、群成员与群头像并刷新列表">
-                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                <FontIcon FontSize="12" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE895;" />
-                                <TextBlock Text="刷新同步" />
-                            </StackPanel>
-                        </Button>
-                        <Button x:Name="MultiSelectMessagesButton" Height="30" Padding="10,0" Click="MultiSelectMessagesButton_Click" Content="多选" FontSize="12" IsEnabled="False" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                     </StackPanel>
                 </Grid>
             </Border>
@@ -374,7 +360,6 @@
             <!-- Group Chat Bubbles -->
             <Grid Grid.Row="1">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
@@ -402,26 +387,7 @@
                     </Button>
                 </Border>
 
-                <!-- Multi-Select Action Bar -->
-                <Border
-                    x:Name="MessageMultiSelectBar"
-                    Grid.Row="1"
-                    Padding="14,8"
-                    Background="{StaticResource BrandSoftBgBrush}"
-                    BorderBrush="{StaticResource BrandSoftBorderBrush}"
-                    BorderThickness="0,0,0,1"
-                    Visibility="Collapsed">
-                    <Grid ColumnSpacing="8">
-                        <TextBlock x:Name="SelectedMessagesCountText" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource BrandHighlightTextBrush}" Text="已选 0 条消息" />
-                        <StackPanel HorizontalAlignment="Right" Orientation="Horizontal" Spacing="6">
-                            <Button x:Name="SelectAllMessagesButton" Height="26" Padding="10,0" Click="SelectAllMessagesButton_Click" Content="全选" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                            <Button x:Name="DeleteSelectedMessagesButton" Height="26" Padding="10,0" Click="DeleteSelectedMessagesButton_Click" Content="删除所选" FontSize="11.5" IsEnabled="False" Style="{StaticResource DangerOutlineButtonStyle}" />
-                            <Button Height="26" Padding="10,0" Click="ExitMultiSelectButton_Click" Content="完成" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                        </StackPanel>
-                    </Grid>
-                </Border>
-
-                <StackPanel x:Name="EmptyChatHint" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
+                <StackPanel x:Name="EmptyChatHint" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
                     <Border Width="48" Height="48" HorizontalAlignment="Center" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="14">
                         <FontIcon FontSize="20" Foreground="{StaticResource InfoTextBrush}" Glyph="&#xE716;" />
                     </Border>
@@ -429,7 +395,7 @@
                     <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择微信群，或点击左上角「+」导入群聊" />
                 </StackPanel>
 
-                <ListView x:Name="MessagesListView" Grid.Row="2" Padding="18,14" IsItemClickEnabled="False" ItemClick="MessagesListView_ItemClick" SelectionMode="None">
+                <ListView x:Name="MessagesListView" Grid.Row="1" Padding="18,14" IsItemClickEnabled="False" SelectionMode="None">
                     <ListView.ItemContainerTransitions>
                         <TransitionCollection />
                     </ListView.ItemContainerTransitions>
@@ -443,196 +409,126 @@
                     <ListView.ItemTemplate>
                         <DataTemplate x:DataType="models:ChatBubbleItem">
                             <Grid Background="Transparent">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-
-                                <CheckBox
-                                    Grid.Column="0"
-                                    MinWidth="0"
-                                    Margin="0,4,10,0"
-                                    VerticalAlignment="Top"
-                                    Click="BubbleCheckBox_Click"
-                                    IsChecked="{x:Bind IsSelected, Mode=TwoWay}"
-                                    Visibility="{x:Bind SelectionCheckVisibility, Mode=OneWay}" />
-
-                                <Grid Grid.Column="1">
-                                    <Grid ColumnSpacing="10" Visibility="{x:Bind IncomingVisibility, Mode=OneWay}">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="34" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0" Width="34" Height="34" VerticalAlignment="Top" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="6">
-                                            <Grid>
-                                                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="13" FontWeight="Bold" Foreground="{StaticResource InfoTextBrush}" Text="{x:Bind SenderInitial}" Visibility="{x:Bind SenderInitialVisibility, Mode=OneWay}" />
-                                                <Image Source="{x:Bind SenderAvatar, Mode=OneWay}" Stretch="UniformToFill" Visibility="{x:Bind SenderAvatarVisibility, Mode=OneWay}" />
-                                            </Grid>
-                                        </Border>
-                                        <StackPanel Grid.Column="1" HorizontalAlignment="Left" MaxWidth="460" Spacing="3">
-                                            <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind SenderName, Mode=OneWay}" Visibility="{x:Bind SenderNameVisibility, Mode=OneWay}" />
-                                            <Border Padding="12,9" Background="{StaticResource ChatIncomingBgBrush}" BorderBrush="{StaticResource ChatIncomingBorderBrush}" BorderThickness="1" CornerRadius="4,10,10,10">
-                                                <Border.ContextFlyout>
-                                                    <MenuFlyout Opening="BubbleContextFlyout_Opening">
-                                                        <MenuFlyoutItem Click="TranscribeVoiceBubbleMenuItem_Click" Tag="VoiceTranscribe" Text="语音转文字" Visibility="Collapsed">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C1;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Click="EditBubbleMenuItem_Click" Text="编辑消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE70F;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Click="InsertAboveBubbleMenuItem_Click" Text="在上方插入消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE74A;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Click="InsertBelowBubbleMenuItem_Click" Text="在下方插入消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE74B;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutSeparator />
-                                                        <MenuFlyoutItem Click="CopyBubbleMenuItem_Click" Text="复制内容">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Click="MultiSelectFromBubbleMenuItem_Click" Text="多选消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE762;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutSeparator />
-                                                        <MenuFlyoutItem Click="DeleteBubbleMenuItem_Click" Foreground="{StaticResource DangerTextBrush}" Text="删除消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Foreground="{StaticResource DangerTextBrush}" Glyph="&#xE74D;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                    </MenuFlyout>
-                                                </Border.ContextFlyout>
-                                                <StackPanel Spacing="6">
-                                                    <controls:WeChatMessageContentView
-                                                        AudioUrl="{x:Bind AudioUrl, Mode=OneWay}"
-                                                        IsOutgoing="False"
-                                                        Text="{x:Bind Content, Mode=OneWay}"
-                                                        VideoUrl="{x:Bind VideoUrl, Mode=OneWay}"
-                                                        Visibility="{x:Bind ContentOrAudioVisibility, Mode=OneWay}" />
-                                                    <Button
-                                                        Padding="0"
-                                                        HorizontalAlignment="Left"
-                                                        Background="Transparent"
-                                                        BorderThickness="0"
-                                                        Click="ChatBubbleImage_Click"
-                                                        CornerRadius="8"
-                                                        ToolTipService.ToolTip="点击查看大图"
-                                                        Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}">
-                                                        <Border
-                                                            BorderBrush="{StaticResource AppBorderSubtleBrush}"
-                                                            BorderThickness="1"
-                                                            CornerRadius="8">
-                                                            <Grid>
-                                                                <Image
-                                                                    MaxWidth="240"
-                                                                    MaxHeight="240"
-                                                                    Source="{x:Bind BubbleImage, Mode=OneWay}"
-                                                                    Stretch="Uniform" />
-                                                                <Grid Visibility="{x:Bind VideoPlayOverlayVisibility, Mode=OneWay}">
-                                                                    <Border
-                                                                        Margin="6"
-                                                                        Padding="7,3"
-                                                                        HorizontalAlignment="Left"
-                                                                        VerticalAlignment="Top"
-                                                                        Background="#A6000000"
-                                                                        CornerRadius="5">
-                                                                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                                                            <FontIcon FontSize="11" Foreground="#FFFFFF" Glyph="&#xE714;" />
-                                                                            <TextBlock FontSize="10.5" Foreground="#FFFFFF" Text="{x:Bind VideoDurationBadge, Mode=OneWay}" />
-                                                                        </StackPanel>
-                                                                    </Border>
-                                                                </Grid>
+                                <Grid ColumnSpacing="10" Visibility="{x:Bind IncomingVisibility, Mode=OneWay}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="34" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border Grid.Column="0" Width="34" Height="34" VerticalAlignment="Top" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="1" CornerRadius="6">
+                                        <Grid>
+                                            <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="13" FontWeight="Bold" Foreground="{StaticResource InfoTextBrush}" Text="{x:Bind SenderInitial}" Visibility="{x:Bind SenderInitialVisibility, Mode=OneWay}" />
+                                            <Image Source="{x:Bind SenderAvatar, Mode=OneWay}" Stretch="UniformToFill" Visibility="{x:Bind SenderAvatarVisibility, Mode=OneWay}" />
+                                        </Grid>
+                                    </Border>
+                                    <StackPanel Grid.Column="1" HorizontalAlignment="Left" MaxWidth="460" Spacing="3">
+                                        <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind SenderName, Mode=OneWay}" Visibility="{x:Bind SenderNameVisibility, Mode=OneWay}" />
+                                        <Border Padding="12,9" Background="{StaticResource ChatIncomingBgBrush}" BorderBrush="{StaticResource ChatIncomingBorderBrush}" BorderThickness="1" ContextRequested="BubbleBorder_ContextRequested" CornerRadius="4,10,10,10">
+                                            <StackPanel Spacing="6">
+                                                <controls:WeChatMessageContentView
+                                                    AudioUrl="{x:Bind AudioUrl, Mode=OneWay}"
+                                                    IsOutgoing="False"
+                                                    Text="{x:Bind Content, Mode=OneWay}"
+                                                    VideoUrl="{x:Bind VideoUrl, Mode=OneWay}"
+                                                    Visibility="{x:Bind ContentOrAudioVisibility, Mode=OneWay}" />
+                                                <Button
+                                                    Padding="0"
+                                                    HorizontalAlignment="Left"
+                                                    Background="Transparent"
+                                                    BorderThickness="0"
+                                                    Click="ChatBubbleImage_Click"
+                                                    CornerRadius="8"
+                                                    ToolTipService.ToolTip="点击查看大图"
+                                                    Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}">
+                                                    <Border
+                                                        BorderBrush="{StaticResource AppBorderSubtleBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="8">
+                                                        <Grid>
+                                                            <Image
+                                                                MaxWidth="240"
+                                                                MaxHeight="240"
+                                                                Source="{x:Bind BubbleImage, Mode=OneWay}"
+                                                                Stretch="Uniform" />
+                                                            <Grid Visibility="{x:Bind VideoPlayOverlayVisibility, Mode=OneWay}">
+                                                                <Border
+                                                                    Margin="6"
+                                                                    Padding="7,3"
+                                                                    HorizontalAlignment="Left"
+                                                                    VerticalAlignment="Top"
+                                                                    Background="#A6000000"
+                                                                    CornerRadius="5">
+                                                                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                                                        <FontIcon FontSize="11" Foreground="#FFFFFF" Glyph="&#xE714;" />
+                                                                        <TextBlock FontSize="10.5" Foreground="#FFFFFF" Text="{x:Bind VideoDurationBadge, Mode=OneWay}" />
+                                                                    </StackPanel>
+                                                                </Border>
                                                             </Grid>
-                                                        </Border>
-                                                    </Button>
-                                                </StackPanel>
-                                            </Border>
-                                            <TextBlock FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeLabel, Mode=OneWay}" />
-                                        </StackPanel>
-                                    </Grid>
-
-                                    <Grid ColumnSpacing="10" Visibility="{x:Bind OutgoingVisibility, Mode=OneWay}">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="34" />
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" HorizontalAlignment="Right" MaxWidth="460" Spacing="3">
-                                            <Border Padding="12,9" Background="{StaticResource ChatOutgoingBgBrush}" CornerRadius="10,4,10,10">
-                                                <Border.ContextFlyout>
-                                                    <MenuFlyout Opening="BubbleContextFlyout_Opening">
-                                                        <MenuFlyoutItem Click="TranscribeVoiceBubbleMenuItem_Click" Tag="VoiceTranscribe" Text="语音转文字" Visibility="Collapsed">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C1;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Click="EditBubbleMenuItem_Click" Text="编辑消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE70F;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Click="InsertAboveBubbleMenuItem_Click" Text="在上方插入消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE74A;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Click="InsertBelowBubbleMenuItem_Click" Text="在下方插入消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE74B;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutSeparator />
-                                                        <MenuFlyoutItem Click="CopyBubbleMenuItem_Click" Text="复制内容">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Click="MultiSelectFromBubbleMenuItem_Click" Text="多选消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE762;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutSeparator />
-                                                        <MenuFlyoutItem Click="DeleteBubbleMenuItem_Click" Foreground="{StaticResource DangerTextBrush}" Text="删除消息">
-                                                            <MenuFlyoutItem.Icon><FontIcon Foreground="{StaticResource DangerTextBrush}" Glyph="&#xE74D;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                    </MenuFlyout>
-                                                </Border.ContextFlyout>
-                                                <StackPanel Spacing="6">
-                                                    <controls:WeChatMessageContentView
-                                                        AudioUrl="{x:Bind AudioUrl, Mode=OneWay}"
-                                                        IsOutgoing="True"
-                                                        Text="{x:Bind Content, Mode=OneWay}"
-                                                        VideoUrl="{x:Bind VideoUrl, Mode=OneWay}"
-                                                        Visibility="{x:Bind ContentOrAudioVisibility, Mode=OneWay}" />
-                                                    <Button
-                                                        Padding="0"
-                                                        HorizontalAlignment="Left"
-                                                        Background="Transparent"
-                                                        BorderThickness="0"
-                                                        Click="ChatBubbleImage_Click"
-                                                        CornerRadius="8"
-                                                        ToolTipService.ToolTip="点击查看大图"
-                                                        Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}">
-                                                        <Border
-                                                            BorderBrush="{StaticResource AppBorderSubtleBrush}"
-                                                            BorderThickness="1"
-                                                            CornerRadius="8">
-                                                            <Grid>
-                                                                <Image
-                                                                    MaxWidth="240"
-                                                                    MaxHeight="240"
-                                                                    Source="{x:Bind BubbleImage, Mode=OneWay}"
-                                                                    Stretch="Uniform" />
-                                                                <Grid Visibility="{x:Bind VideoPlayOverlayVisibility, Mode=OneWay}">
-                                                                    <Border
-                                                                        Margin="6"
-                                                                        Padding="7,3"
-                                                                        HorizontalAlignment="Left"
-                                                                        VerticalAlignment="Top"
-                                                                        Background="#A6000000"
-                                                                        CornerRadius="5">
-                                                                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                                                            <FontIcon FontSize="11" Foreground="#FFFFFF" Glyph="&#xE714;" />
-                                                                            <TextBlock FontSize="10.5" Foreground="#FFFFFF" Text="{x:Bind VideoDurationBadge, Mode=OneWay}" />
-                                                                        </StackPanel>
-                                                                    </Border>
-                                                                </Grid>
-                                                            </Grid>
-                                                        </Border>
-                                                    </Button>
-                                                </StackPanel>
-                                            </Border>
-                                            <TextBlock HorizontalAlignment="Right" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeLabel, Mode=OneWay}" />
-                                        </StackPanel>
-                                        <Border Grid.Column="1" Width="34" Height="34" VerticalAlignment="Top" Background="{StaticResource BrandPrimaryBrush}" CornerRadius="6">
-                                            <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12.5" FontWeight="Bold" Foreground="#FFFFFF" Text="我" />
+                                                        </Grid>
+                                                    </Border>
+                                                </Button>
+                                            </StackPanel>
                                         </Border>
-                                    </Grid>
+                                        <TextBlock FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeLabel, Mode=OneWay}" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <Grid ColumnSpacing="10" Visibility="{x:Bind OutgoingVisibility, Mode=OneWay}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="34" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" HorizontalAlignment="Right" MaxWidth="460" Spacing="3">
+                                        <Border Padding="12,9" Background="{StaticResource ChatOutgoingBgBrush}" ContextRequested="BubbleBorder_ContextRequested" CornerRadius="10,4,10,10">
+                                            <StackPanel Spacing="6">
+                                                <controls:WeChatMessageContentView
+                                                    AudioUrl="{x:Bind AudioUrl, Mode=OneWay}"
+                                                    IsOutgoing="True"
+                                                    Text="{x:Bind Content, Mode=OneWay}"
+                                                    VideoUrl="{x:Bind VideoUrl, Mode=OneWay}"
+                                                    Visibility="{x:Bind ContentOrAudioVisibility, Mode=OneWay}" />
+                                                <Button
+                                                    Padding="0"
+                                                    HorizontalAlignment="Left"
+                                                    Background="Transparent"
+                                                    BorderThickness="0"
+                                                    Click="ChatBubbleImage_Click"
+                                                    CornerRadius="8"
+                                                    ToolTipService.ToolTip="点击查看大图"
+                                                    Visibility="{x:Bind BubbleImageVisibility, Mode=OneWay}">
+                                                    <Border
+                                                        BorderBrush="{StaticResource AppBorderSubtleBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="8">
+                                                        <Grid>
+                                                            <Image
+                                                                MaxWidth="240"
+                                                                MaxHeight="240"
+                                                                Source="{x:Bind BubbleImage, Mode=OneWay}"
+                                                                Stretch="Uniform" />
+                                                            <Grid Visibility="{x:Bind VideoPlayOverlayVisibility, Mode=OneWay}">
+                                                                <Border
+                                                                    Margin="6"
+                                                                    Padding="7,3"
+                                                                    HorizontalAlignment="Left"
+                                                                    VerticalAlignment="Top"
+                                                                    Background="#A6000000"
+                                                                    CornerRadius="5">
+                                                                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                                                        <FontIcon FontSize="11" Foreground="#FFFFFF" Glyph="&#xE714;" />
+                                                                        <TextBlock FontSize="10.5" Foreground="#FFFFFF" Text="{x:Bind VideoDurationBadge, Mode=OneWay}" />
+                                                                    </StackPanel>
+                                                                </Border>
+                                                            </Grid>
+                                                        </Grid>
+                                                    </Border>
+                                                </Button>
+                                            </StackPanel>
+                                        </Border>
+                                        <TextBlock HorizontalAlignment="Right" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeLabel, Mode=OneWay}" />
+                                    </StackPanel>
+                                    <Border Grid.Column="1" Width="34" Height="34" VerticalAlignment="Top" Background="{StaticResource BrandPrimaryBrush}" CornerRadius="6">
+                                        <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12.5" FontWeight="Bold" Foreground="#FFFFFF" Text="我" />
+                                    </Border>
                                 </Grid>
                             </Grid>
                         </DataTemplate>
@@ -642,7 +538,7 @@
                 <!-- Floating New Messages Pill (shown when sync appends messages while user scrolled up) -->
                 <Button
                     x:Name="NewMessagesJumpButton"
-                    Grid.Row="2"
+                    Grid.Row="1"
                     Margin="0,0,18,14"
                     Padding="11,5"
                     HorizontalAlignment="Right"
@@ -972,12 +868,6 @@
                                     <TextBlock x:Name="DetailHeaderNameText" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" TextTrimming="CharacterEllipsis" />
                                     <TextBlock x:Name="DetailHeaderCountText" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="成员人数：-" TextTrimming="CharacterEllipsis" />
                                     <TextBlock x:Name="DetailHeaderKeyText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="我在本群：-" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock
-                                        x:Name="DetailHeaderOwnerWeChatText"
-                                        FontSize="11.5"
-                                        Foreground="{StaticResource TextMutedBrush}"
-                                        TextTrimming="CharacterEllipsis"
-                                        Visibility="Collapsed" />
                                 </StackPanel>
                             </Grid>
 
@@ -1145,12 +1035,18 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- Bottom Tinted Metadata Card (Unified with WeComGroupsPage) -->
-                            <Border Padding="13" Background="{StaticResource BrandCardTintBrush}" BorderBrush="{StaticResource BrandSoftBorderBrush}" BorderThickness="1" CornerRadius="10">
+                            <!-- Optional Group Note Card (only visible when note exists) -->
+                            <Border
+                                x:Name="ViewGroupNoteCard"
+                                Padding="13"
+                                Background="{StaticResource BrandCardTintBrush}"
+                                BorderBrush="{StaticResource BrandSoftBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Visibility="Collapsed">
                                 <StackPanel Spacing="6">
-                                    <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="群组标识" />
-                                    <TextBlock x:Name="DetailGroupKeyMetaText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="group_key: -" TextWrapping="Wrap" />
-                                    <TextBlock x:Name="ViewGroupNoteText" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" LineHeight="18" TextWrapping="Wrap" Visibility="Collapsed" />
+                                    <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="群备注" />
+                                    <TextBlock x:Name="ViewGroupNoteText" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" LineHeight="18" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
                         </StackPanel>

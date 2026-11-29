@@ -355,12 +355,7 @@ namespace Client.Dialogs
             if (_imageBytes is null || _imageBytes.Length == 0) return;
             try
             {
-                var stream = new InMemoryRandomAccessStream();
-                await stream.WriteAsync(_imageBytes.AsBuffer());
-                stream.Seek(0);
-                var pkg = new DataPackage();
-                pkg.SetBitmap(RandomAccessStreamReference.CreateFromStream(stream));
-                Clipboard.SetContent(pkg);
+                await ChatPageSharedHelper.CopyImageBytesToClipboardAsync(_imageBytes);
                 ShowToast("已复制图片到剪贴板");
             }
             catch (Exception ex)

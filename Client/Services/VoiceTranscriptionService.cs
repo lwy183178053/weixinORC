@@ -20,7 +20,7 @@ namespace Client.Services
     /// </summary>
     public static partial class VoiceTranscriptionService
     {
-        [GeneratedRegex(@"^(🎤\s*\[语音(?:\s*\d+""?)?\])(.*)$", RegexOptions.Singleline | RegexOptions.Compiled)]
+        [GeneratedRegex(@"^((?:🎤\s*)?\[语音(?:\s*\d+""?)?\])(.*)$", RegexOptions.Singleline | RegexOptions.Compiled)]
         private static partial Regex VoiceHeaderRegex();
 
         public static string MergeTranscriptIntoContent(string existingContent, string transcript)
@@ -33,11 +33,14 @@ namespace Client.Services
             return $"{header}\n{cleanTranscript}";
         }
 
-        public static bool HasSavedTranscript(string? content)
+        public static bool HasSavedTranscript(string? content) =>
+            !string.IsNullOrWhiteSpace(TryExtractTranscript(content));
+
+        public static string TryExtractTranscript(string? content)
         {
-            if (string.IsNullOrWhiteSpace(content)) return false;
+            if (string.IsNullOrWhiteSpace(content)) return string.Empty;
             var m = VoiceHeaderRegex().Match(content.Trim());
-            return m.Success && !string.IsNullOrWhiteSpace(m.Groups[2].Value);
+            return m.Success ? m.Groups[2].Value.Trim() : string.Empty;
         }
 
         public static async Task<VoiceTranscriptionResult> TranscribeAsync(string audioUrl, CancellationToken ct = default)
@@ -47,7 +50,7 @@ namespace Client.Services
                 return new VoiceTranscriptionResult
                 {
                     Success = false,
-                    ErrorMessage = "该条语音暂无音频文件，请先点击「刷新同步」获取语音。"
+                    ErrorMessage = "该条语音音频尚未落盘，请稍候自动同步完成后再试。"
                 };
             }
 

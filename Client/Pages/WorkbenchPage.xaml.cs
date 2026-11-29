@@ -42,6 +42,7 @@ namespace Client.Pages
             UpdateThemeToggleVisual(AppServices.Settings.IsDarkMode);
             AppServices.GroupAutoReply.EnsureInitialized();
             AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
+            AppServices.WeComSync.StartWatching();
             AppServices.FriendAutoAccept.StartIfConfigured();
             if (AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup &&
                 !AppServices.VirtualAudio.IsVirtualCablePairReady(AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName))

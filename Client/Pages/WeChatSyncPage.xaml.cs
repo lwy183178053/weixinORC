@@ -13,20 +13,17 @@ namespace Client.Pages
     public sealed partial class WeChatSyncPage : Page
     {
         private readonly ObservableCollection<string> _activityLogs = [];
-        private readonly ObservableCollection<WeChatAccountDto> _linkedAccounts = [];
-        private readonly ObservableCollection<string> _wecomCorpLines = [];
         private readonly ObservableCollection<string> _autoAcceptLogs = [];
         private CancellationTokenSource? _accountAvatarCts;
+        private string _hydratedCurrentAvatarUrl = string.Empty;
+        private ImageSource? _hydratedCurrentAvatarImage;
         private bool _isInitializingUi = true;
-        private bool _isBusy;
 
         public WeChatSyncPage()
         {
             InitializeComponent();
             NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
             ActivityLogListView.ItemsSource = _activityLogs;
-            LinkedAccountsListView.ItemsSource = _linkedAccounts;
-            WeComCorpsListView.ItemsSource = _wecomCorpLines;
             AutoAcceptLogListView.ItemsSource = _autoAcceptLogs;
             Loaded += WeChatSyncPage_Loaded;
             Unloaded += WeChatSyncPage_Unloaded;
@@ -58,8 +55,6 @@ namespace Client.Pages
 
             _isInitializingUi = true;
             var cfg = AppServices.Settings.Current;
-            AutoWatchToggle.IsOn = cfg.WeChatAutoSyncEnabled;
-            WeComWatchToggle.IsOn = AppServices.WeComSync.IsWatcherRunning;
             OptImagesCheck.IsChecked = cfg.WeChatSyncIncludeImages;
             OptAvatarsCheck.IsChecked = cfg.WeChatSyncIncludeAvatars;
 
@@ -80,6 +75,9 @@ namespace Client.Pages
             AutoAcceptOverlayCheck.IsChecked = cfg.AutoAcceptShowClickOverlay;
             AutoAcceptIncludeExpiredCheck.IsChecked = cfg.AutoAcceptIncludeExpired;
             _isInitializingUi = false;
+
+            AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
+            AppServices.WeComSync.StartWatching();
 
             LoadExistingLogs();
             LoadAutoAcceptLogs();
@@ -115,7 +113,6 @@ namespace Client.Pages
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                foreach (var acc in _linkedAccounts) acc.NotifyVisualsChanged();
                 RefreshWeChatCard();
                 RefreshWeComCard();
                 RefreshAutoAcceptCard();
@@ -127,7 +124,6 @@ namespace Client.Pages
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                SyncLinkedAccountsCollection();
                 RefreshWeChatCard();
                 UpdateOverallHeader();
             });
@@ -185,7 +181,6 @@ namespace Client.Pages
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                SyncLinkedAccountsCollection();
                 RefreshWeChatCard();
                 UpdateOverallHeader();
             });
@@ -194,7 +189,6 @@ namespace Client.Pages
         private async Task RefreshAllUiAsync()
         {
             await AppServices.WeChat4Sync.RefreshMonitoredCountsAsync();
-            SyncLinkedAccountsCollection();
             RefreshWeChatCard();
             RefreshWeComCard();
             UpdateOverallHeader();
@@ -224,120 +218,41 @@ namespace Client.Pages
             RelaunchAdminButton.Visibility = AppServices.WeChat4Sync.LastSyncNeedsAdmin ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        private void SyncLinkedAccountsCollection()
+        private void EnsureCurrentAccountAvatarHydrated(WeChatAccountDto current)
         {
-            var latest = AppServices.WeChat4Sync.KnownAccounts;
-
-            bool unchanged = _linkedAccounts.Count == latest.Count;
-            if (unchanged)
+            string url = current.AvatarUrl?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(url)) return;
+            if (string.Equals(_hydratedCurrentAvatarUrl, url, StringComparison.Ordinal) && _hydratedCurrentAvatarImage is not null)
             {
-                for (int i = 0; i < latest.Count; i++)
-                {
-                    if (!IsSameLinkedAccountVisual(_linkedAccounts[i], latest[i]))
-                    {
-                        unchanged = false;
-                        break;
-                    }
-                }
+                ApplyCurrentAccountAvatar(_hydratedCurrentAvatarImage, current.AvatarInitial);
+                return;
             }
 
-            if (!unchanged)
-            {
-                var prevAvatars = _linkedAccounts
-                    .Where(a => a.AvatarImage is not null && !string.IsNullOrWhiteSpace(a.AvatarUrl))
-                    .GroupBy(a => a.AvatarUrl, StringComparer.Ordinal)
-                    .ToDictionary(g => g.Key, g => g.First().AvatarImage!, StringComparer.Ordinal);
-
-                // Diff-update in place so unchanged items never tear down or flicker
-                for (int i = 0; i < latest.Count; i++)
-                {
-                    var item = latest[i];
-                    if (item.AvatarImage is null &&
-                        !string.IsNullOrWhiteSpace(item.AvatarUrl) &&
-                        prevAvatars.TryGetValue(item.AvatarUrl, out var cachedImg))
-                    {
-                        item.AvatarImage = cachedImg;
-                    }
-
-                    if (i < _linkedAccounts.Count)
-                    {
-                        if (!IsSameLinkedAccountVisual(_linkedAccounts[i], item))
-                        {
-                            _linkedAccounts[i] = item;
-                        }
-                    }
-                    else
-                    {
-                        _linkedAccounts.Add(item);
-                    }
-                }
-                while (_linkedAccounts.Count > latest.Count)
-                {
-                    _linkedAccounts.RemoveAt(_linkedAccounts.Count - 1);
-                }
-            }
-
-            LinkedAccountsCountText.Text = _linkedAccounts.Count.ToString();
-            bool hasAccounts = _linkedAccounts.Count > 0;
-            LinkedAccountsListView.Visibility = hasAccounts ? Visibility.Visible : Visibility.Collapsed;
-            EmptyAccountsHint.Visibility = hasAccounts ? Visibility.Collapsed : Visibility.Visible;
-
-            if (_linkedAccounts.Any(a => a.AvatarImage is null && !string.IsNullOrWhiteSpace(a.AvatarUrl)))
-            {
-                StartAccountAvatarHydration();
-            }
-        }
-
-        private static bool IsSameLinkedAccountVisual(WeChatAccountDto a, WeChatAccountDto b) =>
-            string.Equals(a.WechatId, b.WechatId, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(a.DisplayName, b.DisplayName, StringComparison.Ordinal) &&
-            string.Equals(a.Status, b.Status, StringComparison.OrdinalIgnoreCase) &&
-            a.CustomerCount == b.CustomerCount &&
-            a.GroupCount == b.GroupCount &&
-            string.Equals(a.AvatarUrl, b.AvatarUrl, StringComparison.Ordinal);
-
-        private void StartAccountAvatarHydration()
-        {
+            _hydratedCurrentAvatarUrl = url;
             _accountAvatarCts?.Cancel();
             _accountAvatarCts?.Dispose();
             var cts = new CancellationTokenSource();
             _accountAvatarCts = cts;
 
-            var snapshot = _linkedAccounts.ToList();
-            if (snapshot.Count == 0) return;
-
-            _ = ChatPageSharedHelper.HydrateAvatarsConcurrentlyAsync(
-                snapshot,
-                a => a.AvatarUrl,
-                a => a.AvatarImage is not null,
-                (a, img) =>
-                {
-                    a.AvatarImage = img;
-                    var current = ResolveDisplayedCurrentAccount();
-                    if (current is not null &&
-                        string.Equals(current.WechatId, a.WechatId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        ApplyCurrentAccountAvatar(img, a.AvatarInitial);
-                    }
-                },
-                DispatcherQueue,
-                cts.Token,
-                maxConcurrency: 4,
-                logLabel: "微信账号头像");
-        }
-
-        private WeChatAccountDto? ResolveDisplayedCurrentAccount()
-        {
-            var sync = AppServices.WeChat4Sync;
-            if (sync.ActiveAccount is not null)
+            _ = Task.Run(async () =>
             {
-                var exact = _linkedAccounts.FirstOrDefault(a =>
-                    string.Equals(a.WechatId, sync.ActiveAccount.Wxid, StringComparison.OrdinalIgnoreCase));
-                if (exact is not null) return exact;
-            }
-            return _linkedAccounts.FirstOrDefault(a => a.IsOnline)
-                ?? _linkedAccounts.FirstOrDefault()
-                ?? sync.CurrentOnlineAccount;
+                try
+                {
+                    byte[]? bytes = await AppServices.Backend.DownloadAvatarBytesAsync(url, cts.Token);
+                    if (bytes is null || bytes.Length == 0 || cts.IsCancellationRequested) return;
+                    DispatcherQueue.TryEnqueue(async () =>
+                    {
+                        if (cts.IsCancellationRequested || !string.Equals(_hydratedCurrentAvatarUrl, url, StringComparison.Ordinal)) return;
+                        var img = await ChatImageHelper.BytesToBitmapImageAsync(bytes);
+                        if (img is not null && !cts.IsCancellationRequested)
+                        {
+                            _hydratedCurrentAvatarImage = img;
+                            ApplyCurrentAccountAvatar(img, current.AvatarInitial);
+                        }
+                    });
+                }
+                catch { }
+            }, cts.Token);
         }
 
         private void ApplyCurrentAccountAvatar(ImageSource? img, string initial)
@@ -371,7 +286,7 @@ namespace Client.Pages
         {
             var sync = AppServices.WeChat4Sync;
             bool wechatRunning = WeChat4Paths.FindWeixinProcesses().Count > 0;
-            var current = ResolveDisplayedCurrentAccount();
+            var current = sync.CurrentOnlineAccount;
             var selfLocal = sync.ActiveReader?.SelfContact;
 
             KpiMonitoredText.Text = $"{sync.MonitoredCustomersCount} 客户 · {sync.MonitoredGroupsCount} 群";
@@ -381,15 +296,17 @@ namespace Client.Pages
             if (current is not null)
             {
                 CurrentAccountNameText.Text = current.DisplayName;
-                ApplyCurrentAccountAvatar(current.AvatarImage, current.AvatarInitial);
-
-                var idParts = new List<string>(2);
-                if (!string.IsNullOrWhiteSpace(current.Alias)) idParts.Add($"微信号：{current.Alias}");
-                if (!string.IsNullOrWhiteSpace(current.WechatId) && !current.WechatId.Equals(current.Alias, StringComparison.OrdinalIgnoreCase))
+                ImageSource? avatar = current.AvatarImage
+                    ?? (string.Equals(_hydratedCurrentAvatarUrl, current.AvatarUrl, StringComparison.Ordinal) ? _hydratedCurrentAvatarImage : null);
+                ApplyCurrentAccountAvatar(avatar, current.AvatarInitial);
+                if (avatar is null && !string.IsNullOrWhiteSpace(current.AvatarUrl))
                 {
-                    idParts.Add($"ID：{current.WechatId}");
+                    EnsureCurrentAccountAvatarHydrated(current);
                 }
-                CurrentAccountIdText.Text = idParts.Count > 0 ? string.Join(" · ", idParts) : current.CountsSummary;
+
+                CurrentAccountIdText.Text = !string.IsNullOrWhiteSpace(current.Alias)
+                    ? $"微信号：{current.Alias}"
+                    : "当前已登录个人微信";
                 CurrentAccountBioText.Text = !string.IsNullOrWhiteSpace(current.Signature) ? current.Signature : string.Empty;
                 CurrentAccountBioText.Visibility = string.IsNullOrWhiteSpace(current.Signature) ? Visibility.Collapsed : Visibility.Visible;
 
@@ -405,15 +322,14 @@ namespace Client.Pages
             {
                 CurrentAccountNameText.Text = selfLocal.DisplayName;
                 ApplyCurrentAccountAvatar(null, selfLocal.DisplayName.Length > 0 ? selfLocal.DisplayName[..1].ToUpperInvariant() : "微");
-                CurrentAccountIdText.Text = !string.IsNullOrWhiteSpace(selfLocal.Alias) ? $"微信号：{selfLocal.Alias}" : selfLocal.Username;
+                CurrentAccountIdText.Text = !string.IsNullOrWhiteSpace(selfLocal.Alias) ? $"微信号：{selfLocal.Alias}" : "当前已登录个人微信";
                 CurrentAccountBioText.Visibility = Visibility.Collapsed;
             }
             else
             {
-                string localWxid = sync.ActiveAccount?.Wxid ?? WeChat4Paths.ListAccountDirs(AppServices.Settings.Current.WeChatSyncAccountDir).FirstOrDefault()?.Wxid ?? string.Empty;
-                CurrentAccountNameText.Text = string.IsNullOrWhiteSpace(localWxid) ? "等待识别个人微信" : localWxid;
+                CurrentAccountNameText.Text = "等待识别个人微信";
                 ApplyCurrentAccountAvatar(null, "微");
-                CurrentAccountIdText.Text = wechatRunning ? "已检测到电脑微信，点击右上角「刷新同步双端」识别资料" : "请先在电脑上登录个人微信";
+                CurrentAccountIdText.Text = wechatRunning ? "已检测到电脑微信，正在自动识别账号资料..." : "请先在电脑上登录个人微信";
                 CurrentAccountBioText.Visibility = Visibility.Collapsed;
             }
 
@@ -428,10 +344,6 @@ namespace Client.Pages
             var wecom = AppServices.WeComSync;
             bool running = WeComPaths.FindWXWorkProcesses().Count > 0;
             var accounts = wecom.LoadedAccounts;
-
-            _isInitializingUi = true;
-            WeComWatchToggle.IsOn = wecom.IsWatcherRunning;
-            _isInitializingUi = false;
 
             WeComStatusDot.Fill = (Brush)Application.Current.Resources[running ? "SuccessTextBrush" : (accounts.Count > 0 ? "BrandPrimaryBrush" : "TextMutedBrush")];
             WeComStatusBadge.Background = (Brush)Application.Current.Resources[running ? "SuccessBgBrush" : (accounts.Count > 0 ? "BrandSoftBgBrush" : "AppInputBgBrush")];
@@ -449,81 +361,14 @@ namespace Client.Pages
                 var primary = accounts[0];
                 WeComPrimaryNameText.Text = primary.CorpName;
                 WeComAvatarInitialText.Text = primary.CorpName.Length > 0 ? primary.CorpName[..1].ToUpperInvariant() : "企";
-                WeComPrimarySubText.Text = $"{primary.SelfUser.DisplayName} · 账号 {primary.AccountId}";
-                WeComCorpsSummaryText.Text = accounts.Count > 1
-                    ? $"全部企业：{string.Join(" / ", accounts.Select(a => a.CorpName))}"
-                    : "已加载当前企业全部联系人与群聊";
+                WeComPrimarySubText.Text = primary.SelfUser.DisplayName;
             }
             else
             {
                 WeComPrimaryNameText.Text = "等待识别企业微信";
                 WeComAvatarInitialText.Text = "企";
-                WeComPrimarySubText.Text = running ? "已检测到企业微信，点击右上角「刷新同步双端」加载" : "请先在电脑上登录企业微信";
-                WeComCorpsSummaryText.Text = string.Empty;
+                WeComPrimarySubText.Text = running ? "已检测到企业微信，正在自动加载企业空间..." : "请先在电脑上登录企业微信";
             }
-
-            var newLines = new List<string>(accounts.Count);
-            foreach (var a in accounts)
-            {
-                string tag = a.IsPrimary ? "[主活跃] " : "";
-                newLines.Add($"{tag}{a.CorpName}  ·  {a.SelfUser.DisplayName}（{a.Reader.Users.Count} 联系人 / {a.Reader.Groups.Count} 群）");
-            }
-
-            // Diff-update in place so unchanged enterprise rows never clear/rebuild or flicker
-            bool corpListChanged = _wecomCorpLines.Count != newLines.Count;
-            if (!corpListChanged)
-            {
-                for (int i = 0; i < newLines.Count; i++)
-                {
-                    if (!string.Equals(_wecomCorpLines[i], newLines[i], StringComparison.Ordinal))
-                    {
-                        corpListChanged = true;
-                        break;
-                    }
-                }
-            }
-            if (corpListChanged)
-            {
-                for (int i = 0; i < newLines.Count; i++)
-                {
-                    if (i < _wecomCorpLines.Count)
-                    {
-                        if (!string.Equals(_wecomCorpLines[i], newLines[i], StringComparison.Ordinal))
-                        {
-                            _wecomCorpLines[i] = newLines[i];
-                        }
-                    }
-                    else
-                    {
-                        _wecomCorpLines.Add(newLines[i]);
-                    }
-                }
-                while (_wecomCorpLines.Count > newLines.Count)
-                {
-                    _wecomCorpLines.RemoveAt(_wecomCorpLines.Count - 1);
-                }
-            }
-
-            WeComCorpsCountText.Text = _wecomCorpLines.Count.ToString();
-            WeComCorpsListView.Visibility = _wecomCorpLines.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            EmptyWeComCorpsHint.Visibility = _wecomCorpLines.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
-        }
-
-        private void AutoWatchToggle_Toggled(object sender, RoutedEventArgs e)
-        {
-            if (_isInitializingUi) return;
-            AppServices.WeChat4Sync.ConfigureAutoWatch(AutoWatchToggle.IsOn);
-            RefreshWeChatCard();
-            UpdateOverallHeader();
-        }
-
-        private void WeComWatchToggle_Toggled(object sender, RoutedEventArgs e)
-        {
-            if (_isInitializingUi) return;
-            if (WeComWatchToggle.IsOn) AppServices.WeComSync.StartWatching();
-            else AppServices.WeComSync.StopWatching();
-            RefreshWeComCard();
-            UpdateOverallHeader();
         }
 
         private void OptCheck_Changed(object sender, RoutedEventArgs e)
@@ -532,38 +377,6 @@ namespace Client.Pages
             AppServices.Settings.Current.WeChatSyncIncludeImages = OptImagesCheck.IsChecked == true;
             AppServices.Settings.Current.WeChatSyncIncludeAvatars = OptAvatarsCheck.IsChecked == true;
             AppServices.Settings.Save();
-        }
-
-        private async void SyncBothButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isBusy) return;
-            _isBusy = true;
-            SyncBothButton.IsEnabled = false;
-            try
-            {
-                ShowBanner("正在同时刷新个人微信与企业微信双端只读数据...", isError: false);
-
-                var wecomTask = AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: true);
-                var wxDetectTask = AppServices.WeChat4Sync.DetectAndSyncCurrentWeChatAccountAsync(forceReload: true);
-                await Task.WhenAll(wecomTask, wxDetectTask);
-
-                var (wxSyncOk, wxSyncMsg, _) = await AppServices.WeChat4Sync.SyncImportedTargetsAsync(
-                    syncCustomers: true, syncGroups: true, isBackgroundAuto: false);
-
-                await RefreshAllUiAsync();
-                int corpCnt = AppServices.WeComSync.LoadedAccounts.Count;
-                string summary = $"双端刷新完成：企微已接入 {corpCnt} 家企业；个微{(wxSyncOk ? "同步完成" : wxSyncMsg)}";
-                ShowBanner($"✓ {summary}", isError: false);
-            }
-            catch (Exception ex)
-            {
-                ShowBanner($"双端刷新异常：{ex.Message}", isError: true);
-            }
-            finally
-            {
-                _isBusy = false;
-                SyncBothButton.IsEnabled = true;
-            }
         }
 
         // ---- Auto-Accept WeChat Friend Requests Handlers ----
@@ -593,7 +406,7 @@ namespace Client.Pages
             }
             if (_autoAcceptLogs.Count == 0)
             {
-                _autoAcceptLogs.Add("暂无自动同意记录。开启上方开关或点击「立即检测并同意」后将显示每次 OCR 识别与同意结果。");
+                _autoAcceptLogs.Add("暂无自动同意记录。开启上方开关后将自动检测并显示每次 OCR 识别与同意结果。");
             }
         }
 
@@ -614,7 +427,6 @@ namespace Client.Pages
 
             string lastCheck = svc.LastCheckedAt.HasValue ? svc.LastCheckedAt.Value.ToString("HH:mm:ss") : "尚未执行";
             AutoAcceptStatsText.Text = $"累计已自动同意 {cfg.AutoAcceptTotalAcceptedCount} 位好友 · 上次检测：{lastCheck} · {svc.StatusText}";
-            RunAutoAcceptNowButton.IsEnabled = !runningNow;
         }
 
         private void AutoAcceptFriendToggle_Toggled(object sender, RoutedEventArgs e)
@@ -658,26 +470,6 @@ namespace Client.Pages
             AppServices.Settings.Save();
             AppServices.FriendAutoAccept.NotifyConfigUpdated();
             RefreshAutoAcceptCard();
-        }
-
-        private async void RunAutoAcceptNowButton_Click(object sender, RoutedEventArgs e)
-        {
-            RunAutoAcceptNowButton.IsEnabled = false;
-            try
-            {
-                ShowBanner("正在唤起电脑微信并通过 OCR 检查「新的朋友」好友申请（按 ESC 可中止）...", isError: false);
-                var result = await AppServices.FriendAutoAccept.RunOnceNowAsync();
-                RefreshAutoAcceptCard();
-                ShowBanner(result.Success ? $"✓ {result.Message}" : result.Message, isError: !result.Success && !result.CancelledByEsc);
-            }
-            catch (Exception ex)
-            {
-                ShowBanner($"检测好友申请异常：{ex.Message}", isError: true);
-            }
-            finally
-            {
-                RefreshAutoAcceptCard();
-            }
         }
 
         private void ClearAutoAcceptLogs_Click(object sender, RoutedEventArgs e)

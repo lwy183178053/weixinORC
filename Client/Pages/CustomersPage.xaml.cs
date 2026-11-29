@@ -1748,6 +1748,8 @@ namespace Client.Pages
         // ---- Native WeChat 4.x Voice Message Sending (Live Mic Record / Audio File) ----
 
         private DispatcherTimer? _voiceRecordTimer;
+        private readonly VoiceWaveformMeter _voiceMeter = new();
+        private bool _isFinishingVoiceRecord;
 
         private void StartMicVoiceRecordMenuItem_Click(object sender, RoutedEventArgs e)
         {
@@ -1759,10 +1761,13 @@ namespace Client.Pages
                 return;
             }
 
-            VoiceRecordingTimerText.Text = "正在录音 00:00（点击右侧发送原生语音条）";
+            _voiceMeter.EnsureInitialized(VoiceWaveBarsPanel);
+            _voiceMeter.Reset();
+            VoiceRecordingTimerText.Text = "00:00 / 00:55";
+            VoiceLoudnessHintText.Text = "请说话...";
             VoiceRecordingBar.Visibility = Visibility.Visible;
             _voiceRecordTimer?.Stop();
-            _voiceRecordTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            _voiceRecordTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
             _voiceRecordTimer.Tick += (_, _) =>
             {
                 if (!AppServices.VirtualAudio.IsRecordingMic)
@@ -1771,7 +1776,8 @@ namespace Client.Pages
                     return;
                 }
                 var elapsed = AppServices.VirtualAudio.CurrentRecordingDuration;
-                VoiceRecordingTimerText.Text = $"正在录音 {elapsed:mm\\:ss}（最长 55 秒）";
+                VoiceRecordingTimerText.Text = $"{elapsed:mm\\:ss} / 00:55";
+                _voiceMeter.Tick(VoiceWaveBarsPanel, VoiceRecPulseRing, VoiceLoudnessHintText);
                 if (elapsed.TotalSeconds >= 55)
                 {
                     FinishVoiceRecordButton_Click(this, new RoutedEventArgs());
@@ -1788,22 +1794,31 @@ namespace Client.Pages
 
         private async void FinishVoiceRecordButton_Click(object sender, RoutedEventArgs e)
         {
-            var target = _selectedCustomer;
-            StopLocalVoiceRecordingUi(cancelAudio: false);
-            var (ok, wavPath, durSec, err) = await AppServices.VirtualAudio.StopMicRecordingToTempWavAsync();
-            if (!ok || string.IsNullOrWhiteSpace(wavPath) || target is null)
-            {
-                WorkbenchPage.Current?.ShowToast(string.IsNullOrWhiteSpace(err) ? "录音失败" : err, isError: true);
-                return;
-            }
-
+            if (_isFinishingVoiceRecord) return;
+            _isFinishingVoiceRecord = true;
             try
             {
-                await SendVoiceToCustomerAsync(target, wavPath, $"录音 {durSec:F1}s");
+                var target = _selectedCustomer;
+                StopLocalVoiceRecordingUi(cancelAudio: false);
+                var (ok, wavPath, durSec, err) = await AppServices.VirtualAudio.StopMicRecordingToTempWavAsync();
+                if (!ok || string.IsNullOrWhiteSpace(wavPath) || target is null)
+                {
+                    WorkbenchPage.Current?.ShowToast(string.IsNullOrWhiteSpace(err) ? "录音失败" : err, isError: true);
+                    return;
+                }
+
+                try
+                {
+                    await SendVoiceToCustomerAsync(target, wavPath, $"录音 {durSec:F1}s");
+                }
+                finally
+                {
+                    try { File.Delete(wavPath); } catch { }
+                }
             }
             finally
             {
-                try { File.Delete(wavPath); } catch { }
+                _isFinishingVoiceRecord = false;
             }
         }
 
@@ -1867,6 +1882,7 @@ namespace Client.Pages
         {
             _voiceRecordTimer?.Stop();
             _voiceRecordTimer = null;
+            _voiceMeter.Reset();
             VoiceRecordingBar.Visibility = Visibility.Collapsed;
             if (cancelAudio && AppServices.VirtualAudio.IsRecordingMic)
             {

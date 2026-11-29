@@ -345,4 +345,117 @@ namespace Client.Services
             return $"✓ 语音转文字已完成（{res.EngineLabel}）。";
         }
     }
+
+    /// <summary>
+    /// Shared real-time microphone loudness equalizer controller for the chat composer's
+    /// live voice recording strip (used by both GroupsPage &amp; CustomersPage).
+    /// Zero per-frame allocations; smoothly animates 16 rounded waveform capsules + pulsing REC ring.
+    /// </summary>
+    internal sealed class VoiceWaveformMeter
+    {
+        private const int BarCount = 16;
+        private static readonly double[] Envelope =
+        [
+            0.46, 0.58, 0.72, 0.84, 0.93, 0.98, 1.00, 1.00,
+            1.00, 1.00, 0.98, 0.93, 0.84, 0.72, 0.58, 0.46
+        ];
+
+        private Microsoft.UI.Xaml.Media.SolidColorBrush? _idleBarBrush;
+        private Microsoft.UI.Xaml.Media.SolidColorBrush? _activeBarBrush;
+        private Microsoft.UI.Xaml.Media.SolidColorBrush? _peakBarBrush;
+
+        private readonly Border[] _bars = new Border[BarCount];
+        private readonly float[] _rawLevels = new float[BarCount];
+        private readonly double[] _smoothed = new double[BarCount];
+        private bool _initialized;
+        private int _tickCounter;
+
+        public void EnsureInitialized(StackPanel panel)
+        {
+            if (_initialized && panel.Children.Count == BarCount) return;
+            _idleBarBrush ??= new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(115, 23, 163, 74));
+            _activeBarBrush ??= new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 7, 193, 96));
+            _peakBarBrush ??= new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 16, 214, 110));
+
+            panel.Children.Clear();
+            for (int i = 0; i < BarCount; i++)
+            {
+                var bar = new Border
+                {
+                    Width = 3.5,
+                    Height = 4,
+                    CornerRadius = new CornerRadius(2),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Background = _idleBarBrush
+                };
+                _bars[i] = bar;
+                _smoothed[i] = 0;
+                panel.Children.Add(bar);
+            }
+            _initialized = true;
+            _tickCounter = 0;
+        }
+
+        public void Reset()
+        {
+            Array.Clear(_smoothed);
+            _tickCounter = 0;
+            if (!_initialized) return;
+            for (int i = 0; i < BarCount; i++)
+            {
+                _bars[i].Height = 4;
+                _bars[i].Background = _idleBarBrush;
+            }
+        }
+
+        public void Tick(StackPanel panel, UIElement? pulseRing, TextBlock? hintText)
+        {
+            EnsureInitialized(panel);
+            _tickCounter++;
+
+            AppServices.VirtualAudio.CopyRecentMicLevels(_rawLevels);
+            float instant = AppServices.VirtualAudio.CurrentMicLevel;
+
+            if (pulseRing is not null)
+            {
+                pulseRing.Opacity = 0.16 + 0.34 * (0.5 + 0.5 * Math.Sin(_tickCounter * 0.32));
+            }
+
+            double maxSmoothed = 0;
+            for (int i = 0; i < BarCount; i++)
+            {
+                // Blend rolling time-history with live symmetric center pulse so speech ripples naturally across the bar
+                double sample = Math.Max(_rawLevels[i] * 0.85, instant * Envelope[i]);
+                double waveMod = 0.84 + 0.16 * Math.Sin(_tickCounter * 0.45 + i * 0.72);
+                double target = Math.Clamp(sample * Envelope[i] * waveMod, 0.0, 1.0);
+
+                // Smooth attack (snappy rise) + gentle decay (studio VU feel)
+                double prev = _smoothed[i];
+                double next = target > prev
+                    ? prev + (target - prev) * 0.64
+                    : prev + (target - prev) * 0.28;
+                _smoothed[i] = next;
+                if (next > maxSmoothed) maxSmoothed = next;
+
+                // Subtle idle breathing height (4..5.5px) when silent, springing up to 22px when speaking
+                double idleBreath = 4.0 + 1.2 * (0.5 + 0.5 * Math.Sin(_tickCounter * 0.22 + i * 0.55));
+                double height = next < 0.04 ? idleBreath : 4.5 + next * 17.5;
+                _bars[i].Height = height;
+                _bars[i].Background = next >= 0.72
+                    ? _peakBarBrush
+                    : next >= 0.10
+                        ? _activeBarBrush
+                        : _idleBarBrush;
+            }
+
+            if (hintText is not null)
+            {
+                hintText.Text = maxSmoothed >= 0.65
+                    ? "音量饱满"
+                    : maxSmoothed >= 0.10
+                        ? "收音正常"
+                        : "请说话...";
+            }
+        }
+    }
 }

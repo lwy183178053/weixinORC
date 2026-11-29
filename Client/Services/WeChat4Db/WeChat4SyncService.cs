@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using Client.Models;
+using Microsoft.Data.Sqlite;
 
 namespace Client.Services.WeChat4Db
 {
@@ -124,6 +125,111 @@ namespace Client.Services.WeChat4Db
                 }
             }
             SessionStatesUpdated?.Invoke();
+        }
+
+        /// <summary>
+        /// Reads a lightweight fingerprint of WeChat 4.x friend verification tickets (ticket_info &amp; stranger_ticket_info)
+        /// from decrypted contact.db so background friend auto-accept ONLY wakes WeChat when a genuine new friend
+        /// request arrives — never on ordinary chat messages or contact/group metadata syncs.
+        /// Returns null if WeChat DB keys are not available.
+        /// </summary>
+        public async Task<string?> TryGetFriendTicketFingerprintAsync(
+            bool refreshIfChanged = true,
+            CancellationToken ct = default)
+        {
+            bool acquired = false;
+            try
+            {
+                acquired = await _syncGate.WaitAsync(TimeSpan.FromSeconds(2), ct);
+                if (!acquired) return null;
+
+                var account = ResolveTargetAccount(AppServices.Settings.Current.WeChatSyncAccountDir);
+                if (account is null) return null;
+
+                if (refreshIfChanged || string.IsNullOrWhiteSpace(_activeDecryptedDir))
+                {
+                    var loaded = await LoadSnapshotUnlockedAsync(account, null, null, ct);
+                    if (!loaded.Success) return null;
+                }
+
+                string? decDir = _activeDecryptedDir;
+                if (string.IsNullOrWhiteSpace(decDir)) return null;
+
+                string contactDb = Path.Combine(decDir, "contact", "contact.db");
+                if (!File.Exists(contactDb)) return null;
+
+                return await Task.Run(() => ReadFriendTicketFingerprintFromContactDb(contactDb), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (acquired) _syncGate.Release();
+            }
+        }
+
+        private static string? ReadFriendTicketFingerprintFromContactDb(string contactDbPath)
+        {
+            try
+            {
+                var csb = new SqliteConnectionStringBuilder
+                {
+                    DataSource = contactDbPath,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Pooling = false
+                };
+                using var conn = new SqliteConnection(csb.ToString());
+                conn.Open();
+
+                var parts = new List<string>(3);
+                foreach (string table in new[] { "ticket_info", "stranger_ticket_info" })
+                {
+                    using var chk = conn.CreateCommand();
+                    chk.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=$t LIMIT 1";
+                    chk.Parameters.AddWithValue("$t", table);
+                    if (chk.ExecuteScalar() is null) continue;
+
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = $"SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM \"{table}\"";
+                    using var r = cmd.ExecuteReader();
+                    long cnt = 0, maxRow = 0;
+                    if (r.Read())
+                    {
+                        cnt = r.IsDBNull(0) ? 0 : r.GetInt64(0);
+                        maxRow = r.IsDBNull(1) ? 0 : r.GetInt64(1);
+                    }
+
+                    // Also hash the latest 5 rows so re-sent requests updating an existing ticket are caught too
+                    long tailHash = 17;
+                    using var cmdTail = conn.CreateCommand();
+                    cmdTail.CommandText = $"SELECT id, ticket FROM \"{table}\" ORDER BY rowid DESC LIMIT 5";
+                    using var rt = cmdTail.ExecuteReader();
+                    while (rt.Read())
+                    {
+                        long idVal = rt.IsDBNull(0) ? 0 : rt.GetInt64(0);
+                        string tk = rt.IsDBNull(1) ? string.Empty : rt.GetString(1);
+                        unchecked
+                        {
+                            tailHash = tailHash * 31 + idVal;
+                            tailHash = tailHash * 31 + StringComparer.Ordinal.GetHashCode(tk);
+                        }
+                    }
+
+                    parts.Add($"{table}:{cnt}:{maxRow}:{tailHash}");
+                }
+
+                return parts.Count > 0 ? string.Join("|", parts) : null;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         /// <summary>

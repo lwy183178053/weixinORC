@@ -21,7 +21,8 @@ namespace Client.Services
         private static readonly HashSet<string> KnownLoginClasses = new(StringComparer.OrdinalIgnoreCase)
         {
             "WeChatLoginWndForPC",
-            "WeWorkLoginWindow"
+            "WeWorkLoginWindow",
+            "WeChatLogin"
         };
 
         private static readonly HashSet<string> KnownMainClasses = new(StringComparer.OrdinalIgnoreCase)
@@ -405,7 +406,11 @@ namespace Client.Services
 
         /// <summary>
         /// 确保企业微信主窗口 (WeWorkWindow) 处于桌面可见状态，用于企微 RPA 发送与定位。
-        /// 支持从最小化、系统托盘隐藏、屏幕贴边折叠或悬浮小窗状态自动唤出完整主窗口。
+        /// 关键原则：
+        /// 1. 企业微信多企业模式会派生多个后台 --broker / --switch-account 子进程，各自持有不可见的未绘制黑屏 WeWorkWindow；
+        ///    绝不对隐藏的 (!IsVisible) WeWorkWindow 直接调用 ShowWindow(SW_SHOW)，避免把后台黑屏子窗强拉到桌面。
+        /// 2. 若当前已有可见主窗（含最小化到任务栏、贴边折叠），直接恢复并置前；
+        ///    若所有主窗均隐藏在系统托盘，统一通过单实例拉起 WXWork.exe，由企微自身安全弹出当前活跃企业的已绘制主窗口。
         /// </summary>
         public async Task<WeChatEnsureWindowResult> EnsureEnterpriseWeChatWindowReadyAsync(CancellationToken ct = default)
         {
@@ -413,38 +418,51 @@ namespace Client.Services
                 .Where(w => w.AccountType == WeChatAccountType.Enterprise)
                 .ToList();
 
-            var mainWin = PickBestMainWindow(windows);
-            if (mainWin is not null)
+            // Check for visible login / security-verification window FIRST (e.g. WeChatLogin / WeWorkLoginWindow)!
+            // Never attempt to click or automate while a login or phone QR security-verification screen is displayed.
+            var activeLoginWin = windows.FirstOrDefault(w => w.IsVisible && w.DetectedState == WeChatLoginState.LoginPage);
+            if (activeLoginWin is not null)
             {
-                bool collapsedOrOffScreen = Win32WindowHelper.IsWindowCollapsedOrOffScreen(mainWin.Hwnd);
-                bool neededRestore = !mainWin.IsVisible || mainWin.IsMinimized || !mainWin.IsForeground || collapsedOrOffScreen;
+                return new WeChatEnsureWindowResult
+                {
+                    Success = false,
+                    Window = activeLoginWin,
+                    IsLoginPage = true,
+                    Message = "检测到企业微信当前处于登录或安全验证界面（需手机扫码验证），已自动暂停操作，请先在手机完成验证后再试。"
+                };
+            }
+
+            // Prefer an ALREADY-VISIBLE main window (includes taskbar-minimized IsIconic windows, which still have IsVisible=true)
+            var visibleMainWin = PickBestMainWindow(windows.Where(w => w.IsVisible).ToList());
+            if (visibleMainWin is not null)
+            {
+                bool collapsedOrOffScreen = Win32WindowHelper.IsWindowCollapsedOrOffScreen(visibleMainWin.Hwnd);
+                bool neededRestore = visibleMainWin.IsMinimized || !visibleMainWin.IsForeground || collapsedOrOffScreen;
                 if (neededRestore)
                 {
-                    _ = Win32WindowHelper.ForceBringToForeground(mainWin.Hwnd);
+                    _ = Win32WindowHelper.ForceBringToForeground(visibleMainWin.Hwnd);
                     await Task.Delay(260, ct);
 
-                    // Tray-hidden, edge-docked, or folded WXWork windows may ignore ShowWindow alone ->
-                    // single-instance launch cleanly unhides/unfolds the real main window!
-                    if (!Win32WindowHelper.IsWindowVisible(mainWin.Hwnd) ||
-                        Win32WindowHelper.IsIconic(mainWin.Hwnd) ||
-                        Win32WindowHelper.IsWindowCollapsedOrOffScreen(mainWin.Hwnd))
+                    if (!Win32WindowHelper.IsWindowVisible(visibleMainWin.Hwnd) ||
+                        Win32WindowHelper.IsIconic(visibleMainWin.Hwnd) ||
+                        Win32WindowHelper.IsWindowCollapsedOrOffScreen(visibleMainWin.Hwnd))
                     {
                         string weComExe = ResolveWeComExecutablePath();
                         if (!string.IsNullOrWhiteSpace(weComExe))
                         {
-                            AppServices.Logs.Info("WIN", $"企业微信处于托盘/折叠状态，尝试单实例唤起：{weComExe}");
+                            AppServices.Logs.Info("WIN", $"企业微信处于折叠/异常状态，尝试单实例唤起：{weComExe}");
                             TryStartExecutable(weComExe);
                             await Task.Delay(550, ct);
-                            _ = Win32WindowHelper.ForceBringToForeground(mainWin.Hwnd);
+                            _ = Win32WindowHelper.ForceBringToForeground(visibleMainWin.Hwnd);
                         }
                     }
                 }
 
                 var refreshed = EnumerateWindows(includeAllVisibleWindows: false)
-                    .FirstOrDefault(w => w.Hwnd == mainWin.Hwnd)
+                    .FirstOrDefault(w => w.Hwnd == visibleMainWin.Hwnd && w.IsVisible)
                     ?? PickBestMainWindow(EnumerateWindows(includeAllVisibleWindows: false)
-                        .Where(w => w.AccountType == WeChatAccountType.Enterprise).ToList())
-                    ?? mainWin;
+                        .Where(w => w.AccountType == WeChatAccountType.Enterprise && w.IsVisible).ToList())
+                    ?? visibleMainWin;
 
                 if (refreshed.DetectedState == WeChatLoginState.LoginPage)
                 {
@@ -466,7 +484,7 @@ namespace Client.Services
                 };
             }
 
-            var loginWin = windows.FirstOrDefault(w => w.DetectedState == WeChatLoginState.LoginPage);
+            var loginWin = windows.FirstOrDefault(w => w.IsVisible && w.DetectedState == WeChatLoginState.LoginPage);
             if (loginWin is not null)
             {
                 _ = Win32WindowHelper.ForceBringToForeground(loginWin.Hwnd);
@@ -479,22 +497,23 @@ namespace Client.Services
                 };
             }
 
-            // No visible main window: WXWork may be closed to system tray or folded into a floating mini widget
+            // No visible main window: WXWork is closed/hidden in system tray or folded into a floating mini widget.
+            // Wake cleanly via single-instance WXWork.exe launch so WXWork itself shows & paints the real active window!
             if (HasRunningEnterpriseWeChat())
             {
                 string weComExe = ResolveWeComExecutablePath();
                 if (!string.IsNullOrWhiteSpace(weComExe))
                 {
-                    AppServices.Logs.Info("WIN", $"企业微信在托盘/折叠态运行中，正在自动唤起主窗口：{weComExe}");
+                    AppServices.Logs.Info("WIN", $"企业微信主窗口隐藏在系统托盘，正在通过单实例安全唤起：{weComExe}");
                     if (TryStartExecutable(weComExe))
                     {
-                        var popped = await WaitForEnterpriseWindowAsync(timeoutMs: 4500, ct);
+                        var popped = await WaitForEnterpriseWindowAsync(timeoutMs: 5000, ct);
                         if (popped is not null)
                         {
                             _ = Win32WindowHelper.ForceBringToForeground(popped.Hwnd);
-                            await Task.Delay(260, ct);
+                            await Task.Delay(320, ct);
                             popped = EnumerateWindows(includeAllVisibleWindows: false)
-                                .FirstOrDefault(w => w.Hwnd == popped.Hwnd) ?? popped;
+                                .FirstOrDefault(w => w.Hwnd == popped.Hwnd && w.IsVisible) ?? popped;
 
                             if (popped.DetectedState == WeChatLoginState.LoginPage)
                             {
@@ -697,6 +716,7 @@ namespace Client.Services
         {
             var results = new List<WeChatWindowInfo>();
             var processCache = new Dictionary<int, string>();
+            var wxWorkChildPids = Win32WindowHelper.GetChildSubprocessPidsByExeName("WXWork.exe");
             int currentPid = Environment.ProcessId;
             nint foregroundHwnd = Win32WindowHelper.GetForegroundWindow();
 
@@ -747,6 +767,13 @@ namespace Client.Services
                 }
                 else
                 {
+                    // Skip hidden WeWorkWindow handles owned by --broker / --switch-account child processes!
+                    // Forcing ShowWindow on those unpainted preload windows creates a giant solid-black window.
+                    if (accountType == WeChatAccountType.Enterprise && !isVisible && wxWorkChildPids.Contains(pid))
+                    {
+                        return true;
+                    }
+
                     bool isKnownClass = KnownLoginClasses.Contains(className) || KnownMainClasses.Contains(className);
                     bool isContactMgr = title.Contains("通讯录管理", StringComparison.Ordinal) ||
                                         className.Contains("ContactManage", StringComparison.OrdinalIgnoreCase);
@@ -797,6 +824,22 @@ namespace Client.Services
             if (!Win32WindowHelper.IsWindow(window.Hwnd))
             {
                 return false;
+            }
+
+            // For hidden Enterprise WeChat windows, NEVER call ShowWindow(SW_SHOW) directly (may show an unpainted black frame);
+            // use single-instance WXWork.exe launch so WXWork itself shows & paints the active main window cleanly.
+            if (window.AccountType == WeChatAccountType.Enterprise && !Win32WindowHelper.IsWindowVisible(window.Hwnd))
+            {
+                string weComExe = ResolveWeComExecutablePath();
+                if (!string.IsNullOrWhiteSpace(weComExe))
+                {
+                    TryStartExecutable(weComExe);
+                    window.IsVisible = true;
+                    window.IsMinimized = false;
+                    PauseReason = string.Empty;
+                    AppServices.Logs.Info("WIN", $"通过单实例恢复显示企业微信窗口：{window.DisplayTitle}");
+                    return true;
+                }
             }
 
             _ = Win32WindowHelper.ForceBringToForeground(window.Hwnd);
@@ -876,11 +919,12 @@ namespace Client.Services
             while (elapsed < timeoutMs)
             {
                 ct.ThrowIfCancellationRequested();
+                // Strictly require IsVisible=true so we NEVER pick a hidden unpainted --switch-account preload window
                 var list = EnumerateWindows(includeAllVisibleWindows: false)
-                    .Where(w => w.AccountType == WeChatAccountType.Enterprise)
+                    .Where(w => w.AccountType == WeChatAccountType.Enterprise && w.IsVisible)
                     .ToList();
                 var best = PickBestMainWindow(list) ?? list.FirstOrDefault(w => w.DetectedState == WeChatLoginState.LoginPage);
-                if (best is not null && (best.IsVisible || best.Width >= 220))
+                if (best is not null && best.Width >= 220 && best.Height >= 200)
                 {
                     return best;
                 }
@@ -1061,7 +1105,9 @@ namespace Client.Services
             bool isToolWindow,
             bool isResizableOrMaximizable)
         {
-            if (KnownLoginClasses.Contains(className) || title.Contains("登录", StringComparison.Ordinal))
+            if (KnownLoginClasses.Contains(className) ||
+                title.Contains("登录", StringComparison.Ordinal) ||
+                title.Contains("安全验证", StringComparison.Ordinal))
             {
                 return "登录窗口";
             }
@@ -1078,11 +1124,11 @@ namespace Client.Services
                 return "悬浮窗";
             }
 
-            // WeChat 4.x login card uses a fixed-size non-maximizable mmui::MainWindow (~280x400).
-            // A narrowed/folded logged-in main window keeps WS_MAXIMIZEBOX / WS_THICKFRAME, so never misclassify it!
+            // WeChat 4.x QR / confirm-login card uses a compact portrait mmui::MainWindow (~280x400 / 368x484 @125% DPI;
+            // Qt still attaches WS_THICKFRAME, whereas a logged-in main window is ALWAYS landscape & wider than 440px).
             if (className.Equals("mmui::MainWindow", StringComparison.OrdinalIgnoreCase) &&
-                isVisible && !isMinimized && !isResizableOrMaximizable &&
-                width >= 200 && width <= 390 && height >= 300 && height <= 540)
+                isVisible && !isMinimized &&
+                width >= 200 && width <= 430 && height >= 300 && height <= 580 && height > width)
             {
                 return "登录窗口";
             }

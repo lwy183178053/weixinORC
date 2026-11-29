@@ -79,7 +79,7 @@ namespace Client.Services
 
         private CancellationTokenSource? _loopCts;
         private string _lastDbWatchFingerprint = string.Empty;
-        private bool _hasDoneInitialSmartScan;
+        private string _lastFriendTicketFingerprint = string.Empty;
         private bool _isExecuting;
         private bool _disposed;
 
@@ -126,7 +126,8 @@ namespace Client.Services
             AppServices.Settings.Save();
             if (enabled)
             {
-                _hasDoneInitialSmartScan = false;
+                _lastDbWatchFingerprint = string.Empty;
+                _lastFriendTicketFingerprint = string.Empty;
                 StartWatching();
             }
             else
@@ -166,7 +167,11 @@ namespace Client.Services
             {
                 try
                 {
-                    _lastDbWatchFingerprint = ComputeWeChatDbWriteFingerprint();
+                    // Silently establish baseline on startup — NEVER pop open WeChat unprompted when no new request arrived!
+                    _lastDbWatchFingerprint = ComputeContactDbWriteFingerprint();
+                    _lastFriendTicketFingerprint = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                        refreshIfChanged: false, ct: cts.Token) ?? string.Empty;
+
                     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
                     DateTimeOffset lastRunUtc = DateTimeOffset.MinValue;
 
@@ -190,15 +195,47 @@ namespace Client.Services
                         string mode = cfg.AutoAcceptTriggerMode ?? "smart";
                         if (string.Equals(mode, "smart", StringComparison.OrdinalIgnoreCase))
                         {
-                            string fp = ComputeWeChatDbWriteFingerprint();
-                            if (!_hasDoneInitialSmartScan)
+                            string fp = ComputeContactDbWriteFingerprint();
+                            if (string.IsNullOrEmpty(_lastDbWatchFingerprint) && !string.IsNullOrEmpty(fp))
                             {
-                                shouldRun = true;
+                                _lastDbWatchFingerprint = fp;
+                                if (string.IsNullOrEmpty(_lastFriendTicketFingerprint))
+                                {
+                                    _lastFriendTicketFingerprint = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                                        refreshIfChanged: false, ct: cts.Token) ?? string.Empty;
+                                }
                             }
                             else if (!string.IsNullOrEmpty(fp) && !string.Equals(fp, _lastDbWatchFingerprint, StringComparison.Ordinal))
                             {
                                 _lastDbWatchFingerprint = fp;
-                                shouldRun = (DateTimeOffset.UtcNow - lastRunUtc).TotalSeconds >= 8;
+
+                                // Verify via decrypted contact.db ticket_info/stranger_ticket_info that an actual
+                                // friend verification ticket changed (ignore ordinary contact/group metadata updates!)
+                                await Task.Delay(900, cts.Token);
+                                string? ticketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                                    refreshIfChanged: true, ct: cts.Token);
+
+                                if (!string.IsNullOrEmpty(ticketFp))
+                                {
+                                    if (string.IsNullOrEmpty(_lastFriendTicketFingerprint))
+                                    {
+                                        _lastFriendTicketFingerprint = ticketFp;
+                                    }
+                                    else if (!string.Equals(ticketFp, _lastFriendTicketFingerprint, StringComparison.Ordinal))
+                                    {
+                                        _lastFriendTicketFingerprint = ticketFp;
+                                        shouldRun = (DateTimeOffset.UtcNow - lastRunUtc).TotalSeconds >= 10;
+                                        if (shouldRun)
+                                        {
+                                            AppServices.Logs.Info("FRIEND", "检测到微信本地好友验证票据变化，触发自动通过好友检测。");
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    // Fallback when WeChat DB keys are unavailable: only trigger on contact.db* write with cooldown
+                                    shouldRun = (DateTimeOffset.UtcNow - lastRunUtc).TotalSeconds >= 25;
+                                }
                             }
                         }
                         else
@@ -225,11 +262,17 @@ namespace Client.Services
                             }
                         }
 
-                        _hasDoneInitialSmartScan = true;
                         lastRunUtc = DateTimeOffset.UtcNow;
-                        _lastDbWatchFingerprint = ComputeWeChatDbWriteFingerprint();
-
                         await RunPassInternalAsync(isManual: false, cts.Token);
+
+                        // Refresh baselines after our own pass so accepting a friend doesn't self-retrigger
+                        _lastDbWatchFingerprint = ComputeContactDbWriteFingerprint();
+                        string? postTicketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                            refreshIfChanged: false, ct: cts.Token);
+                        if (!string.IsNullOrEmpty(postTicketFp))
+                        {
+                            _lastFriendTicketFingerprint = postTicketFp;
+                        }
                     }
                 }
                 catch (OperationCanceledException) { }
@@ -406,9 +449,9 @@ namespace Client.Services
                     {
                         // Fallback: if the currently highlighted row's status text was faint (white-on-green)
                         // and missed by left-pane OCR, check whether the right detail pane ALREADY displays
-                        //「前往验证」/「添加到通讯录」/「通过验证」for a non-expired pending request!
+                        //「前往验证」/「添加到通讯录」/「通过验证」for a NON-EXPIRED pending request!
                         var fallbackMid = await TryHandleAlreadySelectedDetailPaneAsync(
-                            hwnd, pid, rawRect, scale, cfg, keywords, processedThisPass, ct);
+                            hwnd, pid, rawRect, scale, cfg, keywords, processedThisPass, leftSnap.Value.Ocr, ct);
                         if (fallbackMid.Handled)
                         {
                             if (fallbackMid.TouchedClipboard) touchedClipboard = true;
@@ -463,7 +506,7 @@ namespace Client.Services
                         // WeChat 3.x / direct list button: click right-side「接受」/「通过验证」/「添加到通讯录」directly
                         Win32WindowHelper.LeftClickAt(next.ButtonScreenX, next.ButtonScreenY, hwnd, $"点击好友申请「{next.ButtonLabel}」({requesterName})");
                         await Task.Delay(450, ct);
-                        verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 900, ct);
+                        verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 900, allowProactiveAdd: cfg.AutoAcceptIncludeExpired, ct);
                         popupOpened = verifyPopup is not null;
                     }
 
@@ -477,6 +520,10 @@ namespace Client.Services
                         var midSnap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "识别右侧详情页验证按钮", ct);
                         if (midSnap is not null)
                         {
+                            if (await TryDismissExpiredRequestDialogInOcrAsync(hwnd, midSnap.Value.CropRect, midSnap.Value.Ocr, ct))
+                            {
+                                continue;
+                            }
                             var verifyBtn = LocateMiddlePaneActionButton(midSnap.Value.Ocr);
                             if (verifyBtn is not null)
                             {
@@ -485,7 +532,7 @@ namespace Client.Services
                                 AppServices.Logs.Info("FRIEND", $"在详情页识别到操作按钮「{btnText}」，准备点击 ({vx},{vy})");
                                 Win32WindowHelper.LeftClickAt(vx, vy, hwnd, $"点击详情页「{btnText}」");
                                 await Task.Delay(520, ct);
-                                verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 1800, ct);
+                                verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 1800, allowProactiveAdd: cfg.AutoAcceptIncludeExpired, ct);
                                 popupOpened = verifyPopup is not null;
 
                                 // If clicking「添加到通讯录」succeeded directly without a secondary modal (e.g. button turned into「发消息」)
@@ -581,7 +628,11 @@ namespace Client.Services
                     }
                 }
 
-                // Step 5: Reliably return WeChat back to「聊天」tab with OCR verification & multi-coordinate fallback
+                // Step 5: Dismiss any stray expired-request dialog and reliably return WeChat back to「聊天」tab
+                if (!Win32WindowHelper.IsEscapePressed())
+                {
+                    _ = await TryDismissExpiredRequestDialogOnWindowAsync(hwnd, rawRect, ct);
+                }
                 if (cfg.AutoAcceptReturnToChatTab && !Win32WindowHelper.IsEscapePressed())
                 {
                     await EnsureReturnedToChatTabAsync(
@@ -589,6 +640,7 @@ namespace Client.Services
                 }
 
                 LastCheckedAt = DateTimeOffset.Now;
+                _lastDbWatchFingerprint = ComputeContactDbWriteFingerprint();
                 string summary = acceptedCount > 0
                     ? $"本次自动同意了 {acceptedCount} 位微信好友申请" + (skippedCount > 0 ? $"（跳过 {skippedCount} 位）" : string.Empty)
                     : (skippedCount > 0
@@ -923,10 +975,17 @@ namespace Client.Services
             AppSettingsData cfg,
             List<string> keywords,
             HashSet<string> processedThisPass,
+            OcrRecognitionResult leftOcr,
             CancellationToken ct)
         {
             var midSnap = await CaptureCropAndOcrAsync(mainHwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "兜底检测右侧当前详情页", ct);
             if (midSnap is null) return (false, false, false, false);
+
+            // If an「朋友请求已过期，你可以主动添加对方」modal is already blocking the detail pane, click「取消」and exit!
+            if (await TryDismissExpiredRequestDialogInOcrAsync(mainHwnd, midSnap.Value.CropRect, midSnap.Value.Ocr, ct))
+            {
+                return (false, false, false, false);
+            }
 
             var actionBtn = LocateMiddlePaneActionButton(midSnap.Value.Ocr);
             if (actionBtn is null) return (false, false, false, false);
@@ -936,6 +995,16 @@ namespace Client.Services
                 .Where(l => l.Bounds.Y < actionBtn.Bounds.Y - 30 && !l.Text.Contains("来源", StringComparison.Ordinal) && !l.Text.Contains("回复", StringComparison.Ordinal))
                 .Select(l => l.Text.Trim())
                 .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s)) ?? "当前选中申请";
+
+            // CRITICAL GUARD: Cross-check the left「新的朋友」OCR!
+            // In WeChat 4.x, even an「已过期」row still renders a「前往验证」button on the right detail pane!
+            // If the left list already identified this requester as「已过期」(and IncludeExpired=false) or「已添加」,
+            // NEVER click「前往验证」!
+            if (IsRequesterMarkedExpiredOrAddedInLeftList(leftOcr, requesterName, scale, cfg.AutoAcceptIncludeExpired))
+            {
+                AppServices.Logs.Info("FRIEND", $"右侧详情页「{requesterName}」在左侧列表状态为已过期/已添加，跳过兜底点击。");
+                return (false, false, false, false);
+            }
 
             string fullMidText = string.Join(" ", lines.Select(l => l.Text.Trim()));
             string sig = $"DETAIL|{requesterName}|{actionBtn.Text.Trim()}";
@@ -968,24 +1037,33 @@ namespace Client.Services
             Win32WindowHelper.LeftClickAt(vx, vy, mainHwnd, $"点击右侧详情页「{btnText}」");
             await Task.Delay(520, ct);
 
-            var popup = await WaitForVerifyPopupAsync(mainHwnd, mainPid, rawRect, timeoutMs: 1800, ct);
+            var popup = await WaitForVerifyPopupAsync(
+                mainHwnd, mainPid, rawRect, timeoutMs: 1800, allowProactiveAdd: cfg.AutoAcceptIncludeExpired, ct);
             if (popup is null)
             {
                 var afterMid = await CaptureCropAndOcrAsync(mainHwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "核验详情页是否已通过", ct);
-                if (afterMid is not null && afterMid.Value.Ocr.Lines.Any(l => l.Text.Contains("发消息", StringComparison.Ordinal)))
+                if (afterMid is not null)
                 {
-                    sw.Stop();
-                    cfg.AutoAcceptTotalAcceptedCount++;
-                    AppServices.Settings.Save();
-                    RecordEntry(new FriendAutoAcceptRecord
+                    if (await TryDismissExpiredRequestDialogInOcrAsync(mainHwnd, afterMid.Value.CropRect, afterMid.Value.Ocr, ct))
                     {
-                        RequesterName = requesterName,
-                        VerifyMessage = fullMidText,
-                        Succeeded = true,
-                        ActionSummary = $"已点击「{btnText}」并直接成为好友",
-                        ElapsedMs = sw.ElapsedMilliseconds
-                    });
-                    return (true, true, false, false);
+                        sw.Stop();
+                        return (false, false, true, false);
+                    }
+                    if (afterMid.Value.Ocr.Lines.Any(l => l.Text.Contains("发消息", StringComparison.Ordinal)))
+                    {
+                        sw.Stop();
+                        cfg.AutoAcceptTotalAcceptedCount++;
+                        AppServices.Settings.Save();
+                        RecordEntry(new FriendAutoAcceptRecord
+                        {
+                            RequesterName = requesterName,
+                            VerifyMessage = fullMidText,
+                            Succeeded = true,
+                            ActionSummary = $"已点击「{btnText}」并直接成为好友",
+                            ElapsedMs = sw.ElapsedMilliseconds
+                        });
+                        return (true, true, false, false);
+                    }
                 }
 
                 sw.Stop();
@@ -1051,11 +1129,119 @@ namespace Client.Services
             return null;
         }
 
+        private static bool IsRequesterMarkedExpiredOrAddedInLeftList(
+            OcrRecognitionResult leftOcr,
+            string requesterName,
+            double scale,
+            bool includeExpired)
+        {
+            string cleanName = CompactText(requesterName);
+            if (string.IsNullOrWhiteSpace(cleanName)) return false;
+
+            double rightMinX = leftOcr.ImageWidth * 0.48;
+            double rowHalfH = Math.Max(36, 36 * scale);
+
+            var nameHits = leftOcr.Lines
+                .Where(l =>
+                {
+                    if (l.Bounds.X >= rightMinX) return false;
+                    string t = CompactText(l.Text);
+                    if (string.IsNullOrEmpty(t)) return false;
+                    return t.Equals(cleanName, StringComparison.OrdinalIgnoreCase) ||
+                           cleanName.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                           t.Contains(cleanName, StringComparison.OrdinalIgnoreCase);
+                })
+                .ToList();
+
+            foreach (var hit in nameHits)
+            {
+                double cy = hit.Bounds.Y + hit.Bounds.Height * 0.5;
+                var rightStatus = leftOcr.Lines
+                    .Where(l => l.Bounds.X >= rightMinX && Math.Abs((l.Bounds.Y + l.Bounds.Height * 0.5) - cy) <= rowHalfH)
+                    .Select(l => CompactText(l.Text))
+                    .ToList();
+
+                if (rightStatus.Any(s => s.Contains("已添加", StringComparison.Ordinal)))
+                {
+                    return true;
+                }
+                if (!includeExpired && rightStatus.Any(s => s.Contains("已过期", StringComparison.Ordinal) || s.Contains("过期", StringComparison.Ordinal)))
+                {
+                    return true;
+                }
+            }
+
+            // Secondary guard: if the very first row under「新的朋友」is visibly labeled「已过期」/「已添加」
+            // and NO row in the left list has a pending status label, do NOT click「前往验证」on the default-selected first row!
+            if (!includeExpired)
+            {
+                bool hasAnyPending = leftOcr.Lines.Any(l =>
+                    l.Bounds.X >= rightMinX &&
+                    (DirectAcceptListButtons.Any(p => l.Text.Contains(p, StringComparison.Ordinal)) ||
+                     RowSelectPendingLabels.Any(p => l.Text.Contains(p, StringComparison.Ordinal))));
+                bool hasExpiredOrAdded = leftOcr.Lines.Any(l =>
+                    l.Bounds.X >= rightMinX &&
+                    (l.Text.Contains("已过期", StringComparison.Ordinal) || l.Text.Contains("已添加", StringComparison.Ordinal)));
+                if (!hasAnyPending && hasExpiredOrAdded)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool LooksLikeExpiredRequestDialog(OcrRecognitionResult ocr)
+        {
+            bool hasExpiredHint = ocr.Lines.Any(l =>
+            {
+                string t = CompactText(l.Text);
+                return t.Contains("朋友请求已过期", StringComparison.Ordinal) ||
+                       t.Contains("请求已过期", StringComparison.Ordinal) ||
+                       t.Contains("主动添加对方", StringComparison.Ordinal) ||
+                       t.Contains("可以主动添加", StringComparison.Ordinal);
+            });
+            bool hasCancel = ocr.Lines.Any(l => CompactText(l.Text).Equals("取消", StringComparison.Ordinal));
+            return hasExpiredHint && hasCancel;
+        }
+
+        private static async Task<bool> TryDismissExpiredRequestDialogInOcrAsync(
+            nint targetHwnd,
+            Win32WindowHelper.RECT cropRect,
+            OcrRecognitionResult ocr,
+            CancellationToken ct)
+        {
+            if (!LooksLikeExpiredRequestDialog(ocr)) return false;
+
+            var cancelBtn = ocr.Lines
+                .Where(l => CompactText(l.Text).Equals("取消", StringComparison.Ordinal))
+                .OrderByDescending(l => l.Bounds.Y)
+                .FirstOrDefault();
+            if (cancelBtn is null) return false;
+
+            var (cx, cy) = ImageCenterToScreen(cropRect, ocr, cancelBtn.Bounds);
+            AppServices.Logs.Info("FRIEND", $"检测到「朋友请求已过期」弹窗，自动点击「取消」({cx},{cy})。");
+            Win32WindowHelper.LeftClickAt(cx, cy, targetHwnd, "点击「朋友请求已过期 -> 取消」", skipReactivate: true);
+            await Task.Delay(260, ct);
+            return true;
+        }
+
+        private static async Task<bool> TryDismissExpiredRequestDialogOnWindowAsync(
+            nint mainHwnd,
+            Win32WindowHelper.RECT mainRect,
+            CancellationToken ct)
+        {
+            var snap = await CaptureCropAndOcrAsync(mainHwnd, mainRect, 0.24, 0.24, 0.56, 0.56, "检查过期提示弹窗", ct);
+            if (snap is null) return false;
+            return await TryDismissExpiredRequestDialogInOcrAsync(mainHwnd, snap.Value.CropRect, snap.Value.Ocr, ct);
+        }
+
         private async Task<(nint PopupHwnd, Win32WindowHelper.RECT PopupRect, OcrRecognitionResult PopupOcr)?> WaitForVerifyPopupAsync(
             nint mainHwnd,
             int mainPid,
             Win32WindowHelper.RECT mainRect,
             int timeoutMs,
+            bool allowProactiveAdd,
             CancellationToken ct)
         {
             var wechatPids = new HashSet<int> { mainPid };
@@ -1080,7 +1266,7 @@ namespace Client.Services
 
                 nint fg = Win32WindowHelper.GetForegroundWindow();
                 if (fg != nint.Zero && fg != mainHwnd && Win32WindowHelper.IsWindowVisible(fg) &&
-                    Win32WindowHelper.GetWindowRect(fg, out var fgRect) && fgRect.Width >= 200 && fgRect.Height >= 240)
+                    Win32WindowHelper.GetWindowRect(fg, out var fgRect) && fgRect.Width >= 200 && fgRect.Height >= 140)
                 {
                     seenHwnds.Add(fg);
                     candidates.Add(new Win32WindowHelper.TopLevelWindowRect(
@@ -1097,13 +1283,20 @@ namespace Client.Services
 
                 foreach (var p in candidates)
                 {
-                    if (p.Rect.Width < 200 || p.Rect.Height < 240) continue;
+                    if (p.Rect.Width < 200 || p.Rect.Height < 140) continue;
                     try
                     {
                         using var bmp = await Task.Run(() =>
                             Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(p.Rect.Left, p.Rect.Top, p.Rect.Width, p.Rect.Height), ct);
                         var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
-                        if (LooksLikeVerifyFriendPopup(ocr))
+
+                        // Auto-dismiss「朋友请求已过期，你可以主动添加对方」modal by clicking「取消」when expired is disabled
+                        if (!allowProactiveAdd && await TryDismissExpiredRequestDialogInOcrAsync(p.Hwnd != nint.Zero ? p.Hwnd : mainHwnd, p.Rect, ocr, ct))
+                        {
+                            return null;
+                        }
+
+                        if (p.Rect.Height >= 240 && LooksLikeVerifyFriendPopup(ocr, allowProactiveAdd))
                         {
                             AppServices.Logs.Info("OCR", $"已识别浮动「通过朋友验证」弹窗：{p.ClassName} ({p.Rect.Width}x{p.Rect.Height})");
                             return (p.Hwnd, p.Rect, ocr);
@@ -1112,7 +1305,7 @@ namespace Client.Services
                     catch { }
                 }
 
-                // 2. Fallback: capture expanded area around main window (including right overhang)
+                // 2. Fallback: capture expanded area around main window (including in-window modal overlays)
                 var desktop = Win32WindowHelper.GetVirtualDesktopRect();
                 int left = Math.Max(desktop.Left, mainRect.Left + (int)(mainRect.Width * 0.20));
                 int top = Math.Max(desktop.Top, mainRect.Top - 60);
@@ -1126,7 +1319,13 @@ namespace Client.Services
                         using var bmp = await Task.Run(() =>
                             Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, right - left, bottom - top), ct);
                         var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
-                        if (LooksLikeVerifyFriendPopup(ocr))
+
+                        if (!allowProactiveAdd && await TryDismissExpiredRequestDialogInOcrAsync(mainHwnd, expandedRect, ocr, ct))
+                        {
+                            return null;
+                        }
+
+                        if (LooksLikeVerifyFriendPopup(ocr, allowProactiveAdd))
                         {
                             AppServices.Logs.Info("OCR", "已在扩展桌面区域识别到「通过朋友验证」弹窗。");
                             return (nint.Zero, expandedRect, ocr);
@@ -1141,23 +1340,27 @@ namespace Client.Services
             return null;
         }
 
-        private static bool LooksLikeVerifyFriendPopup(OcrRecognitionResult ocr)
+        private static bool LooksLikeVerifyFriendPopup(OcrRecognitionResult ocr, bool allowProactiveAdd)
         {
+            if (LooksLikeExpiredRequestDialog(ocr)) return false;
+
             bool hasTitle = ocr.Lines.Any(l =>
             {
                 string t = CompactText(l.Text);
                 return t.Contains("通过朋友验证", StringComparison.Ordinal) ||
                        t.Contains("朋友权限", StringComparison.Ordinal) ||
-                       t.Contains("申请添加朋友", StringComparison.Ordinal);
+                       (allowProactiveAdd && t.Contains("申请添加朋友", StringComparison.Ordinal));
             });
             bool hasConfirm = ocr.Lines.Any(l =>
             {
                 string t = CompactText(l.Text);
-                return t.Equals("确定", StringComparison.Ordinal) || t.Equals("发送", StringComparison.Ordinal);
+                return t.Equals("确定", StringComparison.Ordinal) ||
+                       (allowProactiveAdd && t.Equals("发送", StringComparison.Ordinal));
             });
             bool hasCancel = ocr.Lines.Any(l => CompactText(l.Text).Equals("取消", StringComparison.Ordinal));
             return (hasTitle && hasConfirm) ||
-                   (hasConfirm && hasCancel && ocr.Lines.Any(l => CompactText(l.Text).Contains("备注", StringComparison.Ordinal)));
+                   (hasConfirm && hasCancel && ocr.Lines.Any(l => CompactText(l.Text).Contains("备注", StringComparison.Ordinal)) &&
+                    (allowProactiveAdd || !ocr.Lines.Any(l => CompactText(l.Text).Contains("申请添加朋友", StringComparison.Ordinal))));
         }
 
         private async Task<(bool Confirmed, string Note, bool TouchedClipboard)> CompleteVerifyPopupAsync(
@@ -1414,7 +1617,7 @@ namespace Client.Services
             }
         }
 
-        private static string ComputeWeChatDbWriteFingerprint()
+        private static string ComputeContactDbWriteFingerprint()
         {
             try
             {
@@ -1426,24 +1629,26 @@ namespace Client.Services
                 }
                 if (string.IsNullOrWhiteSpace(dbDir) || !Directory.Exists(dbDir)) return string.Empty;
 
+                // Watch ONLY contact\contact.db & contact\contact.db-wal — NEVER session.db (which changes on every chat message!)
+                // or general.db / contact_fts.db!
+                string contactDir = Path.Combine(dbDir, "contact");
+                if (!Directory.Exists(contactDir)) return string.Empty;
+
                 long latestTicks = 0;
                 long totalSize = 0;
-                foreach (var sub in new[] { "contact", "general", "session" })
+                foreach (string fileName in new[] { "contact.db", "contact.db-wal" })
                 {
-                    string subPath = Path.Combine(dbDir, sub);
-                    if (!Directory.Exists(subPath)) continue;
-                    foreach (var f in Directory.EnumerateFiles(subPath, "*.db*"))
+                    string f = Path.Combine(contactDir, fileName);
+                    if (!File.Exists(f)) continue;
+                    try
                     {
-                        try
-                        {
-                            var fi = new FileInfo(f);
-                            if (fi.LastWriteTimeUtc.Ticks > latestTicks) latestTicks = fi.LastWriteTimeUtc.Ticks;
-                            totalSize += fi.Length;
-                        }
-                        catch { }
+                        var fi = new FileInfo(f);
+                        if (fi.LastWriteTimeUtc.Ticks > latestTicks) latestTicks = fi.LastWriteTimeUtc.Ticks;
+                        totalSize += fi.Length;
                     }
+                    catch { }
                 }
-                return $"{latestTicks}:{totalSize}";
+                return latestTicks > 0 ? $"{latestTicks}:{totalSize}" : string.Empty;
             }
             catch
             {

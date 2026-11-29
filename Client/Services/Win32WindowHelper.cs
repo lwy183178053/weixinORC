@@ -377,6 +377,81 @@ namespace Client.Services
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(nint hObject);
 
+        private const uint TH32CS_SNAPPROCESS = 0x00000002;
+        private static readonly nint INVALID_HANDLE_VALUE = new(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public nuint th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern nint CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32FirstW(nint hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32NextW(nint hSnapshot, ref PROCESSENTRY32W lppe);
+
+        /// <summary>
+        /// Returns PIDs of background child WXWork.exe subprocesses (--broker / --switch-account)
+        /// whose parent process is another running WXWork.exe process.
+        /// These child processes hold hidden, unpainted black WeWorkWindow handles that must NEVER be forced visible.
+        /// </summary>
+        internal static HashSet<int> GetChildSubprocessPidsByExeName(string exeFileName)
+        {
+            var result = new HashSet<int>();
+            nint snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap == nint.Zero || snap == INVALID_HANDLE_VALUE) return result;
+            try
+            {
+                var matchingPids = new HashSet<int>();
+                var parentByPid = new Dictionary<int, int>();
+
+                var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32W>() };
+                if (Process32FirstW(snap, ref entry))
+                {
+                    do
+                    {
+                        int pid = unchecked((int)entry.th32ProcessID);
+                        int ppid = unchecked((int)entry.th32ParentProcessID);
+                        if (string.Equals(entry.szExeFile, exeFileName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchingPids.Add(pid);
+                            parentByPid[pid] = ppid;
+                        }
+                    }
+                    while (Process32NextW(snap, ref entry));
+                }
+
+                foreach (var kv in parentByPid)
+                {
+                    if (matchingPids.Contains(kv.Value))
+                    {
+                        result.Add(kv.Key);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                _ = CloseHandle(snap);
+            }
+            return result;
+        }
+
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
 
@@ -837,6 +912,36 @@ namespace Client.Services
 
         private static void MoveCursorAbsolute(int screenX, int screenY)
         {
+            // Perform a short smooth multi-step cursor glide (~50ms total) when moving across the window,
+            // avoiding unnatural 0ms cursor teleports while keeping automation responsive.
+            if (GetCursorPos(out var cur))
+            {
+                double dx = screenX - cur.X;
+                double dy = screenY - cur.Y;
+                double dist = Math.Sqrt(dx * dx + dy * dy);
+                if (dist > 48)
+                {
+                    int steps = dist > 350 ? 6 : 4;
+                    for (int i = 1; i < steps; i++)
+                    {
+                        double t = (double)i / steps;
+                        double eased = t * t * (3 - 2 * t);
+                        int ix = cur.X + (int)Math.Round((screenX - cur.X) * eased);
+                        int iy = cur.Y + (int)Math.Round((screenY - cur.Y) * eased);
+                        if (TryComputeVirtualDesktopNormalized(ix, iy, out int inx, out int iny))
+                        {
+                            var stepMove = new INPUT[1];
+                            stepMove[0].type = INPUT_MOUSE;
+                            stepMove[0].u.mi.dx = inx;
+                            stepMove[0].u.mi.dy = iny;
+                            stepMove[0].u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                            _ = SendInput(1, stepMove, Marshal.SizeOf<INPUT>());
+                        }
+                        Thread.Sleep(9);
+                    }
+                }
+            }
+
             if (TryComputeVirtualDesktopNormalized(screenX, screenY, out int normX, out int normY))
             {
                 var move = new INPUT[1];
@@ -1256,29 +1361,48 @@ namespace Client.Services
 
         internal static void SendVirtualKey(ushort vk)
         {
-            var inputs = new INPUT[2];
-            inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].u.ki.wVk = vk;
-            inputs[1].type = INPUT_KEYBOARD;
-            inputs[1].u.ki.wVk = vk;
-            inputs[1].u.ki.dwFlags = KEYEVENTF_KEYUP;
-            _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+            var down = new INPUT[1];
+            down[0].type = INPUT_KEYBOARD;
+            down[0].u.ki.wVk = vk;
+            _ = SendInput(1, down, Marshal.SizeOf<INPUT>());
+            Thread.Sleep(35);
+
+            var up = new INPUT[1];
+            up[0].type = INPUT_KEYBOARD;
+            up[0].u.ki.wVk = vk;
+            up[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
+            _ = SendInput(1, up, Marshal.SizeOf<INPUT>());
         }
 
         internal static void SendKeyCombo(ushort modifierVk, ushort keyVk)
         {
-            var inputs = new INPUT[4];
-            inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].u.ki.wVk = modifierVk;
-            inputs[1].type = INPUT_KEYBOARD;
-            inputs[1].u.ki.wVk = keyVk;
-            inputs[2].type = INPUT_KEYBOARD;
-            inputs[2].u.ki.wVk = keyVk;
-            inputs[2].u.ki.dwFlags = KEYEVENTF_KEYUP;
-            inputs[3].type = INPUT_KEYBOARD;
-            inputs[3].u.ki.wVk = modifierVk;
-            inputs[3].u.ki.dwFlags = KEYEVENTF_KEYUP;
-            _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+            // Send separated key events with realistic millisecond gaps so Qt / Chromium / WXWork 5.x
+            // message loops reliably observe modifier state before the target key arrives (never drop Ctrl+V / Ctrl+F).
+            var modDown = new INPUT[1];
+            modDown[0].type = INPUT_KEYBOARD;
+            modDown[0].u.ki.wVk = modifierVk;
+            _ = SendInput(1, modDown, Marshal.SizeOf<INPUT>());
+            Thread.Sleep(35);
+
+            var keyDown = new INPUT[1];
+            keyDown[0].type = INPUT_KEYBOARD;
+            keyDown[0].u.ki.wVk = keyVk;
+            _ = SendInput(1, keyDown, Marshal.SizeOf<INPUT>());
+            Thread.Sleep(45);
+
+            var keyUp = new INPUT[1];
+            keyUp[0].type = INPUT_KEYBOARD;
+            keyUp[0].u.ki.wVk = keyVk;
+            keyUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
+            _ = SendInput(1, keyUp, Marshal.SizeOf<INPUT>());
+            Thread.Sleep(35);
+
+            var modUp = new INPUT[1];
+            modUp[0].type = INPUT_KEYBOARD;
+            modUp[0].u.ki.wVk = modifierVk;
+            modUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
+            _ = SendInput(1, modUp, Marshal.SizeOf<INPUT>());
+            Thread.Sleep(20);
         }
 
         internal static void SendUnicodeText(string text)

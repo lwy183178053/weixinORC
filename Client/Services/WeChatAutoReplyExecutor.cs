@@ -851,7 +851,7 @@ namespace Client.Services
                 ? AppServices.VirtualAudio.ResolveTargetDevice(agentCfg.VirtualAudioDeviceName)
                 : null;
 
-            if (virtualDev is not null && hasSendBtn)
+            if (virtualDev is not null)
             {
                 var (prepOk, chunks, prepErr) = await AppServices.VirtualAudio.PrepareAudioChunksForWeChatAsync(audioFilePath, 54.0, ct);
                 if (!prepOk || chunks.Count == 0)
@@ -867,7 +867,7 @@ namespace Client.Services
                         : null;
                     if (micScope is { Switched: true })
                     {
-                        await Task.Delay(160, ct);
+                        await Task.Delay(180, ct);
                     }
 
                     int sentChunks = 0;
@@ -883,10 +883,20 @@ namespace Client.Services
                         {
                             rawRect = latestRect;
                         }
+                        var visRect = Win32WindowHelper.GetVisibleWindowRect(hwnd, out var vr) ? vr : rawRect;
+
+                        // When the text box is empty (standalone voice from UI or WS), WeChat 4.x renders「发送」as faint gray
+                        // which OCR often skips (hasSendBtn=false). Measured WeChat 4.x geometry:「发送」center is ~45*scale
+                        // from visible right edge and ~33*scale from visible bottom edge;「( )))」voice button is ~51*scale left of it!
+                        int anchorSendX = hasSendBtn ? sendX : visRect.Right - (int)Math.Round(45 * scale);
+                        int anchorSendY = hasSendBtn ? sendY : visRect.Bottom - (int)Math.Round(33 * scale);
+
+                        AppServices.Logs.Info("VOICE",
+                            $"尝试开启微信 4.x 原生语音条（设备=「{virtualDev.Name}」，发送锚点=({anchorSendX},{anchorSendY})，OCR识别发送={(hasSendBtn ? "是" : "几何兜底")}）");
 
                         // Click the circular voice wave icon directly left of WeChat 4.x's「发送」button and confirm green「↑」appeared
                         var (recActive, greenX, greenY, cancelX, cancelY) = await TryActivateWeChatVoiceRecorderAsync(
-                            hwnd, rawRect, scale, sendX, sendY, slowPad, ct);
+                            hwnd, visRect, scale, anchorSendX, anchorSendY, slowPad, ct);
 
                         if (!recActive)
                         {
@@ -955,32 +965,54 @@ namespace Client.Services
         }
 
         /// <summary>
-        /// Clicks the voice wave icon immediately left of「发送」in WeChat 4.x and verifies recording started
-        /// by locating the bright WeChat-green「↑」circle (#07C160) in the bottom-right composer strip.
+        /// Visually detects the circular voice wave icon「( )))」immediately left of「发送」in WeChat 4.x,
+        /// clicks it, and verifies recording started by locating the bright WeChat-green「↑」circle (#07C160)
+        /// and green waveform dots in the bottom-right composer strip.
         /// </summary>
         private static async Task<(bool Active, int GreenX, int GreenY, int CancelX, int CancelY)> TryActivateWeChatVoiceRecorderAsync(
             nint hwnd,
-            Win32WindowHelper.RECT rawRect,
+            Win32WindowHelper.RECT visRect,
             double scale,
-            int sendX,
-            int sendY,
+            int anchorSendX,
+            int anchorSendY,
             int slowPad,
             CancellationToken ct)
         {
-            // Offsets from「发送」text center to the circular voice icon to its left
-            int[] leftOffsets = [(int)Math.Round(72 * scale), (int)Math.Round(86 * scale), (int)Math.Round(58 * scale)];
+            var candidates = new List<(int X, int Y)>(6);
 
-            foreach (int dx in leftOffsets)
+            // 1. Direct pixel detection of the crisp circular「( )))」stroke left of the Send button (works even when「发送」is faint gray!)
+            if (TryDetectWeChatVoiceWaveIcon(visRect, anchorSendX, anchorSendY, scale, out int iconX, out int iconY))
             {
-                int vx = sendX - dx;
-                int vy = sendY;
-                if (vx <= rawRect.Left + rawRect.Width * 0.35) continue;
+                AppServices.Logs.Info("VOICE", $"像素视觉定位到微信 4.x 圆形语音按钮 ({iconX},{iconY})");
+                candidates.Add((iconX, iconY));
+            }
 
+            // 2. Calibrated DPI-scaled fallbacks left of「发送」center (measured WeChat 4.x distance = ~51*scale)
+            (int Dx, int Dy)[] offsets =
+            [
+                ((int)Math.Round(51 * scale), 0),
+                ((int)Math.Round(62 * scale), 0),
+                ((int)Math.Round(42 * scale), 0),
+                ((int)Math.Round(51 * scale), -(int)Math.Round(6 * scale))
+            ];
+            foreach (var (dx, dy) in offsets)
+            {
+                int vx = anchorSendX - dx;
+                int vy = anchorSendY + dy;
+                if (vx <= visRect.Left + visRect.Width * 0.35 || vy >= visRect.Bottom - 4) continue;
+                if (!candidates.Any(c => Math.Abs(c.X - vx) <= 8 && Math.Abs(c.Y - vy) <= 8))
+                {
+                    candidates.Add((vx, vy));
+                }
+            }
+
+            foreach (var (vx, vy) in candidates)
+            {
                 ClickVisualOverlay.HideImmediately();
                 Win32WindowHelper.LeftClickAt(vx, vy, hwnd, "点击微信4.x语音录制按钮", skipReactivate: true);
-                await Task.Delay(280 + slowPad, ct);
+                await Task.Delay(320 + slowPad, ct);
 
-                var (found, gx, gy, cx, cy) = DetectWeChatRecordingGreenSendCircle(rawRect, sendX, sendY, scale);
+                var (found, gx, gy, cx, cy) = DetectWeChatRecordingGreenSendCircle(visRect, anchorSendX, anchorSendY, scale);
                 if (found)
                 {
                     return (true, gx, gy, cx, cy);
@@ -990,6 +1022,91 @@ namespace Client.Services
             return (false, 0, 0, 0, 0);
         }
 
+        /// <summary>
+        /// Locates the circular「( )))」voice wave icon immediately left of WeChat 4.x's「发送」button
+        /// by scanning the clean composer background strip for the dark/high-contrast ring stroke.
+        /// Works in both Light and Dark themes regardless of whether「发送」is enabled or faint gray.
+        /// </summary>
+        private static bool TryDetectWeChatVoiceWaveIcon(
+            Win32WindowHelper.RECT visRect,
+            int anchorSendX,
+            int anchorSendY,
+            double scale,
+            out int screenX,
+            out int screenY)
+        {
+            screenX = 0;
+            screenY = 0;
+
+            // Measured WeChat 4.x layout:「发送」pill spans fromRight ~16..70*scale,「( )))」icon sits at fromRight ~84..108*scale
+            // (center ~51*scale left of「发送」center). Keep stripRight safely left of the Send pill yet well right of the voice icon!
+            int stripRight = Math.Min(visRect.Right - (int)Math.Round(74 * scale), anchorSendX - (int)Math.Round(28 * scale));
+            int stripW = Math.Clamp((int)Math.Round(76 * scale), 48, 150);
+            int stripH = Math.Clamp((int)Math.Round(56 * scale), 36, 110);
+            int left = Math.Max(visRect.Left + (int)(visRect.Width * 0.35), stripRight - stripW);
+            int top = Math.Max(visRect.Top + 8, anchorSendY - stripH / 2);
+            stripW = stripRight - left;
+            if (top + stripH > visRect.Bottom - 2) stripH = visRect.Bottom - 2 - top;
+            if (stripW < 28 || stripH < 24) return false;
+
+            byte[]? bgra = Win32WindowHelper.CaptureScreenRectBgra(left, top, stripW, stripH);
+            if (bgra is null || bgra.Length < stripW * stripH * 4) return false;
+
+            // Sample clean composer background from top 2 rows of the strip
+            var bS = new List<byte>(stripW * 2);
+            var gS = new List<byte>(stripW * 2);
+            var rS = new List<byte>(stripW * 2);
+            for (int y = 0; y < Math.Min(2, stripH); y++)
+            {
+                int rowOff = y * stripW * 4;
+                for (int x = 0; x < stripW; x += 2)
+                {
+                    int off = rowOff + x * 4;
+                    bS.Add(bgra[off]);
+                    gS.Add(bgra[off + 1]);
+                    rS.Add(bgra[off + 2]);
+                }
+            }
+            if (bS.Count == 0) return false;
+            bS.Sort(); gS.Sort(); rS.Sort();
+            byte bgB = bS[bS.Count / 2];
+            byte bgG = gS[gS.Count / 2];
+            byte bgR = rS[rS.Count / 2];
+
+            int minX = int.MaxValue, maxX = int.MinValue, minY = int.MaxValue, maxY = int.MinValue;
+            int strokeCount = 0;
+            // Exclude outer 3px border margin so window frame lines never pollute centroid
+            for (int y = 3; y < stripH - 3; y++)
+            {
+                int rowOff = y * stripW * 4;
+                for (int x = 3; x < stripW - 3; x++)
+                {
+                    int off = rowOff + x * 4;
+                    int diff = Math.Abs(bgra[off] - bgB) + Math.Abs(bgra[off + 1] - bgG) + Math.Abs(bgra[off + 2] - bgR);
+                    if (diff >= 110)
+                    {
+                        strokeCount++;
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+
+            if (strokeCount < (int)Math.Round(24 * scale * scale)) return false;
+            int boxW = maxX - minX + 1;
+            int boxH = maxY - minY + 1;
+            if (boxW < 12 * scale || boxH < 12 * scale || boxW > 46 * scale || boxH > 46 * scale)
+            {
+                return false;
+            }
+
+            screenX = left + (minX + maxX) / 2;
+            screenY = top + (minY + maxY) / 2;
+            return true;
+        }
+
         private static (bool Found, int GreenX, int GreenY, int CancelX, int CancelY) DetectWeChatRecordingGreenSendCircle(
             Win32WindowHelper.RECT rawRect,
             int sendX,
@@ -997,7 +1114,7 @@ namespace Client.Services
             double scale)
         {
             int stripW = Math.Clamp((int)Math.Round(300 * scale), 180, Math.Max(180, rawRect.Width / 2));
-            int stripH = Math.Clamp((int)Math.Round(68 * scale), 44, 120);
+            int stripH = Math.Clamp((int)Math.Round(72 * scale), 44, 128);
             int left = Math.Max(rawRect.Left + 8, Math.Min(sendX + (int)Math.Round(68 * scale), rawRect.Right - 4) - stripW);
             int top = Math.Max(rawRect.Top + 8, sendY - stripH / 2);
             if (left + stripW > rawRect.Right) stripW = rawRect.Right - left;
@@ -1366,6 +1483,10 @@ namespace Client.Services
             {
                 return (false, 0, default, 1.0, "无法获取有效的微信窗口坐标尺寸。");
             }
+            if (rawRect.Width < 500 || rawRect.Height < 420 || rawRect.Height > rawRect.Width * 1.12)
+            {
+                return (false, 0, default, 1.0, $"微信当前窗口尺寸为 {rawRect.Width}x{rawRect.Height}（疑似处于扫码/确认登录界面），请确认微信已进入主界面后再试。");
+            }
 
             uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
             double scale = dpi > 0 ? dpi / 96.0 : 1.0;
@@ -1600,7 +1721,7 @@ namespace Client.Services
 
         private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureLeftDropdownRoiAsync(
             nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>
-            CaptureCropOverWindowAndOcrAsync(hwnd, rawRect, 0.0, 0.05, 0.52, 0.70, stageLabel, ct);
+            CaptureCropOverWindowAndOcrAsync(hwnd, rawRect, 0.0, 0.05, 0.62, 0.84, stageLabel, ct);
 
         private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureBottomRightRoiAsync(
             nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>
@@ -1682,8 +1803,12 @@ namespace Client.Services
                 return (sx, sy, bottomSy);
             }
 
-            int fsx = rawRect.Left + (int)Math.Round(Math.Clamp(rawRect.Width * 0.18, 85 * scale, rawRect.Width * 0.28));
-            int fsy = rawRect.Top + (int)Math.Round(Math.Clamp(rawRect.Height * 0.08, 42 * scale, rawRect.Height * 0.11));
+            double minXClamp = Math.Min(85 * scale, rawRect.Width * 0.22);
+            double maxXClamp = Math.Max(minXClamp, rawRect.Width * 0.28);
+            double minYClamp = Math.Min(42 * scale, rawRect.Height * 0.08);
+            double maxYClamp = Math.Max(minYClamp, rawRect.Height * 0.11);
+            int fsx = rawRect.Left + (int)Math.Round(Math.Clamp(rawRect.Width * 0.18, minXClamp, maxXClamp));
+            int fsy = rawRect.Top + (int)Math.Round(Math.Clamp(rawRect.Height * 0.08, minYClamp, maxYClamp));
             int fBottom = fsy + (int)Math.Round(18 * scale);
             AppServices.Logs.Info("OCR", $"顶部未直接识别到「搜索」占位字，回退比例定位搜索栏 -> 屏幕 ({fsx},{fsy})");
             return (fsx, fsy, fBottom);
@@ -1797,14 +1922,37 @@ namespace Client.Services
 
         private static (bool Ok, string DetectedHeader) VerifyOpenedChatTitle(OcrRecognitionResult topOcr, string targetGroupName)
         {
-            double minX = topOcr.ImageWidth * 0.33;
+            // In WeChat 4.x at standard 1040x720 (or wider), left rail + chat list occupy ~24%..30% of width,
+            // so the right-pane chat title starts around X = 25%..31% (previously 33% clipped the title start!).
+            double minX = topOcr.ImageWidth * 0.23;
             double maxX = topOcr.ImageWidth * 0.88;
+            // Restrict to the upper title bar band (avoiding chat message bubbles lower in the 19% top ROI)
+            double maxTitleY = topOcr.ImageHeight * 0.62;
 
-            var headerLines = topOcr.Lines
-                .Where(l => l.Bounds.X >= minX && l.Bounds.X <= maxX)
+            var allRightLines = topOcr.Lines
+                .Where(l =>
+                {
+                    if (l.Bounds.X < minX || l.Bounds.X > maxX) return false;
+                    string t = l.Text.Trim();
+                    if (string.IsNullOrWhiteSpace(t)) return false;
+                    // Ignore top-right window pin/min/max icon OCR artifacts (e.g. 📌 misread as "平")
+                    if (l.Bounds.Y < topOcr.ImageHeight * 0.18 && l.Bounds.X > topOcr.ImageWidth * 0.72 && t.Length <= 2)
+                    {
+                        return false;
+                    }
+                    // Ignore chat-list right-aligned timestamps like "18:46" / "11/20" near the 23%..26% divider
+                    if (l.Bounds.X < topOcr.ImageWidth * 0.27 && Regex.IsMatch(t, @"^(\d{1,2}[:/]\d{2}|昨天|星期.|刚刚)$"))
+                    {
+                        return false;
+                    }
+                    return true;
+                })
                 .OrderBy(l => l.Bounds.Y)
                 .ThenBy(l => l.Bounds.X)
                 .ToList();
+
+            var headerLines = allRightLines.Where(l => l.Bounds.Y <= maxTitleY).ToList();
+            if (headerLines.Count == 0) headerLines = allRightLines;
 
             string targetNorm = NormalizeGroupTitle(targetGroupName);
             double bestScore = 0;

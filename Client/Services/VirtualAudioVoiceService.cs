@@ -61,7 +61,7 @@ namespace Client.Services
 
         private static readonly string[] VirtualCaptureKeywords =
         [
-            "cable output", "vb-audio", "voicemeeter", "virtual audio", "virtual cable", "line 1 (virtual"
+            "cable output", "vb-audio", "voicemeeter", "virtual audio", "virtual cable", "line 1 (virtual", "uu远程", "虚拟音频"
         ];
 
         private readonly SemaphoreSlim _streamGate = new(1, 1);
@@ -69,17 +69,90 @@ namespace Client.Services
         private readonly object _recLock = new();
         private bool _startupBootstrapAttempted;
 
-        // Live physical microphone recording state (WinMM waveIn)
-        private nint _hWaveIn;
-        private readonly List<GCHandle> _recBufHandles = [];
-        private readonly List<nint> _recHdrPtrs = [];
-        private MemoryStream? _recPcmStream;
-        private WaveInProc? _recCallbackDelegate;
+        // Live physical microphone recording state (WinMM waveIn using lock-free CALLBACK_EVENT + single owner thread)
+        private sealed class MicRecordingSession
+        {
+            public nint HWaveIn;
+            public required AutoResetEvent DataEvent;
+            public required ManualResetEventSlim StopRequested;
+            public required MemoryStream PcmStream;
+            public required List<GCHandle> BufHandles;
+            public required List<nint> HdrPtrs;
+            public DateTimeOffset StartedUtc;
+            public Task<byte[]> WorkerTask = Task.FromResult(Array.Empty<byte>());
+        }
+
+        private MicRecordingSession? _activeRecSession;
         private DateTimeOffset _recStartedUtc;
         private volatile bool _isRecording;
+        private volatile float _currentMicLevel;
+        private readonly object _levelLock = new();
+        private readonly float[] _micLevelRing = new float[16];
+        private int _micLevelRingHead;
 
         public bool IsRecordingMic => _isRecording;
         public TimeSpan CurrentRecordingDuration => _isRecording ? DateTimeOffset.UtcNow - _recStartedUtc : TimeSpan.Zero;
+        public float CurrentMicLevel => _isRecording ? _currentMicLevel : 0f;
+
+        /// <summary>
+        /// Copies the most recent normalized microphone loudness samples (0.0..1.0, oldest to newest)
+        /// into <paramref name="destination"/> for real-time equalizer animation.
+        /// </summary>
+        public void CopyRecentMicLevels(float[] destination)
+        {
+            if (destination is null || destination.Length == 0) return;
+            if (!_isRecording)
+            {
+                Array.Clear(destination);
+                return;
+            }
+
+            lock (_levelLock)
+            {
+                int n = destination.Length;
+                int ringLen = _micLevelRing.Length;
+                for (int i = 0; i < n; i++)
+                {
+                    int idx = (_micLevelRingHead - n + i) % ringLen;
+                    if (idx < 0) idx += ringLen;
+                    destination[i] = _micLevelRing[idx];
+                }
+            }
+        }
+
+        private void PushMicPcmLoudness(byte[] pcm16)
+        {
+            if (pcm16.Length < 4) return;
+            double sumSq = 0;
+            int samples = pcm16.Length / 2;
+            for (int i = 0; i + 1 < pcm16.Length; i += 2)
+            {
+                short s = (short)(pcm16[i] | (pcm16[i + 1] << 8));
+                double norm = s / 32768.0;
+                sumSq += norm * norm;
+            }
+            double rms = Math.Sqrt(sumSq / Math.Max(1, samples));
+            // Perceptual loudness mapping: room noise (<0.008) stays tiny, speaking voice dances cleanly in 0.25..0.98
+            float level = rms < 0.004
+                ? 0f
+                : (float)Math.Clamp(Math.Pow((rms - 0.004) * 7.2, 0.56), 0.0, 1.0);
+            _currentMicLevel = level;
+            lock (_levelLock)
+            {
+                _micLevelRing[_micLevelRingHead] = level;
+                _micLevelRingHead = (_micLevelRingHead + 1) % _micLevelRing.Length;
+            }
+        }
+
+        private void ResetMicLoudness()
+        {
+            _currentMicLevel = 0f;
+            lock (_levelLock)
+            {
+                Array.Clear(_micLevelRing);
+                _micLevelRingHead = 0;
+            }
+        }
         public event Action? DevicesChanged;
 
         // =========================================================================
@@ -599,14 +672,20 @@ namespace Client.Services
         }
 
         // =========================================================================
-        // 5. Live Physical Microphone Recorder (WinMM waveIn -> Temp PCM WAV)
+        // 5. Live Physical Microphone Recorder (WinMM waveIn CALLBACK_EVENT -> WAV)
+        //    Uses CALLBACK_EVENT + single dedicated background owner thread so
+        //    waveInStop / waveInReset / waveInClose NEVER deadlock with a callback
+        //    or block the WinUI 3 UI thread!
         // =========================================================================
 
         public (bool Ok, string Error) StartMicRecording()
         {
             lock (_recLock)
             {
-                if (_isRecording) return (false, "当前正在录音中。");
+                if (_isRecording || _activeRecSession is not null)
+                {
+                    return (false, "当前正在录音中。");
+                }
 
                 uint devId = FindBestPhysicalMicDeviceId();
                 var fmt = new WAVEFORMATEX
@@ -620,62 +699,115 @@ namespace Client.Services
                     cbSize = 0
                 };
 
-                _recPcmStream = new MemoryStream();
-                _recCallbackDelegate = OnWaveInProc;
-                uint openRes = waveInOpen(out _hWaveIn, devId, ref fmt, _recCallbackDelegate, nint.Zero, CALLBACK_FUNCTION);
-                if (openRes != 0 || _hWaveIn == nint.Zero)
+                var dataEvent = new AutoResetEvent(false);
+                nint hEvent = dataEvent.SafeWaitHandle.DangerousGetHandle();
+                uint openRes = waveInOpen(out nint hWaveIn, devId, ref fmt, hEvent, nint.Zero, CALLBACK_EVENT);
+                if (openRes != 0 || hWaveIn == nint.Zero)
                 {
-                    _recPcmStream.Dispose();
-                    _recPcmStream = null;
-                    _recCallbackDelegate = null;
+                    dataEvent.Dispose();
                     return (false, $"无法打开物理麦克风录音设备（请检查系统麦克风权限，错误码={openRes}）。");
                 }
 
-                const int bufferCount = 4;
-                const int bufferBytes = 4800; // 100ms @ 24kHz 16-bit mono
+                const int bufferCount = 6;
+                const int bufferBytes = 2400; // 50ms @ 24kHz 16-bit mono -> silky 20Hz live loudness meter
                 int hdrSize = Marshal.SizeOf<WAVEHDR>();
-                for (int i = 0; i < bufferCount; i++)
-                {
-                    byte[] buf = new byte[bufferBytes];
-                    var hBuf = GCHandle.Alloc(buf, GCHandleType.Pinned);
-                    _recBufHandles.Add(hBuf);
+                var bufHandles = new List<GCHandle>(bufferCount);
+                var hdrPtrs = new List<nint>(bufferCount);
 
-                    var hdr = new WAVEHDR
+                try
+                {
+                    for (int i = 0; i < bufferCount; i++)
                     {
-                        lpData = hBuf.AddrOfPinnedObject(),
-                        dwBufferLength = bufferBytes,
-                        dwFlags = 0
-                    };
-                    nint pHdr = Marshal.AllocHGlobal(hdrSize);
-                    Marshal.StructureToPtr(hdr, pHdr, false);
-                    _recHdrPtrs.Add(pHdr);
+                        byte[] buf = new byte[bufferBytes];
+                        var hBuf = GCHandle.Alloc(buf, GCHandleType.Pinned);
+                        bufHandles.Add(hBuf);
 
-                    _ = waveInPrepareHeader(_hWaveIn, pHdr, (uint)hdrSize);
-                    _ = waveInAddBuffer(_hWaveIn, pHdr, (uint)hdrSize);
+                        var hdr = new WAVEHDR
+                        {
+                            lpData = hBuf.AddrOfPinnedObject(),
+                            dwBufferLength = bufferBytes,
+                            dwFlags = 0
+                        };
+                        nint pHdr = Marshal.AllocHGlobal(hdrSize);
+                        Marshal.StructureToPtr(hdr, pHdr, false);
+                        hdrPtrs.Add(pHdr);
+
+                        _ = waveInPrepareHeader(hWaveIn, pHdr, (uint)hdrSize);
+                        _ = waveInAddBuffer(hWaveIn, pHdr, (uint)hdrSize);
+                    }
+
+                    uint startRes = waveInStart(hWaveIn);
+                    if (startRes != 0)
+                    {
+                        CleanupNativeWaveIn(hWaveIn, hdrPtrs, bufHandles);
+                        dataEvent.Dispose();
+                        return (false, $"启动麦克风录音失败（错误码={startRes}）。");
+                    }
                 }
-
-                _isRecording = true;
-                _recStartedUtc = DateTimeOffset.UtcNow;
-                uint startRes = waveInStart(_hWaveIn);
-                if (startRes != 0)
+                catch (Exception ex)
                 {
-                    StopAndCleanupRecorderLocked();
-                    return (false, $"启动麦克风录音失败（错误码={startRes}）。");
+                    CleanupNativeWaveIn(hWaveIn, hdrPtrs, bufHandles);
+                    dataEvent.Dispose();
+                    return (false, $"初始化麦克风录音失败：{ex.Message}");
                 }
 
+                var session = new MicRecordingSession
+                {
+                    HWaveIn = hWaveIn,
+                    DataEvent = dataEvent,
+                    StopRequested = new ManualResetEventSlim(false),
+                    PcmStream = new MemoryStream(),
+                    BufHandles = bufHandles,
+                    HdrPtrs = hdrPtrs,
+                    StartedUtc = DateTimeOffset.UtcNow
+                };
+
+                ResetMicLoudness();
+                _recStartedUtc = session.StartedUtc;
+                _isRecording = true;
+                _activeRecSession = session;
+                session.WorkerTask = Task.Run(() => RunMicCaptureLoop(session));
                 return (true, string.Empty);
             }
         }
 
         public async Task<(bool Ok, string WavPath, double DurationSec, string Error)> StopMicRecordingToTempWavAsync()
         {
-            byte[] pcmBytes;
+            MicRecordingSession? session;
             double durSec;
             lock (_recLock)
             {
-                if (!_isRecording) return (false, string.Empty, 0, "当前未在录音。");
-                durSec = Math.Max(0.1, (DateTimeOffset.UtcNow - _recStartedUtc).TotalSeconds);
-                pcmBytes = StopAndCleanupRecorderLocked();
+                session = _activeRecSession;
+                _activeRecSession = null;
+                _isRecording = false;
+                durSec = session is not null
+                    ? Math.Max(0.1, (DateTimeOffset.UtcNow - session.StartedUtc).TotalSeconds)
+                    : 0;
+            }
+            ResetMicLoudness();
+
+            if (session is null)
+            {
+                return (false, string.Empty, 0, "当前未在录音。");
+            }
+
+            // Signal worker thread to stop & drain cleanly OFF the UI thread (zero deadlock!)
+            try { session.StopRequested.Set(); } catch { }
+            try { session.DataEvent.Set(); } catch { }
+
+            byte[] pcmBytes;
+            try
+            {
+                pcmBytes = await session.WorkerTask.WaitAsync(TimeSpan.FromSeconds(4));
+            }
+            catch (TimeoutException)
+            {
+                AppServices.Logs.Warn("VOICE", "停止麦克风录音等待驱动释放超时，已安全放弃本次录音。");
+                return (false, string.Empty, durSec, "停止录音超时，请检查麦克风设备状态后重试。");
+            }
+            catch (Exception ex)
+            {
+                return (false, string.Empty, durSec, $"停止录音异常：{ex.Message}");
             }
 
             if (pcmBytes.Length < 4800)
@@ -700,65 +832,120 @@ namespace Client.Services
 
         public void CancelMicRecording()
         {
+            MicRecordingSession? session;
             lock (_recLock)
             {
-                if (_isRecording) StopAndCleanupRecorderLocked();
+                session = _activeRecSession;
+                _activeRecSession = null;
+                _isRecording = false;
+            }
+            ResetMicLoudness();
+
+            if (session is not null)
+            {
+                // Non-blocking: signal worker thread to close waveIn and release buffers cleanly in background
+                try { session.StopRequested.Set(); } catch { }
+                try { session.DataEvent.Set(); } catch { }
             }
         }
 
-        private byte[] StopAndCleanupRecorderLocked()
+        private byte[] RunMicCaptureLoop(MicRecordingSession session)
         {
-            _isRecording = false;
-            nint h = _hWaveIn;
-            _hWaveIn = nint.Zero;
-
-            if (h != nint.Zero)
+            int hdrSize = Marshal.SizeOf<WAVEHDR>();
+            try
             {
-                try { _ = waveInStop(h); } catch { }
-                try { _ = waveInReset(h); } catch { }
-                int hdrSize = Marshal.SizeOf<WAVEHDR>();
-                foreach (nint pHdr in _recHdrPtrs)
+                while (!session.StopRequested.IsSet)
                 {
-                    try { _ = waveInUnprepareHeader(h, pHdr, (uint)hdrSize); } catch { }
+                    _ = session.DataEvent.WaitOne(35);
+                    DrainCompletedBuffers(session, hdrSize, requeue: !session.StopRequested.IsSet);
                 }
-                try { _ = waveInClose(h); } catch { }
-            }
 
-            foreach (nint pHdr in _recHdrPtrs) Marshal.FreeHGlobal(pHdr);
-            _recHdrPtrs.Clear();
-            foreach (var gh in _recBufHandles)
+                // Stop & reset on this same worker thread (no CALLBACK_FUNCTION -> zero WinMM deadlock!)
+                if (session.HWaveIn != nint.Zero)
+                {
+                    try { _ = waveInStop(session.HWaveIn); } catch { }
+                    try { _ = waveInReset(session.HWaveIn); } catch { }
+                    DrainCompletedBuffers(session, hdrSize, requeue: false);
+                }
+
+                return session.PcmStream.ToArray();
+            }
+            catch (Exception ex)
             {
-                if (gh.IsAllocated) gh.Free();
+                AppServices.Logs.Warn("VOICE", $"麦克风采集循环异常：{ex.Message}");
+                return session.PcmStream.ToArray();
             }
-            _recBufHandles.Clear();
-
-            byte[] result = _recPcmStream?.ToArray() ?? [];
-            _recPcmStream?.Dispose();
-            _recPcmStream = null;
-            _recCallbackDelegate = null;
-            return result;
+            finally
+            {
+                CleanupNativeWaveIn(session.HWaveIn, session.HdrPtrs, session.BufHandles);
+                session.HWaveIn = nint.Zero;
+                try { session.PcmStream.Dispose(); } catch { }
+                try { session.DataEvent.Dispose(); } catch { }
+                try { session.StopRequested.Dispose(); } catch { }
+            }
         }
 
-        private void OnWaveInProc(nint hwi, uint uMsg, nint dwInstance, nint dwParam1, nint dwParam2)
+        private void DrainCompletedBuffers(MicRecordingSession session, int hdrSize, bool requeue)
         {
-            const uint WIM_DATA = 0x3C0;
-            if (uMsg != WIM_DATA || dwParam1 == nint.Zero) return;
-
-            lock (_recLock)
+            foreach (nint pHdr in session.HdrPtrs)
             {
-                if (!_isRecording || _hWaveIn == nint.Zero || _recPcmStream is null) return;
-                var hdr = Marshal.PtrToStructure<WAVEHDR>(dwParam1);
+                var hdr = Marshal.PtrToStructure<WAVEHDR>(pHdr);
+                if ((hdr.dwFlags & WHDR_DONE) == 0) continue;
+
                 if (hdr.dwBytesRecorded > 0 && hdr.lpData != nint.Zero)
                 {
                     byte[] tmp = new byte[hdr.dwBytesRecorded];
                     Marshal.Copy(hdr.lpData, tmp, 0, tmp.Length);
-                    _recPcmStream.Write(tmp, 0, tmp.Length);
+                    session.PcmStream.Write(tmp, 0, tmp.Length);
+                    if (requeue) PushMicPcmLoudness(tmp);
                 }
-                if (_isRecording && _hWaveIn != nint.Zero)
+
+                // Clear dwBytesRecorded before re-queueing (or to prevent double-draining on final pass)
+                hdr.dwBytesRecorded = 0;
+                if (requeue && session.HWaveIn != nint.Zero)
                 {
-                    _ = waveInAddBuffer(_hWaveIn, dwParam1, (uint)Marshal.SizeOf<WAVEHDR>());
+                    hdr.dwFlags &= ~WHDR_DONE;
+                    Marshal.StructureToPtr(hdr, pHdr, false);
+                    _ = waveInAddBuffer(session.HWaveIn, pHdr, (uint)hdrSize);
+                }
+                else
+                {
+                    Marshal.StructureToPtr(hdr, pHdr, false);
                 }
             }
+        }
+
+        private static void CleanupNativeWaveIn(nint hWaveIn, List<nint> hdrPtrs, List<GCHandle> bufHandles)
+        {
+            int hdrSize = Marshal.SizeOf<WAVEHDR>();
+            if (hWaveIn != nint.Zero)
+            {
+                try { _ = waveInStop(hWaveIn); } catch { }
+                try { _ = waveInReset(hWaveIn); } catch { }
+                foreach (nint pHdr in hdrPtrs)
+                {
+                    try { _ = waveInUnprepareHeader(hWaveIn, pHdr, (uint)hdrSize); } catch { }
+                }
+                try { _ = waveInClose(hWaveIn); } catch { }
+            }
+
+            foreach (nint pHdr in hdrPtrs)
+            {
+                if (pHdr != nint.Zero)
+                {
+                    try { Marshal.FreeHGlobal(pHdr); } catch { }
+                }
+            }
+            hdrPtrs.Clear();
+
+            foreach (var gh in bufHandles)
+            {
+                if (gh.IsAllocated)
+                {
+                    try { gh.Free(); } catch { }
+                }
+            }
+            bufHandles.Clear();
         }
 
         private static uint FindBestPhysicalMicDeviceId()
@@ -1249,9 +1436,8 @@ namespace Client.Services
         // WinMM waveOut & waveIn P/Invoke
         // =========================================================================
 
-        private const uint CALLBACK_FUNCTION = 0x00030000;
-
-        private delegate void WaveInProc(nint hwi, uint uMsg, nint dwInstance, nint dwParam1, nint dwParam2);
+        private const uint CALLBACK_EVENT = 0x00050000;
+        private const uint WHDR_DONE = 0x00000001;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct WAVEOUTCAPSW
@@ -1316,7 +1502,7 @@ namespace Client.Services
 
         [DllImport("winmm.dll")] private static extern uint waveInGetNumDevs();
         [DllImport("winmm.dll", CharSet = CharSet.Unicode)] private static extern uint waveInGetDevCapsW(uint uDeviceID, out WAVEINCAPSW pwic, uint cbwic);
-        [DllImport("winmm.dll")] private static extern uint waveInOpen(out nint phwi, uint uDeviceID, ref WAVEFORMATEX pwfx, WaveInProc dwCallback, nint dwInstance, uint fdwOpen);
+        [DllImport("winmm.dll")] private static extern uint waveInOpen(out nint phwi, uint uDeviceID, ref WAVEFORMATEX pwfx, nint dwCallback, nint dwInstance, uint fdwOpen);
         [DllImport("winmm.dll")] private static extern uint waveInPrepareHeader(nint hwi, nint pwh, uint cbwh);
         [DllImport("winmm.dll")] private static extern uint waveInAddBuffer(nint hwi, nint pwh, uint cbwh);
         [DllImport("winmm.dll")] private static extern uint waveInStart(nint hwi);

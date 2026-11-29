@@ -748,23 +748,38 @@
                         <StackPanel Grid.Row="0" Spacing="6">
                             <Border
                                 x:Name="VoiceRecordingBar"
-                                Padding="10,7"
-                                Background="{StaticResource DangerBgBrush}"
-                                BorderBrush="{StaticResource DangerTextBrush}"
-                                BorderThickness="1"
-                                CornerRadius="10"
+                                Padding="12,8"
+                                Background="{StaticResource AppSurfaceBrush}"
+                                BorderBrush="{StaticResource SuccessTextBrush}"
+                                BorderThickness="1.2"
+                                CornerRadius="12"
                                 Visibility="Collapsed">
-                                <Grid ColumnSpacing="8">
+                                <Grid ColumnSpacing="10">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <Ellipse Grid.Column="0" Width="8" Height="8" VerticalAlignment="Center" Fill="{StaticResource DangerTextBrush}" />
-                                    <TextBlock x:Name="VoiceRecordingTimerText" Grid.Column="1" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource DangerTextBrush}" Text="正在录音 00:00..." />
-                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
-                                        <Button Height="26" Padding="10,0" Click="CancelVoiceRecordButton_Click" Content="取消" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                        <Button Height="26" Padding="11,0" Click="FinishVoiceRecordButton_Click" Content="发送微信语音" FontSize="11.5" Style="{StaticResource PrimaryVioletButtonStyle}" />
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                                        <Grid Width="14" Height="14" VerticalAlignment="Center">
+                                            <Ellipse x:Name="VoiceRecPulseRing" Width="14" Height="14" Fill="{StaticResource DangerTextBrush}" Opacity="0.28" />
+                                            <Ellipse Width="7" Height="7" Fill="{StaticResource DangerTextBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Grid>
+                                        <TextBlock x:Name="VoiceRecordingTimerText" VerticalAlignment="Center" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="00:00 / 00:55" />
+                                    </StackPanel>
+                                    <Border Grid.Column="1" Padding="10,4" Background="{StaticResource SuccessBgBrush}" CornerRadius="8" VerticalAlignment="Center">
+                                        <Grid ColumnSpacing="8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel x:Name="VoiceWaveBarsPanel" Grid.Column="0" Height="22" Orientation="Horizontal" Spacing="3" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="VoiceLoudnessHintText" Grid.Column="1" VerticalAlignment="Center" FontSize="11" FontWeight="Medium" Foreground="{StaticResource SuccessTextBrush}" Text="请说话..." />
+                                        </Grid>
+                                    </Border>
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                        <Button Height="28" Padding="11,0" Click="CancelVoiceRecordButton_Click" Content="取消" FontSize="11.5" Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                        <Button Height="28" Padding="12,0" Click="FinishVoiceRecordButton_Click" Content="发送语音条" FontSize="11.5" Style="{StaticResource PrimaryVioletButtonStyle}" />
                                     </StackPanel>
                                 </Grid>
                             </Border>

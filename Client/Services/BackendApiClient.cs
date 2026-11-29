@@ -40,7 +40,7 @@ namespace Client.Services
         public BackendApiClient()
         {
             _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-            _aiHttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(130) };
+            _aiHttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(160) };
         }
 
         public string BaseUrl { get; private set; } = "http://127.0.0.1:28765";

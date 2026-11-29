@@ -50,12 +50,24 @@ namespace Client.Services
     {
         private static readonly string[] NextSectionHeaders =
         [
-            "企业微信联系人", "企业微信", "公众号", "服务号", "群聊", "标签", "星标朋友", "通讯录"
+            "企业微信联系人", "企业微信", "我的企业", "公众号", "服务号", "群聊", "联系人", "标签", "星标朋友", "通讯录"
         ];
 
-        private static readonly string[] PendingButtonLabels =
+        // WeChat 3.x direct accept buttons in the left list
+        private static readonly string[] DirectAcceptListButtons =
         [
-            "接受", "通过验证", "同意", "接受申请", "查看"
+            "接受", "通过验证", "同意", "接受申请", "添加到通讯录"
+        ];
+
+        // WeChat 4.x row status labels in「新的朋友」that require clicking the row -> clicking middle pane「前往验证 / 添加到通讯录」
+        private static readonly string[] RowSelectPendingLabels =
+        [
+            "等待验证", "待验证", "等待验", "待确认", "前往验证", "查看"
+        ];
+
+        private static readonly string[] MiddlePaneActionButtons =
+        [
+            "前往验证", "添加到通讯录", "通过验证", "接受", "同意", "确认添加"
         ];
 
         private static readonly char[] KeywordSeparators = [',', '，', ';', '；', '/', '|', '\n', '\r'];
@@ -272,6 +284,14 @@ namespace Client.Services
             int acceptedCount = 0;
             int skippedCount = 0;
 
+            if (isManual)
+            {
+                lock (_stateLock)
+                {
+                    _recentAttemptedKeys.Clear();
+                }
+            }
+
             try
             {
                 if (!AppServices.Ocr.RapidEngine.IsAvailable)
@@ -373,7 +393,23 @@ namespace Client.Services
                         !processedThisPass.Contains(c.Signature) &&
                         !IsRecentlyAttempted(c.Signature));
 
-                    if (next is null) break;
+                    if (next is null)
+                    {
+                        // Fallback: if the currently highlighted row's status text was faint (white-on-green)
+                        // and missed by left-pane OCR, check whether the right detail pane ALREADY displays
+                        //「前往验证」/「添加到通讯录」/「通过验证」for a non-expired pending request!
+                        var fallbackMid = await TryHandleAlreadySelectedDetailPaneAsync(
+                            hwnd, pid, rawRect, scale, cfg, keywords, processedThisPass, ct);
+                        if (fallbackMid.Handled)
+                        {
+                            if (fallbackMid.TouchedClipboard) touchedClipboard = true;
+                            if (fallbackMid.Accepted) acceptedCount++;
+                            if (fallbackMid.Skipped) skippedCount++;
+                            await Task.Delay(420, ct);
+                            continue;
+                        }
+                        break;
+                    }
 
                     processedThisPass.Add(next.Signature);
                     MarkAttempted(next.Signature);
@@ -386,8 +422,8 @@ namespace Client.Services
                     if (keywords.Count > 0 && !MatchesAnyKeyword(requesterName + " " + verifyText, keywords))
                     {
                         Win32WindowHelper.LeftClickAt(next.RowSelectScreenX, next.RowSelectScreenY, hwnd, $"选中好友申请「{requesterName}」查验关键词");
-                        await Task.Delay(320, ct);
-                        var midSnap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.30, 0.10, 0.68, 0.72, "核验申请验证语", ct);
+                        await Task.Delay(340, ct);
+                        var midSnap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.35, 0.10, 0.64, 0.78, "核验申请验证语", ct);
                         if (midSnap is not null)
                         {
                             verifyText = string.Join(" ", midSnap.Value.Ocr.Lines.Select(l => l.Text.Trim()));
@@ -410,36 +446,73 @@ namespace Client.Services
 
                     // Trigger the「通过朋友验证」popup dialog
                     bool popupOpened = false;
+                    bool acceptedDirectlyWithoutPopup = false;
                     (nint PopupHwnd, Win32WindowHelper.RECT PopupRect, OcrRecognitionResult PopupOcr)? verifyPopup = null;
 
-                    if (!next.IsExpiredRow && !next.ButtonLabel.Equals("查看", StringComparison.Ordinal))
+                    if (next.IsDirectAcceptButton)
                     {
-                        // Standard pending item: click right-side「接受」/「通过验证」directly
+                        // WeChat 3.x / direct list button: click right-side「接受」/「通过验证」/「添加到通讯录」directly
                         Win32WindowHelper.LeftClickAt(next.ButtonScreenX, next.ButtonScreenY, hwnd, $"点击好友申请「{next.ButtonLabel}」({requesterName})");
-                        await Task.Delay(480, ct);
-                        verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 1400, ct);
+                        await Task.Delay(450, ct);
+                        verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 900, ct);
                         popupOpened = verifyPopup is not null;
                     }
 
-                    // Fallback /「前往验证」flow (exact match to WeChat 4.x middle detail panel in user screenshot!)
+                    // WeChat 4.x flow (「等待验证」/「查看」/「已过期」or direct-click fallback):
+                    // Click row -> inspect right detail panel -> click「前往验证」/「添加到通讯录」/「通过验证」/「接受」
                     if (!popupOpened)
                     {
-                        Win32WindowHelper.LeftClickAt(next.RowSelectScreenX, next.RowSelectScreenY, hwnd, $"点选「{requesterName}」进入验证详情");
-                        await Task.Delay(340, ct);
+                        Win32WindowHelper.LeftClickAt(next.RowSelectScreenX, next.RowSelectScreenY, hwnd, $"点选「{requesterName}」({next.ButtonLabel}) 进入验证详情");
+                        await Task.Delay(360, ct);
 
-                        var midSnap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.30, 0.12, 0.68, 0.76, "识别中间详情页前往验证按钮", ct);
+                        var midSnap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "识别右侧详情页验证按钮", ct);
                         if (midSnap is not null)
                         {
                             var verifyBtn = LocateMiddlePaneActionButton(midSnap.Value.Ocr);
                             if (verifyBtn is not null)
                             {
+                                string btnText = verifyBtn.Text.Trim();
                                 var (vx, vy) = ImageCenterToScreen(midSnap.Value.CropRect, midSnap.Value.Ocr, verifyBtn.Bounds);
-                                Win32WindowHelper.LeftClickAt(vx, vy, hwnd, $"点击详情页「{verifyBtn.Text.Trim()}」");
-                                await Task.Delay(500, ct);
-                                verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 1600, ct);
+                                AppServices.Logs.Info("FRIEND", $"在详情页识别到操作按钮「{btnText}」，准备点击 ({vx},{vy})");
+                                Win32WindowHelper.LeftClickAt(vx, vy, hwnd, $"点击详情页「{btnText}」");
+                                await Task.Delay(520, ct);
+                                verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 1800, ct);
                                 popupOpened = verifyPopup is not null;
+
+                                // If clicking「添加到通讯录」succeeded directly without a secondary modal (e.g. button turned into「发消息」)
+                                if (!popupOpened)
+                                {
+                                    var afterMid = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "核验详情页是否已直接通过", ct);
+                                    if (afterMid is not null && afterMid.Value.Ocr.Lines.Any(l => l.Text.Contains("发消息", StringComparison.Ordinal)))
+                                    {
+                                        acceptedDirectlyWithoutPopup = true;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                string seenMid = string.Join(" | ", midSnap.Value.Ocr.Lines.Take(10).Select(l => l.Text.Trim()));
+                                AppServices.Logs.Warn("FRIEND", $"点选「{requesterName}」后右侧详情页未识别到「前往验证/添加到通讯录」，OCR内容：{seenMid}");
                             }
                         }
+                    }
+
+                    if (acceptedDirectlyWithoutPopup)
+                    {
+                        itemSw.Stop();
+                        acceptedCount++;
+                        cfg.AutoAcceptTotalAcceptedCount++;
+                        AppServices.Settings.Save();
+                        RecordEntry(new FriendAutoAcceptRecord
+                        {
+                            RequesterName = requesterName,
+                            VerifyMessage = verifyText,
+                            Succeeded = true,
+                            ActionSummary = "已点击添加到通讯录并直接成为好友",
+                            ElapsedMs = itemSw.ElapsedMilliseconds
+                        });
+                        await Task.Delay(420, ct);
+                        continue;
                     }
 
                     if (!popupOpened || verifyPopup is null)
@@ -633,7 +706,8 @@ namespace Client.Services
             double scale,
             CancellationToken ct)
         {
-            var snap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.04, 0.04, 0.35, 0.94, "扫描通讯录新的朋友列表", ct);
+            // Cover 5%..45% of window width so WeChat 4.x's right-aligned「等待验证 / 已添加 / 接受」never clips
+            var snap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.05, 0.04, 0.40, 0.94, "扫描通讯录新的朋友列表", ct);
             if (snap is null) return null;
 
             var newFriendLine = FindNewFriendsHeaderLine(snap.Value.Ocr);
@@ -644,7 +718,7 @@ namespace Client.Services
                 int scrollY = rawRect.Top + (int)Math.Round(240 * scale);
                 Win32WindowHelper.ScrollWheelAt(scrollX, scrollY, 8);
                 await Task.Delay(260, ct);
-                snap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.04, 0.04, 0.35, 0.94, "回滚顶部后扫描新的朋友", ct);
+                snap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.05, 0.04, 0.40, 0.94, "回滚顶部后扫描新的朋友", ct);
                 if (snap is null) return null;
                 newFriendLine = FindNewFriendsHeaderLine(snap.Value.Ocr);
                 if (newFriendLine is null) return snap;
@@ -653,7 +727,7 @@ namespace Client.Services
             // Determine whether「新的朋友」is currently collapsed
             double nfBottom = newFriendLine.Bounds.Y + newFriendLine.Bounds.Height;
             var nextHeader = snap.Value.Ocr.Lines
-                .Where(l => l.Bounds.Y > nfBottom + 4 && NextSectionHeaders.Any(h => l.Text.Trim().StartsWith(h, StringComparison.Ordinal)))
+                .Where(l => l.Bounds.Y > nfBottom + 4 && IsNextSectionHeader(l.Text))
                 .OrderBy(l => l.Bounds.Y)
                 .FirstOrDefault();
 
@@ -664,7 +738,11 @@ namespace Client.Services
                  l.Text.Contains("已添加", StringComparison.Ordinal) ||
                  l.Text.Contains("已过期", StringComparison.Ordinal) ||
                  l.Text.Contains("等待验证", StringComparison.Ordinal) ||
+                 l.Text.Contains("等待验", StringComparison.Ordinal) ||
+                 l.Text.Contains("待验证", StringComparison.Ordinal) ||
                  l.Text.Contains("通过验证", StringComparison.Ordinal) ||
+                 l.Text.Contains("前往验证", StringComparison.Ordinal) ||
+                 l.Text.Contains("添加到通讯录", StringComparison.Ordinal) ||
                  l.Text.Contains("查看", StringComparison.Ordinal)));
 
             if (!hasRowsUnderNewFriends)
@@ -672,10 +750,16 @@ namespace Client.Services
                 var (nfx, nfy) = ImageCenterToScreen(snap.Value.CropRect, snap.Value.Ocr, newFriendLine.Bounds);
                 Win32WindowHelper.LeftClickAt(nfx, nfy, hwnd, "展开「新的朋友」列表");
                 await Task.Delay(340, ct);
-                snap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.04, 0.04, 0.35, 0.94, "展开后扫描新的朋友", ct);
+                snap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.05, 0.04, 0.40, 0.94, "展开后扫描新的朋友", ct);
             }
 
             return snap;
+        }
+
+        private static bool IsNextSectionHeader(string raw)
+        {
+            string clean = (raw ?? string.Empty).Trim().TrimStart('>', '<', 'v', 'V', '∨', '›', '»', '·', ' ');
+            return NextSectionHeaders.Any(h => clean.StartsWith(h, StringComparison.Ordinal));
         }
 
         private static OcrLineResult? FindNewFriendsHeaderLine(OcrRecognitionResult ocr) =>
@@ -689,6 +773,7 @@ namespace Client.Services
             string RequesterName,
             string VerifyPreview,
             string ButtonLabel,
+            bool IsDirectAcceptButton,
             bool IsExpiredRow,
             int ButtonScreenX,
             int ButtonScreenY,
@@ -706,38 +791,43 @@ namespace Client.Services
             double bandTop = nfHeader is not null ? nfHeader.Bounds.Y + nfHeader.Bounds.Height + 4 : ocr.ImageHeight * 0.14;
 
             var nextHeader = ocr.Lines
-                .Where(l => l.Bounds.Y > bandTop + 12 && NextSectionHeaders.Any(h => l.Text.Trim().StartsWith(h, StringComparison.Ordinal)))
+                .Where(l => l.Bounds.Y > bandTop + 12 && IsNextSectionHeader(l.Text))
                 .OrderBy(l => l.Bounds.Y)
                 .FirstOrDefault();
             double bandBottom = nextHeader is not null ? nextHeader.Bounds.Y - 4 : ocr.ImageHeight * 0.96;
 
-            double rightMinX = ocr.ImageWidth * 0.54;
+            var bandLines = ocr.Lines
+                .Where(l => l.Bounds.Y >= bandTop && l.Bounds.Y <= bandBottom)
+                .OrderBy(l => l.Bounds.Y)
+                .ToList();
 
-            var statusLines = ocr.Lines
-                .Where(l =>
-                    l.Bounds.Y >= bandTop &&
-                    l.Bounds.Y <= bandBottom &&
-                    l.Bounds.X >= rightMinX)
+            string bandPreview = string.Join(" | ", bandLines.Take(12).Select(l => $"{l.Text.Trim()}@{l.Bounds.X:F0},{l.Bounds.Y:F0}"));
+            AppServices.Logs.Info("FRIEND", $"「新的朋友」区域 OCR ({bandLines.Count} 行, Y=[{bandTop:F0}..{bandBottom:F0}]): {bandPreview}");
+
+            double rightMinX = ocr.ImageWidth * 0.48;
+
+            var statusLines = bandLines
+                .Where(l => l.Bounds.X >= rightMinX)
                 .OrderBy(l => l.Bounds.Y)
                 .ToList();
 
             foreach (var st in statusLines)
             {
                 string label = st.Text.Trim();
-                bool isPending = PendingButtonLabels.Any(p => label.Equals(p, StringComparison.Ordinal) || label.Contains(p, StringComparison.Ordinal));
-                bool isExpired = label.Equals("已过期", StringComparison.Ordinal);
+                bool isDirectAccept = DirectAcceptListButtons.Any(p => label.Equals(p, StringComparison.Ordinal) || label.Contains(p, StringComparison.Ordinal));
+                bool isRowPending = !isDirectAccept && RowSelectPendingLabels.Any(p => label.Equals(p, StringComparison.Ordinal) || label.Contains(p, StringComparison.Ordinal));
+                bool isExpired = label.Equals("已过期", StringComparison.Ordinal) || label.Contains("已过期", StringComparison.Ordinal);
 
-                if (!isPending && !(includeExpired && isExpired)) continue;
+                if (!isDirectAccept && !isRowPending && !(includeExpired && isExpired)) continue;
 
                 double btnCy = st.Bounds.Y + st.Bounds.Height * 0.5;
-                double rowHalfH = Math.Max(34, 34 * scale);
+                double rowHalfH = Math.Max(36, 36 * scale);
 
                 // Gather requester name & verification preview on the left side of the same row
-                var leftRowLines = ocr.Lines
+                var leftRowLines = bandLines
                     .Where(l =>
                         l.Bounds.X < rightMinX &&
-                        Math.Abs((l.Bounds.Y + l.Bounds.Height * 0.5) - btnCy) <= rowHalfH &&
-                        l.Bounds.Y >= bandTop - 2)
+                        Math.Abs((l.Bounds.Y + l.Bounds.Height * 0.5) - btnCy) <= rowHalfH)
                     .OrderBy(l => l.Bounds.Y)
                     .ToList();
 
@@ -752,23 +842,146 @@ namespace Client.Services
 
                 string sig = $"{name}|{preview}|{label}";
                 results.Add(new FriendRequestCandidate(
-                    sig, name, preview, label, isExpired, btnSx, btnSy, rowSelectX, rowSelectY));
+                    sig, name, preview, label, isDirectAccept, isExpired, btnSx, btnSy, rowSelectX, rowSelectY));
             }
 
             return results;
         }
 
+        private async Task<(bool Handled, bool Accepted, bool Skipped, bool TouchedClipboard)> TryHandleAlreadySelectedDetailPaneAsync(
+            nint mainHwnd,
+            int mainPid,
+            Win32WindowHelper.RECT rawRect,
+            double scale,
+            AppSettingsData cfg,
+            List<string> keywords,
+            HashSet<string> processedThisPass,
+            CancellationToken ct)
+        {
+            var midSnap = await CaptureCropAndOcrAsync(mainHwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "兜底检测右侧当前详情页", ct);
+            if (midSnap is null) return (false, false, false, false);
+
+            var actionBtn = LocateMiddlePaneActionButton(midSnap.Value.Ocr);
+            if (actionBtn is null) return (false, false, false, false);
+
+            var lines = midSnap.Value.Ocr.Lines.OrderBy(l => l.Bounds.Y).ToList();
+            string requesterName = lines
+                .Where(l => l.Bounds.Y < actionBtn.Bounds.Y - 30 && !l.Text.Contains("来源", StringComparison.Ordinal) && !l.Text.Contains("回复", StringComparison.Ordinal))
+                .Select(l => l.Text.Trim())
+                .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s)) ?? "当前选中申请";
+
+            string fullMidText = string.Join(" ", lines.Select(l => l.Text.Trim()));
+            string sig = $"DETAIL|{requesterName}|{actionBtn.Text.Trim()}";
+            if (processedThisPass.Contains(sig) || IsRecentlyAttempted(sig))
+            {
+                return (false, false, false, false);
+            }
+
+            processedThisPass.Add(sig);
+            MarkAttempted(sig);
+
+            var sw = Stopwatch.StartNew();
+            if (keywords.Count > 0 && !MatchesAnyKeyword(fullMidText, keywords))
+            {
+                sw.Stop();
+                RecordEntry(new FriendAutoAcceptRecord
+                {
+                    RequesterName = requesterName,
+                    VerifyMessage = fullMidText,
+                    Skipped = true,
+                    ActionSummary = $"详情页验证语未命中关键词（{cfg.AutoAcceptKeywordFilter}）",
+                    ElapsedMs = sw.ElapsedMilliseconds
+                });
+                return (true, false, true, false);
+            }
+
+            string btnText = actionBtn.Text.Trim();
+            var (vx, vy) = ImageCenterToScreen(midSnap.Value.CropRect, midSnap.Value.Ocr, actionBtn.Bounds);
+            AppServices.Logs.Info("FRIEND", $"右侧详情页已展示待处理申请「{requesterName}」，直接点击「{btnText}」({vx},{vy})");
+            Win32WindowHelper.LeftClickAt(vx, vy, mainHwnd, $"点击右侧详情页「{btnText}」");
+            await Task.Delay(520, ct);
+
+            var popup = await WaitForVerifyPopupAsync(mainHwnd, mainPid, rawRect, timeoutMs: 1800, ct);
+            if (popup is null)
+            {
+                var afterMid = await CaptureCropAndOcrAsync(mainHwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "核验详情页是否已通过", ct);
+                if (afterMid is not null && afterMid.Value.Ocr.Lines.Any(l => l.Text.Contains("发消息", StringComparison.Ordinal)))
+                {
+                    sw.Stop();
+                    cfg.AutoAcceptTotalAcceptedCount++;
+                    AppServices.Settings.Save();
+                    RecordEntry(new FriendAutoAcceptRecord
+                    {
+                        RequesterName = requesterName,
+                        VerifyMessage = fullMidText,
+                        Succeeded = true,
+                        ActionSummary = $"已点击「{btnText}」并直接成为好友",
+                        ElapsedMs = sw.ElapsedMilliseconds
+                    });
+                    return (true, true, false, false);
+                }
+
+                sw.Stop();
+                RecordEntry(new FriendAutoAcceptRecord
+                {
+                    RequesterName = requesterName,
+                    VerifyMessage = fullMidText,
+                    Succeeded = false,
+                    ActionSummary = $"点击「{btnText}」后未检测到「通过朋友验证」弹窗",
+                    ElapsedMs = sw.ElapsedMilliseconds
+                });
+                return (true, false, false, false);
+            }
+
+            var (confirmed, note, touchedClip) = await CompleteVerifyPopupAsync(
+                popup.Value.PopupHwnd, popup.Value.PopupRect, popup.Value.PopupOcr, mainHwnd, scale, cfg, ct);
+            sw.Stop();
+            if (confirmed)
+            {
+                cfg.AutoAcceptTotalAcceptedCount++;
+                AppServices.Settings.Save();
+                RecordEntry(new FriendAutoAcceptRecord
+                {
+                    RequesterName = requesterName,
+                    VerifyMessage = fullMidText,
+                    Succeeded = true,
+                    ActionSummary = string.IsNullOrWhiteSpace(note) ? "已点击确定通过验证" : note,
+                    ElapsedMs = sw.ElapsedMilliseconds
+                });
+                return (true, true, false, touchedClip);
+            }
+
+            RecordEntry(new FriendAutoAcceptRecord
+            {
+                RequesterName = requesterName,
+                VerifyMessage = fullMidText,
+                Succeeded = false,
+                ActionSummary = note,
+                ElapsedMs = sw.ElapsedMilliseconds
+            });
+            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
+            return (true, false, false, touchedClip);
+        }
+
+        private static string CompactText(string? raw) =>
+            (raw ?? string.Empty).Replace(" ", string.Empty).Replace("\u3000", string.Empty).Trim();
+
         private static OcrLineResult? LocateMiddlePaneActionButton(OcrRecognitionResult midOcr)
         {
-            string[] targets = ["前往验证", "通过验证", "接受", "同意"];
-            return midOcr.Lines
-                .Where(l =>
-                {
-                    string t = l.Text.Trim();
-                    return targets.Any(k => t.Equals(k, StringComparison.Ordinal) || t.Contains(k, StringComparison.Ordinal));
-                })
-                .OrderByDescending(l => l.Bounds.Y)
-                .FirstOrDefault();
+            foreach (string target in MiddlePaneActionButtons)
+            {
+                var hit = midOcr.Lines
+                    .Where(l =>
+                    {
+                        string t = CompactText(l.Text);
+                        if (t.Contains("管理", StringComparison.Ordinal) || t.Contains("回复", StringComparison.Ordinal)) return false;
+                        return t.Equals(target, StringComparison.Ordinal) || t.Contains(target, StringComparison.Ordinal);
+                    })
+                    .OrderByDescending(l => l.Bounds.Y)
+                    .FirstOrDefault();
+                if (hit is not null) return hit;
+            }
+            return null;
         }
 
         private async Task<(nint PopupHwnd, Win32WindowHelper.RECT PopupRect, OcrRecognitionResult PopupOcr)?> WaitForVerifyPopupAsync(
@@ -778,17 +991,46 @@ namespace Client.Services
             int timeoutMs,
             CancellationToken ct)
         {
+            var wechatPids = new HashSet<int> { mainPid };
+            foreach (var p in WeChat4Paths.FindWeixinProcesses()) wechatPids.Add(p.Pid);
+            try
+            {
+                foreach (var p in Process.GetProcessesByName("WeChat"))
+                {
+                    using (p) wechatPids.Add(p.Id);
+                }
+            }
+            catch { }
+
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < timeoutMs)
             {
                 if (Win32WindowHelper.IsEscapePressed()) return null;
 
-                // 1. Check separate floating top-level popup windows belonging to Weixin.exe / WeChat.exe
-                // (In WeChat 4.x, 「通过朋友验证」is an independent floating window that can overhang outside mainRect!)
-                var popups = Win32WindowHelper.EnumVisibleTopLevelWindowsForPid(mainPid, excludeHwnd: mainHwnd);
-                foreach (var p in popups)
+                // 1. Check separate floating top-level popup windows across all Weixin/WeChat PIDs + foreground window
+                var seenHwnds = new HashSet<nint>();
+                var candidates = new List<Win32WindowHelper.TopLevelWindowRect>();
+
+                nint fg = Win32WindowHelper.GetForegroundWindow();
+                if (fg != nint.Zero && fg != mainHwnd && Win32WindowHelper.IsWindowVisible(fg) &&
+                    Win32WindowHelper.GetWindowRect(fg, out var fgRect) && fgRect.Width >= 200 && fgRect.Height >= 240)
                 {
-                    if (p.Rect.Width < 200 || p.Rect.Height < 260) continue;
+                    seenHwnds.Add(fg);
+                    candidates.Add(new Win32WindowHelper.TopLevelWindowRect(
+                        fg, fgRect, Win32WindowHelper.GetWindowTitleText(fg), Win32WindowHelper.GetWindowClassName(fg), true));
+                }
+
+                foreach (int pid in wechatPids)
+                {
+                    foreach (var w in Win32WindowHelper.EnumVisibleTopLevelWindowsForPid(pid, excludeHwnd: mainHwnd))
+                    {
+                        if (seenHwnds.Add(w.Hwnd)) candidates.Add(w);
+                    }
+                }
+
+                foreach (var p in candidates)
+                {
+                    if (p.Rect.Width < 200 || p.Rect.Height < 240) continue;
                     try
                     {
                         using var bmp = await Task.Run(() =>
@@ -805,10 +1047,10 @@ namespace Client.Services
 
                 // 2. Fallback: capture expanded area around main window (including right overhang)
                 var desktop = Win32WindowHelper.GetVirtualDesktopRect();
-                int left = Math.Max(desktop.Left, mainRect.Left + (int)(mainRect.Width * 0.25));
-                int top = Math.Max(desktop.Top, mainRect.Top - 40);
-                int right = Math.Min(desktop.Right, mainRect.Right + 460);
-                int bottom = Math.Min(desktop.Bottom, mainRect.Bottom + 80);
+                int left = Math.Max(desktop.Left, mainRect.Left + (int)(mainRect.Width * 0.20));
+                int top = Math.Max(desktop.Top, mainRect.Top - 60);
+                int right = Math.Min(desktop.Right, mainRect.Right + 500);
+                int bottom = Math.Min(desktop.Bottom, mainRect.Bottom + 100);
                 if (right - left >= 240 && bottom - top >= 260)
                 {
                     var expandedRect = new Win32WindowHelper.RECT { Left = left, Top = top, Right = right, Bottom = bottom };
@@ -826,7 +1068,7 @@ namespace Client.Services
                     catch { }
                 }
 
-                await Task.Delay(240, ct);
+                await Task.Delay(220, ct);
             }
 
             return null;
@@ -835,11 +1077,20 @@ namespace Client.Services
         private static bool LooksLikeVerifyFriendPopup(OcrRecognitionResult ocr)
         {
             bool hasTitle = ocr.Lines.Any(l =>
-                l.Text.Contains("通过朋友验证", StringComparison.Ordinal) ||
-                l.Text.Contains("朋友权限", StringComparison.Ordinal));
-            bool hasConfirm = ocr.Lines.Any(l => l.Text.Trim().Equals("确定", StringComparison.Ordinal));
-            bool hasCancel = ocr.Lines.Any(l => l.Text.Trim().Equals("取消", StringComparison.Ordinal));
-            return (hasTitle && hasConfirm) || (hasConfirm && hasCancel && ocr.Lines.Any(l => l.Text.Contains("备注", StringComparison.Ordinal)));
+            {
+                string t = CompactText(l.Text);
+                return t.Contains("通过朋友验证", StringComparison.Ordinal) ||
+                       t.Contains("朋友权限", StringComparison.Ordinal) ||
+                       t.Contains("申请添加朋友", StringComparison.Ordinal);
+            });
+            bool hasConfirm = ocr.Lines.Any(l =>
+            {
+                string t = CompactText(l.Text);
+                return t.Equals("确定", StringComparison.Ordinal) || t.Equals("发送", StringComparison.Ordinal);
+            });
+            bool hasCancel = ocr.Lines.Any(l => CompactText(l.Text).Equals("取消", StringComparison.Ordinal));
+            return (hasTitle && hasConfirm) ||
+                   (hasConfirm && hasCancel && ocr.Lines.Any(l => CompactText(l.Text).Contains("备注", StringComparison.Ordinal)));
         }
 
         private async Task<(bool Confirmed, string Note, bool TouchedClipboard)> CompleteVerifyPopupAsync(
@@ -942,21 +1193,39 @@ namespace Client.Services
                 return (false, "按 ESC 中止确认", touchedClipboard);
             }
 
-            // Locate green「确定」button in lower band of popup (with「取消」to its right)
-            var confirmBtn = popupOcr.Lines
-                .Where(l =>
-                    l.Text.Trim().Equals("确定", StringComparison.Ordinal) &&
-                    l.Bounds.Y >= popupOcr.ImageHeight * 0.72)
+            // Locate green「确定」/「发送」button in lower band of popup (anchored to「取消」when available)
+            var cancelBtn = popupOcr.Lines
+                .Where(l => CompactText(l.Text).Equals("取消", StringComparison.Ordinal) && l.Bounds.Y >= popupOcr.ImageHeight * 0.65)
                 .OrderByDescending(l => l.Bounds.Y)
                 .FirstOrDefault();
 
+            var confirmCandidates = popupOcr.Lines
+                .Where(l =>
+                {
+                    string t = CompactText(l.Text);
+                    return (t.Equals("确定", StringComparison.Ordinal) || t.Equals("发送", StringComparison.Ordinal)) &&
+                           l.Bounds.Y >= popupOcr.ImageHeight * 0.65;
+                })
+                .ToList();
+
+            OcrLineResult? confirmBtn = cancelBtn is not null
+                ? confirmCandidates
+                    .OrderBy(l => Math.Abs((l.Bounds.Y + l.Bounds.Height * 0.5) - (cancelBtn.Bounds.Y + cancelBtn.Bounds.Height * 0.5)))
+                    .ThenBy(l => l.Bounds.X)
+                    .FirstOrDefault()
+                : confirmCandidates
+                    .OrderByDescending(l => l.Bounds.Y)
+                    .FirstOrDefault();
+
             if (confirmBtn is null)
             {
+                string seenPopup = string.Join(" | ", popupOcr.Lines.Take(12).Select(l => l.Text.Trim()));
+                AppServices.Logs.Warn("FRIEND", $"未在验证弹窗底部识别到「确定/发送」，OCR内容：{seenPopup}");
                 return (false, "未在「通过朋友验证」弹窗底部识别到「确定」按钮", touchedClipboard);
             }
 
             var (okX, okY) = ImageCenterToScreen(popupRect, popupOcr, confirmBtn.Bounds);
-            Win32WindowHelper.LeftClickAt(okX, okY, clickTargetHwnd, "点击「通过朋友验证 -> 确定」", skipReactivate: true);
+            Win32WindowHelper.LeftClickAt(okX, okY, clickTargetHwnd, $"点击「通过朋友验证 -> {CompactText(confirmBtn.Text)}」", skipReactivate: true);
             await Task.Delay(520, ct);
 
             // Verify popup actually closed; if still open, retry click once

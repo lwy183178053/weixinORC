@@ -107,7 +107,7 @@ func main() {
 		Handler:           api.New(db, verifier, auth.NewSessions(cfg.sessionTTL)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      150 * time.Second,
+		WriteTimeout:      180 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
 

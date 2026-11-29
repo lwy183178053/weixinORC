@@ -300,3 +300,64 @@ func TestGroupAutoReplyAnnouncementAndMultimodalFallback(t *testing.T) {
 		t.Fatalf("unexpected reply: %q", res.Reply)
 	}
 }
+
+func TestOpenAIRetryOnTransient502And503(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "retry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	owner := "emp-retry"
+	grpRes, _, _, err := st.SyncWeChatGroups(ctx, owner, []store.WeChatSyncGroupItem{
+		{GroupKey: "retry@chatroom", GroupName: "测试群", MemberCount: 5},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	attempts := 0
+	mockFlaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("error code: 502"))
+			return
+		}
+		if attempts == 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"Service temporarily unavailable","type":"api_error"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"您好，请问有什么可以帮您？"}}]}`))
+	}))
+	defer mockFlaky.Close()
+
+	_, err = st.SaveAISettings(ctx, store.AISettingsUpdate{
+		Enabled: true,
+		BaseURL: mockFlaky.URL,
+		APIKey:  "sk-test",
+		Model:   "flaky-mock",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(st)
+	res, err := svc.GroupAutoReply(ctx, owner, GroupAutoReplyInput{
+		GroupID:        grpRes[0].ID,
+		SenderName:     "群友A",
+		TriggerMessage: "在吗",
+	})
+	if err != nil {
+		t.Fatalf("expected retry recovery after 502+503, got err: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("expected 3 attempts (502 -> 503 -> 200), got %d", attempts)
+	}
+	if !strings.Contains(res.Reply, "帮您") {
+		t.Fatalf("unexpected reply after retry: %q", res.Reply)
+	}
+}

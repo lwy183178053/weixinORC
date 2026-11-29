@@ -789,11 +789,9 @@ func (svc *Service) GroupAutoReply(ctx context.Context, ownerID string, input Gr
 	sysBuf.WriteString("3. 务必通读下方【本群近期完整多人对话】，综合群内所有成员之前聊的内容与上下文语境来理解提问者的真实意图，切勿只孤立看最后一句 @ 你的话。\n")
 	sysBuf.WriteString("4. 详略得当、避免敷衍：普通寒暄/确认可自然简短回复；若群友询问智美公司具体产品特点、适用人群、项目原理、服务流程、注意事项、方案对比或专业知识，请结合知识库把重点讲清讲透、内容充实有价值，字数上限为 ")
 	sysBuf.WriteString(fmt.Sprintf("%d 字（无需刻意压成一两句话）。\n", maxChars))
-	sysBuf.WriteString("5. 善用【群自动回复专属工具集】：\n")
-	sysBuf.WriteString("   - 查智美产品/报价口径/FAQ/政策：先对照下方「智美产品与知识库目录」，如目录中有相关条目但正文未展开，主动调用 get_knowledge_detail 读取全文，或调用 search_knowledge / list_knowledge_catalog 进一步检索；\n")
-	sysBuf.WriteString("   - 群友提及前面聊过的事/链接/记录但下方 30 条里没看到：调用 get_current_group_history 向前翻阅本群更早记录；\n")
-	sysBuf.WriteString("   - 涉及实时日期推算、天气、外部行业常识、竞品概念或最新公开资讯：主动调用 get_current_time 或 web_search 获取准确信息后再作答；\n")
-	sysBuf.WriteString("   - 若已有上下文与知识库已足够准确作答，可直接输出最终回复，无需多余工具调用。\n")
+	sysBuf.WriteString("5. 审慎高效地使用【群自动回复专属工具集】：\n")
+	sysBuf.WriteString("   - 优先直接作答：系统已在上方注入当前精准时间、本群公告、近期 30 条多人对话、标准问答示例及高相关智美知识库正文；只要现有信息已足够准确回答（含普通寒暄、常见咨询、群内上下文问题），请直接输出最终回复，不要调用任何工具以保证秒级响应；\n")
+	sysBuf.WriteString("   - 仅在确实缺少关键依据时按需调用：目录中有相关产品但正文未展开时调用 get_knowledge_detail / search_knowledge；提及 30 条以外的更早记录时调用 get_current_group_history；确实需要实时外部网页资讯时才调用 web_search。\n")
 	sysBuf.WriteString("6. 优先遵循「标准问答示例」与「智美知识库」的口径和红线。遇到未在知识库确认的个人订单进度或私人定制底价时，先把能说明的产品与流程解答清楚，再礼貌说明具体订单/最终报价稍后由专属顾问核实回复，不要一律只甩一句“稍后核实”。\n")
 
 	if custom := strings.TrimSpace(input.CustomPrompt); custom != "" {
@@ -815,18 +813,18 @@ func (svc *Service) GroupAutoReply(ctx context.Context, ownerID string, input Gr
 	}
 
 	// Scale LLM token budget dynamically from the frontend-configured MaxReplyChars
-	// (3x rune headroom comfortably covers Chinese tokenization + optional reasoning traces).
-	replyMaxTokens := clampInt(maxChars*3, 1024, 4096)
+	// (minimum 2048 so reasoning/thinking models never exhaust max_tokens before emitting final content).
+	replyMaxTokens := clampInt(maxChars*3, 2048, 4096)
 
 	res, err := svc.runToolCallingChat(ctx, cfg, endpoint, ownerID, sysBuf.String(), nil, userPrompt, cleanImgs, toolChatOptions{
 		Tools:                  buildAutoReplyOpenAITools(),
 		MaxRounds:              2,
-		MaxToolCalls:           4,
-		MaxWebSearches:         2,
+		MaxToolCalls:           3,
+		MaxWebSearches:         1,
 		LockedGroupID:          group.ID,
 		AllowWorkspaceFallback: false,
 		MaxTokensOverride:      replyMaxTokens,
-		TotalTimeout:           95 * time.Second,
+		TotalTimeout:           105 * time.Second,
 	})
 	if err != nil {
 		return ChatResult{}, err
@@ -1037,13 +1035,10 @@ func (svc *Service) runToolCallingChat(
 	started := time.Now()
 	totalBudget := opts.TotalTimeout
 	if totalBudget <= 0 {
-		totalBudget = 110 * time.Second
+		totalBudget = 115 * time.Second
 	}
 	deadline := started.Add(totalBudget)
-	perRoundCap := defaultAITimeout
-	if perRoundCap > 55*time.Second && totalBudget <= 100*time.Second {
-		perRoundCap = 55 * time.Second
-	}
+	perRoundCap := 45 * time.Second
 	totalCalls := 0
 	webSearchCalls := 0
 
@@ -1052,16 +1047,16 @@ func (svc *Service) runToolCallingChat(
 
 	for round := 0; round < maxRounds; round++ {
 		remaining := time.Until(deadline)
-		if round > 0 && remaining < 28*time.Second {
-			// Reserve remaining time for one clean final synthesis turn without tools so we never hit the client's 130s timeout.
+		if round > 0 && remaining < 24*time.Second {
+			// Reserve remaining time for one clean final synthesis turn without tools so we never hit the client timeout.
 			break
 		}
 		roundTimeout := perRoundCap
 		if remaining > 0 && remaining < roundTimeout {
 			roundTimeout = remaining
 		}
-		if roundTimeout < 12*time.Second {
-			roundTimeout = 12 * time.Second
+		if roundTimeout < 15*time.Second {
+			roundTimeout = 15 * time.Second
 		}
 
 		resp, err := callOpenAI(ctx, endpoint, cfg.APIKey, openAIRequest{
@@ -1081,10 +1076,18 @@ func (svc *Service) runToolCallingChat(
 				round--
 				continue
 			}
-			// Graceful fallback if provider/model does not support function calling tools
-			if round == 0 && looksLikeToolsUnsupported(err) {
-				if opts.AllowWorkspaceFallback {
-					fallbackReply, fbTrace, fbErr := svc.agentFallbackWithoutTools(ctx, cfg, endpoint, ownerID, history, userMsg, cleanImgs, roundTimeout)
+			// Graceful fallback without tools: covers BOTH models rejecting function-calling schemas (400/422)
+			// AND flaky/slow proxy gateways where tool-enabled requests timed out or returned 5xx/empty.
+			if round == 0 && (looksLikeToolsUnsupported(err) || (isRetryableOpenAIError(err) && time.Until(deadline) >= 15*time.Second)) {
+				fbTimeout := time.Until(deadline)
+				if fbTimeout < 20*time.Second {
+					fbTimeout = 20 * time.Second
+				}
+				if fbTimeout > 45*time.Second {
+					fbTimeout = 45 * time.Second
+				}
+				if opts.AllowWorkspaceFallback && looksLikeToolsUnsupported(err) {
+					fallbackReply, fbTrace, fbErr := svc.agentFallbackWithoutTools(ctx, cfg, endpoint, ownerID, history, userMsg, cleanImgs, fbTimeout)
 					if fbErr != nil {
 						return ChatResult{}, err
 					}
@@ -1099,22 +1102,41 @@ func (svc *Service) runToolCallingChat(
 					Model:     cfg.Model,
 					Messages:  reqMsgs,
 					MaxTokens: maxTokens,
-				}, roundTimeout)
+				}, fbTimeout)
 				if directErr != nil {
 					return ChatResult{}, err
 				}
-				return ChatResult{
-					Reply:     cleanModelText(directResp.Content),
-					Model:     cfg.Model,
-					LatencyMs: time.Since(started).Milliseconds(),
-				}, nil
+				cleanedDirect := cleanModelText(directResp.Content)
+				if cleanedDirect != "" {
+					return ChatResult{
+						Reply:     cleanedDirect,
+						Model:     cfg.Model,
+						LatencyMs: time.Since(started).Milliseconds(),
+					}, nil
+				}
+			}
+			if round > 0 && isRetryableOpenAIError(err) && time.Until(deadline) >= 15*time.Second {
+				// Tool results are already in reqMsgs; break to the lighter final synthesis call without tools.
+				break
 			}
 			return ChatResult{}, err
 		}
 
 		if len(resp.ToolCalls) == 0 {
+			cleaned := cleanModelText(resp.Content)
+			if cleaned == "" && round == 0 && time.Until(deadline) >= 15*time.Second {
+				// Some gateways return HTTP 200 with empty content when tool_choice=auto; fall back once without tools.
+				directResp, directErr := callOpenAI(ctx, endpoint, cfg.APIKey, openAIRequest{
+					Model:     cfg.Model,
+					Messages:  reqMsgs,
+					MaxTokens: maxTokens,
+				}, 35*time.Second)
+				if directErr == nil {
+					cleaned = cleanModelText(directResp.Content)
+				}
+			}
 			return ChatResult{
-				Reply:     cleanModelText(resp.Content),
+				Reply:     cleaned,
 				Model:     cfg.Model,
 				LatencyMs: time.Since(started).Milliseconds(),
 				ToolTrace: trace,
@@ -2140,6 +2162,45 @@ type openAICallResult struct {
 	ToolCalls []openAIToolCall
 }
 
+func isRetryableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+		520, 522, 524:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRetryableOpenAIError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "http 429") ||
+		strings.Contains(s, "http 500") ||
+		strings.Contains(s, "http 502") ||
+		strings.Contains(s, "http 503") ||
+		strings.Contains(s, "http 504") ||
+		strings.Contains(s, "http 520") ||
+		strings.Contains(s, "http 522") ||
+		strings.Contains(s, "http 524") ||
+		strings.Contains(s, "deadline exceeded") ||
+		strings.Contains(s, "timeout") ||
+		strings.Contains(s, "eof") ||
+		strings.Contains(s, "connection reset") ||
+		strings.Contains(s, "temporarily unavailable") ||
+		strings.Contains(s, "返回为空")
+}
+
 func callOpenAI(ctx context.Context, endpoint, apiKey string, reqBody openAIRequest, timeout time.Duration) (openAICallResult, error) {
 	if timeout <= 0 {
 		timeout = 60 * time.Second
@@ -2149,12 +2210,59 @@ func callOpenAI(ctx context.Context, endpoint, apiKey string, reqBody openAIRequ
 		return openAICallResult{}, err
 	}
 
+	overallDeadline := time.Now().Add(timeout)
+	backoffs := []time.Duration{750 * time.Millisecond, 1650 * time.Millisecond}
+	const maxAttempts = 3
+	var lastErr error
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return openAICallResult{}, ctx.Err()
+		}
+		remaining := time.Until(overallDeadline)
+		if remaining <= 2*time.Second {
+			if lastErr != nil {
+				return openAICallResult{}, lastErr
+			}
+			return openAICallResult{}, context.DeadlineExceeded
+		}
+
+		// Bound single attempt when retries are still left so one stalled socket doesn't eat the whole budget.
+		attemptTimeout := remaining
+		if attempt < maxAttempts-1 && attemptTimeout > 30*time.Second && timeout >= 35*time.Second {
+			attemptTimeout = 30 * time.Second
+		}
+
+		res, retryable, callErr := callOpenAIOnce(ctx, endpoint, apiKey, raw, attemptTimeout)
+		if callErr == nil {
+			return res, nil
+		}
+		lastErr = callErr
+		if !retryable || attempt == maxAttempts-1 {
+			return openAICallResult{}, callErr
+		}
+
+		wait := backoffs[attempt]
+		if rem := time.Until(overallDeadline); rem <= wait+3*time.Second {
+			return openAICallResult{}, callErr
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return openAICallResult{}, ctx.Err()
+		}
+	}
+
+	return openAICallResult{}, lastErr
+}
+
+func callOpenAIOnce(ctx context.Context, endpoint, apiKey string, raw []byte, timeout time.Duration) (openAICallResult, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return openAICallResult{}, err
+		return openAICallResult{}, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -2164,13 +2272,14 @@ func callOpenAI(ctx context.Context, endpoint, apiKey string, reqBody openAIRequ
 
 	resp, err := sharedOpenAIClient.Do(req)
 	if err != nil {
-		return openAICallResult{}, fmt.Errorf("请求大模型接口失败：%w", err)
+		retryable := ctx.Err() == nil
+		return openAICallResult{}, retryable, fmt.Errorf("请求大模型接口失败：%w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return openAICallResult{}, fmt.Errorf("读取大模型响应失败：%w", err)
+		return openAICallResult{}, ctx.Err() == nil, fmt.Errorf("读取大模型响应失败：%w", err)
 	}
 
 	var parsed openAIResponse
@@ -2183,19 +2292,22 @@ func callOpenAI(ctx context.Context, endpoint, apiKey string, reqBody openAIRequ
 		} else {
 			errMsg = truncateRunes(strings.TrimSpace(string(body)), 240)
 		}
-		return openAICallResult{}, fmt.Errorf("大模型接口返回 HTTP %d：%s", resp.StatusCode, errMsg)
+		return openAICallResult{}, isRetryableHTTPStatus(resp.StatusCode), fmt.Errorf("大模型接口返回 HTTP %d：%s", resp.StatusCode, errMsg)
 	}
 
 	if len(parsed.Choices) == 0 {
-		return openAICallResult{}, errors.New("大模型返回为空（缺少 choices）")
+		return openAICallResult{}, true, errors.New("大模型返回为空（缺少 choices）")
 	}
 
 	msg := parsed.Choices[0].Message
 	content := extractContentString(msg.Content)
+	if strings.TrimSpace(content) == "" && len(msg.ToolCalls) == 0 {
+		return openAICallResult{}, true, errors.New("大模型返回为空（内容为空）")
+	}
 	return openAICallResult{
 		Content:   content,
 		ToolCalls: msg.ToolCalls,
-	}, nil
+	}, false, nil
 }
 
 func extractContentString(raw any) string {

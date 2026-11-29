@@ -1154,15 +1154,39 @@ namespace Client.Services
                 AnswerExample = e.AnswerExample
             }).ToList();
 
-            var aiRes = await AppServices.Backend.GenerateGroupAutoReplyAsync(
-                groupId,
-                senderName,
-                cleanedQuestion,
-                Config.CustomSystemPrompt,
-                Config.MaxReplyChars,
-                payloads,
-                attachedImages,
-                ct);
+            ApiResult<AiChatResponse> aiRes = ApiResult<AiChatResponse>.Fail("未发起 AI 请求");
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                aiRes = await AppServices.Backend.GenerateGroupAutoReplyAsync(
+                    groupId,
+                    senderName,
+                    cleanedQuestion,
+                    Config.CustomSystemPrompt,
+                    Config.MaxReplyChars,
+                    payloads,
+                    attachedImages,
+                    ct);
+
+                if (aiRes.IsSuccess && !string.IsNullOrWhiteSpace(aiRes.Data?.Reply))
+                {
+                    break;
+                }
+
+                // Retry once on transient network / 5xx / timeout glitches before falling back to canned reply
+                bool transient = aiRes.StatusCode == 0 || (int)aiRes.StatusCode >= 500 || (int)aiRes.StatusCode == 429 ||
+                                 (aiRes.ErrorMessage?.Contains("超时", StringComparison.OrdinalIgnoreCase) == true) ||
+                                 (aiRes.ErrorMessage?.Contains("timeout", StringComparison.OrdinalIgnoreCase) == true) ||
+                                 (aiRes.ErrorMessage?.Contains("502", StringComparison.Ordinal) == true) ||
+                                 (aiRes.ErrorMessage?.Contains("503", StringComparison.Ordinal) == true) ||
+                                 (aiRes.ErrorMessage?.Contains("504", StringComparison.Ordinal) == true);
+                if (!transient || attempt == 2 || ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                AppServices.Logs.Warn("REPLY", $"群自动回复第 1 次 AI 生成失败（{aiRes.ErrorMessage}），1.5 秒后自动重试一次...");
+                try { await Task.Delay(1500, ct); } catch (OperationCanceledException) { break; }
+            }
 
             if (aiRes.IsSuccess && !string.IsNullOrWhiteSpace(aiRes.Data?.Reply))
             {
@@ -1182,8 +1206,8 @@ namespace Client.Services
             // 3. Optional fallback reply
             if (!string.IsNullOrWhiteSpace(Config.FallbackReply))
             {
-                AppServices.Logs.Warn("REPLY", $"AI 生成失败（{aiRes.ErrorMessage}），已启用兜底回复话术。");
-                return (true, Config.FallbackReply.Trim(), "兜底话术", string.Empty);
+                AppServices.Logs.Warn("REPLY", $"AI 生成重试后仍失败（HTTP {(int)aiRes.StatusCode}：{aiRes.ErrorMessage}），已启用兜底回复话术。");
+                return (true, Config.FallbackReply.Trim(), "兜底话术", aiRes.ErrorMessage ?? string.Empty);
             }
 
             return (false, string.Empty, "AI 生成", string.IsNullOrWhiteSpace(aiRes.ErrorMessage) ? "AI 服务未返回内容" : aiRes.ErrorMessage);

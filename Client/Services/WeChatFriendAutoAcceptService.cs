@@ -331,6 +331,15 @@ namespace Client.Services
                     return new FriendAutoAcceptPassResult { Success = false, Message = uipiErr };
                 }
 
+                if (Win32WindowHelper.EnsureFixedOcrWindowLayout(
+                        hwnd,
+                        Win32WindowHelper.StandardOcrWeChatLogicalWidth,
+                        Win32WindowHelper.StandardOcrWeChatLogicalHeight))
+                {
+                    _ = Win32WindowHelper.EnsureWindowTrulyActive(hwnd);
+                    await Task.Delay(180, ct);
+                }
+
                 if (!Win32WindowHelper.GetWindowRect(hwnd, out var rawRect) || rawRect.Width < 360 || rawRect.Height < 300)
                 {
                     return new FriendAutoAcceptPassResult { Success = false, Message = "无法读取微信主窗口有效区域，请确认微信窗口未被最小化。" };
@@ -572,11 +581,11 @@ namespace Client.Services
                     }
                 }
 
-                // Step 5: Optionally return WeChat back to「聊天」tab
-                if (cfg.AutoAcceptReturnToChatTab && railFound && !Win32WindowHelper.IsEscapePressed())
+                // Step 5: Reliably return WeChat back to「聊天」tab with OCR verification & multi-coordinate fallback
+                if (cfg.AutoAcceptReturnToChatTab && !Win32WindowHelper.IsEscapePressed())
                 {
-                    Win32WindowHelper.LeftClickAt(chatIconScreenX, chatIconScreenY, hwnd, "切回微信「聊天」页签");
-                    await Task.Delay(180, ct);
+                    await EnsureReturnedToChatTabAsync(
+                        hwnd, rawRect, scale, railFound, chatIconScreenX, chatIconScreenY, ct);
                 }
 
                 LastCheckedAt = DateTimeOffset.Now;
@@ -690,6 +699,64 @@ namespace Client.Services
                 }
             }
 
+            return false;
+        }
+
+        private async Task<bool> EnsureReturnedToChatTabAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            double scale,
+            bool railFound,
+            int chatIconScreenX,
+            int chatIconScreenY,
+            CancellationToken ct)
+        {
+            if (Win32WindowHelper.GetWindowRect(hwnd, out var latestRect) && latestRect.Width >= 360)
+            {
+                rawRect = latestRect;
+            }
+
+            int railX = rawRect.Left + (int)Math.Round(28 * scale);
+            var attempts = new List<(int X, int Y)>(5);
+
+            // Include pixel-detected chat icon first if its vertical coordinate sits inside the upper rail icon zone
+            int minValidY = rawRect.Top + (int)Math.Round(66 * scale);
+            int maxValidY = rawRect.Top + (int)Math.Round(148 * scale);
+            if (railFound && chatIconScreenY >= minValidY && chatIconScreenY <= maxValidY)
+            {
+                attempts.Add((chatIconScreenX, chatIconScreenY));
+            }
+
+            (int X, int Y)[] fallbacks =
+            [
+                (railX, rawRect.Top + (int)Math.Round(96 * scale)),
+                (railX, rawRect.Top + (int)Math.Round(108 * scale)),
+                (railX, rawRect.Top + (int)Math.Round(84 * scale)),
+                (railX, rawRect.Top + (int)Math.Round(122 * scale))
+            ];
+            foreach (var pt in fallbacks)
+            {
+                if (!attempts.Any(a => Math.Abs(a.X - pt.X) <= 6 && Math.Abs(a.Y - pt.Y) <= 6))
+                {
+                    attempts.Add(pt);
+                }
+            }
+
+            foreach (var (cx, cy) in attempts)
+            {
+                if (Win32WindowHelper.IsEscapePressed()) return false;
+                Win32WindowHelper.LeftClickAt(cx, cy, hwnd, "切回微信「聊天」页签");
+                await Task.Delay(240, ct);
+
+                var check = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.04, 0.02, 0.36, 0.44, "核验已切回聊天页签", ct);
+                if (check is null || !IsContactsPaneVisible(check.Value.Ocr))
+                {
+                    AppServices.Logs.Info("FRIEND", $"已确认切回微信「聊天」主界面 ({cx},{cy})。");
+                    return true;
+                }
+            }
+
+            AppServices.Logs.Warn("FRIEND", "多次尝试切回微信「聊天」页签后仍检测到通讯录界面，后续自动回复执行前将自动再次纠正。");
             return false;
         }
 

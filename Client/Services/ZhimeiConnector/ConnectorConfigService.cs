@@ -78,17 +78,37 @@ namespace Client.Services.ZhimeiConnector
 
         public ConnectorConfigService()
         {
-            OrgPresetPath = Path.Combine(AppContext.BaseDirectory, "org_preset.json");
-            string portableConfig = Path.Combine(AppContext.BaseDirectory, "config.json");
+            string baseDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
+            string? parentDir = Path.GetFileName(baseDir).Equals("app", StringComparison.OrdinalIgnoreCase)
+                ? Path.GetDirectoryName(baseDir)
+                : null;
+
+            string appOrgPreset = Path.Combine(baseDir, "org_preset.json");
+            string rootOrgPreset = !string.IsNullOrEmpty(parentDir) ? Path.Combine(parentDir, "org_preset.json") : string.Empty;
+            OrgPresetPath = (!string.IsNullOrEmpty(rootOrgPreset) && File.Exists(rootOrgPreset))
+                ? rootOrgPreset
+                : appOrgPreset;
+
+            string appConfig = Path.Combine(baseDir, "config.json");
+            string rootConfig = !string.IsNullOrEmpty(parentDir) ? Path.Combine(parentDir, "config.json") : string.Empty;
             string appDataConfig = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "weixinORC",
                 "config.json");
 
-            // Use portable config.json when running from a writable packaged directory that already has config.json or org_preset.json
-            ConfigFilePath = (File.Exists(portableConfig) || File.Exists(OrgPresetPath))
-                ? portableConfig
-                : appDataConfig;
+            // Support portable config.json either in the clean root folder (next to 智美工作台.exe / org_preset.json) or inside app\
+            if (!string.IsNullOrEmpty(rootConfig) && (File.Exists(rootConfig) || (!string.IsNullOrEmpty(rootOrgPreset) && File.Exists(rootOrgPreset))))
+            {
+                ConfigFilePath = rootConfig;
+            }
+            else if (File.Exists(appConfig) || File.Exists(appOrgPreset))
+            {
+                ConfigFilePath = appConfig;
+            }
+            else
+            {
+                ConfigFilePath = appDataConfig;
+            }
 
             Load();
         }

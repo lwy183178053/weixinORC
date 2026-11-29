@@ -14,6 +14,7 @@
     <WindowsPackageType>None</WindowsPackageType>
     <EnableMsixTooling>true</EnableMsixTooling>
     <EnableWinAppRunSupport>false</EnableWinAppRunSupport>
+    <SatelliteResourceLanguages>zh-CN;en-US</SatelliteResourceLanguages>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
@@ -53,4 +54,12 @@
     <PublishTrimmed Condition="'$(Configuration)' == 'Debug'">False</PublishTrimmed>
     <PublishTrimmed Condition="'$(Configuration)' != 'Debug'">True</PublishTrimmed>
   </PropertyGroup>
+
+  <!-- Strip 80+ unused WindowsAppSDK foreign locale folders (af-ZA, am-ET, ar-SA, etc.), keeping only zh-CN and en-US -->
+  <Target Name="PruneUnusedLocaleDirsAfterBuild" AfterTargets="Build">
+    <Exec EchoOff="true" Command="powershell -NoProfile -NonInteractive -Command &quot;$d = '$(OutDir)'.TrimEnd('\'); if (Test-Path $d) { Get-ChildItem -LiteralPath $d -Directory | Where-Object { $_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]+)+$' -and $_.Name -notin @('zh-CN','en-US','en-us') } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }&quot;" IgnoreExitCode="true" />
+  </Target>
+  <Target Name="PruneUnusedLocaleDirsAfterPublish" AfterTargets="Publish">
+    <Exec EchoOff="true" Command="powershell -NoProfile -NonInteractive -Command &quot;$d = '$(PublishDir)'.TrimEnd('\'); if (Test-Path $d) { Get-ChildItem -LiteralPath $d -Directory | Where-Object { $_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]+)+$' -and $_.Name -notin @('zh-CN','en-US','en-us') } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }&quot;" IgnoreExitCode="true" />
+  </Target>
 </Project>

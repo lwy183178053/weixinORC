@@ -1014,9 +1014,9 @@ namespace Client.Pages
 
         private void OnLogAdded(object? sender, AppLogEntry entry)
         {
-            if (!MatchesDiagFilter(entry)) return;
             DispatcherQueue.TryEnqueue(() =>
             {
+                if (!MatchesDiagFilter(entry)) return;
                 _diagLogs.Insert(0, new CompactLogRow(entry));
                 while (_diagLogs.Count > 400) _diagLogs.RemoveAt(_diagLogs.Count - 1);
             });

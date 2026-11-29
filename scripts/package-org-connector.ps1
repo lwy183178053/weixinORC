@@ -23,6 +23,10 @@ $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $ClientCsproj = Join-Path $Root "Client\Client.csproj"
+$LauncherCs = Join-Path $Root "scripts\Launcher.cs"
+$AppIcon = Join-Path $Root "Client\Assets\AppIcon.ico"
+$CscExe = Join-Path $env:SystemRoot "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $Root "output"
 }
@@ -32,12 +36,13 @@ if ([string]::IsNullOrWhiteSpace($SafeOrg)) { $SafeOrg = "org" }
 
 $BaseClientDir = Join-Path $OutputDir "client"
 $StageDir = Join-Path $OutputDir ("_org_stage_" + $SafeOrg + "_" + $PlatformMode)
+$StageAppDir = Join-Path $StageDir "app"
 $ZipRootName = "智美连接器-$SafeOrg-$PlatformMode"
 $ZipPath = Join-Path $OutputDir ("$ZipRootName.zip")
 $TmpZipPath = "$ZipPath.tmp"
 
 Write-Host "============================================================"
-Write-Host "  智美 AI 微信连接器 - 机构专属版一键打包脚本"
+Write-Host "  智美 AI 微信连接器 - 机构专属版一键打包脚本（清爽结构）"
 Write-Host "  机构名称: $OrgName"
 Write-Host "  目标平台: $PlatformMode"
 Write-Host "  IM WS   : $ImWsUrl"
@@ -46,13 +51,17 @@ Write-Host "============================================================"
 
 if (!(Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir | Out-Null }
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
-New-Item -ItemType Directory -Path $StageDir | Out-Null
+New-Item -ItemType Directory -Path $StageAppDir -Force | Out-Null
 
-if ($ReuseExistingPublish -and (Test-Path (Join-Path $BaseClientDir "Client.exe"))) {
+$ExistingAppDir = Join-Path $BaseClientDir "app"
+if ($ReuseExistingPublish -and (Test-Path (Join-Path $ExistingAppDir "Client.exe"))) {
+    Write-Host "[1/3] 复用已有 Release 发布目录: $ExistingAppDir"
+    Copy-Item -Path (Join-Path $ExistingAppDir "*") -Destination $StageAppDir -Recurse -Force
+} elseif ($ReuseExistingPublish -and (Test-Path (Join-Path $BaseClientDir "Client.exe"))) {
     Write-Host "[1/3] 复用已有 Release 发布目录: $BaseClientDir"
-    Copy-Item -Path (Join-Path $BaseClientDir "*") -Destination $StageDir -Recurse -Force
+    Copy-Item -Path (Join-Path $BaseClientDir "*") -Destination $StageAppDir -Recurse -Force
 } else {
-    Write-Host "[1/3] 正在发布 WinUI 3 连接器客户端 (Release / win-x64 独立包)..."
+    Write-Host "[1/3] 正在发布 WinUI 3 连接器客户端至 app\ 子目录 (Release / win-x64)..."
     dotnet publish $ClientCsproj `
         -c Release `
         -p:Platform=x64 `
@@ -63,7 +72,7 @@ if ($ReuseExistingPublish -and (Test-Path (Join-Path $BaseClientDir "Client.exe"
         -p:PublishReadyToRun=false `
         -p:DebugType=None `
         -p:DebugSymbols=false `
-        -o $StageDir `
+        -o $StageAppDir `
         -v minimal
     if ($LASTEXITCODE -ne 0) {
         throw "dotnet publish 失败，退出码 $LASTEXITCODE"
@@ -77,22 +86,35 @@ if ($ReuseExistingPublish -and (Test-Path (Join-Path $BaseClientDir "Client.exe"
     if ($crt) {
         foreach ($dll in @('vcruntime140.dll','vcruntime140_1.dll','vcruntime140_threads.dll','msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll')) {
             $src = Join-Path $crt.FullName $dll
-            if (Test-Path $src) { Copy-Item $src $StageDir -Force }
+            if (Test-Path $src) { Copy-Item $src $StageAppDir -Force }
         }
     }
 }
 
+# Strip 80+ unused foreign locale directories (keep only zh-CN / en-US)
+Get-ChildItem -LiteralPath $StageAppDir -Directory |
+    Where-Object { $_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]+)+$' -and $_.Name -notin @('zh-CN','en-US','en-us') } |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
 # Clean debug symbols and ensure no employee personal config.json leaks into org distribution
-Get-ChildItem -Path $StageDir -Recurse -Include '*.pdb','config.json','settings.json' -ErrorAction SilentlyContinue |
+Get-ChildItem -Path $StageAppDir -Recurse -Include '*.pdb','config.json','settings.json' -ErrorAction SilentlyContinue |
     Remove-Item -Force -ErrorAction SilentlyContinue
 
 # Verify required WinUI & OCR runtime assets
-if (!(Test-Path (Join-Path $StageDir "Client.exe"))) { throw "缺少 Client.exe" }
-if (!(Test-Path (Join-Path $StageDir "Client.pri")) -and !(Test-Path (Join-Path $StageDir "resources.pri"))) {
+if (!(Test-Path (Join-Path $StageAppDir "Client.exe"))) { throw "缺少 app\Client.exe" }
+if (!(Test-Path (Join-Path $StageAppDir "Client.pri")) -and !(Test-Path (Join-Path $StageAppDir "resources.pri"))) {
     throw "缺少 WinUI 资源索引文件 Client.pri / resources.pri"
 }
-if (!(Test-Path (Join-Path $StageDir "Assets\OcrModels\ch_PP-OCRv5_rec_mobile.onnx"))) {
+if (!(Test-Path (Join-Path $StageAppDir "Assets\OcrModels\ch_PP-OCRv5_rec_mobile.onnx"))) {
     throw "缺少本地 OCR 模型 Assets\OcrModels\ch_PP-OCRv5_rec_mobile.onnx"
+}
+
+# Compile clean root launcher 智美工作台.exe
+if ((Test-Path $CscExe) -and (Test-Path $LauncherCs)) {
+    $cscArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8output', "/out:$(Join-Path $StageDir '智美工作台.exe')", $LauncherCs)
+    if (Test-Path $AppIcon) { $cscArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8output', "/win32icon:$AppIcon", "/out:$(Join-Path $StageDir '智美工作台.exe')", $LauncherCs) }
+    & $CscExe @cscArgs
+    if ($LASTEXITCODE -ne 0) { throw "编译根目录启动器失败" }
 }
 
 Write-Host "[2/3] 正在写入机构预置配置 org_preset.json ..."
@@ -115,9 +137,9 @@ $readmeText = @"
 智美 AI 微信连接器（机构专属版：$OrgName）
 ================================================
 1. 请先在本机正常启动并登录对应的个人微信（Weixin.exe）或企业微信（WXWork.exe）。
-2. 双击运行 Client.exe，进入左侧「接口服务 -> ① 智美 IM 直连与授权」。
-3. 填入管理员分配的「账号 licence (connector_key)」，点击「保存至 config.json」，然后点击「运行连接器」。
-4. 首次运行将自动采集当前微信账号标识与头像完成绑定；如需后台静默运行，可点击「最小化到托盘」。
+2. 双击本目录的「智美工作台.exe」启动程序（所有运行依赖已收纳在 app 文件夹内，请勿删除）。
+3. 进入左侧「接口 → 接口服务 → 接口启动」，填入管理员分配的「账号 licence (connector_key)」，点击「保存配置」，再点击「启动接口」。
+4. 首次运行将自动采集当前微信账号标识与头像完成绑定；如需后台静默运行，可点击左下角「托盘」。
 5. 注意：请勿在日志或截图中泄露完整账号 licence；若切换登录微信账号，连接器将自动暂停并重新鉴权。
 "@
 [System.IO.File]::WriteAllText((Join-Path $StageDir "使用说明.txt"), $readmeText, $utf8NoBom)

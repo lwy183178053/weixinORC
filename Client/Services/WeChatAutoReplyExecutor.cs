@@ -144,6 +144,8 @@ namespace Client.Services
                 }
 
                 var (topOcr, topRect) = topCapture.Value;
+                (topOcr, topRect) = await EnsureOnMainChatTabIfNeededAsync(
+                    hwnd, rawRect, scale, topOcr, topRect, slowPad, ct);
                 var (alreadyInGroup, detectedHeader) = VerifyOpenedChatTitle(topOcr, cleanGroup);
                 bool searchBarIdle = HasIdleSearchPlaceholder(topOcr);
 
@@ -190,16 +192,22 @@ namespace Client.Services
                     };
                 }
 
-                // If search bar had stale content from an earlier search, dismiss with ESC before locating search bar
+                // If search bar had stale content from an earlier search (or WeChat was on a tab without search bar),
+                // dismiss with ESC and, if still missing「搜索」, click the left-rail「聊天」icon before locating search bar.
                 if (!searchBarIdle)
                 {
-                    AppServices.Logs.Info("AUTO", "检测到微信搜索栏可能有残留内容，先按 ESC 清理后再定位搜索栏。");
+                    AppServices.Logs.Info("AUTO", "检测到微信搜索栏可能有残留或未在聊天页，先按 ESC 清理后再定位搜索栏。");
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
                     await Task.Delay(170 + slowPad, ct);
                     var cleanTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "清理搜索栏后重定位", ct);
                     if (cleanTop is not null)
                     {
                         (topOcr, topRect) = cleanTop.Value;
+                        if (!HasIdleSearchPlaceholder(topOcr))
+                        {
+                            (topOcr, topRect) = await ForceSwitchToMainChatTabAsync(
+                                hwnd, rawRect, scale, topOcr, topRect, slowPad, ct);
+                        }
                     }
                 }
 
@@ -509,6 +517,14 @@ namespace Client.Services
                         {
                             _ = Win32WindowHelper.EnsureWindowTrulyActive(preparedSession.Hwnd);
                             await Task.Delay(140 + slowPad, ct);
+                        }
+
+                        if (Win32WindowHelper.EnsureFixedOcrWindowLayout(
+                                preparedSession.Hwnd,
+                                Win32WindowHelper.StandardOcrWeChatLogicalWidth,
+                                Win32WindowHelper.StandardOcrWeChatLogicalHeight))
+                        {
+                            await Task.Delay(180 + slowPad, ct);
                         }
 
                         if (Win32WindowHelper.GetWindowRect(preparedSession.Hwnd, out var curRect) &&
@@ -1109,6 +1125,8 @@ namespace Client.Services
                 if (topCapture is null) return (false, "截取微信顶部栏失败，请确认微信窗口未最小化。");
 
                 var (topOcr, topRect) = topCapture.Value;
+                (topOcr, topRect) = await EnsureOnMainChatTabIfNeededAsync(
+                    hwnd, rawRect, scale, topOcr, topRect, slowPad, ct);
                 var (alreadyOpen, detectedHeader) = VerifyOpenedChatTitle(topOcr, cleanTitle);
                 bool searchIdle = HasIdleSearchPlaceholder(topOcr);
                 if (alreadyOpen && searchIdle)
@@ -1121,7 +1139,15 @@ namespace Client.Services
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
                     await Task.Delay(170 + slowPad, ct);
                     var cleanTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "清理搜索框后定位", ct);
-                    if (cleanTop is not null) (topOcr, topRect) = cleanTop.Value;
+                    if (cleanTop is not null)
+                    {
+                        (topOcr, topRect) = cleanTop.Value;
+                        if (!HasIdleSearchPlaceholder(topOcr))
+                        {
+                            (topOcr, topRect) = await ForceSwitchToMainChatTabAsync(
+                                hwnd, rawRect, scale, topOcr, topRect, slowPad, ct);
+                        }
+                    }
                 }
 
                 var (searchX, searchY, searchBottomY) = LocateSearchBarInTopBar(topOcr, topRect, rawRect, scale);
@@ -1322,7 +1348,19 @@ namespace Client.Services
 
             bool alreadyForeground = Win32WindowHelper.GetForegroundWindow() == hwnd;
             bool activated = alreadyForeground || Win32WindowHelper.EnsureWindowTrulyActive(hwnd);
-            await Task.Delay(alreadyForeground ? (45 + slowPad / 2) : (180 + slowPad), ct);
+            bool normalized = Win32WindowHelper.EnsureFixedOcrWindowLayout(
+                hwnd,
+                Win32WindowHelper.StandardOcrWeChatLogicalWidth,
+                Win32WindowHelper.StandardOcrWeChatLogicalHeight);
+            if (normalized)
+            {
+                activated = Win32WindowHelper.EnsureWindowTrulyActive(hwnd);
+                await Task.Delay(180 + slowPad, ct);
+            }
+            else
+            {
+                await Task.Delay(alreadyForeground ? (45 + slowPad / 2) : (180 + slowPad), ct);
+            }
 
             if (!Win32WindowHelper.GetWindowRect(hwnd, out var rawRect) || rawRect.Width < 300 || rawRect.Height < 250)
             {
@@ -1332,7 +1370,7 @@ namespace Client.Services
             uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
             double scale = dpi > 0 ? dpi / 96.0 : 1.0;
             AppServices.Logs.Info("AUTO",
-                $"微信主窗口已就绪：PID={ensure.Window.ProcessId}, 前台={(activated ? "是" : "否")}{(alreadyForeground ? "(已在前台)" : "")}, 坐标=({rawRect.Left},{rawRect.Top}), 尺寸={rawRect.Width}x{rawRect.Height}, DPI={dpi}({scale:F2}x)");
+                $"微信主窗口已就绪：PID={ensure.Window.ProcessId}, 前台={(activated ? "是" : "否")}{(alreadyForeground ? "(已在前台)" : "")}{(normalized ? " · 已规整固定窗口" : "")}, 坐标=({rawRect.Left},{rawRect.Top}), 尺寸={rawRect.Width}x{rawRect.Height}, DPI={dpi}({scale:F2}x)");
             return (true, hwnd, rawRect, scale, string.Empty);
         }
 
@@ -1452,7 +1490,113 @@ namespace Client.Services
 
         private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureTopBarRoiAsync(
             nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>
-            CaptureCropOverWindowAndOcrAsync(hwnd, rawRect, 0.0, 0.0, 1.0, 0.16, stageLabel, ct);
+            CaptureCropOverWindowAndOcrAsync(hwnd, rawRect, 0.0, 0.0, 1.0, 0.19, stageLabel, ct);
+
+        private static bool IsLikelyOnNonChatTab(OcrRecognitionResult topOcr)
+        {
+            double leftMaxX = topOcr.ImageWidth * 0.48;
+            foreach (var line in topOcr.Lines)
+            {
+                if (line.Bounds.X > leftMaxX) continue;
+                string txt = line.Text.Trim();
+                if (txt.Contains("通讯录管理", StringComparison.Ordinal) ||
+                    txt.Contains("新的朋友", StringComparison.Ordinal) ||
+                    txt.Contains("企业微信联系人", StringComparison.Ordinal) ||
+                    txt.Contains("全部收藏", StringComparison.Ordinal) ||
+                    txt.Contains("新建笔记", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Self-healing guard: if WeChat was left on「通讯录」(e.g., after friend auto-accept or manual browsing)
+        /// or「收藏」tab, switches back to the main「聊天」tab before searching so Contacts' static section headers
+        /// (「群聊 / 联系人 / 公众号」) can never confuse search-dropdown detection. Zero overhead when already on Chat.
+        /// </summary>
+        private static async Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT Rect)> EnsureOnMainChatTabIfNeededAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            double scale,
+            OcrRecognitionResult topOcr,
+            Win32WindowHelper.RECT topRect,
+            int slowPad,
+            CancellationToken ct)
+        {
+            if (!IsLikelyOnNonChatTab(topOcr))
+            {
+                return (topOcr, topRect);
+            }
+
+            AppServices.Logs.Info("AUTO", "检测到微信停留在通讯录/非聊天界面，先自动切回左侧「聊天」主界面...");
+            return await ForceSwitchToMainChatTabAsync(hwnd, rawRect, scale, topOcr, topRect, slowPad, ct);
+        }
+
+        private static async Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT Rect)> ForceSwitchToMainChatTabAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            double scale,
+            OcrRecognitionResult topOcr,
+            Win32WindowHelper.RECT topRect,
+            int slowPad,
+            CancellationToken ct)
+        {
+            int railX = rawRect.Left + (int)Math.Round(28 * scale);
+            var candidates = new List<(int X, int Y)>(4);
+
+            try
+            {
+                int railW = Math.Clamp((int)Math.Ceiling(140 * scale), 125, Math.Min(240, rawRect.Width));
+                int railH = Math.Min(rawRect.Height, Math.Max(260, (int)Math.Ceiling(440 * scale)));
+                using var bmp = Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(rawRect.Left, rawRect.Top, railW, railH);
+                var icons = Win32WindowHelper.DetectWeChatLeftRailIcons(bmp, scale);
+                if (icons.Count >= 2)
+                {
+                    int cy = rawRect.Top + icons[1].CenterY;
+                    if (cy >= rawRect.Top + (int)Math.Round(66 * scale) && cy <= rawRect.Top + (int)Math.Round(148 * scale))
+                    {
+                        candidates.Add((rawRect.Left + icons[1].CenterX, cy));
+                    }
+                }
+            }
+            catch { }
+
+            (int X, int Y)[] fallbacks =
+            [
+                (railX, rawRect.Top + (int)Math.Round(96 * scale)),
+                (railX, rawRect.Top + (int)Math.Round(108 * scale)),
+                (railX, rawRect.Top + (int)Math.Round(84 * scale))
+            ];
+            foreach (var pt in fallbacks)
+            {
+                if (!candidates.Any(a => Math.Abs(a.X - pt.X) <= 6 && Math.Abs(a.Y - pt.Y) <= 6))
+                {
+                    candidates.Add(pt);
+                }
+            }
+
+            foreach (var (cx, cy) in candidates)
+            {
+                if (Win32WindowHelper.IsEscapePressed()) break;
+                Win32WindowHelper.LeftClickAt(cx, cy, hwnd, "自动切回微信「聊天」主界面", skipReactivate: true);
+                await Task.Delay(240 + slowPad, ct);
+
+                var recheck = await CaptureTopBarRoiAsync(hwnd, rawRect, "核验切回聊天界面", ct);
+                if (recheck is not null)
+                {
+                    (topOcr, topRect) = recheck.Value;
+                    if (!IsLikelyOnNonChatTab(topOcr) && HasIdleSearchPlaceholder(topOcr))
+                    {
+                        AppServices.Logs.Success("AUTO", $"已自动切回微信「聊天」主界面 ({cx},{cy})。");
+                        return (topOcr, topRect);
+                    }
+                }
+            }
+
+            return (topOcr, topRect);
+        }
 
         private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureLeftDropdownRoiAsync(
             nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>

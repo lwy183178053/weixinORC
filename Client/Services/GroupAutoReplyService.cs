@@ -1193,112 +1193,158 @@ namespace Client.Services
         /// </summary>
         private async Task RunUiDispatcherLoopAsync()
         {
-            while (true)
+            try
             {
-                List<QueuedAutoReplyItem> snapshot;
-                Task signalTask;
-                PreparedGroupSession? currentPrepared;
+                while (true)
+                {
+                    List<QueuedAutoReplyItem> snapshot;
+                    Task signalTask;
+                    PreparedGroupSession? currentPrepared;
 
+                    lock (_queueLock)
+                    {
+                        if (_queue.Count == 0)
+                        {
+                            _workerRunning = false;
+                            _isExecuting = false;
+                            _preparedSession = null;
+                            Volatile.Write(ref _pendingQueueCount, 0);
+                            var (wxCnt, wwCnt, totalCnt) = GetEnabledGroupCounts();
+                            UpdateLiveStatus(Config.GlobalEnabled
+                                ? (totalCnt > 0 ? $"监听中 · 个微 {wxCnt} / 企微 {wwCnt} 群" : "已开启 · 尚未托管群组")
+                                : "全局已暂停");
+                            return;
+                        }
+
+                        snapshot = [.. _queue];
+                        signalTask = _queueSignal.Task;
+                        currentPrepared = _preparedSession;
+                        Volatile.Write(ref _pendingQueueCount, _queue.Count);
+                        _isExecuting = true;
+                    }
+
+                    // 1. Check if any queued task has ALREADY completed Agent planning
+                    var readyItems = snapshot.Where(x => x.GenerationTask.IsCompleted).ToList();
+                    if (readyItems.Count > 0)
+                    {
+                        QueuedAutoReplyItem chosen = SelectNextReadyItem(readyItems, currentPrepared?.GroupName);
+                        int remainingAfter;
+                        lock (_queueLock)
+                        {
+                            _queue.Remove(chosen);
+                            remainingAfter = _queue.Count;
+                            Volatile.Write(ref _pendingQueueCount, remainingAfter);
+                        }
+
+                        await ExecuteDeliveryForItemAsync(chosen, remainingAfter);
+                        continue;
+                    }
+
+                    // 2. Speculative PRE-OPEN for personal WeChat groups while Agent is generating
+                    QueuedAutoReplyItem head = snapshot.FirstOrDefault(x => x.IsManualTest) ?? snapshot[0];
+                    bool alreadyPreparedForHead = head.Platform == "wechat" &&
+                                                  currentPrepared is { Success: true } &&
+                                                  string.Equals(currentPrepared.GroupName, head.GroupName, StringComparison.OrdinalIgnoreCase);
+
+                    if (head.Platform == "wechat" &&
+                        Config.PreOpenGroupWhileGenerating &&
+                        (head.IsManualTest || Config.GlobalEnabled) &&
+                        !alreadyPreparedForHead &&
+                        !head.PreOpenAttempted)
+                    {
+                        head.PreOpenAttempted = true;
+                        string qSuffix = snapshot.Count > 1 ? $" · 排队 {snapshot.Count} 条" : string.Empty;
+                        UpdateLiveStatus($"Agent 生成中 · 预开「{head.GroupName}」{qSuffix}");
+                        AppServices.Logs.Info("AUTO", $"Agent 请求进行中，同步提前打开并定位微信群「{head.GroupName}」...");
+
+                        var prep = await AppServices.ImOutbound.PrepareWeChatGroupAsync(head.GroupName, Config, head.CancellationToken);
+                        if (prep.WasCancelledByEsc)
+                        {
+                            bool removed;
+                            lock (_queueLock)
+                            {
+                                removed = _queue.Remove(head);
+                                _preparedSession = null;
+                                Volatile.Write(ref _pendingQueueCount, _queue.Count);
+                            }
+                            if (removed)
+                            {
+                                ClearCooldownOnFailure(head);
+                                CompleteCancelledRecord(head, prep.Message);
+                            }
+                            continue;
+                        }
+
+                        if (prep.Success)
+                        {
+                            lock (_queueLock)
+                            {
+                                _preparedSession = prep;
+                            }
+                            AppServices.Logs.Info("AUTO",
+                                $"目标群「{head.GroupName}」已预开就绪（{(prep.UsedFastPathAlreadyInGroup ? "免搜索直达" : "已切群")}，耗时 {prep.ElapsedMs} ms）。");
+                        }
+
+                        continue;
+                    }
+
+                    // 3. Wait until ANY queued Agent generation completes OR a new item arrives in the queue
+                    string waitSuffix = snapshot.Count > 1 ? $"（{snapshot.Count} 条并行生成中）" : "（Agent 生成中）";
+                    string preTag = alreadyPreparedForHead ? $"已预开「{head.GroupName}」" : $"处理「{head.GroupName}」";
+                    UpdateLiveStatus($"{preTag} {waitSuffix}");
+
+                    var waitTasks = new List<Task>(snapshot.Count + 1) { signalTask };
+                    foreach (var item in snapshot)
+                    {
+                        waitTasks.Add(item.GenerationTask);
+                    }
+
+                    try { await Task.WhenAny(waitTasks); }
+                    catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Error("REPLY", $"自动回复调度循环异常退出：{ex.Message}");
+            }
+            finally
+            {
+                List<QueuedAutoReplyItem>? stranded = null;
                 lock (_queueLock)
                 {
-                    if (_queue.Count == 0)
+                    if (_workerRunning)
                     {
                         _workerRunning = false;
                         _isExecuting = false;
                         _preparedSession = null;
+                        if (_queue.Count > 0)
+                        {
+                            stranded = [.. _queue];
+                            _queue.Clear();
+                        }
                         Volatile.Write(ref _pendingQueueCount, 0);
-                        var (wxCnt, wwCnt, totalCnt) = GetEnabledGroupCounts();
-                        UpdateLiveStatus(Config.GlobalEnabled
-                            ? (totalCnt > 0 ? $"监听中 · 个微 {wxCnt} / 企微 {wwCnt} 群" : "已开启 · 尚未托管群组")
-                            : "全局已暂停");
-                        return;
                     }
-
-                    snapshot = [.. _queue];
-                    signalTask = _queueSignal.Task;
-                    currentPrepared = _preparedSession;
-                    Volatile.Write(ref _pendingQueueCount, _queue.Count);
-                    _isExecuting = true;
                 }
-
-                // 1. Check if any queued task has ALREADY completed Agent planning
-                var readyItems = snapshot.Where(x => x.GenerationTask.IsCompleted).ToList();
-                if (readyItems.Count > 0)
+                if (stranded is not null)
                 {
-                    QueuedAutoReplyItem chosen = SelectNextReadyItem(readyItems, currentPrepared?.GroupName);
-                    int remainingAfter;
-                    lock (_queueLock)
+                    foreach (var s in stranded)
                     {
-                        _queue.Remove(chosen);
-                        remainingAfter = _queue.Count;
-                        Volatile.Write(ref _pendingQueueCount, remainingAfter);
-                    }
-
-                    await ExecuteDeliveryForItemAsync(chosen, remainingAfter);
-                    continue;
-                }
-
-                // 2. Speculative PRE-OPEN for personal WeChat groups while Agent is generating
-                QueuedAutoReplyItem head = snapshot.FirstOrDefault(x => x.IsManualTest) ?? snapshot[0];
-                bool alreadyPreparedForHead = head.Platform == "wechat" &&
-                                              currentPrepared is { Success: true } &&
-                                              string.Equals(currentPrepared.GroupName, head.GroupName, StringComparison.OrdinalIgnoreCase);
-
-                if (head.Platform == "wechat" &&
-                    Config.PreOpenGroupWhileGenerating &&
-                    (head.IsManualTest || Config.GlobalEnabled) &&
-                    !alreadyPreparedForHead &&
-                    !head.PreOpenAttempted)
-                {
-                    head.PreOpenAttempted = true;
-                    string qSuffix = snapshot.Count > 1 ? $" · 排队 {snapshot.Count} 条" : string.Empty;
-                    UpdateLiveStatus($"Agent 生成中 · 预开「{head.GroupName}」{qSuffix}");
-                    AppServices.Logs.Info("AUTO", $"Agent 请求进行中，同步提前打开并定位微信群「{head.GroupName}」...");
-
-                    var prep = await AppServices.ImOutbound.PrepareWeChatGroupAsync(head.GroupName, Config, head.CancellationToken);
-                    if (prep.WasCancelledByEsc)
-                    {
-                        bool removed;
-                        lock (_queueLock)
+                        s.ManualTcs?.TrySetResult(new AutoReplyExecutionRecord
                         {
-                            removed = _queue.Remove(head);
-                            _preparedSession = null;
-                            Volatile.Write(ref _pendingQueueCount, _queue.Count);
-                        }
-                        if (removed)
-                        {
-                            ClearCooldownOnFailure(head);
-                            CompleteCancelledRecord(head, prep.Message);
-                        }
-                        continue;
+                            Platform = s.Platform,
+                            CorpName = s.WeComCorpName,
+                            GroupId = s.GroupId,
+                            GroupName = s.GroupName,
+                            SenderName = s.SenderName,
+                            TriggerMessage = s.TriggerMessage,
+                            SourceMode = "异常中断",
+                            StatusLabel = "异常",
+                            Detail = "自动回复调度器发生异常并已复位，请重试。"
+                        });
+                        s.DisposeResources();
                     }
-
-                    if (prep.Success)
-                    {
-                        lock (_queueLock)
-                        {
-                            _preparedSession = prep;
-                        }
-                        AppServices.Logs.Info("AUTO",
-                            $"目标群「{head.GroupName}」已预开就绪（{(prep.UsedFastPathAlreadyInGroup ? "免搜索直达" : "已切群")}，耗时 {prep.ElapsedMs} ms）。");
-                    }
-
-                    continue;
+                    UpdateLiveStatus("已复位待命");
                 }
-
-                // 3. Wait until ANY queued Agent generation completes OR a new item arrives in the queue
-                string waitSuffix = snapshot.Count > 1 ? $"（{snapshot.Count} 条并行生成中）" : "（Agent 生成中）";
-                string preTag = alreadyPreparedForHead ? $"已预开「{head.GroupName}」" : $"处理「{head.GroupName}」";
-                UpdateLiveStatus($"{preTag} {waitSuffix}");
-
-                var waitTasks = new List<Task>(snapshot.Count + 1) { signalTask };
-                foreach (var item in snapshot)
-                {
-                    waitTasks.Add(item.GenerationTask);
-                }
-
-                try { await Task.WhenAny(waitTasks); }
-                catch { }
             }
         }
 
@@ -1529,6 +1575,19 @@ namespace Client.Services
             }
             finally
             {
+                item.ManualTcs?.TrySetResult(new AutoReplyExecutionRecord
+                {
+                    Platform = item.Platform,
+                    CorpName = item.WeComCorpName,
+                    GroupId = item.GroupId,
+                    GroupName = item.GroupName,
+                    SenderName = item.SenderName,
+                    TriggerMessage = item.TriggerMessage,
+                    SourceMode = "测试·结束",
+                    StatusLabel = "已结束",
+                    Detail = "自动回复任务结束。",
+                    ElapsedMs = item.TotalStopwatch.ElapsedMilliseconds
+                });
                 item.DisposeResources();
                 if (plan is not null)
                 {
@@ -1726,14 +1785,14 @@ namespace Client.Services
                     _recentRecords.RemoveLast();
                 }
             }
-            ExecutionRecorded?.Invoke(record);
-            StateChanged?.Invoke();
+            try { ExecutionRecorded?.Invoke(record); } catch { }
+            try { StateChanged?.Invoke(); } catch { }
         }
 
         private void UpdateLiveStatus(string status)
         {
             _liveStatusText = status;
-            StateChanged?.Invoke();
+            try { StateChanged?.Invoke(); } catch { }
         }
 
         private static string Truncate(string s, int maxLen)

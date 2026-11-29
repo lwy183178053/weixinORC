@@ -312,6 +312,9 @@
                                         Padding="10,6"
                                         SelectionMode="None"
                                         Visibility="Collapsed">
+                                        <ListView.ItemContainerTransitions>
+                                            <TransitionCollection />
+                                        </ListView.ItemContainerTransitions>
                                         <ListView.ItemContainerStyle>
                                             <Style TargetType="ListViewItem">
                                                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -391,6 +394,9 @@
                                         Padding="10,6"
                                         SelectionMode="None"
                                         Visibility="Collapsed">
+                                        <ListView.ItemContainerTransitions>
+                                            <TransitionCollection />
+                                        </ListView.ItemContainerTransitions>
                                         <ListView.ItemContainerStyle>
                                             <Style TargetType="ListViewItem">
                                                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -559,6 +565,9 @@
                                         <Button Height="24" Padding="8,0" HorizontalAlignment="Right" Click="ClearAutoAcceptLogs_Click" Content="清空记录" FontSize="11" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                     </Grid>
                                     <ListView x:Name="AutoAcceptLogListView" MaxHeight="125" SelectionMode="None">
+                                        <ListView.ItemContainerTransitions>
+                                            <TransitionCollection />
+                                        </ListView.ItemContainerTransitions>
                                         <ListView.ItemContainerStyle>
                                             <Style TargetType="ListViewItem">
                                                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -612,6 +621,9 @@
                                 MaxHeight="280"
                                 Padding="14,8"
                                 SelectionMode="None">
+                                <ListView.ItemContainerTransitions>
+                                    <TransitionCollection />
+                                </ListView.ItemContainerTransitions>
                                 <ListView.ItemContainerStyle>
                                     <Style TargetType="ListViewItem">
                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />

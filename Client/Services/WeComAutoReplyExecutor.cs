@@ -19,6 +19,51 @@ namespace Client.Services
             "聊天记录", "功能", "微盘", "文档", "邮件", "应用", "收藏", "网络搜索", "日程", "会议"
         ];
 
+        private static async Task<(bool Ok, nint Hwnd, Win32WindowHelper.RECT Rect, double Scale, string Error)> EnsureWeComWindowReadyAsync(
+            int slowPad,
+            CancellationToken ct)
+        {
+            var ensure = await AppServices.WeChatWindows.EnsureEnterpriseWeChatWindowReadyAsync(ct);
+            if (!ensure.Success || ensure.Window is null)
+            {
+                return (false, 0, default, 1.0, $"未能唤起企业微信窗口：{ensure.Message}");
+            }
+
+            nint hwnd = ensure.Window.Hwnd;
+            string? uipiErr = Win32WindowHelper.GetPrivilegeMismatchDetail(hwnd);
+            if (!string.IsNullOrWhiteSpace(uipiErr))
+            {
+                return (false, 0, default, 1.0, uipiErr.Replace("微信", "企业微信"));
+            }
+
+            bool alreadyFg = Win32WindowHelper.GetForegroundWindow() == hwnd;
+            bool activated = alreadyFg || Win32WindowHelper.EnsureWindowTrulyActive(hwnd);
+            bool normalized = Win32WindowHelper.EnsureFixedOcrWindowLayout(
+                hwnd,
+                Win32WindowHelper.StandardOcrWeComLogicalWidth,
+                Win32WindowHelper.StandardOcrWeComLogicalHeight);
+            if (normalized)
+            {
+                activated = Win32WindowHelper.EnsureWindowTrulyActive(hwnd);
+                await Task.Delay(200 + slowPad, ct);
+            }
+            else
+            {
+                await Task.Delay(alreadyFg ? (60 + slowPad / 2) : (220 + slowPad), ct);
+            }
+
+            if (!Win32WindowHelper.GetWindowRect(hwnd, out var rawRect) || rawRect.Width < 360 || rawRect.Height < 280)
+            {
+                return (false, 0, default, 1.0, "无法获取有效的企业微信窗口尺寸。");
+            }
+
+            uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
+            double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+            AppServices.Logs.Info("WECOM-RPA",
+                $"企微主窗口已就绪：PID={ensure.Window.ProcessId}, 前台={(activated ? "是" : "否")}{(normalized ? " · 已规整固定窗口" : "")}, 坐标=({rawRect.Left},{rawRect.Top}), 尺寸={rawRect.Width}x{rawRect.Height}, DPI={dpi}({scale:F2}x)");
+            return (true, hwnd, rawRect, scale, string.Empty);
+        }
+
         /// <summary>
         /// Switches the active enterprise in WXWork by clicking the bottom-left「我的企业」building icon
         /// and OCR-clicking the target enterprise entry in the popup menu.
@@ -40,27 +85,9 @@ namespace Client.Services
             var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
             if (!deskStatus.IsInteractive) return (false, deskStatus.Message);
 
-            var ensure = await AppServices.WeChatWindows.EnsureEnterpriseWeChatWindowReadyAsync(ct);
-            if (!ensure.Success || ensure.Window is null)
-            {
-                return (false, $"未能唤起企业微信窗口：{ensure.Message}");
-            }
-
-            nint hwnd = ensure.Window.Hwnd;
-            string? uipiErr = Win32WindowHelper.GetPrivilegeMismatchDetail(hwnd);
-            if (!string.IsNullOrWhiteSpace(uipiErr)) return (false, uipiErr.Replace("微信", "企业微信"));
-
-            _ = Win32WindowHelper.EnsureWindowTrulyActive(hwnd);
-            await Task.Delay(200, ct);
-
-            if (!Win32WindowHelper.GetWindowRect(hwnd, out var rawRect) || rawRect.Width < 360 || rawRect.Height < 280)
-            {
-                return (false, "无法获取有效的企业微信窗口尺寸。");
-            }
-
-            uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
-            double scale = dpi > 0 ? dpi / 96.0 : 1.0;
             int slowPad = AppServices.GroupAutoReply.Config.SlowStableMode ? 220 : 0;
+            var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeComWindowReadyAsync(slowPad, ct);
+            if (!readyOk) return (false, readyErr);
 
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
             ClickVisualOverlay.IsEnabled = AppServices.GroupAutoReply.Config.ShowClickOverlay;
@@ -102,27 +129,8 @@ namespace Client.Services
 
             try
             {
-                var ensure = await AppServices.WeChatWindows.EnsureEnterpriseWeChatWindowReadyAsync(ct);
-                if (!ensure.Success || ensure.Window is null)
-                {
-                    return (false, $"未能唤起企业微信窗口：{ensure.Message}");
-                }
-
-                nint hwnd = ensure.Window.Hwnd;
-                string? uipiErr = Win32WindowHelper.GetPrivilegeMismatchDetail(hwnd);
-                if (!string.IsNullOrWhiteSpace(uipiErr)) return (false, uipiErr.Replace("微信", "企业微信"));
-
-                bool alreadyFg = Win32WindowHelper.GetForegroundWindow() == hwnd;
-                _ = alreadyFg || Win32WindowHelper.EnsureWindowTrulyActive(hwnd);
-                await Task.Delay(alreadyFg ? (60 + slowPad / 2) : (220 + slowPad), ct);
-
-                if (!Win32WindowHelper.GetWindowRect(hwnd, out var rawRect) || rawRect.Width < 360 || rawRect.Height < 280)
-                {
-                    return (false, "无法获取有效的企业微信窗口尺寸。");
-                }
-
-                uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
-                double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+                var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeComWindowReadyAsync(slowPad, ct);
+                if (!readyOk) return (false, readyErr);
 
                 var (ok, err, usedClip) = await NavigateToConversationAsync(
                     hwnd, rawRect, scale, cleanKey, cleanTitle, isGroup, targetCorpName, slowPad, ct);
@@ -203,27 +211,8 @@ namespace Client.Services
             {
                 if (Win32WindowHelper.IsEscapePressed()) return (false, false, "用户按下 ESC 中止发送。");
 
-                var ensure = await AppServices.WeChatWindows.EnsureEnterpriseWeChatWindowReadyAsync(ct);
-                if (!ensure.Success || ensure.Window is null)
-                {
-                    return (false, false, $"未能唤起企业微信窗口：{ensure.Message}");
-                }
-
-                nint hwnd = ensure.Window.Hwnd;
-                string? uipiErr = Win32WindowHelper.GetPrivilegeMismatchDetail(hwnd);
-                if (!string.IsNullOrWhiteSpace(uipiErr)) return (false, false, uipiErr.Replace("微信", "企业微信"));
-
-                bool alreadyFg = Win32WindowHelper.GetForegroundWindow() == hwnd;
-                _ = alreadyFg || Win32WindowHelper.EnsureWindowTrulyActive(hwnd);
-                await Task.Delay(alreadyFg ? (60 + slowPad / 2) : (220 + slowPad), ct);
-
-                if (!Win32WindowHelper.GetWindowRect(hwnd, out var rawRect) || rawRect.Width < 360 || rawRect.Height < 280)
-                {
-                    return (false, false, "无法获取有效的企业微信窗口尺寸。");
-                }
-
-                uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
-                double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+                var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeComWindowReadyAsync(slowPad, ct);
+                if (!readyOk) return (false, false, readyErr);
 
                 // Step 1-2: Switch enterprise (if multi-corp) and navigate to target conversation
                 var (navOk, navErr, navClip) = await NavigateToConversationAsync(
@@ -382,6 +371,7 @@ namespace Client.Services
                 }
             }
 
+            bool clickedMsgTab = false;
             // Fast check: already opened on target conversation?
             var topCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.25, 0.0, 0.75, 0.14, "企微顶部快检", ct);
             if (topCap is not null)
@@ -391,6 +381,22 @@ namespace Client.Services
                 {
                     AppServices.Logs.Info("WECOM-RPA", $"企微免搜索直达：当前会话已是「{header}」。");
                     return (true, string.Empty, false);
+                }
+
+                // If WXWork is currently sitting on Contacts / Mail / Docs / Calendar / Workspace tab, switch back to「消息」first
+                bool looksNonMessageTab = topCap.Value.Ocr.Lines.Any(l =>
+                {
+                    string t = l.Text.Trim();
+                    return t.Contains("通讯录", StringComparison.Ordinal) ||
+                           t.Contains("工作台", StringComparison.Ordinal) ||
+                           t.Contains("我的文档", StringComparison.Ordinal) ||
+                           t.Contains("收件箱", StringComparison.Ordinal);
+                });
+                if (looksNonMessageTab)
+                {
+                    AppServices.Logs.Info("WECOM-RPA", "检测到企业微信停留在非消息页签，先切回左侧「消息」主界面...");
+                    await EnsureMessageTabActiveAsync(hwnd, rawRect, scale, slowPad, ct);
+                    clickedMsgTab = true;
                 }
             }
 
@@ -410,6 +416,15 @@ namespace Client.Services
                         hwnd, rawRect, scale, cleanKey, cleanTitle, isGroup, slowPad, ct);
                     if (found2) return (true, string.Empty, usedClip || usedClip2);
                 }
+            }
+            else if (!clickedMsgTab && !Win32WindowHelper.IsEscapePressed())
+            {
+                // Fallback: WXWork may have been on Calendar / Meetings / Approval tab where Ctrl+F behaved differently
+                AppServices.Logs.Info("WECOM-RPA", $"首次检索未命中「{cleanTitle}」，先强制切回企微「消息」页签后重试一次...");
+                await EnsureMessageTabActiveAsync(hwnd, rawRect, scale, slowPad, ct);
+                var (foundRetry, usedClipRetry) = await SearchAndOpenInCurrentCorpAsync(
+                    hwnd, rawRect, scale, cleanKey, cleanTitle, isGroup, slowPad, ct);
+                if (foundRetry) return (true, string.Empty, usedClip || usedClipRetry);
             }
 
             Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
@@ -484,7 +499,7 @@ namespace Client.Services
             await Task.Delay(1050 + slowPad, ct);
 
             // Ensure「消息」tab on left rail is active after workspace switch
-            await EnsureMessageTabActiveAsync(hwnd, rawRect, slowPad, ct);
+            await EnsureMessageTabActiveAsync(hwnd, rawRect, scale, slowPad, ct);
             AppServices.Logs.Success("WECOM-RPA", $"已切换企业微信工作空间至「{best.Text.Trim()}」。");
             return (true, $"已切换到企业「{best.Text.Trim()}」。");
         }
@@ -492,23 +507,32 @@ namespace Client.Services
         private static async Task EnsureMessageTabActiveAsync(
             nint hwnd,
             Win32WindowHelper.RECT rawRect,
+            double scale,
             int slowPad,
             CancellationToken ct)
         {
             var railCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.0, 0.06, 0.08, 0.28, "企微定位消息页签", ct);
-            if (railCap is null) return;
-
-            var msgLine = railCap.Value.Ocr.Lines
-                .FirstOrDefault(l => l.Text.Trim().Equals("消息", StringComparison.Ordinal));
-            if (msgLine is not null)
+            if (railCap is not null)
             {
-                var (mx, my) = ImageToScreen(
-                    railCap.Value.CropRect, railCap.Value.Ocr,
-                    msgLine.Bounds.X + msgLine.Bounds.Width * 0.5,
-                    msgLine.Bounds.Y + msgLine.Bounds.Height * 0.5);
-                Win32WindowHelper.LeftClickAt(mx, my, hwnd, "点击企微「消息」页签", skipReactivate: true);
-                await Task.Delay(180 + slowPad / 2, ct);
+                var msgLine = railCap.Value.Ocr.Lines
+                    .FirstOrDefault(l => l.Text.Trim().Equals("消息", StringComparison.Ordinal));
+                if (msgLine is not null)
+                {
+                    var (mx, my) = ImageToScreen(
+                        railCap.Value.CropRect, railCap.Value.Ocr,
+                        msgLine.Bounds.X + msgLine.Bounds.Width * 0.5,
+                        msgLine.Bounds.Y + msgLine.Bounds.Height * 0.5);
+                    Win32WindowHelper.LeftClickAt(mx, my, hwnd, "点击企微「消息」页签", skipReactivate: true);
+                    await Task.Delay(180 + slowPad / 2, ct);
+                    return;
+                }
             }
+
+            // DPI-scaled fallback for WXWork left rail top「消息」icon (below avatar)
+            int fallbackX = rawRect.Left + (int)Math.Round(Math.Clamp(28 * scale, 16, Math.Max(28, rawRect.Width * 0.04)));
+            int fallbackY = rawRect.Top + (int)Math.Round(86 * scale);
+            Win32WindowHelper.LeftClickAt(fallbackX, fallbackY, hwnd, "点击企微左侧「消息」图标(坐标兜底)", skipReactivate: true);
+            await Task.Delay(180 + slowPad / 2, ct);
         }
 
         private async Task<(bool Found, bool TouchedClipboard)> SearchAndOpenInCurrentCorpAsync(

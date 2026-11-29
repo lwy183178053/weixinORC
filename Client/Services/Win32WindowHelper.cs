@@ -123,6 +123,7 @@ namespace Client.Services
         private const uint GMEM_ZEROINIT = 0x0040;
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_SHOWWINDOW = 0x0040;
         private static readonly nint HWND_TOPMOST = new(-1);
@@ -268,6 +269,71 @@ namespace Client.Services
 
         [DllImport("user32.dll")]
         internal static extern bool IsZoomed(nint hWnd);
+
+        private const int GWL_STYLE = -16;
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_MAXIMIZEBOX = 0x00010000;
+        private const int WS_THICKFRAME = 0x00040000;
+        private const int WS_EX_TOPMOST = 0x00000008;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
+        private static extern int GetWindowLong32(nint hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")]
+        private static extern nint GetWindowLongPtr64(nint hWnd, int nIndex);
+
+        private static long GetWindowStyleFlags(nint hWnd, int index)
+        {
+            if (hWnd == nint.Zero || !IsWindow(hWnd)) return 0;
+            return nint.Size == 8
+                ? GetWindowLongPtr64(hWnd, index).ToInt64()
+                : GetWindowLong32(hWnd, index);
+        }
+
+        internal static bool IsWindowToolWindow(nint hWnd) =>
+            (GetWindowStyleFlags(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0;
+
+        internal static bool IsWindowTopMost(nint hWnd) =>
+            (GetWindowStyleFlags(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+
+        internal static bool IsWindowResizableOrMaximizable(nint hWnd)
+        {
+            long style = GetWindowStyleFlags(hWnd, GWL_STYLE);
+            return (style & (WS_MAXIMIZEBOX | WS_THICKFRAME)) != 0;
+        }
+
+        /// <summary>
+        /// Returns true if the window is hidden, minimized, squeezed into a tiny/collapsed floating strip,
+        /// or edge-docked / pushed mostly off-screen (e.g. WeChat / WeCom auto-hide docked to monitor edge).
+        /// </summary>
+        internal static bool IsWindowCollapsedOrOffScreen(nint hWnd)
+        {
+            if (hWnd == nint.Zero || !IsWindow(hWnd)) return true;
+            if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+
+            if (!GetVisibleWindowRect(hWnd, out var visRect)) return true;
+            if (visRect.Width < 360 || visRect.Height < 260) return true;
+
+            nint hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+            if (hMon == nint.Zero) return false;
+
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (!GetMonitorInfo(hMon, ref mi) || mi.rcWork.Width <= 0 || mi.rcWork.Height <= 0)
+            {
+                return false;
+            }
+
+            int interLeft = Math.Max(visRect.Left, mi.rcWork.Left);
+            int interTop = Math.Max(visRect.Top, mi.rcWork.Top);
+            int interRight = Math.Min(visRect.Right, mi.rcWork.Right);
+            int interBottom = Math.Min(visRect.Bottom, mi.rcWork.Bottom);
+            long interArea = (interRight > interLeft && interBottom > interTop)
+                ? (long)(interRight - interLeft) * (interBottom - interTop)
+                : 0;
+            long fullArea = (long)visRect.Width * visRect.Height;
+            return fullArea <= 0 || (double)interArea / fullArea < 0.65;
+        }
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(nint hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
@@ -581,6 +647,115 @@ namespace Client.Services
             bool ok = SetWindowPos(hWnd, nint.Zero, x, y, width, height, SWP_SHOWWINDOW);
             _ = ForceBringToForeground(hWnd);
             return ok;
+        }
+
+        internal const int StandardOcrWeChatLogicalWidth = 1040;
+        internal const int StandardOcrWeChatLogicalHeight = 720;
+        internal const int StandardOcrWeComLogicalWidth = 1120;
+        internal const int StandardOcrWeComLogicalHeight = 760;
+
+        /// <summary>
+        /// Normalizes a WeChat or WeCom main window to a deterministic, fixed DPI-scaled size
+        /// centered cleanly within its current monitor's work area before OCR/RPA operations.
+        /// Skips resizing (returning false) when the window is already restored, inside work area,
+        /// and within ±14px of the target visible dimensions so repeated sends never jump or flicker.
+        /// </summary>
+        internal static bool EnsureFixedOcrWindowLayout(nint hWnd, int logicalW, int logicalH)
+        {
+            if (!IsWindow(hWnd)) return false;
+
+            bool restoredFromZoomOrMin = false;
+            if (!IsWindowVisible(hWnd))
+            {
+                _ = ShowWindow(hWnd, SW_SHOW);
+                _ = ShowWindow(hWnd, SW_RESTORE);
+                Thread.Sleep(110);
+                restoredFromZoomOrMin = true;
+            }
+            else if (IsIconic(hWnd) || IsZoomed(hWnd))
+            {
+                _ = ShowWindow(hWnd, SW_RESTORE);
+                Thread.Sleep(110);
+                restoredFromZoomOrMin = true;
+            }
+
+            uint dpi = GetDpiForWindow(hWnd);
+            double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+
+            int targetVisW = (int)Math.Round(logicalW * scale);
+            int targetVisH = (int)Math.Round(logicalH * scale);
+            int workLeft = 0, workTop = 0, workRight = 1920, workBottom = 1040;
+            bool hasWork = false;
+
+            nint hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+            if (hMon != nint.Zero)
+            {
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+                if (GetMonitorInfo(hMon, ref mi) && mi.rcWork.Width > 300 && mi.rcWork.Height > 300)
+                {
+                    workLeft = mi.rcWork.Left;
+                    workTop = mi.rcWork.Top;
+                    workRight = mi.rcWork.Right;
+                    workBottom = mi.rcWork.Bottom;
+                    hasWork = true;
+
+                    int maxW = Math.Max(460, mi.rcWork.Width - 24);
+                    int maxH = Math.Max(380, mi.rcWork.Height - 24);
+                    targetVisW = Math.Min(targetVisW, maxW);
+                    targetVisH = Math.Min(targetVisH, maxH);
+                }
+            }
+
+            bool hasRaw = GetWindowRect(hWnd, out var rawRect);
+            bool hasVis = GetVisibleWindowRect(hWnd, out var visRect);
+            if (!hasVis) visRect = rawRect;
+
+            // Fast no-op check: already at fixed standard size and completely visible inside monitor work area
+            if (!restoredFromZoomOrMin && hasRaw && visRect.Width > 200 && visRect.Height > 200)
+            {
+                bool sizeMatches = Math.Abs(visRect.Width - targetVisW) <= 14 &&
+                                   Math.Abs(visRect.Height - targetVisH) <= 14;
+                bool insideWork = !hasWork || (
+                    visRect.Left >= workLeft - 4 &&
+                    visRect.Top >= workTop - 4 &&
+                    visRect.Right <= workRight + 4 &&
+                    visRect.Bottom <= workBottom + 4);
+                if (sizeMatches && insideWork)
+                {
+                    return false;
+                }
+            }
+
+            int targetX = hasWork
+                ? workLeft + Math.Max(8, (workRight - workLeft - targetVisW) / 2)
+                : 80;
+            int targetY = hasWork
+                ? workTop + Math.Max(8, (workBottom - workTop - targetVisH) / 2)
+                : 60;
+
+            int finalX = targetX;
+            int finalY = targetY;
+            int finalW = targetVisW;
+            int finalH = targetVisH;
+
+            // Compensate for invisible DWM drop-shadow margins so visible client chrome hits exact dimensions
+            if (hasRaw && hasVis)
+            {
+                int shadowL = Math.Max(0, visRect.Left - rawRect.Left);
+                int shadowR = Math.Max(0, rawRect.Right - visRect.Right);
+                int shadowT = Math.Max(0, visRect.Top - rawRect.Top);
+                int shadowB = Math.Max(0, rawRect.Bottom - visRect.Bottom);
+                if (shadowL + shadowR <= 60 && shadowT + shadowB <= 60)
+                {
+                    finalX -= shadowL;
+                    finalY -= shadowT;
+                    finalW += shadowL + shadowR;
+                    finalH += shadowT + shadowB;
+                }
+            }
+
+            _ = SetWindowPos(hWnd, nint.Zero, finalX, finalY, finalW, finalH, SWP_SHOWWINDOW | SWP_NOZORDER);
+            return true;
         }
 
         /// <summary>

@@ -84,7 +84,6 @@ namespace Client.Pages
             LoadExistingLogs();
             LoadAutoAcceptLogs();
             RefreshAutoAcceptCard();
-            SyncLinkedAccountsCollection();
             await RefreshAllUiAsync();
 
             if (AppServices.WeComSync.LoadedAccounts.Count == 0)
@@ -227,22 +226,55 @@ namespace Client.Pages
 
         private void SyncLinkedAccountsCollection()
         {
-            var prevAvatars = _linkedAccounts
-                .Where(a => a.AvatarImage is not null && !string.IsNullOrWhiteSpace(a.AvatarUrl))
-                .GroupBy(a => a.AvatarUrl, StringComparer.Ordinal)
-                .ToDictionary(g => g.Key, g => g.First().AvatarImage!, StringComparer.Ordinal);
-
             var latest = AppServices.WeChat4Sync.KnownAccounts;
-            _linkedAccounts.Clear();
-            foreach (var item in latest)
+
+            bool unchanged = _linkedAccounts.Count == latest.Count;
+            if (unchanged)
             {
-                if (item.AvatarImage is null &&
-                    !string.IsNullOrWhiteSpace(item.AvatarUrl) &&
-                    prevAvatars.TryGetValue(item.AvatarUrl, out var cachedImg))
+                for (int i = 0; i < latest.Count; i++)
                 {
-                    item.AvatarImage = cachedImg;
+                    if (!IsSameLinkedAccountVisual(_linkedAccounts[i], latest[i]))
+                    {
+                        unchanged = false;
+                        break;
+                    }
                 }
-                _linkedAccounts.Add(item);
+            }
+
+            if (!unchanged)
+            {
+                var prevAvatars = _linkedAccounts
+                    .Where(a => a.AvatarImage is not null && !string.IsNullOrWhiteSpace(a.AvatarUrl))
+                    .GroupBy(a => a.AvatarUrl, StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.First().AvatarImage!, StringComparer.Ordinal);
+
+                // Diff-update in place so unchanged items never tear down or flicker
+                for (int i = 0; i < latest.Count; i++)
+                {
+                    var item = latest[i];
+                    if (item.AvatarImage is null &&
+                        !string.IsNullOrWhiteSpace(item.AvatarUrl) &&
+                        prevAvatars.TryGetValue(item.AvatarUrl, out var cachedImg))
+                    {
+                        item.AvatarImage = cachedImg;
+                    }
+
+                    if (i < _linkedAccounts.Count)
+                    {
+                        if (!IsSameLinkedAccountVisual(_linkedAccounts[i], item))
+                        {
+                            _linkedAccounts[i] = item;
+                        }
+                    }
+                    else
+                    {
+                        _linkedAccounts.Add(item);
+                    }
+                }
+                while (_linkedAccounts.Count > latest.Count)
+                {
+                    _linkedAccounts.RemoveAt(_linkedAccounts.Count - 1);
+                }
             }
 
             LinkedAccountsCountText.Text = _linkedAccounts.Count.ToString();
@@ -250,8 +282,19 @@ namespace Client.Pages
             LinkedAccountsListView.Visibility = hasAccounts ? Visibility.Visible : Visibility.Collapsed;
             EmptyAccountsHint.Visibility = hasAccounts ? Visibility.Collapsed : Visibility.Visible;
 
-            StartAccountAvatarHydration();
+            if (_linkedAccounts.Any(a => a.AvatarImage is null && !string.IsNullOrWhiteSpace(a.AvatarUrl)))
+            {
+                StartAccountAvatarHydration();
+            }
         }
+
+        private static bool IsSameLinkedAccountVisual(WeChatAccountDto a, WeChatAccountDto b) =>
+            string.Equals(a.WechatId, b.WechatId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(a.DisplayName, b.DisplayName, StringComparison.Ordinal) &&
+            string.Equals(a.Status, b.Status, StringComparison.OrdinalIgnoreCase) &&
+            a.CustomerCount == b.CustomerCount &&
+            a.GroupCount == b.GroupCount &&
+            string.Equals(a.AvatarUrl, b.AvatarUrl, StringComparison.Ordinal);
 
         private void StartAccountAvatarHydration()
         {
@@ -299,16 +342,26 @@ namespace Client.Pages
 
         private void ApplyCurrentAccountAvatar(ImageSource? img, string initial)
         {
-            CurrentAccountAvatarText.Text = string.IsNullOrWhiteSpace(initial) ? "微" : initial;
+            string label = string.IsNullOrWhiteSpace(initial) ? "微" : initial;
+            if (!string.Equals(CurrentAccountAvatarText.Text, label, StringComparison.Ordinal))
+            {
+                CurrentAccountAvatarText.Text = label;
+            }
             if (img is not null)
             {
-                CurrentAccountAvatarImage.Source = img;
+                if (!ReferenceEquals(CurrentAccountAvatarImage.Source, img))
+                {
+                    CurrentAccountAvatarImage.Source = img;
+                }
                 CurrentAccountAvatarImage.Visibility = Visibility.Visible;
                 CurrentAccountAvatarText.Visibility = Visibility.Collapsed;
             }
             else
             {
-                CurrentAccountAvatarImage.Source = null;
+                if (CurrentAccountAvatarImage.Source is not null)
+                {
+                    CurrentAccountAvatarImage.Source = null;
+                }
                 CurrentAccountAvatarImage.Visibility = Visibility.Collapsed;
                 CurrentAccountAvatarText.Visibility = Visibility.Visible;
             }
@@ -409,12 +462,48 @@ namespace Client.Pages
                 WeComCorpsSummaryText.Text = string.Empty;
             }
 
-            _wecomCorpLines.Clear();
+            var newLines = new List<string>(accounts.Count);
             foreach (var a in accounts)
             {
                 string tag = a.IsPrimary ? "[主活跃] " : "";
-                _wecomCorpLines.Add($"{tag}{a.CorpName}  ·  {a.SelfUser.DisplayName}（{a.Reader.Users.Count} 联系人 / {a.Reader.Groups.Count} 群）");
+                newLines.Add($"{tag}{a.CorpName}  ·  {a.SelfUser.DisplayName}（{a.Reader.Users.Count} 联系人 / {a.Reader.Groups.Count} 群）");
             }
+
+            // Diff-update in place so unchanged enterprise rows never clear/rebuild or flicker
+            bool corpListChanged = _wecomCorpLines.Count != newLines.Count;
+            if (!corpListChanged)
+            {
+                for (int i = 0; i < newLines.Count; i++)
+                {
+                    if (!string.Equals(_wecomCorpLines[i], newLines[i], StringComparison.Ordinal))
+                    {
+                        corpListChanged = true;
+                        break;
+                    }
+                }
+            }
+            if (corpListChanged)
+            {
+                for (int i = 0; i < newLines.Count; i++)
+                {
+                    if (i < _wecomCorpLines.Count)
+                    {
+                        if (!string.Equals(_wecomCorpLines[i], newLines[i], StringComparison.Ordinal))
+                        {
+                            _wecomCorpLines[i] = newLines[i];
+                        }
+                    }
+                    else
+                    {
+                        _wecomCorpLines.Add(newLines[i]);
+                    }
+                }
+                while (_wecomCorpLines.Count > newLines.Count)
+                {
+                    _wecomCorpLines.RemoveAt(_wecomCorpLines.Count - 1);
+                }
+            }
+
             WeComCorpsCountText.Text = _wecomCorpLines.Count.ToString();
             WeComCorpsListView.Visibility = _wecomCorpLines.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             EmptyWeComCorpsHint.Visibility = _wecomCorpLines.Count > 0 ? Visibility.Collapsed : Visibility.Visible;

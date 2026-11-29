@@ -391,6 +391,9 @@
                                 </Grid>
 
                                 <ListView x:Name="ImLogListView" Height="230" SelectionMode="None">
+                                    <ListView.ItemContainerTransitions>
+                                        <TransitionCollection />
+                                    </ListView.ItemContainerTransitions>
                                     <ListView.ItemContainerStyle>
                                         <Style TargetType="ListViewItem">
                                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -771,6 +774,9 @@
                                                 SelectionChanged="SimTrafficListView_SelectionChanged"
                                                 SelectionMode="Single"
                                                 Visibility="Collapsed">
+                                                <ListView.ItemContainerTransitions>
+                                                    <TransitionCollection />
+                                                </ListView.ItemContainerTransitions>
                                                 <ListView.ItemContainerStyle>
                                                     <Style TargetType="ListViewItem">
                                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />

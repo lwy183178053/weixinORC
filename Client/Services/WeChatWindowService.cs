@@ -32,6 +32,7 @@ namespace Client.Services
         };
 
         private string _cachedPersonalExePath = string.Empty;
+        private string _cachedEnterpriseExePath = string.Empty;
 
         public string PauseReason { get; private set; } = string.Empty;
 
@@ -74,6 +75,10 @@ namespace Client.Services
                             if (accountType == WeChatAccountType.Personal && !string.IsNullOrWhiteSpace(exePath))
                             {
                                 _cachedPersonalExePath = exePath;
+                            }
+                            else if (accountType == WeChatAccountType.Enterprise && !string.IsNullOrWhiteSpace(exePath))
+                            {
+                                _cachedEnterpriseExePath = exePath;
                             }
 
                             windowsByPid.TryGetValue(pid, out var pidWindows);
@@ -166,6 +171,26 @@ namespace Client.Services
                 return fromRunning;
             }
 
+            foreach (string procName in PersonalWeChatProcesses)
+            {
+                try
+                {
+                    foreach (var p in Process.GetProcessesByName(procName))
+                    {
+                        using (p)
+                        {
+                            string path = TryGetProcessPath(p);
+                            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                            {
+                                _cachedPersonalExePath = path;
+                                return path;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
             // 2. User-configured path in settings
             string configured = AppServices.Settings.Current.WeChatExecutablePath;
             if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
@@ -203,6 +228,68 @@ namespace Client.Services
                 if (File.Exists(path))
                 {
                     _cachedPersonalExePath = path;
+                    return path;
+                }
+            }
+
+            return string.Empty;
+        }
+
+        public string ResolveWeComExecutablePath(List<WeChatProcessInfo>? runningProcesses = null)
+        {
+            string? fromRunning = runningProcesses?
+                .FirstOrDefault(p => p.AccountType == WeChatAccountType.Enterprise && !string.IsNullOrWhiteSpace(p.ExecutablePath) && File.Exists(p.ExecutablePath))
+                ?.ExecutablePath;
+            if (!string.IsNullOrWhiteSpace(fromRunning))
+            {
+                _cachedEnterpriseExePath = fromRunning;
+                return fromRunning;
+            }
+
+            // Probe live WXWork processes directly if caller didn't pass a snapshot
+            try
+            {
+                foreach (var p in Process.GetProcessesByName("WXWork"))
+                {
+                    using (p)
+                    {
+                        string path = TryGetProcessPath(p);
+                        if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                        {
+                            _cachedEnterpriseExePath = path;
+                            return path;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (!string.IsNullOrWhiteSpace(_cachedEnterpriseExePath) && File.Exists(_cachedEnterpriseExePath))
+            {
+                return _cachedEnterpriseExePath;
+            }
+
+            string? fromRegistry = TryFindWeComFromRegistry();
+            if (!string.IsNullOrWhiteSpace(fromRegistry) && File.Exists(fromRegistry))
+            {
+                _cachedEnterpriseExePath = fromRegistry;
+                return fromRegistry;
+            }
+
+            string[] candidates =
+            [
+                @"C:\Program Files (x86)\WXWork\WXWork.exe",
+                @"C:\Program Files\WXWork\WXWork.exe",
+                @"D:\Program Files (x86)\WXWork\WXWork.exe",
+                @"D:\Program Files\WXWork\WXWork.exe",
+                @"D:\WXWork\WXWork.exe",
+                @"C:\WXWork\WXWork.exe"
+            ];
+            foreach (string path in candidates)
+            {
+                if (File.Exists(path))
+                {
+                    _cachedEnterpriseExePath = path;
                     return path;
                 }
             }
@@ -318,6 +405,7 @@ namespace Client.Services
 
         /// <summary>
         /// 确保企业微信主窗口 (WeWorkWindow) 处于桌面可见状态，用于企微 RPA 发送与定位。
+        /// 支持从最小化、系统托盘隐藏、屏幕贴边折叠或悬浮小窗状态自动唤出完整主窗口。
         /// </summary>
         public async Task<WeChatEnsureWindowResult> EnsureEnterpriseWeChatWindowReadyAsync(CancellationToken ct = default)
         {
@@ -328,15 +416,36 @@ namespace Client.Services
             var mainWin = PickBestMainWindow(windows);
             if (mainWin is not null)
             {
-                bool neededRestore = !mainWin.IsVisible || mainWin.IsMinimized || !mainWin.IsForeground;
+                bool collapsedOrOffScreen = Win32WindowHelper.IsWindowCollapsedOrOffScreen(mainWin.Hwnd);
+                bool neededRestore = !mainWin.IsVisible || mainWin.IsMinimized || !mainWin.IsForeground || collapsedOrOffScreen;
                 if (neededRestore)
                 {
                     _ = Win32WindowHelper.ForceBringToForeground(mainWin.Hwnd);
                     await Task.Delay(260, ct);
+
+                    // Tray-hidden, edge-docked, or folded WXWork windows may ignore ShowWindow alone ->
+                    // single-instance launch cleanly unhides/unfolds the real main window!
+                    if (!Win32WindowHelper.IsWindowVisible(mainWin.Hwnd) ||
+                        Win32WindowHelper.IsIconic(mainWin.Hwnd) ||
+                        Win32WindowHelper.IsWindowCollapsedOrOffScreen(mainWin.Hwnd))
+                    {
+                        string weComExe = ResolveWeComExecutablePath();
+                        if (!string.IsNullOrWhiteSpace(weComExe))
+                        {
+                            AppServices.Logs.Info("WIN", $"企业微信处于托盘/折叠状态，尝试单实例唤起：{weComExe}");
+                            TryStartExecutable(weComExe);
+                            await Task.Delay(550, ct);
+                            _ = Win32WindowHelper.ForceBringToForeground(mainWin.Hwnd);
+                        }
+                    }
                 }
 
                 var refreshed = EnumerateWindows(includeAllVisibleWindows: false)
-                    .FirstOrDefault(w => w.Hwnd == mainWin.Hwnd) ?? mainWin;
+                    .FirstOrDefault(w => w.Hwnd == mainWin.Hwnd)
+                    ?? PickBestMainWindow(EnumerateWindows(includeAllVisibleWindows: false)
+                        .Where(w => w.AccountType == WeChatAccountType.Enterprise).ToList())
+                    ?? mainWin;
+
                 if (refreshed.DetectedState == WeChatLoginState.LoginPage)
                 {
                     return new WeChatEnsureWindowResult
@@ -353,7 +462,7 @@ namespace Client.Services
                     Success = true,
                     Window = refreshed,
                     WasAutoRestored = neededRestore,
-                    Message = neededRestore ? "已自动唤起企业微信主窗口。" : "企业微信主窗口已就绪。"
+                    Message = neededRestore ? "已自动从后台/折叠状态唤起企业微信主窗口。" : "企业微信主窗口已就绪。"
                 };
             }
 
@@ -370,16 +479,63 @@ namespace Client.Services
                 };
             }
 
+            // No visible main window: WXWork may be closed to system tray or folded into a floating mini widget
+            if (HasRunningEnterpriseWeChat())
+            {
+                string weComExe = ResolveWeComExecutablePath();
+                if (!string.IsNullOrWhiteSpace(weComExe))
+                {
+                    AppServices.Logs.Info("WIN", $"企业微信在托盘/折叠态运行中，正在自动唤起主窗口：{weComExe}");
+                    if (TryStartExecutable(weComExe))
+                    {
+                        var popped = await WaitForEnterpriseWindowAsync(timeoutMs: 4500, ct);
+                        if (popped is not null)
+                        {
+                            _ = Win32WindowHelper.ForceBringToForeground(popped.Hwnd);
+                            await Task.Delay(260, ct);
+                            popped = EnumerateWindows(includeAllVisibleWindows: false)
+                                .FirstOrDefault(w => w.Hwnd == popped.Hwnd) ?? popped;
+
+                            if (popped.DetectedState == WeChatLoginState.LoginPage)
+                            {
+                                return new WeChatEnsureWindowResult
+                                {
+                                    Success = false,
+                                    Window = popped,
+                                    WasAutoRestored = true,
+                                    IsLoginPage = true,
+                                    Message = "已自动唤起企业微信，但当前处于待扫码登录界面，请先登录。"
+                                };
+                            }
+
+                            return new WeChatEnsureWindowResult
+                            {
+                                Success = true,
+                                Window = popped,
+                                WasAutoRestored = true,
+                                Message = "已自动从系统托盘/折叠状态唤起企业微信主窗口。"
+                            };
+                        }
+                    }
+                }
+
+                return new WeChatEnsureWindowResult
+                {
+                    Success = false,
+                    Message = "检测到企业微信进程在后台运行，但自动唤起主窗口超时，请确认企业微信未被权限隔离。"
+                };
+            }
+
             return new WeChatEnsureWindowResult
             {
                 Success = false,
-                Message = "未检测到可见的企业微信主窗口（如已隐藏到系统托盘，请先点开企业微信主界面）。"
+                Message = "未检测到运行中的企业微信，请先启动并登录企业微信。"
             };
         }
 
         /// <summary>
-        /// 确保个人微信主窗口处于桌面可见状态（用于批量导入、窗口 OCR 诊断等场景）：
-        /// 1. 若窗口已最小化或隐藏在托盘，自动恢复并置顶；
+        /// 确保个人微信主窗口处于桌面可见状态（用于批量导入、窗口 OCR 诊断、自动回复等场景）：
+        /// 1. 若窗口已最小化、隐藏在托盘、贴边折叠或缩成悬浮小窗，自动恢复展开并置顶；
         /// 2. 若微信未启动且允许自动启动，自动启动并等待主窗口弹出。
         /// </summary>
         public async Task<WeChatEnsureWindowResult> EnsurePersonalWeChatWindowReadyAsync(
@@ -394,18 +550,22 @@ namespace Client.Services
             var mainWin = PickBestMainWindow(windows);
             if (mainWin is not null)
             {
-                bool neededRestore = !mainWin.IsVisible || mainWin.IsMinimized || !mainWin.IsForeground;
+                bool collapsedOrOffScreen = Win32WindowHelper.IsWindowCollapsedOrOffScreen(mainWin.Hwnd);
+                bool neededRestore = !mainWin.IsVisible || mainWin.IsMinimized || !mainWin.IsForeground || collapsedOrOffScreen;
                 if (neededRestore)
                 {
                     _ = Win32WindowHelper.ForceBringToForeground(mainWin.Hwnd);
                     await Task.Delay(260, ct);
 
-                    // Some WeChat 4.x tray-hidden windows require single-instance launch to unhide cleanly.
-                    if (!Win32WindowHelper.IsWindowVisible(mainWin.Hwnd) || Win32WindowHelper.IsIconic(mainWin.Hwnd))
+                    // Some WeChat 4.x tray-hidden / edge-collapsed windows require single-instance launch to unhide/unfold cleanly.
+                    if (!Win32WindowHelper.IsWindowVisible(mainWin.Hwnd) ||
+                        Win32WindowHelper.IsIconic(mainWin.Hwnd) ||
+                        Win32WindowHelper.IsWindowCollapsedOrOffScreen(mainWin.Hwnd))
                     {
                         string exe = ResolveWeChatExecutablePath();
                         if (!string.IsNullOrWhiteSpace(exe))
                         {
+                            AppServices.Logs.Info("WIN", $"微信处于托盘/折叠状态，尝试单实例唤起：{exe}");
                             TryStartExecutable(exe);
                             await Task.Delay(500, ct);
                             _ = Win32WindowHelper.ForceBringToForeground(mainWin.Hwnd);
@@ -600,7 +760,9 @@ namespace Client.Services
 
                 int safeW = Math.Max(0, rect.Width);
                 int safeH = Math.Max(0, rect.Height);
-                string role = InferWindowRole(className, title, safeW, safeH, isVisible, isMinimized);
+                bool isToolWindow = Win32WindowHelper.IsWindowToolWindow(hWnd);
+                bool isResizableOrMaximizable = Win32WindowHelper.IsWindowResizableOrMaximizable(hWnd);
+                string role = InferWindowRole(className, title, safeW, safeH, isVisible, isMinimized, isToolWindow, isResizableOrMaximizable);
                 var initialState = InferInitialState(className, title, role, isVisible, isMinimized);
 
                 results.Add(new WeChatWindowInfo
@@ -639,10 +801,14 @@ namespace Client.Services
 
             _ = Win32WindowHelper.ForceBringToForeground(window.Hwnd);
 
-            // Tray-hidden WeChat 4.x fallback: single-instance activation unhides cleanly
-            if (!Win32WindowHelper.IsWindowVisible(window.Hwnd) && window.AccountType == WeChatAccountType.Personal)
+            // Tray-hidden / folded fallback: single-instance activation unhides cleanly for both WeChat & WeCom
+            if (!Win32WindowHelper.IsWindowVisible(window.Hwnd) || Win32WindowHelper.IsWindowCollapsedOrOffScreen(window.Hwnd))
             {
-                string exe = ResolveWeChatExecutablePath();
+                string exe = window.AccountType == WeChatAccountType.Enterprise
+                    ? ResolveWeComExecutablePath()
+                    : window.AccountType == WeChatAccountType.Personal
+                        ? ResolveWeChatExecutablePath()
+                        : string.Empty;
                 if (!string.IsNullOrWhiteSpace(exe))
                 {
                     TryStartExecutable(exe);
@@ -703,15 +869,50 @@ namespace Client.Services
             return null;
         }
 
-        private static WeChatWindowInfo? PickBestMainWindow(List<WeChatWindowInfo> personalWindows)
+        private async Task<WeChatWindowInfo?> WaitForEnterpriseWindowAsync(int timeoutMs, CancellationToken ct)
         {
-            return personalWindows
+            int elapsed = 0;
+            const int step = 300;
+            while (elapsed < timeoutMs)
+            {
+                ct.ThrowIfCancellationRequested();
+                var list = EnumerateWindows(includeAllVisibleWindows: false)
+                    .Where(w => w.AccountType == WeChatAccountType.Enterprise)
+                    .ToList();
+                var best = PickBestMainWindow(list) ?? list.FirstOrDefault(w => w.DetectedState == WeChatLoginState.LoginPage);
+                if (best is not null && (best.IsVisible || best.Width >= 220))
+                {
+                    return best;
+                }
+                await Task.Delay(step, ct);
+                elapsed += step;
+            }
+            return null;
+        }
+
+        private static WeChatWindowInfo? PickBestMainWindow(List<WeChatWindowInfo> candidateWindows)
+        {
+            static int TitleRank(WeChatWindowInfo w)
+            {
+                string t = (w.Title ?? string.Empty).Trim();
+                if (t.Equals("微信", StringComparison.Ordinal) ||
+                    t.Equals("WeChat", StringComparison.OrdinalIgnoreCase) ||
+                    t.Equals("Weixin", StringComparison.OrdinalIgnoreCase) ||
+                    t.Equals("企业微信", StringComparison.Ordinal))
+                {
+                    return 0;
+                }
+                return KnownMainClasses.Contains(w.ClassName) ? 1 : 2;
+            }
+
+            return candidateWindows
                 .Where(w => w.WindowRole == "主窗口")
-                .OrderByDescending(w => w.IsVisible && !w.IsMinimized)
+                .OrderBy(TitleRank)
+                .ThenByDescending(w => w.IsVisible && !w.IsMinimized)
                 .ThenByDescending(w => w.Width * w.Height)
                 .FirstOrDefault()
-                ?? personalWindows
-                    .Where(w => w.WindowRole != "通讯录管理" && w.WindowRole != "登录窗口" && w.Width >= 420)
+                ?? candidateWindows
+                    .Where(w => w.WindowRole != "通讯录管理" && w.WindowRole != "登录窗口" && w.WindowRole != "悬浮窗" && w.Width >= 420)
                     .OrderByDescending(w => w.Width * w.Height)
                     .FirstOrDefault();
         }
@@ -719,6 +920,22 @@ namespace Client.Services
         private static bool HasRunningPersonalWeChat()
         {
             foreach (string name in PersonalWeChatProcesses)
+            {
+                try
+                {
+                    var procs = Process.GetProcessesByName(name);
+                    bool any = procs.Length > 0;
+                    foreach (var p in procs) p.Dispose();
+                    if (any) return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private static bool HasRunningEnterpriseWeChat()
+        {
+            foreach (string name in EnterpriseWeChatProcesses)
             {
                 try
                 {
@@ -761,6 +978,21 @@ namespace Client.Services
                 ReadRegUninstallExe(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Weixin", "Weixin.exe"),
                 ReadRegUninstallExe(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\WeChat", "WeChat.exe"),
                 ReadRegUninstallExe(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WeChat", "WeChat.exe")
+            ];
+
+            return regChecks.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p));
+        }
+
+        private static string? TryFindWeComFromRegistry()
+        {
+            string?[] regChecks =
+            [
+                ReadRegInstallExe(Registry.CurrentUser, @"Software\Tencent\WXWork", "Executable", "WXWork.exe"),
+                ReadRegInstallExe(Registry.CurrentUser, @"Software\Tencent\WXWork", "InstallPath", "WXWork.exe"),
+                ReadRegUninstallExe(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\企业微信", "WXWork.exe"),
+                ReadRegUninstallExe(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\企业微信", "WXWork.exe"),
+                ReadRegUninstallExe(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\WXWork", "WXWork.exe"),
+                ReadRegUninstallExe(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WXWork", "WXWork.exe")
             ];
 
             return regChecks.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p));
@@ -819,7 +1051,15 @@ namespace Client.Services
             return WeChatLoginState.Unknown;
         }
 
-        private static string InferWindowRole(string className, string title, int width, int height, bool isVisible, bool isMinimized)
+        private static string InferWindowRole(
+            string className,
+            string title,
+            int width,
+            int height,
+            bool isVisible,
+            bool isMinimized,
+            bool isToolWindow,
+            bool isResizableOrMaximizable)
         {
             if (KnownLoginClasses.Contains(className) || title.Contains("登录", StringComparison.Ordinal))
             {
@@ -832,9 +1072,16 @@ namespace Client.Services
                 return "通讯录管理";
             }
 
-            // WeChat 4.x login card uses mmui::MainWindow with compact portrait dimensions (~280x400)
+            // Floating mini-widgets / notification popups / tool windows must not masquerade as the main window
+            if (isToolWindow && !KnownMainClasses.Contains(className))
+            {
+                return "悬浮窗";
+            }
+
+            // WeChat 4.x login card uses a fixed-size non-maximizable mmui::MainWindow (~280x400).
+            // A narrowed/folded logged-in main window keeps WS_MAXIMIZEBOX / WS_THICKFRAME, so never misclassify it!
             if (className.Equals("mmui::MainWindow", StringComparison.OrdinalIgnoreCase) &&
-                isVisible && !isMinimized &&
+                isVisible && !isMinimized && !isResizableOrMaximizable &&
                 width >= 200 && width <= 390 && height >= 300 && height <= 540)
             {
                 return "登录窗口";

@@ -112,7 +112,22 @@ namespace Client.Services
 
             _fileQueue.Enqueue(entry.FileLine);
             _fileWake.Set();
-            LogAdded?.Invoke(this, entry);
+
+            // Never allow a UI subscriber exception (e.g. cross-thread access) to break background callers logging messages
+            var handlers = LogAdded;
+            if (handlers is not null)
+            {
+                foreach (Delegate d in handlers.GetInvocationList())
+                {
+                    try
+                    {
+                        ((EventHandler<AppLogEntry>)d)(this, entry);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
         }
 
         public List<AppLogEntry> GetSnapshot()
@@ -130,7 +145,20 @@ namespace Client.Services
                 _entries.Clear();
             }
 
-            LogsCleared?.Invoke(this, EventArgs.Empty);
+            var handlers = LogsCleared;
+            if (handlers is not null)
+            {
+                foreach (Delegate d in handlers.GetInvocationList())
+                {
+                    try
+                    {
+                        ((EventHandler)d)(this, EventArgs.Empty);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
         }
 
         /// <summary>

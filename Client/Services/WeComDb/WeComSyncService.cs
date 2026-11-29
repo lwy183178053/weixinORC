@@ -14,8 +14,8 @@ namespace Client.Services.WeComDb
         private WeComReader? _activeReader;
         private byte[]? _activeKey;
         private readonly Dictionary<string, WeComAccountSnapshot> _loadedSnapshots = new(StringComparer.OrdinalIgnoreCase);
-        private long _lastObservedMessageId;
-        private readonly Dictionary<string, (string Name, HashSet<string> Members)> _lastGroupSnapshots = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, long> _lastObservedMessageIdByAccount = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Dictionary<string, (string Name, HashSet<string> Members)>> _lastGroupSnapshotsByAccount = new(StringComparer.OrdinalIgnoreCase);
 
         private FileSystemWatcher? _watcher;
         private CancellationTokenSource? _watchCts;
@@ -170,6 +170,109 @@ namespace Client.Services.WeComDb
             return _activeReader;
         }
 
+        public bool IsSameLoggedInPersonAs(string? accountIdA, string? accountIdB)
+        {
+            if (string.IsNullOrWhiteSpace(accountIdA) || string.IsNullOrWhiteSpace(accountIdB)) return false;
+            if (string.Equals(accountIdA.Trim(), accountIdB.Trim(), StringComparison.OrdinalIgnoreCase)) return true;
+
+            WeComAccountSnapshot? snapA, snapB;
+            lock (_watchLock)
+            {
+                _loadedSnapshots.TryGetValue(accountIdA.Trim(), out snapA);
+                _loadedSnapshots.TryGetValue(accountIdB.Trim(), out snapB);
+            }
+            if (snapA is null || snapB is null) return false;
+
+            static string NormPhone(string? s)
+            {
+                if (string.IsNullOrWhiteSpace(s)) return string.Empty;
+                var digits = new string(s.Where(char.IsDigit).ToArray());
+                return digits.Length >= 11 ? digits[^11..] : digits;
+            }
+
+            string phoneA = NormPhone(!string.IsNullOrWhiteSpace(snapA.SelfUser.Phone) ? snapA.SelfUser.Phone : snapA.SelfUser.Mobile);
+            string phoneB = NormPhone(!string.IsNullOrWhiteSpace(snapB.SelfUser.Phone) ? snapB.SelfUser.Phone : snapB.SelfUser.Mobile);
+            if (!string.IsNullOrEmpty(phoneA) && phoneA == phoneB) return true;
+
+            if (!string.IsNullOrWhiteSpace(snapA.SelfUser.UnionId) &&
+                string.Equals(snapA.SelfUser.UnionId, snapB.SelfUser.UnionId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string nameA = !string.IsNullOrWhiteSpace(snapA.SelfUser.RealName) ? snapA.SelfUser.RealName.Trim() : snapA.SelfUser.Name.Trim();
+            string nameB = !string.IsNullOrWhiteSpace(snapB.SelfUser.RealName) ? snapB.SelfUser.RealName.Trim() : snapB.SelfUser.Name.Trim();
+            if (!string.IsNullOrWhiteSpace(nameA) &&
+                !string.Equals(nameA, snapA.AccountId, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(nameA, nameB, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        public IReadOnlyList<WeComReader> GetReadersForPerson(string? anchorAccountId)
+        {
+            var all = LoadedAccounts;
+            if (all.Count == 0)
+            {
+                return _activeReader is not null ? new List<WeComReader> { _activeReader } : Array.Empty<WeComReader>();
+            }
+
+            if (string.IsNullOrWhiteSpace(anchorAccountId))
+            {
+                return all.Select(a => a.Reader).ToList();
+            }
+
+            var matched = all
+                .Where(a => string.Equals(a.AccountId, anchorAccountId, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(a.SelfUser.UserId, anchorAccountId, StringComparison.OrdinalIgnoreCase) ||
+                            IsSameLoggedInPersonAs(a.AccountId, anchorAccountId))
+                .Select(a => a.Reader)
+                .ToList();
+
+            if (matched.Count == 0 && _activeReader is not null)
+            {
+                matched.Add(_activeReader);
+            }
+            return matched;
+        }
+
+        public (WeComReader? Reader, WeComGroup? Group) FindGroupAcrossAccounts(string? targetId, string? preferredAccountId = null)
+        {
+            if (string.IsNullOrWhiteSpace(targetId)) return (null, null);
+            var readers = GetReadersForPerson(preferredAccountId);
+            foreach (var r in readers)
+            {
+                var g = r.FindGroup(targetId);
+                if (g is not null) return (r, g);
+            }
+            foreach (var snap in LoadedAccounts)
+            {
+                var g = snap.Reader.FindGroup(targetId);
+                if (g is not null) return (snap.Reader, g);
+            }
+            return (GetReaderForAccount(preferredAccountId), null);
+        }
+
+        public (WeComReader? Reader, WeComUser? User) FindUserAcrossAccounts(string? targetId, string? preferredAccountId = null)
+        {
+            if (string.IsNullOrWhiteSpace(targetId)) return (null, null);
+            var readers = GetReadersForPerson(preferredAccountId);
+            foreach (var r in readers)
+            {
+                var u = r.FindUser(targetId);
+                if (u is not null) return (r, u);
+            }
+            foreach (var snap in LoadedAccounts)
+            {
+                var u = snap.Reader.FindUser(targetId);
+                if (u is not null) return (snap.Reader, u);
+            }
+            return (GetReaderForAccount(preferredAccountId), null);
+        }
+
         public async Task<(bool Ok, string Message)> SwitchPrimaryAccountAsync(string accountId, CancellationToken ct = default)
         {
             var dirs = WeComPaths.ListAccountDirs();
@@ -190,9 +293,16 @@ namespace Client.Services.WeComDb
             await _gate.WaitAsync(ct);
             try
             {
+                int prevCount;
+                lock (_watchLock) prevCount = _loadedSnapshots.Count;
                 var primaryRes = await RefreshUnlockedAsync(forceRefresh, emitEvents: false, ct);
-                await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh, ct);
-                AccountsUpdated?.Invoke();
+                bool anyExtraChanged = await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh, emitEvents: false, ct);
+                int newCount;
+                lock (_watchLock) newCount = _loadedSnapshots.Count;
+                if (forceRefresh || anyExtraChanged || newCount != prevCount)
+                {
+                    AccountsUpdated?.Invoke();
+                }
                 return primaryRes;
             }
             finally
@@ -303,15 +413,16 @@ namespace Client.Services.WeComDb
                             {
                                 _activeAccount = newest;
                                 _activeKey = null;
-                                _lastObservedMessageId = 0;
-                                _lastGroupSnapshots.Clear();
                                 AttachFileWatcher();
                             }
 
                             await RefreshUnlockedAsync(forceRefresh: justRestarted, emitEvents: !justRestarted, cts.Token);
-                            if (justRestarted || LoadedAccounts.Count == 0)
+                            bool extraUpdated = await LoadAllAccessibleAccountsUnlockedAsync(
+                                forceRefresh: justRestarted,
+                                emitEvents: !justRestarted,
+                                cts.Token);
+                            if (justRestarted || extraUpdated)
                             {
-                                await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: justRestarted, cts.Token);
                                 AccountsUpdated?.Invoke();
                             }
                         }
@@ -455,8 +566,6 @@ namespace Client.Services.WeComDb
                 {
                     _activeAccount = account;
                     _activeKey = null;
-                    _lastObservedMessageId = 0;
-                    _lastGroupSnapshots.Clear();
                 }
 
                 if (_activeKey is null)
@@ -498,32 +607,7 @@ namespace Client.Services.WeComDb
                 _activeReader = reader;
                 UpsertSnapshot(account, reader, isPrimary: true);
 
-                if (_lastObservedMessageId == 0)
-                {
-                    _lastObservedMessageId = reader.GetLatestMessageId();
-                    CaptureGroupSnapshots(reader, emitDiffs: false);
-                }
-                else
-                {
-                    var newMsgs = reader.ReadMessagesAfter(_lastObservedMessageId, 200);
-                    foreach (var m in newMsgs)
-                    {
-                        if (m.MessageId > _lastObservedMessageId) _lastObservedMessageId = m.MessageId;
-                        if (emitEvents)
-                        {
-                            EventDetected?.Invoke(new WeComEvent
-                            {
-                                EventKind = "message",
-                                AccountId = account.AccountId,
-                                Message = m,
-                                ConversationId = m.ConversationId,
-                                RoomId = m.IsGroup ? m.PeerId : string.Empty
-                            });
-                        }
-                    }
-
-                    CaptureGroupSnapshots(reader, emitDiffs: emitEvents);
-                }
+                EmitIncrementalChangesForReader(account.AccountId, reader, emitEvents);
 
                 string label = $"{reader.SelfCorpName} · {reader.SelfUser?.DisplayName ?? account.AccountId}";
                 UpdateStatus($"企业微信在线 · {label}（{reader.Users.Count} 联系人 / {reader.Groups.Count} 群）");
@@ -532,12 +616,42 @@ namespace Client.Services.WeComDb
             }, ct);
         }
 
-        private Task LoadAllAccessibleAccountsUnlockedAsync(bool forceRefresh, CancellationToken ct)
+        private void EmitIncrementalChangesForReader(string accountId, WeComReader reader, bool emitEvents)
+        {
+            if (!_lastObservedMessageIdByAccount.TryGetValue(accountId, out long lastMsgId) || lastMsgId <= 0)
+            {
+                _lastObservedMessageIdByAccount[accountId] = reader.GetLatestMessageId();
+                CaptureGroupSnapshots(accountId, reader, emitDiffs: false);
+                return;
+            }
+
+            var newMsgs = reader.ReadMessagesAfter(lastMsgId, 200);
+            foreach (var m in newMsgs)
+            {
+                if (m.MessageId > lastMsgId) lastMsgId = m.MessageId;
+                if (emitEvents)
+                {
+                    EventDetected?.Invoke(new WeComEvent
+                    {
+                        EventKind = "message",
+                        AccountId = accountId,
+                        Message = m,
+                        ConversationId = m.ConversationId,
+                        RoomId = m.IsGroup ? m.PeerId : string.Empty
+                    });
+                }
+            }
+            _lastObservedMessageIdByAccount[accountId] = lastMsgId;
+            CaptureGroupSnapshots(accountId, reader, emitDiffs: emitEvents);
+        }
+
+        private Task<bool> LoadAllAccessibleAccountsUnlockedAsync(bool forceRefresh, bool emitEvents, CancellationToken ct)
         {
             return Task.Run(() =>
             {
+                bool anyUpdated = false;
                 var allDirs = WeComPaths.ListAccountDirs();
-                if (allDirs.Count == 0) return;
+                if (allDirs.Count == 0) return false;
 
                 var extractor = new WeComKeyExtractor();
                 var keys = extractor.ExtractForAccounts(allDirs, useCache: true, ct: ct);
@@ -578,7 +692,10 @@ namespace Client.Services.WeComDb
 
                     var reader = new WeComReader(cacheDir, dir.AccountId, dir.AccountPath);
                     UpsertSnapshot(dir, reader, isPrimary: false);
+                    EmitIncrementalChangesForReader(dir.AccountId, reader, emitEvents);
+                    anyUpdated = true;
                 }
+                return anyUpdated;
             }, ct);
         }
 
@@ -605,14 +722,20 @@ namespace Client.Services.WeComDb
             }
         }
 
-        private void CaptureGroupSnapshots(WeComReader reader, bool emitDiffs)
+        private void CaptureGroupSnapshots(string accountId, WeComReader reader, bool emitDiffs)
         {
+            if (!_lastGroupSnapshotsByAccount.TryGetValue(accountId, out var accountSnaps))
+            {
+                accountSnaps = new Dictionary<string, (string Name, HashSet<string> Members)>(StringComparer.OrdinalIgnoreCase);
+                _lastGroupSnapshotsByAccount[accountId] = accountSnaps;
+            }
+
             foreach (var grp in reader.Groups)
             {
                 var curMembers = grp.Members.Select(m => m.UserId).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 string curName = grp.DisplayName;
 
-                if (_lastGroupSnapshots.TryGetValue(grp.ConversationId, out var prev))
+                if (accountSnaps.TryGetValue(grp.ConversationId, out var prev))
                 {
                     if (emitDiffs)
                     {
@@ -659,7 +782,7 @@ namespace Client.Services.WeComDb
                     }
                 }
 
-                _lastGroupSnapshots[grp.ConversationId] = (curName, curMembers);
+                accountSnaps[grp.ConversationId] = (curName, curMembers);
             }
         }
 

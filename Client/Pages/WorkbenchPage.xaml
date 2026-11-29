@@ -177,7 +177,7 @@
                                 </StackPanel>
                             </Button>
 
-                            <!-- Section 3: 智美 IM 接口与协议文档 -->
+                            <!-- Section 3: 智美 IM 接口服务 -->
                             <Border Width="28" Height="1" Margin="0,4,0,2" Background="{StaticResource AppBorderBrush}" />
                             <TextBlock
                                 Margin="0,0,0,1"
@@ -192,22 +192,10 @@
                                 Click="RailNav_Click"
                                 Style="{StaticResource RailButtonStyle}"
                                 Tag="bridge"
-                                ToolTipService.ToolTip="智美 IM 接口服务（接口启动配置与本地上下行模拟测试系统）">
+                                ToolTipService.ToolTip="智美 IM 接口服务（个人微信 / 企业微信 License 绑定与双通道运行状态）">
                                 <StackPanel HorizontalAlignment="Center" Spacing="2">
                                     <FontIcon x:Name="RailBridgeIcon" FontSize="14.5" Glyph="&#xE968;" />
                                     <TextBlock x:Name="RailBridgeLabel" HorizontalAlignment="Center" FontSize="9.5" Text="接口服务" />
-                                </StackPanel>
-                            </Button>
-
-                            <Button
-                                x:Name="RailApiDocsButton"
-                                Click="RailNav_Click"
-                                Style="{StaticResource RailButtonStyle}"
-                                Tag="apidocs"
-                                ToolTipService.ToolTip="智美 IM 连接器接口协议文档速查">
-                                <StackPanel HorizontalAlignment="Center" Spacing="2">
-                                    <FontIcon x:Name="RailApiDocsIcon" FontSize="14.5" Glyph="&#xE8A5;" />
-                                    <TextBlock x:Name="RailApiDocsLabel" HorizontalAlignment="Center" FontSize="9.5" Text="接口文档" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>

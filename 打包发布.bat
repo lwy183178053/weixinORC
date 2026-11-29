@@ -8,6 +8,7 @@ set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 
 set "CLIENT_CSPROJ=%ROOT%\Client\Client.csproj"
+set "BUILD_INI=%ROOT%\build_config.ini"
 set "LAUNCHER_CS=%ROOT%\scripts\Launcher.cs"
 set "APP_ICON=%ROOT%\Client\Assets\AppIcon.ico"
 set "CSC_EXE=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -20,13 +21,27 @@ set "OUT_ZIP_TMP=%OUTPUT_DIR%\_release_pack.zip.tmp"
 set "ZIP_ROOT=智美工作台"
 
 echo ============================================================
-echo   智美工作台 - 单机免后端版一键打包脚本（清爽目录结构）
+echo   智美工作台 - 单机免后端版一键打包脚本（编译期写入机构授权）
+echo   配置文件: %BUILD_INI%
 echo   输出目录: %OUTPUT_DIR%
 echo     - 启动入口: %OUT_CLIENT%\智美工作台.exe
 echo     - 运行目录: %OUT_CLIENT%\app\
 echo     - 压缩包  : %OUT_ZIP%
 echo ============================================================
 echo.
+
+if not exist "%BUILD_INI%" (
+    echo [错误] 未找到编译期配置文件: %BUILD_INI%
+    echo        请先配置机构 License 与服务端地址后再打包。
+    if /i not "%~1"=="--no-pause" pause
+    exit /b 1
+)
+
+powershell -NoProfile -NonInteractive -Command "$p = '%BUILD_INI%'; $m = @{}; foreach ($l in [IO.File]::ReadAllLines($p,[Text.Encoding]::UTF8)) { $t=$l.Trim(); if ($t -and -not $t.StartsWith(';') -and -not $t.StartsWith('#') -and -not $t.StartsWith('[') -and $t.Contains('=')) { $i=$t.IndexOf('='); $m[$t.Substring(0,$i).Trim()]=$t.Substring($i+1).Trim() } }; $lic=$m['OrgLicense']; if ([string]::IsNullOrWhiteSpace($lic)) { Write-Host '[错误] build_config.ini 中的 OrgLicense 不能为空！'; exit 1 }; $mask = if ($lic.Length -gt 8) { $lic.Substring(0,4)+'****'+$lic.Substring($lic.Length-4) } else { $lic }; Write-Host ('  [编译注入] 所属机构 : ' + $m['OrgName']); Write-Host ('  [编译注入] 机构授权 : ' + $mask); Write-Host ('  [编译注入] WS 地址  : ' + $m['ImWsUrl']); Write-Host ('  [编译注入] HTTP地址 : ' + $m['ImHttpBaseUrl']); Write-Host ''"
+if errorlevel 1 (
+    if /i not "%~1"=="--no-pause" pause
+    exit /b 1
+)
 
 if not exist "%CLIENT_CSPROJ%" (
     echo [错误] 未找到客户端项目文件: %CLIENT_CSPROJ%
@@ -76,6 +91,7 @@ if errorlevel 1 (
 echo [2/3] 正在精简外语语言包、附带运行库并生成根目录启动器...
 del /s /q "%STAGE_APP%\*.pdb" >nul 2>&1
 del /q "%STAGE_APP%\config.json" >nul 2>&1
+del /q "%STAGE_APP%\org_preset.json" >nul 2>&1
 del /q "%STAGE_APP%\settings.json" >nul 2>&1
 
 powershell -NoProfile -Command "$appDir = $env:STAGE_APP; $removed = 0; Get-ChildItem -LiteralPath $appDir -Directory | Where-Object { $_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]+)+$' -and $_.Name -notin @('zh-CN','en-US','en-us') } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $removed++ }; Write-Host ('[完成] 已精简冗余外语语言目录: ' + $removed + ' 个（仅保留 zh-CN / en-us）'); $crt = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio','C:\Program Files (x86)\Microsoft Visual Studio' -Recurse -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch 'onecore|spectre' } | Sort-Object FullName -Descending | Select-Object -First 1; if ($crt) { foreach ($f in @('vcruntime140.dll','vcruntime140_1.dll','vcruntime140_threads.dll','msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll')) { $src = Join-Path $crt.FullName $f; if (Test-Path $src) { Copy-Item $src $appDir -Force } }; Write-Host ('[完成] 已附带 App-Local VC++ 运行库: ' + $crt.FullName) }"
@@ -97,7 +113,7 @@ if exist "%CSC_EXE%" if exist "%LAUNCHER_CS%" (
     echo [警告] 未找到 csc.exe 或 Launcher.cs，将跳过根目录启动器生成。
 )
 
-powershell -NoProfile -Command "$lines = @('智美员工工作台（单机免后端版）','========================================','1. 双击本目录的「智美工作台.exe」即可直接启动软件（所有运行库与资源已统一收纳在 app 文件夹内，请勿删除或移动 app 目录）。','2. 如需监控或发送个人微信 / 企业微信消息，请先在电脑上登录对应的客户端。','3. 首次启动会自动加载内置虚拟声卡用于个人微信原生语音条发送（不改变电脑原扬声器与麦克风）。','4. 如需连接智美 IM，请在左侧「接口 → 接口服务」填写授权配置，或直接切换至「模拟测试系统」进行本地上下行联调。'); [System.IO.File]::WriteAllText((Join-Path $env:STAGE_ROOT '使用说明.txt'), ($lines -join [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))"
+powershell -NoProfile -Command "$lines = @('智美员工工作台（单机免后端版）','========================================','1. 双击本目录的「智美工作台.exe」即可直接启动软件（所有运行库与资源已统一收纳在 app 文件夹内，请勿删除或移动 app 目录）。','2. 机构授权已在编译打包阶段内置；首次启动后会自动进入左侧「接口 → 接口服务」，请先登录电脑版个人微信和/或企业微信，再填入对应的个人 License 完成绑定即可使用。','3. 首次启动会自动加载内置虚拟声卡用于个人微信原生语音条发送（不改变电脑原扬声器与麦克风）。'); [System.IO.File]::WriteAllText((Join-Path $env:STAGE_ROOT '使用说明.txt'), ($lines -join [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))"
 
 if exist "%OUT_CLIENT%" (
     rmdir /s /q "%OUT_CLIENT%"

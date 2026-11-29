@@ -1,0 +1,1097 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>智美 IM 模拟服务端 · 联调控制台</title>
+<style>
+  :root {
+    --bg: #f4f6fb;
+    --surface: #ffffff;
+    --surface-alt: #f8fafc;
+    --sidebar: #111827;
+    --sidebar-hover: #1f2937;
+    --sidebar-active: #6d28d9;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --brand: #7c3aed;
+    --brand-soft: #f3e8ff;
+    --green: #059669;
+    --green-soft: #d1fae5;
+    --blue: #2563eb;
+    --blue-soft: #dbeafe;
+    --amber: #d97706;
+    --amber-soft: #fef3c7;
+    --red: #dc2626;
+    --red-soft: #fee2e2;
+    --radius: 12px;
+    --mono: "Cascadia Code", Consolas, ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; font-family: "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); font-size: 13.5px; }
+  .layout { display: flex; height: 100vh; overflow: hidden; }
+
+  /* Left Sidebar */
+  .sidebar { width: 238px; flex-shrink: 0; background: var(--sidebar); color: #e5e7eb; display: flex; flex-direction: column; }
+  .brand { padding: 20px 18px 16px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+  .brand-title { font-size: 15.5px; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 9px; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: #10b981; box-shadow: 0 0 0 4px rgba(16,185,129,.22); }
+  .brand-sub { font-size: 11.5px; color: #9ca3af; margin-top: 4px; }
+  .nav { padding: 12px 10px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  .nav-group { font-size: 10.5px; color: #6b7280; letter-spacing: .06em; padding: 10px 10px 4px; text-transform: uppercase; }
+  .nav-btn { width: 100%; border: 0; background: transparent; color: #d1d5db; padding: 10px 12px; border-radius: 9px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; font-size: 13px; text-align: left; transition: background .15s, color .15s; }
+  .nav-btn:hover { background: var(--sidebar-hover); color: #fff; }
+  .nav-btn.active { background: var(--sidebar-active); color: #fff; font-weight: 600; }
+  .nav-left { display: flex; align-items: center; gap: 9px; }
+  .nav-badge { font-size: 11px; padding: 1px 7px; border-radius: 10px; background: rgba(255,255,255,.14); color: #fff; font-weight: 600; }
+  .sidebar-footer { padding: 12px 14px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 11.5px; color: #9ca3af; }
+  .mono-pill { font-family: var(--mono); font-size: 11px; background: rgba(255,255,255,.08); padding: 4px 7px; border-radius: 6px; color: #e5e7eb; display: block; margin-top: 5px; word-break: break-all; }
+
+  /* Main Area */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .topbar { height: 56px; background: var(--surface); border-bottom: 1px solid var(--border); padding: 0 24px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
+  .topbar-title { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .topbar-actions { display: flex; align-items: center; gap: 10px; }
+  .content { flex: 1; overflow-y: auto; padding: 20px 24px 36px; }
+  .page { display: none; max-width: 1260px; margin: 0 auto; }
+  .page.active { display: block; }
+
+  /* Cards & Grids */
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 1080px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(15,23,42,.03); }
+  .card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .card-title { font-size: 14.5px; font-weight: 700; margin: 0; }
+  .card-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 26px; font-weight: 800; margin-top: 6px; letter-spacing: -.02em; }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+
+  /* Forms & Buttons */
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 160px; }
+  .field label { font-size: 12px; font-weight: 600; color: #334155; }
+  input[type="text"], input[type="url"], select, textarea {
+    width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 11px; font-size: 13px; background: #fff; color: var(--text); font-family: inherit; outline: none;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(124,58,237,.12); }
+  textarea { min-height: 78px; resize: vertical; }
+  .btn { border: 1px solid transparent; border-radius: 8px; padding: 8px 14px; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: .12s; white-space: nowrap; }
+  .btn-primary { background: var(--brand); color: #fff; }
+  .btn-primary:hover { background: #6d28d9; }
+  .btn-outline { background: #fff; border-color: #cbd5e1; color: #1e293b; }
+  .btn-outline:hover { background: var(--surface-alt); border-color: #94a3b8; }
+  .btn-green { background: var(--green); color: #fff; }
+  .btn-green:hover { background: #047857; }
+  .btn-danger { background: #fff; border-color: #fecaca; color: var(--red); }
+  .btn-danger:hover { background: var(--red-soft); }
+  .btn-sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+
+  /* Badges & Tables */
+  .badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
+  .b-green { background: var(--green-soft); color: var(--green); }
+  .b-blue { background: var(--blue-soft); color: var(--blue); }
+  .b-purple { background: var(--brand-soft); color: var(--brand); }
+  .b-amber { background: var(--amber-soft); color: var(--amber); }
+  .b-red { background: var(--red-soft); color: var(--red); }
+  .b-gray { background: #e2e8f0; color: #475569; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 11.5px; font-weight: 700; color: var(--muted); background: var(--surface-alt); }
+  tr:last-child td { border-bottom: 0; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .code-block { background: #0f172a; color: #e2e8f0; padding: 12px 14px; border-radius: 9px; font-family: var(--mono); font-size: 12px; overflow-x: auto; white-space: pre; line-height: 1.55; margin: 8px 0 0; }
+
+  /* Tabs inside pages */
+  .subtabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 14px; padding-bottom: 8px; flex-wrap: wrap; }
+  .subtab { border: 0; background: transparent; padding: 6px 12px; border-radius: 7px; font-size: 12.5px; font-weight: 600; color: var(--muted); cursor: pointer; }
+  .subtab.active { background: var(--brand-soft); color: var(--brand); }
+  .subpanel { display: none; }
+  .subpanel.active { display: block; }
+
+  /* Messages & Media */
+  .msg-item { border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px; margin-bottom: 9px; background: var(--surface-alt); }
+  .msg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+  .msg-body { font-size: 13px; line-height: 1.5; word-break: break-word; }
+  .msg-img { max-width: 240px; max-height: 180px; border-radius: 8px; border: 1px solid var(--border); margin-top: 6px; display: block; }
+  .avatar-sm { width: 28px; height: 28px; border-radius: 7px; object-fit: cover; border: 1px solid var(--border); vertical-align: middle; margin-right: 6px; }
+  .empty { text-align: center; padding: 34px 16px; color: var(--muted); font-size: 13px; }
+  .hint-box { background: #f5f3ff; border: 1px solid #ddd6fe; border-radius: 10px; padding: 12px 14px; font-size: 12.5px; color: #4c1d95; line-height: 1.6; }
+
+  /* Master-Detail Organization -> Personal License Hierarchy */
+  .org-split { display: grid; grid-template-columns: 316px minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 1020px) { .org-split { grid-template-columns: 1fr; } }
+  .org-list { display: flex; flex-direction: column; gap: 8px; max-height: calc(100vh - 220px); overflow-y: auto; padding-right: 2px; }
+  .org-item { border: 1px solid var(--border); border-radius: 10px; padding: 12px 13px; background: var(--surface); cursor: pointer; transition: border-color .14s, background .14s, box-shadow .14s; }
+  .org-item:hover { border-color: #c4b5fd; background: #faf7ff; }
+  .org-item.active { border-color: var(--brand); background: var(--brand-soft); box-shadow: 0 0 0 2px rgba(124,58,237,.12); }
+  .org-item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .org-item-name { font-weight: 700; font-size: 13.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .org-item-key { font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+  .org-item-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); margin-top: 7px; }
+  .pill-filters { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pill-btn { border: 1px solid var(--border); background: #fff; color: var(--muted); padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+  .pill-btn.active { background: var(--brand); border-color: var(--brand); color: #fff; }
+  .create-org-box { background: var(--surface-alt); border: 1px dashed #c4b5fd; border-radius: 10px; padding: 12px; margin-bottom: 12px; display: none; }
+  .create-org-box.open { display: block; }
+
+  /* Toast */
+  #toast { position: fixed; top: 18px; right: 24px; z-index: 9999; padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 600; box-shadow: 0 10px 25px rgba(15,23,42,.18); display: none; }
+  #toast.ok { background: #065f46; color: #fff; }
+  #toast.err { background: #991b1b; color: #fff; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <!-- Left Sidebar -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-title"><span class="brand-dot"></span>智美 IM 模拟服务端</div>
+      <div class="brand-sub">独立 Go 联调后端 · 双通道 License</div>
+    </div>
+    <nav class="nav">
+      <div class="nav-group">运行中心</div>
+      <button class="nav-btn active" data-page="overview"><span class="nav-left">📊 概览仪表盘</span><span class="nav-badge" id="badge-online">0 在线</span></button>
+      <div class="nav-group">层级授权管理</div>
+      <button class="nav-btn" data-page="orgs"><span class="nav-left">🏢 机构与 License</span><span class="nav-badge" id="badge-orgs">0</span></button>
+      <div class="nav-group">上下行联调</div>
+      <button class="nav-btn" data-page="downlink"><span class="nav-left">🚀 下行指令测试</span></button>
+      <button class="nav-btn" data-page="uplink"><span class="nav-left">📥 上行消息与档案</span><span class="nav-badge" id="badge-msgs">0</span></button>
+      <div class="nav-group">开发参考</div>
+      <button class="nav-btn" data-page="docs"><span class="nav-left">📘 协议接口文档</span></button>
+    </nav>
+    <div class="sidebar-footer">
+      <div>WebSocket 接入点</div>
+      <span class="mono-pill" id="sb-ws-url">ws://127.0.0.1:18080/platform/ws</span>
+    </div>
+  </aside>
+
+  <!-- Main Content -->
+  <div class="main">
+    <header class="topbar">
+      <div class="topbar-title" id="topbar-title">概览仪表盘</div>
+      <div class="topbar-actions">
+        <span class="badge b-green" id="top-conn-pill">服务端运行中</span>
+        <button class="btn btn-outline btn-sm" onclick="refreshAll(true)">刷新数据</button>
+        <button class="btn btn-danger btn-sm" onclick="clearLogs()">清空日志</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- 1. Overview -->
+      <section class="page active" id="page-overview">
+        <div class="grid-4">
+          <div class="card"><div class="kpi-label">已签发机构 License</div><div class="kpi-val" id="kpi-orgs">0</div><div class="kpi-sub">编译期写入 build_config.ini</div></div>
+          <div class="card"><div class="kpi-label">个人 License 总数</div><div class="kpi-val" id="kpi-lics">0</div><div class="kpi-sub" id="kpi-lics-sub">已绑定 0 · 未绑定 0</div></div>
+          <div class="card"><div class="kpi-label">当前在线通道</div><div class="kpi-val" id="kpi-online" style="color:var(--green)">0</div><div class="kpi-sub">单机可同时挂个微 + 企微</div></div>
+          <div class="card"><div class="kpi-label">消息 / 联系人 / 群</div><div class="kpi-val" id="kpi-data">0</div><div class="kpi-sub" id="kpi-data-sub">0 联系人 · 0 群</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div><h3 class="card-title">当前在线连接器通道</h3><div class="card-sub">客户端成功绑定个人 License 后自动建立 WebSocket 通道</div></div>
+          </div>
+          <div id="overview-sessions"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-hdr"><h3 class="card-title">快速联调流程（3 步走通）</h3></div>
+            <div class="hint-box">
+              <b>第 1 步（先建机构，编译写入客户端）：</b>在左侧「机构与 License」创建（或选中默认）机构，复制其 <code>build_config.ini</code> 片段到项目根目录后执行 <code>启动客户端.bat --rebuild</code> 或 <code>打包发布.bat</code>。<br/><br/>
+              <b>第 2 步（在机构下签发并绑定个人 License）：</b>在选中机构右侧直接签发隶属于该机构的个人 License，确保电脑已登录微信/企微，在客户端「接口服务」对应槽位粘贴并启用（新证弹窗确认后永久绑定，旧证校验账号一致后直连）。<br/><br/>
+              <b>第 3 步（双向收发测试）：</b>在「下行指令测试」向在线通道发文字/图片/语音/群 @ 或同步指令，在「上行消息与档案」查看客户端实时上报与回执。
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-hdr"><h3 class="card-title">最近系统与协议事件</h3></div>
+            <div id="overview-events" style="max-height:240px;overflow-y:auto;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Unified Hierarchy: Organization -> Child Personal Licenses -->
+      <section class="page" id="page-orgs">
+        <div class="org-split">
+          <!-- Left Master: Organizations -->
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-hdr" style="margin-bottom:10px;">
+              <div>
+                <h3 class="card-title">① 机构列表</h3>
+                <div class="card-sub">先创建机构，再点选机构管理下属个人 License</div>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btn-toggle-create-org" onclick="toggleCreateOrgBox()">+ 新建机构</button>
+            </div>
+
+            <div class="create-org-box" id="create-org-box">
+              <div style="font-size:12.5px;font-weight:700;margin-bottom:8px;color:#4c1d95;">创建新机构（生成机构 License）</div>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <div class="field"><label>机构名称</label><input type="text" id="org-name" placeholder="例如：智美华东旗舰院" /></div>
+                <div class="field"><label>机构 License（留空自动生成）</label><input type="text" id="org-custom-key" placeholder="如 ORG_EAST_2026" /></div>
+                <div class="field"><label>备注（可选）</label><input type="text" id="org-note" placeholder="交付批次 / 测试用途" /></div>
+                <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:2px;">
+                  <button class="btn btn-outline btn-sm" onclick="toggleCreateOrgBox(false)">取消</button>
+                  <button class="btn btn-primary btn-sm" onclick="createOrg()">确认创建</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="org-list" id="orgs-master-list"></div>
+          </div>
+
+          <!-- Right Detail: Selected Organization + Its Child Personal Licenses -->
+          <div id="org-detail-root">
+            <div class="card" id="org-empty-placeholder" style="display:none;">
+              <div class="empty">当前还没有任何机构。请先点击左侧 <b>「+ 新建机构」</b> 创建机构，随后即可在该机构下签发个人 License。</div>
+            </div>
+
+            <div id="org-detail-content">
+              <!-- Selected Org Overview & build_config.ini -->
+              <div class="card">
+                <div class="card-hdr" style="margin-bottom:10px;align-items:flex-start;">
+                  <div>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <h3 class="card-title" id="detail-org-name" style="font-size:16px;">-</h3>
+                      <span id="detail-org-badge"></span>
+                    </div>
+                    <div class="card-sub" id="detail-org-note" style="margin-top:4px;"></div>
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;">
+                      <span style="font-size:12px;color:var(--muted);">机构 License：</span>
+                      <code class="mono" id="detail-org-key" style="background:var(--surface-alt);border:1px solid var(--border);padding:3px 8px;border-radius:6px;font-weight:700;">-</code>
+                      <span class="mono" id="detail-org-created" style="font-size:11.5px;color:var(--muted);"></span>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
+                    <button class="btn btn-outline btn-sm" onclick="copySelectedOrgKey()">复制机构 Key</button>
+                    <button class="btn btn-primary btn-sm" id="btn-toggle-ini" onclick="toggleIniSnippet()">展开 build_config.ini</button>
+                    <button class="btn btn-outline btn-sm" id="btn-toggle-org-state" onclick="toggleSelectedOrgDisabled()">停用</button>
+                    <button class="btn btn-danger btn-sm" onclick="deleteSelectedOrg()">删除机构</button>
+                  </div>
+                </div>
+
+                <div id="ini-preview-wrap" style="display:none;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                    <div style="font-size:12px;color:var(--muted);">覆盖项目根目录 <b>build_config.ini</b> 后运行 <code>启动客户端.bat --rebuild</code> 或 <code>打包发布.bat</code> 即可固化该机构授权：</div>
+                    <button class="btn btn-primary btn-sm" onclick="copyText(document.getElementById('ini-preview').textContent, '已复制 build_config.ini 内容')">复制配置</button>
+                  </div>
+                  <pre class="code-block" id="ini-preview"></pre>
+                </div>
+              </div>
+
+              <!-- Issue Child Personal License under Selected Org -->
+              <div class="card">
+                <div class="card-hdr" style="margin-bottom:10px;">
+                  <div>
+                    <h3 class="card-title" id="issue-lic-title">② 在当前机构下签发个人 License</h3>
+                    <div class="card-sub">个人 License 隶属于当前机构；首次激活后永久绑定 1 个个人微信或 1 个企业微信，无法改绑或跨机构使用</div>
+                  </div>
+                </div>
+                <div id="org-disabled-warn" class="hint-box" style="display:none;margin-bottom:10px;background:var(--red-soft);border-color:#fecaca;color:var(--red);">
+                  当前机构处于停用状态，其下属所有个人 License 均会被客户端鉴权拦截，请先启用该机构。
+                </div>
+                <div class="row">
+                  <div class="field"><label>员工 / 坐席标签</label><input type="text" id="lic-label" placeholder="例如：客服小李-个微" /></div>
+                  <div class="field"><label>自定义个人 License（留空自动生成）</label><input type="text" id="lic-custom-key" placeholder="留空自动生成 LIC_xxxx" /></div>
+                  <button class="btn btn-primary" id="btn-issue-one" onclick="createLicense(1)">签发个人 License</button>
+                  <button class="btn btn-outline" id="btn-issue-two" onclick="createLicense(2)" title="一键在该机构下生成 2 张未绑定 License，便于直接测试个微 + 企微双通道">一键生成 2 张</button>
+                </div>
+              </div>
+
+              <!-- Child Personal Licenses Ledger of Selected Org -->
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-hdr">
+                  <div>
+                    <h3 class="card-title" id="child-lics-title">下属个人 License 台账</h3>
+                    <div class="card-sub" id="child-lics-sub">仅展示隶属于当前选中机构的个人 License</div>
+                  </div>
+                  <div class="pill-filters" id="lic-filter-bar">
+                    <button class="pill-btn active" data-filter="all" onclick="setLicFilter('all')">全部</button>
+                    <button class="pill-btn" data-filter="unbound" onclick="setLicFilter('unbound')">未使用</button>
+                    <button class="pill-btn" data-filter="wechat" onclick="setLicFilter('wechat')">已绑个微</button>
+                    <button class="pill-btn" data-filter="wechat_work" onclick="setLicFilter('wechat_work')">已绑企微</button>
+                    <button class="pill-btn" data-filter="online" onclick="setLicFilter('online')">在线</button>
+                  </div>
+                </div>
+                <div style="overflow-x:auto;">
+                  <table>
+                    <thead><tr><th>坐席 / 账号 ID</th><th>个人 License</th><th>绑定平台与微信账号</th><th>状态</th><th>操作</th></tr></thead>
+                    <tbody id="lics-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. Downlink Tester -->
+      <section class="page" id="page-downlink">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-hdr">
+              <div><h3 class="card-title">发送下行消息（IM → 客户端 → 微信/企微）</h3><div class="card-sub">个人微信支持文本/图片/原生语音/文件；企业微信支持文本/图片/文件/群 @</div></div>
+            </div>
+
+            <div class="field" style="margin-bottom:10px;">
+              <label>选择在线通道（个微 / 企微）</label>
+              <select id="dl-session" onchange="onDownlinkSessionChange()"></select>
+            </div>
+            <div id="dl-cap-hint" class="hint-box" style="margin-bottom:12px;padding:8px 11px;">请选择一个已在线的连接器通道</div>
+
+            <div class="row" style="margin-bottom:10px;">
+              <div class="field" style="max-width:140px;">
+                <label>会话类型</label>
+                <select id="dl-target-type" onchange="refreshTargetPicker()">
+                  <option value="person">私聊 (person)</option>
+                  <option value="group">群聊 (group)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>目标标识 external_id（支持姓名/群名或原生 ID）</label>
+                <input type="text" id="dl-external-id" placeholder="如：测试用群 / 张女士 / wxid_xxx" />
+              </div>
+            </div>
+
+            <div class="field" style="margin-bottom:10px;">
+              <label>快捷选择已同步的联系人 / 群聊</label>
+              <select id="dl-quick-target" onchange="if(this.value) document.getElementById('dl-external-id').value=this.value;"></select>
+            </div>
+
+            <div class="row" style="margin-bottom:10px;">
+              <div class="field" style="max-width:170px;">
+                <label>消息类型</label>
+                <select id="dl-content-type" onchange="onContentTypeChange()">
+                  <option value="text">文本 (text)</option>
+                  <option value="image">图片 (image)</option>
+                  <option value="audio">语音 (audio · 仅个微)</option>
+                  <option value="file">文件 (file)</option>
+                </select>
+              </div>
+              <div class="field" id="dl-at-wrap">
+                <label>群 @ 成员（逗号分隔，@所有人填 notify@all）</label>
+                <input type="text" id="dl-at-list" placeholder="如：张三,李四 或 notify@all" />
+              </div>
+            </div>
+
+            <!-- Media Helper Strip -->
+            <div id="dl-media-tools" style="display:none;margin-bottom:10px;padding:10px 12px;border:1px dashed #cbd5e1;border-radius:9px;background:var(--surface-alt);">
+              <div style="font-size:12px;font-weight:600;margin-bottom:8px;">快速准备测试媒体文件（自动上传至 /files/upload 并填入下方 URL）</div>
+              <div class="row" style="align-items:center;">
+                <input type="file" id="dl-file-input" style="max-width:230px;font-size:12px;" />
+                <button class="btn btn-outline btn-sm" onclick="uploadSelectedMedia()">上传所选文件</button>
+                <button class="btn btn-outline btn-sm" onclick="generateSample('image')">一键生成测试图片</button>
+                <button class="btn btn-outline btn-sm" onclick="generateSample('audio')">一键生成测试语音</button>
+                <button class="btn btn-outline btn-sm" id="btn-mic-rec" onclick="toggleBrowserMic()">🎤 麦克风录 WAV</button>
+              </div>
+              <div id="dl-media-preview" style="margin-top:8px;"></div>
+            </div>
+
+            <div class="field" style="margin-bottom:12px;">
+              <label id="dl-content-label">消息文本内容</label>
+              <textarea id="dl-content" placeholder="输入要发送给客户的文字内容..."></textarea>
+            </div>
+
+            <button class="btn btn-primary" onclick="sendDownlink()">发送下行指令</button>
+          </div>
+
+          <div>
+            <div class="card">
+              <div class="card-hdr">
+                <div><h3 class="card-title">系统同步指令下发</h3><div class="card-sub">触发客户端主动上报账号资料、联系人、群列表、群详情与群成员</div></div>
+              </div>
+              <div class="row" style="margin-bottom:10px;">
+                <button class="btn btn-outline btn-sm" onclick="sendCmd('sync_account_profile')">同步账号资料</button>
+                <button class="btn btn-outline btn-sm" onclick="sendCmd('sync_contacts')">同步联系人</button>
+                <button class="btn btn-outline btn-sm" onclick="sendCmd('sync_group_list')">同步群列表</button>
+              </div>
+              <div class="row">
+                <div class="field"><label>指定群 ID（用于查群详情 / 群成员）</label><input type="text" id="cmd-group-id" placeholder="如：12345@chatroom 或群名" /></div>
+                <button class="btn btn-outline btn-sm" onclick="sendCmd('get_group_info')">获取群详情</button>
+                <button class="btn btn-outline btn-sm" onclick="sendCmd('sync_group_members')">同步群成员</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-hdr"><h3 class="card-title">最近下行发送与回执</h3></div>
+              <div id="dl-history" style="max-height:390px;overflow-y:auto;"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. Uplink & Archives -->
+      <section class="page" id="page-uplink">
+        <div class="card">
+          <div class="subtabs">
+            <button class="subtab active" data-sub="sub-msgs">上行/下行消息流</button>
+            <button class="subtab" data-sub="sub-contacts">联系人档案</button>
+            <button class="subtab" data-sub="sub-groups">群聊与成员</button>
+            <button class="subtab" data-sub="sub-files">已上传媒体文件</button>
+            <button class="subtab" data-sub="sub-events">全量事件日志</button>
+          </div>
+
+          <div class="subpanel active" id="sub-msgs"><div id="uplink-msgs"></div></div>
+          <div class="subpanel" id="sub-contacts">
+            <div style="overflow-x:auto;"><table><thead><tr><th>平台</th><th>external_id</th><th>昵称 / 备注</th><th>微信号 / 手机</th><th>更新时间</th></tr></thead><tbody id="contacts-tbody"></tbody></table></div>
+          </div>
+          <div class="subpanel" id="sub-groups"><div id="groups-list"></div></div>
+          <div class="subpanel" id="sub-files">
+            <div style="overflow-x:auto;"><table><thead><tr><th>文件名</th><th>类别</th><th>大小</th><th>访问 URL</th><th>预览</th></tr></thead><tbody id="files-tbody"></tbody></table></div>
+          </div>
+          <div class="subpanel" id="sub-events"><div id="all-events"></div></div>
+        </div>
+      </section>
+
+      <!-- 6. Protocol Docs -->
+      <section class="page" id="page-docs">
+        <div class="card">
+          <div class="card-hdr"><div><h3 class="card-title">1. 两级 License 查询与首次永久绑定接口（HTTP · 联调契约）</h3><div class="card-sub">客户端在建立 WebSocket 前调用；甲方提供正式路径与字段后，仅需替换客户端 ZhimeiLicenseClient 适配层</div></div></div>
+          <p><b>① 查询个人 License 绑定状态：</b><code>POST /api/v1/license/status</code></p>
+          <pre class="code-block">// Request
+{
+  "org_license": "ORG_ZHIMEI_TEST_2026",
+  "personal_license": "LIC_WX_DEMO_0001"
+}
+
+// Response
+{
+  "success": true,
+  "error_code": 0,
+  "org_name": "智美测试机构",
+  "third_account_id": 1001,
+  "bound": false,              // false=未使用（客户端弹确认后绑定）；true=已绑定（校验账号匹配）
+  "platform": "",              // "wechat" | "wechat_work"
+  "bound_user_id": "",         // 已绑定的 wx_id 或 企微 user_id
+  "bound_display_name": ""
+}</pre>
+          <p style="margin-top:14px;"><b>② 首次永久绑定（已绑定则返回 2005/2006 拒绝改绑）：</b><code>POST /api/v1/license/bind</code></p>
+          <pre class="code-block">// Request
+{
+  "org_license": "ORG_ZHIMEI_TEST_2026",
+  "personal_license": "LIC_WX_DEMO_0001",
+  "platform": "wechat",
+  "third_party_user_id": "wxid_example",
+  "display_name": "张三",
+  "avatar_url": "http://127.0.0.1:18080/files/f_xxx.jpg"
+}</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr"><div><h3 class="card-title">2. WebSocket 认证、心跳与业务帧协议（对齐甲方文档 3.1 – 3.8）</h3><div class="card-sub">单台电脑支持个人微信与企业微信两条独立 WebSocket 通道同时在线</div></div></div>
+          <p><b>接入地址：</b><code>ws://&lt;host&gt;/platform/ws?org_license=...&amp;third_account_id=...&amp;connector_key=...&amp;third_party_user_id=...&amp;platform=wechat|wechat_work&amp;version=1.3.0&amp;connector_type=windows&amp;connector_instance_id=...</code></p>
+          <table style="margin-top:10px;">
+            <thead><tr><th>帧类型 type</th><th>方向</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">auth_success / auth_failed</td><td>S → C</td><td>认证结果；错误码：2001 机构无效、2002 停用/账号错、2003 Key 无效、2005 平台不匹配、2006 绑定账号不一致、2007 未取到账号、2008 被新实例替换</td></tr>
+              <tr><td class="mono">ping / pong</td><td>双向</td><td>每 30 秒心跳保活，携带 <code>third_party_user_id</code></td></tr>
+              <tr><td class="mono">message</td><td>双向</td><td>上行客户/人工消息（服务端回 <code>message_sent</code>）；下行发送指令（客户端回 <code>message_connector_sent</code> / <code>message_connector_failed</code>）</td></tr>
+              <tr><td class="mono">contact_update</td><td>C → S</td><td>同步好友/客户资料（昵称、备注、描述、头像、手机、性别等）</td></tr>
+              <tr><td class="mono">platform_event</td><td>C → S</td><td><code>wechat_ready_changed</code>、<code>account_profile_sync_result</code>、<code>group_list_sync_result</code>、<code>group_info_result</code>、<code>group_members_sync_result</code> 等</td></tr>
+              <tr><td class="mono">sync_contacts / sync_group_list / get_group_info / sync_group_members / sync_account_profile</td><td>S → C</td><td>服务端主动触发客户端上报对应档案快照</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr"><h3 class="card-title">3. 媒体文件上传与下载（对齐甲方文档 4.1 &amp; 5.1）</h3></div>
+          <p><b>上行媒体转存：</b><code>POST /files/upload</code>（<code>multipart/form-data</code>，字段名 <code>file</code>，上限 10 MB）→ 返回 <code>{ success, file_id, file_url, original_filename, file_size, file_category, mime_type }</code>。</p>
+          <p><b>下行媒体下载：</b>客户端收到 <code>content_type=image/audio/file/video</code> 下行指令时，<code>GET</code> 下载 <code>content</code>（或 <code>content_attributes.file_url</code>）落盘临时文件后投递到微信/企微，再回传发送回执。</p>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+let state = { orgs: [], licenses: [], sessions: [], messages: [], contacts: [], groups: [], files: [], events: [], server_http_base: '', server_ws_url: '' };
+let currentPage = 'overview';
+let selectedOrgLicense = '';
+let licFilter = 'all';
+let iniSnippetOpen = false;
+let recCtx = null, recStream = null, recProc = null, recChunks = [], isRecording = false;
+
+const pageTitles = {
+  overview: '概览仪表盘',
+  orgs: '机构与下属个人 License 管理',
+  downlink: '下行指令测试台',
+  uplink: '上行消息与档案中心',
+  docs: '协议接口文档'
+};
+
+document.querySelectorAll('.nav-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    currentPage = btn.dataset.page;
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + currentPage));
+    document.getElementById('topbar-title').textContent = pageTitles[currentPage] || '';
+  });
+});
+
+document.querySelectorAll('.subtab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.subtab').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.subpanel').forEach(p => p.classList.toggle('active', p.id === btn.dataset.sub));
+  });
+});
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = isErr ? 'err' : 'ok';
+  el.style.display = 'block';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.style.display = 'none', 2800);
+}
+
+async function copyText(text, label = '已复制到剪贴板') {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(label);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    toast(label);
+  }
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function platBadge(p) {
+  if (p === 'wechat') return '<span class="badge b-green">个人微信</span>';
+  if (p === 'wechat_work') return '<span class="badge b-blue">企业微信</span>';
+  return '<span class="badge b-gray">未绑定</span>';
+}
+
+async function api(url, body) {
+  const res = await fetch(url, body ? {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  } : undefined);
+  return await res.json();
+}
+
+async function refreshAll(manual = false) {
+  try {
+    state = await api('/admin/api/overview');
+    renderAll();
+    if (manual) toast('数据已刷新');
+  } catch (e) {
+    if (manual) toast('刷新失败：' + e.message, true);
+  }
+}
+
+function renderAll() {
+  document.getElementById('sb-ws-url').textContent = state.server_ws_url || 'ws://127.0.0.1:18080/platform/ws';
+  const orgs = state.orgs || [];
+  const lics = state.licenses || [];
+  const sessions = state.sessions || [];
+  const msgs = state.messages || [];
+  const contacts = state.contacts || [];
+  const groups = state.groups || [];
+  const files = state.files || [];
+  const events = state.events || [];
+
+  const boundCount = lics.filter(l => l.bound).length;
+  document.getElementById('badge-online').textContent = sessions.length + ' 在线';
+  document.getElementById('badge-orgs').textContent = `${orgs.length} / ${lics.length}`;
+  document.getElementById('badge-msgs').textContent = msgs.length;
+
+  document.getElementById('kpi-orgs').textContent = orgs.length;
+  document.getElementById('kpi-lics').textContent = lics.length;
+  document.getElementById('kpi-lics-sub').textContent = `已绑定 ${boundCount} · 未绑定 ${lics.length - boundCount}`;
+  document.getElementById('kpi-online').textContent = sessions.length;
+  document.getElementById('kpi-data').textContent = msgs.length;
+  document.getElementById('kpi-data-sub').textContent = `${contacts.length} 联系人 · ${groups.length} 群`;
+
+  // Overview Sessions
+  const sessEl = document.getElementById('overview-sessions');
+  if (sessions.length === 0) {
+    sessEl.innerHTML = '<div class="empty">当前暂无连接器在线。请启动客户端并在「接口服务」填入个人 License 完成绑定与连接。</div>';
+  } else {
+    sessEl.innerHTML = '<table><thead><tr><th>平台</th><th>绑定账号</th><th>个人 License / 账号 ID</th><th>所属机构</th><th>就绪状态</th><th>最近心跳</th></tr></thead><tbody>' +
+      sessions.map(s => `<tr>
+        <td>${platBadge(s.platform)}</td>
+        <td>${s.avatar_url ? `<img class="avatar-sm" src="${esc(s.avatar_url)}">` : ''}<b>${esc(s.display_name || s.user_id)}</b><div class="mono" style="color:var(--muted);font-size:11px;">${esc(s.user_id)}</div></td>
+        <td><span class="mono">${esc(s.personal_license)}</span><div style="font-size:11px;color:var(--muted);">${esc(s.license_label)} · #${s.third_account_id}</div></td>
+        <td>${esc(s.org_name || s.org_license)}</td>
+        <td>${s.wechat_ready ? '<span class="badge b-green">就绪可发</span>' : `<span class="badge b-amber">未就绪 ${esc(s.ready_reason)}</span>`}</td>
+        <td class="mono">${esc(s.last_heartbeat_at)}</td>
+      </tr>`).join('') + '</tbody></table>';
+  }
+
+  // Overview Recent Events
+  document.getElementById('overview-events').innerHTML = renderEventsHtml(events.slice(0, 20));
+
+  // Unified Master-Detail: Orgs -> Child Personal Licenses
+  const onlineSet = new Set(sessions.map(s => s.personal_license));
+  if (!selectedOrgLicense || !orgs.some(o => o.org_license === selectedOrgLicense)) {
+    selectedOrgLicense = orgs.length > 0 ? orgs[0].org_license : '';
+  }
+
+  const masterEl = document.getElementById('orgs-master-list');
+  if (orgs.length === 0) {
+    masterEl.innerHTML = '<div class="empty" style="padding:20px 10px;">暂无机构，点击上方「+ 新建机构」</div>';
+  } else {
+    masterEl.innerHTML = orgs.map(o => {
+      const childLics = lics.filter(l => l.org_license === o.org_license);
+      const childBound = childLics.filter(l => l.bound).length;
+      const childOnline = childLics.filter(l => onlineSet.has(l.personal_license)).length;
+      const activeCls = o.org_license === selectedOrgLicense ? ' active' : '';
+      return `<div class="org-item${activeCls}" onclick="selectOrg('${esc(o.org_license)}')">
+        <div class="org-item-top">
+          <div class="org-item-name" title="${esc(o.org_name)}">${esc(o.org_name)}</div>
+          ${o.disabled ? '<span class="badge b-red">已停用</span>' : '<span class="badge b-green">生效中</span>'}
+        </div>
+        <div class="org-item-key">${esc(o.org_license)}</div>
+        <div class="org-item-meta">
+          <span>下属 License <b>${childLics.length}</b></span>
+          <span>已绑 <b>${childBound}</b></span>
+          <span style="color:${childOnline > 0 ? 'var(--green)' : 'var(--muted)'};">在线 <b>${childOnline}</b></span>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  const selOrg = orgs.find(o => o.org_license === selectedOrgLicense) || null;
+  document.getElementById('org-empty-placeholder').style.display = selOrg ? 'none' : 'block';
+  document.getElementById('org-detail-content').style.display = selOrg ? 'block' : 'none';
+
+  if (selOrg) {
+    document.getElementById('detail-org-name').textContent = selOrg.org_name;
+    document.getElementById('detail-org-badge').innerHTML = selOrg.disabled
+      ? '<span class="badge b-red">已停用</span>'
+      : '<span class="badge b-green">生效中</span>';
+    document.getElementById('detail-org-note').textContent = selOrg.note || '未填写备注 · 编译期写入 build_config.ini 即可锁定该机构';
+    document.getElementById('detail-org-key').textContent = selOrg.org_license;
+    document.getElementById('detail-org-created').textContent = '创建于 ' + (selOrg.created_at || '-');
+    document.getElementById('btn-toggle-org-state').textContent = selOrg.disabled ? '启用机构' : '停用机构';
+    document.getElementById('org-disabled-warn').style.display = selOrg.disabled ? 'block' : 'none';
+    document.getElementById('btn-issue-one').disabled = !!selOrg.disabled;
+    document.getElementById('btn-issue-two').disabled = !!selOrg.disabled;
+    document.getElementById('issue-lic-title').textContent = `② 在「${selOrg.org_name}」下签发个人 License`;
+
+    document.getElementById('ini-preview').textContent = buildIniText(selOrg);
+    document.getElementById('ini-preview-wrap').style.display = iniSnippetOpen ? 'block' : 'none';
+    document.getElementById('btn-toggle-ini').textContent = iniSnippetOpen ? '收起 build_config.ini' : '展开 build_config.ini';
+
+    const orgLics = lics.filter(l => l.org_license === selOrg.org_license);
+    const filteredLics = orgLics.filter(l => {
+      if (licFilter === 'unbound') return !l.bound;
+      if (licFilter === 'wechat') return l.bound && l.platform === 'wechat';
+      if (licFilter === 'wechat_work') return l.bound && l.platform === 'wechat_work';
+      if (licFilter === 'online') return onlineSet.has(l.personal_license);
+      return true;
+    });
+
+    const orgBound = orgLics.filter(l => l.bound).length;
+    const orgOnline = orgLics.filter(l => onlineSet.has(l.personal_license)).length;
+    document.getElementById('child-lics-title').textContent = `③「${selOrg.org_name}」下属个人 License 台账（${orgLics.length} 张）`;
+    document.getElementById('child-lics-sub').textContent = `已绑定 ${orgBound} · 未使用 ${orgLics.length - orgBound} · 当前在线 ${orgOnline}`;
+
+    const licTbody = document.getElementById('lics-tbody');
+    licTbody.innerHTML = filteredLics.length === 0
+      ? `<tr><td colspan="5" class="empty">${orgLics.length === 0 ? '该机构下还没有个人 License，请在上方直接签发。' : '当前筛选条件下无匹配记录。'}</td></tr>`
+      : filteredLics.map(l => {
+          const isOnline = onlineSet.has(l.personal_license);
+          const bindHtml = l.bound
+            ? `${platBadge(l.platform)} ${l.bound_avatar_url ? `<img class="avatar-sm" src="${esc(l.bound_avatar_url)}">` : ''}<b>${esc(l.bound_display_name || l.bound_user_id)}</b><div class="mono" style="font-size:11px;color:var(--muted);">${esc(l.bound_user_id)} · ${esc(l.bound_at)}</div>`
+            : '<span class="badge b-amber">尚未使用（首次激活后永久绑定）</span>';
+          const statusHtml = l.disabled
+            ? '<span class="badge b-red">已停用</span>'
+            : (isOnline ? '<span class="badge b-green">在线运行</span>' : '<span class="badge b-gray">离线</span>');
+          return `<tr>
+            <td><b>${esc(l.label)}</b><div class="mono" style="font-size:11px;color:var(--muted);">third_account_id: ${l.third_account_id}</div></td>
+            <td><span class="mono">${esc(l.personal_license)}</span></td>
+            <td>${bindHtml}</td>
+            <td>${statusHtml}</td>
+            <td style="white-space:nowrap;">
+              <button class="btn btn-outline btn-sm" onclick="copyText('${esc(l.personal_license)}','已复制个人 License')">复制</button>
+              ${l.bound ? `<button class="btn btn-outline btn-sm" onclick="licAction('${esc(l.personal_license)}','reset_binding')">重置绑定</button>` : ''}
+              <button class="btn btn-outline btn-sm" onclick="licAction('${esc(l.personal_license)}','${l.disabled ? 'enable' : 'disable'}')">${l.disabled ? '启用' : '停用'}</button>
+              <button class="btn btn-danger btn-sm" onclick="licAction('${esc(l.personal_license)}','delete')">删除</button>
+            </td>
+          </tr>`;
+        }).join('');
+  }
+
+  // Downlink Session Select
+  const dlSel = document.getElementById('dl-session');
+  const prevDl = dlSel.value;
+  dlSel.innerHTML = sessions.length === 0
+    ? '<option value="">（当前无在线连接器通道）</option>'
+    : sessions.map(s => `<option value="${esc(s.personal_license)}">[${s.platform === 'wechat_work' ? '企业微信' : '个人微信'}] ${esc(s.display_name || s.user_id)} (${esc(s.personal_license)})</option>`).join('');
+  if (prevDl && sessions.some(s => s.personal_license === prevDl)) dlSel.value = prevDl;
+  onDownlinkSessionChange();
+
+  // Downlink History
+  const dlMsgs = msgs.filter(m => m.direction === 'downlink');
+  document.getElementById('dl-history').innerHTML = dlMsgs.length === 0
+    ? '<div class="empty">暂无下行指令记录</div>'
+    : dlMsgs.slice(0, 30).map(renderMessageCard).join('');
+
+  // Uplink/All Messages
+  document.getElementById('uplink-msgs').innerHTML = msgs.length === 0
+    ? '<div class="empty">暂无上下行消息</div>'
+    : msgs.map(renderMessageCard).join('');
+
+  // Contacts Table
+  document.getElementById('contacts-tbody').innerHTML = contacts.length === 0
+    ? '<tr><td colspan="5" class="empty">暂无已同步联系人（可在下行台点击「同步联系人」）</td></tr>'
+    : contacts.map(c => `<tr>
+        <td>${platBadge(c.platform)}</td>
+        <td class="mono">${esc(c.external_id)}</td>
+        <td>${c.avatar_url ? `<img class="avatar-sm" src="${esc(c.avatar_url)}">` : ''}<b>${esc(c.remark_name || c.name || '-')}</b>${c.remark_name && c.name && c.remark_name !== c.name ? ` <span style="color:var(--muted);">(${esc(c.name)})</span>` : ''}</td>
+        <td>${esc([c.wechat, c.phone].filter(Boolean).join(' / ') || '-')}</td>
+        <td class="mono">${esc(c.updated_at)}</td>
+      </tr>`).join('');
+
+  // Groups
+  document.getElementById('groups-list').innerHTML = groups.length === 0
+    ? '<div class="empty">暂无已同步群聊（可在下行台点击「同步群列表」）</div>'
+    : groups.map(g => `<div class="msg-item">
+        <div class="msg-head">
+          <div>${platBadge(g.platform)} <b>${esc(g.name)}</b> <span class="mono" style="color:var(--muted);">${esc(g.external_id)}</span></div>
+          <span class="badge b-purple">${g.member_count || 0} 人</span>
+        </div>
+        ${g.members && g.members.length ? `<div style="font-size:12px;color:var(--muted);">成员：${g.members.slice(0, 30).map(m => esc(m.group_nickname || m.nick_name || m.name || m.wx_id || m.user_id || '')).join('、')}${g.members.length > 30 ? ' ...' : ''}</div>` : ''}
+      </div>`).join('');
+
+  // Files Table
+  document.getElementById('files-tbody').innerHTML = files.length === 0
+    ? '<tr><td colspan="5" class="empty">暂无上传文件</td></tr>'
+    : files.map(f => `<tr>
+        <td><b>${esc(f.original_filename)}</b></td>
+        <td><span class="badge b-purple">${esc(f.file_category)}</span></td>
+        <td class="mono">${Math.max(1, Math.round(f.file_size / 1024))} KB</td>
+        <td><a href="${esc(f.file_url)}" target="_blank" class="mono">${esc(f.file_url)}</a></td>
+        <td>${f.file_category === 'image' ? `<img src="${esc(f.file_url)}" style="height:36px;border-radius:5px;">` : (f.file_category === 'audio' ? `<audio controls src="${esc(f.file_url)}" style="height:28px;max-width:190px;"></audio>` : '-')}</td>
+      </tr>`).join('');
+
+  // All Events
+  document.getElementById('all-events').innerHTML = renderEventsHtml(events);
+}
+
+function renderMessageCard(m) {
+  const dirBadge = m.direction === 'uplink' ? '<span class="badge b-purple">上行 ↑</span>' : '<span class="badge b-blue">下行 ↓</span>';
+  const stBadge = m.status === 'sent' || m.status === 'received'
+    ? `<span class="badge b-green">${m.status === 'sent' ? '已送达' : '已落库'}</span>`
+    : (m.status === 'failed' ? `<span class="badge b-red">失败：${esc(m.error_message)}</span>` : '<span class="badge b-amber">等待回执</span>');
+  let body = `<div class="msg-body">${esc(m.content)}</div>`;
+  if (m.content_type === 'image' && /^https?:\/\//i.test(m.content || '')) {
+    body = `<a href="${esc(m.content)}" target="_blank"><img class="msg-img" src="${esc(m.content)}" /></a>`;
+  } else if (m.content_type === 'audio' && /^https?:\/\//i.test(m.content || '')) {
+    body = `<audio controls src="${esc(m.content)}" style="margin-top:6px;height:34px;"></audio><div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;">${esc(m.content)}</div>`;
+  }
+  const atTag = (m.at_list && m.at_list.length) ? `<span class="badge b-amber">@ ${esc(m.at_list.join(', '))}</span>` : '';
+  return `<div class="msg-item">
+    <div class="msg-head">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        ${dirBadge} ${platBadge(m.platform)}
+        <span class="badge b-gray">${esc(m.target_type)}/${esc(m.content_type)}</span>
+        <b>${esc(m.contact_name || m.external_id)}</b>
+        ${atTag}
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">${stBadge}<span class="mono" style="font-size:11px;color:var(--muted);">${esc(m.timestamp)}</span></div>
+    </div>
+    ${body}
+  </div>`;
+}
+
+function renderEventsHtml(list) {
+  if (!list || list.length === 0) return '<div class="empty">暂无事件记录</div>';
+  return list.map(ev => {
+    const cls = ev.level === 'ERR' ? 'b-red' : (ev.level === 'WARN' ? 'b-amber' : (ev.level === 'OK' ? 'b-green' : 'b-gray'));
+    return `<div style="display:flex;gap:8px;align-items:flex-start;padding:6px 0;border-bottom:1px solid var(--border);font-size:12px;">
+      <span class="mono" style="color:var(--muted);flex-shrink:0;">${esc(ev.time)}</span>
+      <span class="badge ${cls}" style="flex-shrink:0;">${esc(ev.category)}</span>
+      <div style="flex:1;"><div>${esc(ev.summary)}</div>${ev.detail ? `<div class="mono" style="font-size:11px;color:var(--muted);">${esc(ev.detail)}</div>` : ''}</div>
+    </div>`;
+  }).join('');
+}
+
+function buildIniText(org) {
+  return `[Build]
+OrgName=${org.org_name}
+OrgLicense=${org.org_license}
+ImWsUrl=${state.server_ws_url}
+ImHttpBaseUrl=${state.server_http_base}
+ConnectorVersion=1.3.0`;
+}
+
+function selectOrg(orgLicense) {
+  selectedOrgLicense = orgLicense;
+  renderAll();
+}
+
+function toggleCreateOrgBox(forceState) {
+  const box = document.getElementById('create-org-box');
+  const open = typeof forceState === 'boolean' ? forceState : !box.classList.contains('open');
+  box.classList.toggle('open', open);
+  if (open) document.getElementById('org-name').focus();
+}
+
+function toggleIniSnippet() {
+  iniSnippetOpen = !iniSnippetOpen;
+  renderAll();
+}
+
+function copySelectedOrgKey() {
+  if (!selectedOrgLicense) return;
+  copyText(selectedOrgLicense, '已复制机构 License');
+}
+
+function setLicFilter(filter) {
+  licFilter = filter;
+  document.querySelectorAll('#lic-filter-bar .pill-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.filter === filter);
+  });
+  renderAll();
+}
+
+async function createOrg() {
+  const res = await api('/admin/api/orgs', {
+    org_name: document.getElementById('org-name').value.trim(),
+    org_license: document.getElementById('org-custom-key').value.trim(),
+    note: document.getElementById('org-note').value.trim()
+  });
+  if (res.success) {
+    document.getElementById('org-name').value = '';
+    document.getElementById('org-custom-key').value = '';
+    document.getElementById('org-note').value = '';
+    toggleCreateOrgBox(false);
+    selectedOrgLicense = res.org.org_license;
+    iniSnippetOpen = true;
+    toast('机构创建成功：' + res.org.org_name + '（' + res.org.org_license + '）');
+    await refreshAll();
+  } else toast(res.message || '创建失败', true);
+}
+
+async function toggleSelectedOrgDisabled() {
+  const org = (state.orgs || []).find(o => o.org_license === selectedOrgLicense);
+  if (!org) return;
+  const nextDisabled = !org.disabled;
+  if (nextDisabled && !confirm(`确定停用机构「${org.org_name}」吗？该机构下所有在线连接将被立即断开。`)) return;
+  await api('/admin/api/orgs/toggle', { org_license: org.org_license, disabled: nextDisabled });
+  toast(nextDisabled ? '已停用该机构' : '已启用该机构');
+  await refreshAll();
+}
+
+async function deleteSelectedOrg() {
+  const org = (state.orgs || []).find(o => o.org_license === selectedOrgLicense);
+  if (!org) return;
+  const childCount = (state.licenses || []).filter(l => l.org_license === org.org_license).length;
+  if (!confirm(`确定删除机构「${org.org_name}」及其下属 ${childCount} 张个人 License 吗？此操作不可恢复。`)) return;
+  await api('/admin/api/orgs/delete', { org_license: org.org_license });
+  selectedOrgLicense = '';
+  toast('已删除机构：' + org.org_name);
+  await refreshAll();
+}
+
+async function createLicense(count = 1) {
+  if (!selectedOrgLicense) return toast('请先创建并选中一个机构', true);
+  const res = await api('/admin/api/licenses', {
+    org_license: selectedOrgLicense,
+    label: document.getElementById('lic-label').value.trim(),
+    personal_license: count === 1 ? document.getElementById('lic-custom-key').value.trim() : '',
+    count
+  });
+  if (res.success) {
+    document.getElementById('lic-label').value = '';
+    document.getElementById('lic-custom-key').value = '';
+    const n = (res.licenses && res.licenses.length) || 1;
+    toast(n > 1 ? `已在该机构下批量签发 ${n} 张个人 License` : ('已签发个人 License：' + res.license.personal_license));
+    await refreshAll();
+  } else toast(res.message || '签发失败', true);
+}
+
+async function licAction(key, action) {
+  if (action === 'delete' && !confirm('确定删除该个人 License 吗？')) return;
+  if (action === 'reset_binding' && !confirm('仅用于测试：确定清除该 License 的绑定记录并断开其当前连接？')) return;
+  await api('/admin/api/licenses/action', { personal_license: key, action });
+  toast('操作已完成');
+  await refreshAll();
+}
+
+function onDownlinkSessionChange() {
+  const key = document.getElementById('dl-session').value;
+  const sess = (state.sessions || []).find(s => s.personal_license === key);
+  const hint = document.getElementById('dl-cap-hint');
+  if (!sess) {
+    hint.textContent = '当前无在线连接器通道。请先在客户端填入个人 License 并连接。';
+  } else if (sess.platform === 'wechat_work') {
+    hint.innerHTML = '当前选中：<b>企业微信通道</b> — 支持发送 <b>文本、图片、文件、群 @ 成员</b>（企业微信客户端不支持原生语音发送）。';
+  } else {
+    hint.innerHTML = '当前选中：<b>个人微信通道</b> — 支持发送 <b>文本、图片、原生语音条（虚拟声卡注入）、文件、群 @ 成员</b>。';
+  }
+  refreshTargetPicker();
+}
+
+function refreshTargetPicker() {
+  const key = document.getElementById('dl-session').value;
+  const sess = (state.sessions || []).find(s => s.personal_license === key);
+  const ttype = document.getElementById('dl-target-type').value;
+  const sel = document.getElementById('dl-quick-target');
+  const prev = sel.value;
+  let opts = ['<option value="">-- 从已同步记录快捷选择 --</option>'];
+  if (sess) {
+    if (ttype === 'group') {
+      (state.groups || []).filter(g => g.platform === sess.platform).forEach(g => {
+        opts.push(`<option value="${esc(g.external_id)}">${esc(g.name)} (${esc(g.external_id)})</option>`);
+      });
+    } else {
+      (state.contacts || []).filter(c => c.platform === sess.platform).forEach(c => {
+        opts.push(`<option value="${esc(c.external_id)}">${esc(c.remark_name || c.name || c.external_id)} (${esc(c.external_id)})</option>`);
+      });
+    }
+  }
+  sel.innerHTML = opts.join('');
+  if (prev) sel.value = prev;
+}
+
+function onContentTypeChange() {
+  const ct = document.getElementById('dl-content-type').value;
+  const isMedia = ct !== 'text';
+  document.getElementById('dl-media-tools').style.display = isMedia ? 'block' : 'none';
+  document.getElementById('dl-content-label').textContent = isMedia ? '媒体文件 URL（上传或一键生成后自动填入）' : '消息文本内容';
+}
+
+async function uploadSelectedMedia() {
+  const input = document.getElementById('dl-file-input');
+  if (!input.files || !input.files[0]) return toast('请先选择本地文件', true);
+  const fd = new FormData();
+  fd.append('file', input.files[0]);
+  const res = await fetch('/files/upload', { method: 'POST', body: fd });
+  const data = await res.json();
+  if (!data.success) return toast(data.message || '上传失败', true);
+  applyUploadedMedia(data.file_url, data.file_category, data.original_filename);
+}
+
+async function generateSample(kind) {
+  const res = await api('/admin/api/generate-sample', { kind });
+  if (!res.success) return toast(res.message || '生成失败', true);
+  document.getElementById('dl-content-type').value = kind;
+  onContentTypeChange();
+  applyUploadedMedia(res.file.file_url, res.file.file_category, res.file.original_filename);
+}
+
+function applyUploadedMedia(url, cat, name) {
+  document.getElementById('dl-content').value = url;
+  const prev = document.getElementById('dl-media-preview');
+  if (cat === 'image') prev.innerHTML = `<img src="${esc(url)}" style="max-height:110px;border-radius:8px;border:1px solid var(--border);">`;
+  else if (cat === 'audio') prev.innerHTML = `<audio controls src="${esc(url)}" style="height:34px;"></audio>`;
+  else prev.innerHTML = `<span class="badge b-purple">${esc(name)}</span>`;
+  toast('媒体已就绪：' + name);
+}
+
+async function toggleBrowserMic() {
+  const btn = document.getElementById('btn-mic-rec');
+  if (!isRecording) {
+    try {
+      recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+      const src = recCtx.createMediaStreamSource(recStream);
+      recProc = recCtx.createScriptProcessor(4096, 1, 1);
+      recChunks = [];
+      recProc.onaudioprocess = e => recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      src.connect(recProc);
+      recProc.connect(recCtx.destination);
+      isRecording = true;
+      btn.textContent = '⏹ 停止并上传 WAV';
+      btn.classList.add('btn-danger');
+      toast('正在录音，再次点击结束并上传');
+    } catch (e) { toast('无法访问麦克风：' + e.message, true); }
+  } else {
+    isRecording = false;
+    btn.textContent = '🎤 麦克风录 WAV';
+    btn.classList.remove('btn-danger');
+    try { recProc.disconnect(); recStream.getTracks().forEach(t => t.stop()); } catch {}
+    const sr = recCtx ? recCtx.sampleRate : 16000;
+    try { recCtx.close(); } catch {}
+    const wavBlob = encodeWAV(recChunks, sr);
+    const fd = new FormData();
+    fd.append('file', wavBlob, 'web_mic_' + Date.now() + '.wav');
+    const res = await fetch('/files/upload', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (data.success) {
+      document.getElementById('dl-content-type').value = 'audio';
+      onContentTypeChange();
+      applyUploadedMedia(data.file_url, 'audio', data.original_filename);
+    } else toast('上传录音失败', true);
+  }
+}
+
+function encodeWAV(chunks, sampleRate) {
+  const len = chunks.reduce((s, c) => s + c.length, 0);
+  const buf = new ArrayBuffer(44 + len * 2);
+  const v = new DataView(buf);
+  const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  ws(0, 'RIFF'); v.setUint32(4, 36 + len * 2, true); ws(8, 'WAVE'); ws(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); ws(36, 'data'); v.setUint32(40, len * 2, true);
+  let off = 44;
+  for (const ch of chunks) {
+    for (let i = 0; i < ch.length; i++) {
+      const s = Math.max(-1, Math.min(1, ch[i]));
+      v.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      off += 2;
+    }
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+async function sendDownlink() {
+  const key = document.getElementById('dl-session').value;
+  if (!key) return toast('请先选择在线连接器通道', true);
+  const atRaw = document.getElementById('dl-at-list').value.trim();
+  const atList = atRaw ? atRaw.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean) : [];
+  const res = await api('/admin/api/send', {
+    personal_license: key,
+    external_id: document.getElementById('dl-external-id').value.trim(),
+    target_type: document.getElementById('dl-target-type').value,
+    content_type: document.getElementById('dl-content-type').value,
+    content: document.getElementById('dl-content').value.trim(),
+    at_list: atList
+  });
+  if (res.success) {
+    toast('下行指令已下发：' + res.message_id);
+    await refreshAll();
+  } else toast(res.message || '下发失败', true);
+}
+
+async function sendCmd(cmd) {
+  const key = document.getElementById('dl-session').value;
+  if (!key) return toast('请先选择在线连接器通道', true);
+  const res = await api('/admin/api/command', {
+    personal_license: key,
+    command: cmd,
+    group_external_id: document.getElementById('cmd-group-id').value.trim()
+  });
+  if (res.success) {
+    toast('已下发系统指令：' + cmd);
+    await refreshAll();
+  } else toast(res.message || '下发失败', true);
+}
+
+async function clearLogs() {
+  await api('/admin/api/clear-logs', {});
+  toast('已清空消息与事件日志');
+  await refreshAll();
+}
+
+refreshAll();
+setInterval(() => refreshAll(false), 2000);
+</script>
+</body>
+</html>

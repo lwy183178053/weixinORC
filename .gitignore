@@ -6,3 +6,4 @@
 **/*.suo
 **/data/
 output/
+Server/*.exe

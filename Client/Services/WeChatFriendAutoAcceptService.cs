@@ -182,7 +182,9 @@ namespace Client.Services
                         var cfg = AppServices.Settings.Current;
                         if (!cfg.AutoAcceptFriendEnabled) break;
 
-                        if (AppServices.GroupAutoReply.IsExecuting || AppServices.IsModalDialogOpen)
+                        if (AppServices.GroupAutoReply.IsExecuting ||
+                            AppServices.ImOutbound.IsDesktopRpaBusy ||
+                            AppServices.IsModalDialogOpen)
                         {
                             continue;
                         }
@@ -315,6 +317,30 @@ namespace Client.Services
                 return new FriendAutoAcceptPassResult { Success = false, Message = "已有一次好友申请检测正在执行中，请稍候。" };
             }
 
+            try
+            {
+                var (acquired, result) = await AppServices.ImOutbound.TryRunExclusiveDesktopRpaAsync(
+                    mutatesWeChatUi: true,
+                    token => RunPassLockedCoreAsync(token),
+                    ct);
+                if (!acquired || result is null)
+                {
+                    return new FriendAutoAcceptPassResult
+                    {
+                        Success = false,
+                        Message = "当前正在执行消息外发或自动回复任务，本轮自动同意好友已安全礼让顺延。"
+                    };
+                }
+                return result;
+            }
+            finally
+            {
+                _execGate.Release();
+            }
+        }
+
+        private async Task<FriendAutoAcceptPassResult> RunPassLockedCoreAsync(CancellationToken ct)
+        {
             _isExecuting = true;
             UpdateStatus("自动同意好友：正在执行 OCR 检测...");
 
@@ -663,7 +689,6 @@ namespace Client.Services
                 }
                 _isExecuting = false;
                 UpdateStatus(cfg.AutoAcceptFriendEnabled ? BuildIdleStatusLabel() : "自动同意好友：未开启");
-                _execGate.Release();
             }
         }
 

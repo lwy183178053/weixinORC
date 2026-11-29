@@ -47,7 +47,6 @@ namespace Client
                 _isClosed = true;
                 AppServices.ZhimeiConnector.StateChanged -= OnConnectorStateChangedForTray;
                 try { AppServices.ZhimeiConnector.Dispose(); } catch { }
-                try { AppServices.MockImServer.Dispose(); } catch { }
                 try { AppServices.Tray.Dispose(); } catch { }
                 try { AppServices.FriendAutoAccept.Dispose(); } catch { }
                 try { AppServices.WeComSync.Dispose(); } catch { }
@@ -63,7 +62,6 @@ namespace Client
             InitializeSystemTray();
             AppServices.Settings.ApplyTheme(AppServices.Settings.IsDarkMode, save: false);
             AppWindow.Changed += AppWindow_Changed;
-            AppServices.ZhimeiConnector.StartIfConfigured();
 
             AppServices.Logs.Info("SYS", $"单机免后端模式启动完成，直接进入工作台 ({DefaultLogicalWidth}x{DefaultLogicalHeight})。");
             EnterWorkbench();
@@ -83,11 +81,11 @@ namespace Client
             {
                 if (AppServices.ZhimeiConnector.IsRunning)
                 {
-                    AppServices.ZhimeiConnector.Stop("tray_menu_stop");
+                    AppServices.ZhimeiConnector.StopAll("tray_menu_stop");
                 }
                 else
                 {
-                    AppServices.ZhimeiConnector.Start();
+                    AppServices.ZhimeiConnector.StartAllConfigured();
                 }
             };
             AppServices.Tray.ExitRequested += () =>
@@ -107,9 +105,7 @@ namespace Client
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (_isClosed) return;
-                var c = AppServices.ZhimeiConnector;
-                string acct = string.IsNullOrWhiteSpace(c.BoundAccountName) ? "未绑定" : c.BoundAccountName;
-                AppServices.Tray.UpdateTooltip($"智美连接器 - {c.StateText} | {acct}");
+                AppServices.Tray.UpdateTooltip($"智美连接器 - {AppServices.ZhimeiConnector.SummaryStateText}");
             });
         }
 

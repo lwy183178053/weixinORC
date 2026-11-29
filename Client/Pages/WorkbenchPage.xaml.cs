@@ -44,6 +44,7 @@ namespace Client.Pages
             AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
             AppServices.WeComSync.StartWatching();
             AppServices.FriendAutoAccept.StartIfConfigured();
+            AppServices.ZhimeiConnector.StartIfConfigured();
             if (AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup &&
                 !AppServices.VirtualAudio.IsVirtualCablePairReady(AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName))
             {
@@ -64,7 +65,9 @@ namespace Client.Pages
                     }
                 });
             }
-            string initialSection = AppSettingsService.NormalizeWorkbenchSection(AppServices.Settings.Current.LastWorkbenchSection);
+            string initialSection = !AppServices.ZhimeiConnector.Config.HasAnyConfiguredLicense
+                ? "bridge"
+                : AppSettingsService.NormalizeWorkbenchSection(AppServices.Settings.Current.LastWorkbenchSection);
             SwitchSection(initialSection, persist: false);
         }
 
@@ -272,8 +275,7 @@ namespace Client.Pages
                     "wecom_contacts" => (typeof(WeComContactsPage), "微信 · 企微个人"),
                     "wecom_groups" => (typeof(WeComGroupsPage), "微信 · 企微群聊"),
                     "autoreply" => (typeof(AutoReplyPage), "监控 · 自动回复"),
-                    "bridge" => (typeof(ConnectorBridgePage), "接口 · 智美 IM 连接器"),
-                    "apidocs" => (typeof(ApiDocsPage), "接口 · 协议接口文档"),
+                    "bridge" => (typeof(ConnectorBridgePage), "接口 · 智美 IM 接口服务"),
                     _ => (typeof(WeChatSyncPage), "监控 · 双端实时监听")
                 };
 
@@ -358,7 +360,6 @@ namespace Client.Pages
             SetRailItemState(RailWeComContactsButton, RailWeComContactsIcon, RailWeComContactsLabel, _activeTag == "wecom_contacts", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailWeComGroupsButton, RailWeComGroupsIcon, RailWeComGroupsLabel, _activeTag == "wecom_groups", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailBridgeButton, RailBridgeIcon, RailBridgeLabel, _activeTag == "bridge", activeBg, activeFg, inactiveBg, inactiveFg);
-            SetRailItemState(RailApiDocsButton, RailApiDocsIcon, RailApiDocsLabel, _activeTag == "apidocs", activeBg, activeFg, inactiveBg, inactiveFg);
         }
 
         private static void SetRailItemState(

@@ -25,14 +25,15 @@
 - **主对话模型**：在 **设置 → 大模型** 配置任意 OpenAI 兼容接口（密钥经 Windows DPAPI 加密）。
 - **本地自动回复 Agent (`AutoReplyPage`)**：同时托管**个人微信群**与**企业微信群**，支持「智能多模态 / 仅文字 / 优先语音」三种模式；除主对话模型外，可独立配置 **图片生成 API**（`/images/generations`）与 **语音合成引擎**（Windows 本地离线语音免 API，或独立 OpenAI 兼容 `/audio/speech` API），实现按需自动回复文字、AI 图片与语音。
 
-### 5. 智美 IM 连接器、内置协议文档与统一外发管线
+### 5. 智美 IM 双通道连接器、独立 Go 模拟服务端与统一外发管线
 - **唯一 OCR/RPA 外发入口 (`ImOutboundService`)**：智美 IM WebSocket 下行、双端自动回复与 4 个聊天页全部经由统一调度中心与全局唯一桌面互斥锁执行，消除多套适配逻辑与并发抢鼠键冲突；同时覆盖**文字、图片、文件/视频与微信原生绿色语音条**的发送后 WAL 落库确权与防回流去重：
   - **个人微信 (`wechat`)**：上下行均对齐文本、图片（`.dat` 解密 / `CF_HDROP` 粘贴）、**原生绿色语音条**（上行 SILK→WAV 含时长；下行虚拟声卡自动切麦灌流）、视频、文件与群 `@`。
-  - **企业微信 (`wechat_work`)**：启动连接器即自动开启 `WeComSync` 实时 WAL 监听；上下行对齐文本、图片、文件/视频、群 `@` 与多企业自动切换（企微 PC 无原生语音条，下行音频自动作为文件附件发送）。
-- **智美 IM 接口服务 (`ConnectorBridgePage`)**：精简为**「接口启动」**与**「模拟测试系统」**两大板块：
-  - **接口启动**：支持机构级 `org_preset.json` + 员工账号级 `config.json`（`connector_key`）二级授权、账号绑定校验、端点测连通、心跳保活与断线重连、企微主企业切换、实时脱敏日志、托盘静默运行与锁屏/安全验证保护。
-  - **模拟测试系统**：内置零依赖本地环回模拟智美 IM 服务端（`LocalMockImServerService`，支持 WebSocket + `/files/upload` + 媒体下载），不改动正式 `config.json` 即可一键模拟接入，完整联调服务端同步指令（含 `get_group_info` / `sync_group_members`）、上行与下行文本/图片/语音/文件/@群成员（支持**一键生成测试图 / 一键生成 2.2s 测试音 / 现场麦克风录音**直测原生语音条），并提供实时协议抓包与 JSON 检查器。
-- **内置接口文档 (`ApiDocsPage`)**：左侧「接口 → 接口文档」提供 8 章完整智美 IM 直连协议速查（含双端能力矩阵、鉴权错误码、信封心跳、上行消息、联系人/群同步、平台事件、下行回执与文件上传），支持关键词搜索与一键复制 JSON / Markdown。
+  - **企业微信 (`wechat_work`)**：上下行对齐文本、图片、文件/视频、群 `@` 与多企业自动切换（仅按当前登录企微账号绑定，不限制多企业切换；企微 PC 无原生语音条，下行音频自动作为文件附件发送）。
+- **编译期机构授权 + 双槽位个人 License (`ConnectorBridgePage`)**：
+  - **机构授权不可篡改**：由根目录 `build_config.ini` 在编译阶段通过 MSBuild 生成 `BuildInjectedOrgConfig.g.cs` 硬编码进入程序，运行期只读展示。
+  - **一台机器双端并发**：客户端首次未配置个人 License 时自动进入「接口 → 接口服务」，并列提供**个人微信通道**与**企业微信通道**两个槽位（先检测本机桌面登录状态，未登录禁止激活；全新个人 License 首次激活弹窗二次确认后永久绑定单一账号，已有 License 自动校验归属平台与账号，更换账号自动暂停、切回自动恢复）。
+  - **独立单文件授权适配层 (`ZhimeiLicenseClient.cs`)**：封装 `/api/v1/license/status` 与 `/api/v1/license/bind`，后续接入甲方正式接口仅需调整此单文件。
+- **独立 Go 模拟 IM 服务端与侧边栏 Web 控制台 (`Server/`)**：与 `Client/` 并列独立运行（零第三方依赖），内置完整左侧边栏 Web 控制台，支持机构 License 签发与一键导出 `build_config.ini`、个人 License 发放/绑定台账/禁用/重置、双通道实时在线监控、文本/图片/语音（含一键测试图音与浏览器麦克风直录 WAV）/文件/@群下行与同步指令联调，以及完整接口协议文档页。
 
 ---
 
@@ -73,23 +74,11 @@ dotnet build Client\Client.csproj -c Debug -p:Platform=x64 -v minimal
 - `output\client\app\` — 统一收纳 `Client.exe`、WinUI 3 自包含运行库、VC++ CRT、RapidOCR PP-OCRv5 模型与内置虚拟声卡驱动
 - `output\智美工作台-单机版.zip` — 可直接分发的便携压缩包
 
-### 3. 机构专属连接器打包（预置 `org_preset.json`）
-面向多员工分发时，可使用 `scripts/package-org-connector.ps1` 自动写入机构级预置配置并生成便携 ZIP（不包含任何员工个人密钥）：
-
-```powershell
-.\scripts\package-org-connector.ps1 `
-    -OrgName "示例机构" `
-    -OrgLicence "ORG_LICENCE_VALUE" `
-    -PlatformMode both `
-    -ReuseExistingPublish
-```
-
-### 4. 本地 Mock IM 联调服务（可选）
-无需真实线上 IM 服务端即可用零依赖 Python 脚本验证连接器鉴权、心跳、上下行消息与文件上传：
-
-```powershell
-python scripts\mock_zhimei_im_server.py --port 18080
-```
+### 3. 启动独立 Go 模拟 IM 服务端（本地全链路联调）
+双击 `Server\启动模拟服务端.bat`（或在 `Server\` 目录执行 `go run .`），默认监听 `http://127.0.0.1:18080` 并自动打开带侧边栏的 Web 控制台：
+1. 在控制台 **机构 License 管理** 复制默认测试机构（或新建机构）的 `build_config.ini` 片段并写入根目录 `build_config.ini`。
+2. 运行 `启动客户端.bat`（自动检测 `build_config.ini` 变更并重编）或 `打包发布.bat` 将机构授权编译注入客户端。
+3. 在控制台 **个人 License 发放** 获取或新签个人 License，填入客户端「接口服务」的个人微信 / 企业微信槽位即可并发联调上下行消息与媒体。
 
 ---
 
@@ -97,17 +86,18 @@ python scripts\mock_zhimei_im_server.py --port 18080
 
 ```text
 weixinORC/
+├── build_config.ini                 # 编译期机构授权与服务端地址配置（编译时硬编码进客户端）
 ├── Client/                          # WinUI 3 (.NET 10 x64) 独立桌面客户端
 │   ├── Assets/Drivers/              # 内置微软签名 VB-CABLE 虚拟声卡驱动包
 │   ├── Assets/OcrModels/            # RapidOCR PP-OCRv5 离线中文识别模型与字典
 │   ├── Controls/                    # 自定义控件（分隔条、富文本消息气泡视图等）
 │   ├── Dialogs/                     # 设置（含虚拟声卡检测）、历史搜索、导入与图片预览弹窗
 │   ├── Models/                      # 本地工作台、双端监听与自动回复数据模型
-│   ├── Pages/                       # 工作台壳、微信/企微四视图、双端监听、自动回复、接口服务
+│   ├── Pages/                       # 工作台壳、微信/企微四视图、双端监听、自动回复、双槽位接口服务
 │   └── Services/
 │       ├── WeChat4Db/               # 微信 4.x SQLCipher4 只读解密、WAL 合并与媒体/SILK 解码
 │       ├── WeComDb/                 # 企业微信 4.x/5.x 多企业只读解密与会话解析
-│       ├── ZhimeiConnector/         # 智美 IM WS 协议、二级配置与内置模拟 IM 测试服务端
+│       ├── ZhimeiConnector/         # 智美 IM 双通道连接器、协议封装与单文件 License 适配层
 │       ├── ImOutboundService.cs     # 全局唯一 OCR/RPA 下行与外发调度中心（单互斥锁）
 │       ├── AutoReplyAgentService.cs # 本地多模态自动回复 Agent（独立生图/TTS/离线语音）
 │       ├── VirtualAudioVoiceService.cs # 内置声卡加载、默认麦自动切回、灌流与麦克风录音
@@ -115,15 +105,19 @@ weixinORC/
 │       ├── LocalDirectAiService.cs  # OpenAI 兼容主大模型直连与语音转写服务
 │       ├── WeChatAutoReplyExecutor.cs / WeComAutoReplyExecutor.cs  # 双端 OCR + RPA 执行器
 │       └── RapidOcrEngine.cs / WindowsSessionGuard.cs / SystemTrayService.cs
+├── Server/                          # 独立 Go 模拟 IM 服务端（零依赖 + 内嵌侧边栏 Web 控制台）
+│   ├── main.go / ws.go / store.go   # RFC 6455 WebSocket、持久化授权台账与会话管理
+│   ├── handlers_*.go                # License 签发校验、WS 上下行事件与文件上传下载
+│   ├── web/index.html               # 内嵌侧边栏测试控制台与完整协议文档页
+│   └── 启动模拟服务端.bat             # 一键编译运行模拟服务端并打开 Web 控制台
 ├── doc/                             # 技术文档
 │   ├── 系统架构与使用说明.md          # 整体架构、本地存储、OCR/RPA 与连接器部署说明
 │   └── 微信数据库表结构说明.md        # Windows 微信 4.x SQLCipher 数据库表结构详解
 ├── scripts/
 │   ├── Launcher.cs                  # 根目录轻量无黑框启动器源码（编译为 智美工作台.exe）
-│   ├── package-org-connector.ps1    # 机构专属连接器一键打包脚本
-│   └── mock_zhimei_im_server.py     # 本地 Mock 智美 IM WebSocket/HTTP 联调服务
-├── 启动客户端.bat                    # 一键编译并启动 Debug 客户端
-└── 打包发布.bat                      # 一键编译 Release 自包含客户端并生成单机版 ZIP
+│   └── generate_build_config.ps1    # MSBuild 编译期生成 BuildInjectedOrgConfig.g.cs 脚本
+├── 启动客户端.bat                    # 读取 build_config.ini 并自动按需重编启动 Debug 客户端
+└── 打包发布.bat                      # 校验 build_config.ini、编译 Release 自包含客户端并生成单机版 ZIP
 ```
 
 ---
@@ -132,14 +126,15 @@ weixinORC/
 
 | 路径 | 说明 |
 | :--- | :--- |
+| `build_config.ini` | 编译期配置文件（`OrgName` / `OrgLicense` / `ImWsUrl` / `ImHttpBaseUrl`），编译时固化到程序内 |
 | `%LOCALAPPDATA%\weixinORC\workbench.db` | 本地 SQLite 数据库（客户、群聊、消息、去重索引、自动回复配置） |
 | `%LOCALAPPDATA%\weixinORC\media\` | 本地缓存头像、压缩图片、音频 WAV |
-| `%LOCALAPPDATA%\weixinORC\settings.json` | 主题配色、监听开关、自动通过策略、虚拟声卡启动加载开关 |
+| `%LOCALAPPDATA%\weixinORC\settings.json` | 主题配色、自动通过策略、虚拟声卡启动加载开关 |
 | `%LOCALAPPDATA%\weixinORC\ai_settings.json` | 主对话大模型配置（API Key 经 Windows DPAPI 加密） |
 | `%LOCALAPPDATA%\weixinORC\agent_providers.json` | 自动回复 Agent 多模态配置（独立生图/TTS 密钥 DPAPI 加密、虚拟声卡偏好） |
-| `%LOCALAPPDATA%\weixinORC\config.json` | 连接器本机账号配置（若程序根目录或 `app\` 同目录存在便携 `config.json` 则优先读取） |
-| `<程序根目录或 app\>\org_preset.json` | 机构专属版预置配置（打包脚本默认写入根目录，与 `智美工作台.exe` 同级） |
+| `%LOCALAPPDATA%\weixinORC\config.json` | 本机双槽位个人 License 与已绑定账号快照（个微 + 企微独立保存） |
 | `%LOCALAPPDATA%\weixinORC\logs\` | 按日滚动的运行日志（敏感凭据自动脱敏） |
+| `Server\data\` | 独立模拟服务端持久化数据（`state.json` 与 `uploads\` 测试媒体，已忽略不入库） |
 
 ---
 

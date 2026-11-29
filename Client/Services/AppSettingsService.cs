@@ -52,7 +52,7 @@ namespace Client.Services
 
         private static readonly HashSet<string> ValidWorkbenchSections = new(StringComparer.OrdinalIgnoreCase)
         {
-            "customers", "groups", "ocr", "autoreply", "wecom_contacts", "wecom_groups", "bridge", "apidocs"
+            "customers", "groups", "ocr", "autoreply", "wecom_contacts", "wecom_groups", "bridge"
         };
 
         private readonly object _saveLock = new();

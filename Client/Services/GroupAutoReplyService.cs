@@ -611,7 +611,7 @@ namespace Client.Services
             if (!m.IsGroup || m.IsOutgoing) return;
             if (m.Kind is not ("text" or "quote") || string.IsNullOrWhiteSpace(m.Content)) return;
 
-            var reader = AppServices.WeComSync.ActiveReader;
+            var reader = AppServices.WeComSync.GetReaderForAccount(evt.AccountId) ?? AppServices.WeComSync.ActiveReader;
             if (reader is null) return;
 
             string accountId = reader.AccountId;

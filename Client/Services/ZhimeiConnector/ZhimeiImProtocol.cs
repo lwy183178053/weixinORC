@@ -145,11 +145,12 @@ namespace Client.Services.ZhimeiConnector
             string fallback = string.IsNullOrWhiteSpace(serverReason) ? $"认证失败(错误码 {errorCode})" : serverReason.Trim();
             return errorCode switch
             {
+                2001 => ($"[2001] 机构 License 无效或已停用，请确认编译配置 build_config.ini：{fallback}", true),
                 2002 => ($"[2002] 账号不存在或已停用：{fallback}", true),
-                2003 => ($"[2003] 账号 licence (connector_key) 无效：{fallback}", true),
-                2005 => ($"[2005] 平台类型与授权不匹配（请检查个微/企微选项）：{fallback}", true),
-                2006 => ($"[2006] 当前登录微信账号与该授权已绑定账号不一致，已停止运行以防串号：{fallback}", true),
-                2007 => ($"[2007] 无法获取当前微信账号标识：{fallback}", false),
+                2003 => ($"[2003] 个人 License 无效或不属于当前机构：{fallback}", true),
+                2005 => ($"[2005] 平台类型与授权不匹配：{fallback}", true),
+                2006 => ($"[2006] 当前登录账号与该 License 已绑定账号不一致，已停止运行以防串号：{fallback}", true),
+                2007 => ($"[2007] 无法获取当前微信/企微账号标识：{fallback}", false),
                 2008 => ($"[2008] 连接器已被新实例替换或当前版本不可抢占，已停止重连：{fallback}", true),
                 2305 => ($"[2305] 服务端认证暂时异常，将按退避策略重试：{fallback}", false),
                 _ => ($"[{errorCode}] {fallback}", false)
@@ -727,6 +728,17 @@ namespace Client.Services.ZhimeiConnector
             {
                 if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt64(out long v)) return v;
                 if (prop.ValueKind == JsonValueKind.String && long.TryParse(prop.GetString(), out long sv)) return sv;
+            }
+            return fallback;
+        }
+
+        public static bool GetBool(JsonElement el, string key, bool fallback = false)
+        {
+            if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(key, out var prop))
+            {
+                if (prop.ValueKind == JsonValueKind.True) return true;
+                if (prop.ValueKind == JsonValueKind.False) return false;
+                if (prop.ValueKind == JsonValueKind.String && bool.TryParse(prop.GetString(), out bool b)) return b;
             }
             return fallback;
         }

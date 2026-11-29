@@ -42,6 +42,7 @@ namespace Client.Services
         public int SendY { get; init; }
         public bool HasSendButton { get; init; }
         public long ElapsedMs { get; init; }
+        public long UiEpoch { get; set; }
     }
 
     /// <summary>

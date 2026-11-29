@@ -80,6 +80,43 @@ namespace Client.Services
         private readonly SemaphoreSlim _desktopRpaGate = new(1, 1);
         private readonly WeChatAutoReplyExecutor _weChatExecutor = new();
         private readonly WeComAutoReplyExecutor _weComExecutor = new();
+        private long _weChatUiMutationEpoch;
+
+        public bool IsDesktopRpaBusy => _desktopRpaGate.CurrentCount == 0;
+        public long CurrentWeChatUiEpoch => Volatile.Read(ref _weChatUiMutationEpoch);
+
+        /// <summary>
+        /// Non-blocking exclusive desktop RPA entry for background maintenance flows (e.g. Friend Auto-Accept)
+        /// so they share the exact same mutex as IM downlink, Group Auto-Reply, and chat-page sends without ever
+        /// colliding on mouse/keyboard/focus or blocking higher-priority message deliveries.
+        /// </summary>
+        public async Task<(bool Acquired, T? Result)> TryRunExclusiveDesktopRpaAsync<T>(
+            bool mutatesWeChatUi,
+            Func<CancellationToken, Task<T>> action,
+            CancellationToken ct = default)
+        {
+            if (!await _desktopRpaGate.WaitAsync(TimeSpan.Zero, ct))
+            {
+                return (false, default);
+            }
+            try
+            {
+                if (mutatesWeChatUi)
+                {
+                    Interlocked.Increment(ref _weChatUiMutationEpoch);
+                }
+                T result = await action(ct);
+                return (true, result);
+            }
+            finally
+            {
+                if (mutatesWeChatUi)
+                {
+                    Interlocked.Increment(ref _weChatUiMutationEpoch);
+                }
+                _desktopRpaGate.Release();
+            }
+        }
 
         public async Task<ImOutboundResult> SendAsync(ImOutboundRequest request, CancellationToken ct = default)
         {
@@ -93,6 +130,18 @@ namespace Client.Services
                     Message = deskStatus.Message,
                     ElapsedMs = totalSw.ElapsedMilliseconds
                 };
+            }
+
+            // If user is currently holding the live microphone record button in chat UI, wait briefly
+            // before acquiring the RPA gate for a WeChat native voice send so we never hijack their mic mid-recording.
+            if (request.Platform == ImPlatform.WeChat && !string.IsNullOrWhiteSpace(request.VoiceAudioPath))
+            {
+                int waitedMs = 0;
+                while (AppServices.VirtualAudio.IsRecordingMic && waitedMs < 15000 && !ct.IsCancellationRequested)
+                {
+                    await Task.Delay(300, ct);
+                    waitedMs += 300;
+                }
             }
 
             await _desktopRpaGate.WaitAsync(ct);
@@ -140,7 +189,10 @@ namespace Client.Services
             await _desktopRpaGate.WaitAsync(ct);
             try
             {
-                return await _weChatExecutor.PrepareGroupChatAsync(groupName, config, ct);
+                var session = await _weChatExecutor.PrepareGroupChatAsync(groupName, config, ct);
+                long epoch = Interlocked.Increment(ref _weChatUiMutationEpoch);
+                session.UiEpoch = epoch;
+                return session;
             }
             finally
             {
@@ -163,6 +215,7 @@ namespace Client.Services
                 {
                     return await _weComExecutor.OpenConversationAsync(searchKey, expectedDisplayName, isGroup, targetCorpName, ct);
                 }
+                Interlocked.Increment(ref _weChatUiMutationEpoch);
                 return await _weChatExecutor.OpenChatSessionInWeChatAsync(searchKey, expectedDisplayName, isGroup, ct);
             }
             finally
@@ -243,6 +296,12 @@ namespace Client.Services
                 }
             }
 
+            // Only reuse a speculative PreparedGroupSession if NO other WeChat RPA action mutated the window in between!
+            long curEpoch = Volatile.Read(ref _weChatUiMutationEpoch);
+            PreparedGroupSession? validPrepared = req.PreparedWeChatSession is { Success: true } p && p.UiEpoch == curEpoch
+                ? p
+                : null;
+
             var res = await _weChatExecutor.SendMessageAsync(
                 searchKey: searchKey,
                 expectedDisplayName: displayName,
@@ -252,10 +311,16 @@ namespace Client.Services
                 voiceAudioPath: req.VoiceAudioPath,
                 atDisplayNames: resolvedAtNames.Count > 0 ? resolvedAtNames : null,
                 verifySessionKey: verifyKey,
-                preparedSession: req.PreparedWeChatSession,
+                preparedSession: validPrepared,
                 autoSend: req.AutoSend,
                 verifyWal: req.VerifyWal,
                 ct: ct);
+
+            long nextEpoch = Interlocked.Increment(ref _weChatUiMutationEpoch);
+            if (res.Session is not null)
+            {
+                res.Session.UiEpoch = nextEpoch;
+            }
 
             totalSw.Stop();
             return new ImOutboundResult
@@ -283,10 +348,19 @@ namespace Client.Services
             Stopwatch totalSw,
             CancellationToken ct)
         {
-            var reader = AppServices.WeComSync.GetReaderForAccount(req.AccountId) ?? AppServices.WeComSync.ActiveReader;
+            var (groupReader, foundGroup) = !string.IsNullOrWhiteSpace(req.TargetId)
+                ? AppServices.WeComSync.FindGroupAcrossAccounts(req.TargetId, req.AccountId)
+                : (AppServices.WeComSync.GetReaderForAccount(req.AccountId) ?? AppServices.WeComSync.ActiveReader, null);
+            var (userReader, foundUser) = !string.IsNullOrWhiteSpace(req.TargetId)
+                ? AppServices.WeComSync.FindUserAcrossAccounts(req.TargetId, req.AccountId)
+                : (AppServices.WeComSync.GetReaderForAccount(req.AccountId) ?? AppServices.WeComSync.ActiveReader, null);
+
             bool isGroup = req.IsGroup ||
                            req.TargetId.StartsWith("R:", StringComparison.OrdinalIgnoreCase) ||
-                           (!string.IsNullOrWhiteSpace(req.TargetId) && reader?.FindGroup(req.TargetId) is not null);
+                           foundGroup is not null;
+            var reader = (isGroup ? groupReader : userReader)
+                         ?? AppServices.WeComSync.GetReaderForAccount(req.AccountId)
+                         ?? AppServices.WeComSync.ActiveReader;
 
             string displayName = req.DisplayName.Trim();
             string searchKey = req.SearchKey.Trim();
@@ -296,7 +370,7 @@ namespace Client.Services
 
             if (isGroup)
             {
-                var grp = !string.IsNullOrWhiteSpace(req.TargetId) ? reader?.FindGroup(req.TargetId) : null;
+                var grp = foundGroup ?? (!string.IsNullOrWhiteSpace(req.TargetId) ? reader?.FindGroup(req.TargetId) : null);
                 if (string.IsNullOrWhiteSpace(displayName)) displayName = grp?.DisplayName ?? req.TargetId;
                 if (string.IsNullOrWhiteSpace(searchKey)) searchKey = displayName;
                 if (string.IsNullOrWhiteSpace(corpName)) corpName = !string.IsNullOrWhiteSpace(grp?.OwnerCorpName) ? grp.OwnerCorpName : (reader?.SelfCorpName ?? string.Empty);
@@ -331,7 +405,7 @@ namespace Client.Services
             }
             else
             {
-                var user = !string.IsNullOrWhiteSpace(req.TargetId) ? reader?.FindUser(req.TargetId) : null;
+                var user = foundUser ?? (!string.IsNullOrWhiteSpace(req.TargetId) ? reader?.FindUser(req.TargetId) : null);
                 if (string.IsNullOrWhiteSpace(displayName)) displayName = user?.DisplayName ?? req.TargetId;
                 if (string.IsNullOrWhiteSpace(searchKey))
                 {

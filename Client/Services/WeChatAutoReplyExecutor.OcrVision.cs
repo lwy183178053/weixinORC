@@ -49,8 +49,7 @@ namespace Client.Services
             string Text,
             PixelRect Bounds,
             double Score,
-            bool ConfirmedDropdownVisible,
-            bool InsideGroupSection);
+            bool ConfirmedDropdownVisible);
 
         private sealed record TopBarCaptureResult(
             OcrRecognitionResult Ocr,
@@ -754,7 +753,7 @@ namespace Client.Services
                 double score = OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetGroupName, txt);
                 if (score >= 0.70)
                 {
-                    scored.Add(new MatchedDropdownLine(txt, row.Bounds, score, ConfirmedDropdownVisible: true, InsideGroupSection: insideGroupSection));
+                    scored.Add(new MatchedDropdownLine(txt, row.Bounds, score, ConfirmedDropdownVisible: true));
                 }
             }
 
@@ -772,7 +771,7 @@ namespace Client.Services
             {
                 var first = validRows.OrderBy(r => r.Bounds.Y).First();
                 AppServices.Logs.Info("OCR", $"下拉框「群聊」区按微信默认排序选取首条结果：「{first.Text}」（目标=「{targetGroupName}」）");
-                return new MatchedDropdownLine(first.Text, first.Bounds, 0.75, ConfirmedDropdownVisible: true, InsideGroupSection: true);
+                return new MatchedDropdownLine(first.Text, first.Bounds, 0.75, ConfirmedDropdownVisible: true);
             }
 
             string preview = string.Join(" | ", dropdownLines.Take(10).Select(l => $"{l.Text}@{l.Bounds.Y:F0}"));
@@ -918,7 +917,7 @@ namespace Client.Services
                 {
                     // Prefer the primary contact name row slightly over its subtitle when both match equally
                     double rankScore = isWeChatIdSubtitle ? best - 0.01 : best;
-                    scored.Add(new MatchedDropdownLine(txt, row.Bounds, rankScore, ConfirmedDropdownVisible: true, InsideGroupSection: true));
+                    scored.Add(new MatchedDropdownLine(txt, row.Bounds, rankScore, ConfirmedDropdownVisible: true));
                 }
             }
 
@@ -936,7 +935,7 @@ namespace Client.Services
                     .ThenBy(r => r.Bounds.Y)
                     .First();
                 AppServices.Logs.Info("OCR", $"下拉框「联系人」区按微信默认排序选取首条结果：「{first.Text}」（搜索键=「{searchKey}」）");
-                return new MatchedDropdownLine(first.Text, first.Bounds, 0.75, ConfirmedDropdownVisible: true, InsideGroupSection: true);
+                return new MatchedDropdownLine(first.Text, first.Bounds, 0.75, ConfirmedDropdownVisible: true);
             }
 
             return null;

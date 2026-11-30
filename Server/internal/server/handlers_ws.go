@@ -427,13 +427,13 @@ func (app *App) handleAdminCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		PersonalLicense string                   `json:"personal_license"`
-		Command         string                   `json:"command"`
-		GroupExternalID string                   `json:"group_external_id"`
-		ExternalID      string                   `json:"external_id"`
-		TargetType      string                   `json:"target_type"`
-		Items           []map[string]any         `json:"items"`
-		Quiet           bool                     `json:"quiet"`
+		PersonalLicense string           `json:"personal_license"`
+		Command         string           `json:"command"`
+		GroupExternalID string           `json:"group_external_id"`
+		ExternalID      string           `json:"external_id"`
+		TargetType      string           `json:"target_type"`
+		Items           []map[string]any `json:"items"`
+		Quiet           bool             `json:"quiet"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})

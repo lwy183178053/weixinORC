@@ -14,8 +14,8 @@ import (
 )
 
 var (
-	agentImageTagRe = regexp.MustCompile(`(?is)\[\s*AGENT_IMAGE\s*[:：]\s*([^\]]+)\]`)
-	agentVoiceTagRe = regexp.MustCompile(`(?is)\[\s*AGENT_VOICE\s*[:：]\s*([^\]]+)\]`)
+	agentImageTagRe    = regexp.MustCompile(`(?is)\[\s*AGENT_IMAGE\s*[:：]\s*([^\]]+)\]`)
+	agentVoiceTagRe    = regexp.MustCompile(`(?is)\[\s*AGENT_VOICE\s*[:：]\s*([^\]]+)\]`)
 	explicitVoiceHints = []string{
 		"语音回复", "发语音", "发条语音", "发个语音", "用语音说", "用语音回", "语音告诉我", "读给我听", "念给我听", "语音播报",
 	}
@@ -194,9 +194,9 @@ func (s *Service) eagerIndexIncomingMedia(msg model.MessageRecord, cfg model.Age
 
 // HandleUplinkMessage inspects an inbound IM uplink message from a connected client.
 // Supports text, image, and voice (audio) messages:
-// - Incoming voice messages are ALWAYS eagerly transcribed to text (and dedicated VLM eagerly indexes images)
-//   so even in mention-gated group chats, a user can send a voice/image first and then @ the bot separately!
-// - If Agent auto-reply rules match, runs the multimodal Agent asynchronously and dispatches replies via IM downlink.
+//   - Incoming voice messages are ALWAYS eagerly transcribed to text (and dedicated VLM eagerly indexes images)
+//     so even in mention-gated group chats, a user can send a voice/image first and then @ the bot separately!
+//   - If Agent auto-reply rules match, runs the multimodal Agent asynchronously and dispatches replies via IM downlink.
 func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.MessageRecord) {
 	if sess == nil {
 		return
@@ -431,6 +431,7 @@ func (s *Service) runAutoReplyFlow(sess *model.LiveSession, msg model.MessageRec
 	}
 
 	if !plan.Success {
+		origErr := plan.ErrorMessage
 		cfg = s.store.GetAgentConfig()
 		if fb := strings.TrimSpace(cfg.FallbackReply); fb != "" {
 			plan = PlanResult{
@@ -443,12 +444,12 @@ func (s *Service) runAutoReplyFlow(sess *model.LiveSession, msg model.MessageRec
 			rec.ReplyText = fb
 			rec.SourceMode = "异常兜底"
 			rec.MediaSummary = "文本"
-			rec.Detail = "主模型异常，已下发兜底回复：" + plan.ErrorMessage
+			rec.Detail = "主模型异常，已下发兜底回复：" + origErr
 		} else {
 			rec.Status = "failed"
-			rec.Detail = plan.ErrorMessage
+			rec.Detail = origErr
 			s.store.AddAgentLog(rec)
-			s.store.AddEvent("WARN", "AGENT", sess.Platform, "后端 Agent 生成回复失败："+plan.ErrorMessage, msg.ExternalID)
+			s.store.AddEvent("WARN", "AGENT", sess.Platform, "后端 Agent 生成回复失败："+origErr, msg.ExternalID)
 			return
 		}
 	}
@@ -482,42 +483,35 @@ func (s *Service) DispatchPlan(personalLicense, externalID, targetType string, a
 	hasText := strings.TrimSpace(plan.ReplyText) != ""
 	hasImage := strings.TrimSpace(plan.ImageURL) != ""
 
-	// Group voice reply with @ target: send VOICE FIRST, then follow up with an @ mention text!
-	if isGroup && hasVoice && len(atList) > 0 {
+	send := func(contentType, content string, at []string) error {
 		if _, err := s.sendDown(DownlinkRequest{
 			PersonalLicense: personalLicense,
 			ExternalID:      externalID,
 			TargetType:      targetType,
-			ContentType:     "audio",
-			Content:         plan.AudioURL,
+			ContentType:     contentType,
+			Content:         content,
+			AtList:          at,
 		}); err != nil {
 			return err
 		}
 		sentAny = true
+		return nil
+	}
 
+	// Group voice reply with @ target: send VOICE FIRST, then follow up with an @ mention text!
+	if isGroup && hasVoice && len(atList) > 0 {
+		if err := send("audio", plan.AudioURL, nil); err != nil {
+			return err
+		}
 		followText := strings.TrimSpace(plan.ReplyText)
 		if followText == "" {
 			followText = "请收听上方语音回复～"
 		}
-		if _, err := s.sendDown(DownlinkRequest{
-			PersonalLicense: personalLicense,
-			ExternalID:      externalID,
-			TargetType:      targetType,
-			ContentType:     "text",
-			Content:         followText,
-			AtList:          atList,
-		}); err != nil {
+		if err := send("text", followText, atList); err != nil {
 			return err
 		}
-
 		if hasImage {
-			if _, err := s.sendDown(DownlinkRequest{
-				PersonalLicense: personalLicense,
-				ExternalID:      externalID,
-				TargetType:      targetType,
-				ContentType:     "image",
-				Content:         plan.ImageURL,
-			}); err != nil {
+			if err := send("image", plan.ImageURL, nil); err != nil {
 				return err
 			}
 		}
@@ -525,45 +519,20 @@ func (s *Service) DispatchPlan(personalLicense, externalID, targetType string, a
 	}
 
 	if hasText {
-		if _, err := s.sendDown(DownlinkRequest{
-			PersonalLicense: personalLicense,
-			ExternalID:      externalID,
-			TargetType:      targetType,
-			ContentType:     "text",
-			Content:         strings.TrimSpace(plan.ReplyText),
-			AtList:          atList,
-		}); err != nil {
+		if err := send("text", strings.TrimSpace(plan.ReplyText), atList); err != nil {
 			return err
 		}
-		sentAny = true
 	}
-
 	if hasImage {
-		if _, err := s.sendDown(DownlinkRequest{
-			PersonalLicense: personalLicense,
-			ExternalID:      externalID,
-			TargetType:      targetType,
-			ContentType:     "image",
-			Content:         plan.ImageURL,
-		}); err != nil {
+		if err := send("image", plan.ImageURL, nil); err != nil {
 			return err
 		}
-		sentAny = true
 	}
-
 	if hasVoice {
-		if _, err := s.sendDown(DownlinkRequest{
-			PersonalLicense: personalLicense,
-			ExternalID:      externalID,
-			TargetType:      targetType,
-			ContentType:     "audio",
-			Content:         plan.AudioURL,
-		}); err != nil {
+		if err := send("audio", plan.AudioURL, nil); err != nil {
 			return err
 		}
-		sentAny = true
 	}
-
 	if !sentAny {
 		return fmt.Errorf("Agent 规划结果为空")
 	}
@@ -571,9 +540,9 @@ func (s *Service) DispatchPlan(personalLicense, externalID, targetType string, a
 }
 
 // collectRecentRelevantImages gathers up to 3 image URLs relevant to the current turn:
-// 1. Trigger image itself (when TriggerType == "image")
-// 2. Recent un-replied images sent by the SAME sender right before an @ mention or follow-up question
-//    (enables "先发图片再 @ 机器人" seamlessly in group chats!).
+//  1. Trigger image itself (when TriggerType == "image")
+//  2. Recent un-replied images sent by the SAME sender right before an @ mention or follow-up question
+//     (enables "先发图片再 @ 机器人" seamlessly in group chats!).
 func collectRecentRelevantImages(req PlanRequest) []model.MessageRecord {
 	var picked []model.MessageRecord
 	seen := make(map[string]bool)
@@ -607,8 +576,7 @@ func collectRecentRelevantImages(req PlanRequest) []model.MessageRecord {
 		if m.ID == req.TriggerMessageID {
 			continue
 		}
-		isBotMsg := m.Direction == "downlink" || strings.EqualFold(m.SenderType, "agent") || strings.EqualFold(m.SenderType, "user")
-		if isBotMsg {
+		if isBotMessage(m) {
 			// Stop looking further back once we pass our own previous reply (unless user explicitly refers to earlier image)
 			if !wantsImageContext {
 				break
@@ -696,11 +664,11 @@ func (s *Service) RunPlan(ctx context.Context, req PlanRequest) PlanResult {
 
 	// Step 2: Prepare multimodal image understanding (dedicated VLM OR inline main-LLM image_url)
 	var (
-		preToolsUsed     []string
-		warnings         []string
-		inlineImageURIs  []string
-		imageDescBlocks  []string
-		usedVision       bool
+		preToolsUsed    []string
+		warnings        []string
+		inlineImageURIs []string
+		imageDescBlocks []string
+		usedVision      bool
 	)
 	if req.TriggerType == "audio" && strings.TrimSpace(req.TriggerTranscript) != "" {
 		preToolsUsed = append(preToolsUsed, "语音转文字:"+truncateRunes(req.TriggerTranscript, 18))
@@ -1041,8 +1009,7 @@ func buildAgentSystemPrompt(
 		if isGroup && strings.TrimSpace(req.SenderExternalID) != "" {
 			var senderRecent []model.MessageRecord
 			for _, m := range req.History {
-				isBot := m.Direction == "downlink" || strings.EqualFold(m.SenderType, "agent") || strings.EqualFold(m.SenderType, "user")
-				if !isBot && strings.EqualFold(strings.TrimSpace(m.SenderExternalID), strings.TrimSpace(req.SenderExternalID)) {
+				if !isBotMessage(m) && strings.EqualFold(strings.TrimSpace(m.SenderExternalID), strings.TrimSpace(req.SenderExternalID)) {
 					senderRecent = append(senderRecent, m)
 				}
 			}
@@ -1053,20 +1020,15 @@ func buildAgentSystemPrompt(
 				whoName := store.FirstNonEmpty(req.SenderName, req.SenderExternalID, "当前提问者")
 				sb.WriteString(fmt.Sprintf("\n【当前提问者「%s」最近发言（重点承接其刚发的语音/图片/问题）】\n", whoName))
 				for _, m := range senderRecent {
-					ts := m.Timestamp
-					if len(ts) >= 19 {
-						ts = ts[11:19]
-					}
-					sb.WriteString(fmt.Sprintf("- (%s) %s\n", ts, formatMessageForContext(m)))
+					sb.WriteString(fmt.Sprintf("- (%s) %s\n", formatShortTime(m.Timestamp), formatMessageForContext(m)))
 				}
 			}
 		}
 
 		sb.WriteString("\n【完整对话上下文（按时间从早到晚）】\n")
 		for _, m := range req.History {
-			isBot := m.Direction == "downlink" || strings.EqualFold(m.SenderType, "agent") || strings.EqualFold(m.SenderType, "user")
 			var speaker string
-			if isBot {
+			if isBotMessage(m) {
 				speaker = "我"
 			} else if isGroup {
 				name := store.FirstNonEmpty(m.ContactName, m.SenderExternalID, "群成员")
@@ -1078,11 +1040,7 @@ func buildAgentSystemPrompt(
 			} else {
 				speaker = store.FirstNonEmpty(m.ContactName, req.ContactName, "对方")
 			}
-			ts := m.Timestamp
-			if len(ts) >= 19 {
-				ts = ts[11:19]
-			}
-			sb.WriteString(fmt.Sprintf("[%s %s] %s\n", ts, speaker, formatMessageForContext(m)))
+			sb.WriteString(fmt.Sprintf("[%s %s] %s\n", formatShortTime(m.Timestamp), speaker, formatMessageForContext(m)))
 		}
 	}
 
@@ -1212,6 +1170,19 @@ func buildMediaSummary(text, imgURL, audioURL string) string {
 		return "-"
 	}
 	return strings.Join(parts, " + ")
+}
+
+func isBotMessage(m model.MessageRecord) bool {
+	return m.Direction == "downlink" ||
+		strings.EqualFold(m.SenderType, "agent") ||
+		strings.EqualFold(m.SenderType, "user")
+}
+
+func formatShortTime(ts string) string {
+	if len(ts) >= 19 {
+		return ts[11:19]
+	}
+	return ts
 }
 
 func truncateRunes(s string, max int) string {

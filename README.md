@@ -34,10 +34,11 @@
 - **全局唯一优先级外发互斥锁 (`ImOutboundService`)**：IM 下行最高优先级，杜绝并发抢占鼠标/键盘/剪贴板。
 
 ### 3. 后端多模态 Agent 系统（完整迁移至 `Server/`）
-- **主对话大模型**：支持任意 OpenAI 兼容 `/chat/completions`，内置 3 次瞬时重试与 `<think>` 清洗；未配 Key 时可启用零配置内置仿真模式。
+- **主对话大模型 + 免费联网搜索工具**：支持任意 OpenAI 兼容 `/chat/completions`，内置多轮 Function Calling（免费中文 `web_search` 联网搜索 + `get_current_time` 实时时间）、3 次瞬时重试、DeepSeek `reasoning_content` 保留与 `<think>` 清洗；未配 Key 时可启用零配置内置仿真模式。
+- **图像理解 (Vision) 与语音转文字 (STT)**：支持接收客户图片（多模态主模型直读或独立视觉模型识图）与微信语音（优先 Whisper / 硅基流动 `SenseVoiceSmall` 等兼容 API，自动降级至本机 Windows 中文离线语音识别），后台预转写并注入最近 30 条对话上下文。
 - **独立图片生成 API**：兼容 `/images/generations`（可复用主 API 或独立配置），生成图片自动落盘 `/files/{id}` 并以标准 IM `image` 下行发往微信/企微。
-- **独立语音合成 TTS**：支持 **Windows 服务端免费离线语音（System.Speech）** 与 **OpenAI 兼容 `/audio/speech`**，自动落盘 `/files/{id}` 并以标准 IM `audio` 下行推送。
-- **触发策略、问答示例与联调台**：支持单聊/群聊、群 `@我`、平台开关、关键词直出、同会话冷却、黑名单、在线预览/直发测试台与完整执行记录。
+- **独立语音合成 TTS**：支持 **Windows 服务端免费离线语音（System.Speech）** 与 **OpenAI 兼容 `/audio/speech`**，自动落盘 `/files/{id}` 并以标准 IM `audio` 下行推送；群聊语音回复自动拆分为「先发语音条，再补发 `@` 文字提醒」。
+- **触发策略、问答示例与联调台**：支持单聊/群聊、群 `@我`（含先发语音/图片再纯 `@` 承接上下文）、平台开关、关键词直出、同会话冷却、黑名单、在线预览/直发测试台与完整执行记录。
 
 ---
 
@@ -71,9 +72,10 @@ weixinORC/
 │       ├── WeComDb/                  # 企业微信 4.x/5.x 多企业只读解密与会话解析
 │       ├── ZhimeiConnector/          # 智美 IM 双通道连接器、协议封装与单文件 License 适配层
 │       ├── ImOutboundService.cs      # 全局唯一 OCR/RPA 下行与外发调度中心（优先级互斥锁）
+│       ├── TrayWindowWaker.cs        # Windows 系统托盘 UIA 原生唤起（防 Qt6 微信窗口卡死）
 │       ├── VirtualAudioVoiceService.cs # 内置声卡加载、默认麦自动切回、灌流与麦克风录音
 │       ├── LocalWorkbenchStore.cs    # 本地 SQLite 聊天记录与媒体缓存
-│       └── WeChatAutoReplyExecutor.cs / WeComAutoReplyExecutor.cs # 双端 OCR + RPA 执行器
+│       └── WeChatAutoReplyExecutor.cs / WeComAutoReplyExecutor.cs # 双端动态像素 OCR + RPA 执行器
 ├── Server/                           # 独立 Go 模拟 IM & Agent 服务端（标准 cmd/ + internal/）
 │   ├── go.mod
 │   ├── cmd/server/main.go            # 服务端入口
@@ -82,12 +84,13 @@ weixinORC/
 │   │   ├── store/store.go            # 并发安全存储、默认测试数据预置与 state.json 持久化
 │   │   ├── ws/conn.go                # 零依赖 RFC 6455 WebSocket
 │   │   ├── media/sample.go           # 媒体类别检测与一键测试图/音生成
-│   │   ├── agent/                    # 后端多模态 Agent（service.go / llm.go / image.go / tts.go）
+│   │   ├── agent/                    # 后端多模态 Agent（service / llm / web_search / vision / stt / image / tts）
 │   │   ├── server/                   # HTTP/WS 路由与处理器（app / license / ws / files / agent）
 │   │   └── web/                      # 内嵌侧边栏 Web 控制台（embed.go / index.html）
 │   ├── bin/zhimei-mock-im.exe        # 唯一编译产物（gitignore）
 │   └── data/                         # 运行期状态与媒体（gitignore）
 ├── scripts/
+│   ├── FastPacker/                   # .NET 全核多线程后处理与并行 ZIP 打包工具
 │   ├── Launcher.cs                   # 根目录无黑框启动器源码（编译为 智美工作台.exe）
 │   ├── generate_build_config.ps1     # MSBuild 编译期生成机构配置常量
 │   ├── print_build_config.ps1        # 脚本统一解析并展示 build_config.ini

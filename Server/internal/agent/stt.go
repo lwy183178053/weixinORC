@@ -3,7 +3,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -17,7 +16,6 @@ import (
 	"runtime"
 	"strings"
 	"time"
-	"unicode/utf16"
 
 	"zhimei-mock-im-server/internal/model"
 )
@@ -303,7 +301,7 @@ try {
 }
 `, escapedPath)
 
-	encoded := encodePowerShellUTF16LE(psScript)
+	encoded := encodeUTF16LEBase64(psScript)
 	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
@@ -326,15 +324,6 @@ try {
 		errMsg = runErr.Error()
 	}
 	return "", fmt.Errorf("Windows 离线识别失败：%s", errMsg)
-}
-
-func encodePowerShellUTF16LE(script string) string {
-	u16 := utf16.Encode([]rune(script))
-	b := make([]byte, len(u16)*2)
-	for i, v := range u16 {
-		binary.LittleEndian.PutUint16(b[i*2:], v)
-	}
-	return base64.StdEncoding.EncodeToString(b)
 }
 
 // ensureValidWavHeader repairs legacy 42-byte broken WAV headers ("RIFF...WAVEfmt\0") into standard 44-byte PCM WAV.

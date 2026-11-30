@@ -264,13 +264,13 @@ func TestVisionSTTContextAndGroupVoiceSplitDelivery(t *testing.T) {
 		{
 			ID: "m2", Direction: "uplink", ContentType: "image", SenderType: "customer",
 			SenderExternalID: "wxid_apple", ContactName: "Apple",
-			Content: "http://127.0.0.1:18080/files/" + imgName,
+			Content:   "http://127.0.0.1:18080/files/" + imgName,
 			Timestamp: "2026-12-01T00:10:05+08:00",
 		},
 		{
 			ID: "m3", Direction: "uplink", ContentType: "text", SenderType: "customer",
 			SenderExternalID: "wxid_apple", ContactName: "Apple",
-			Content: "@世味煮成茶",
+			Content:   "@世味煮成茶",
 			Timestamp: "2026-12-01T00:10:08+08:00",
 		},
 	}

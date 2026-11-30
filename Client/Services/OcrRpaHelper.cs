@@ -10,7 +10,7 @@ namespace Client.Services
     /// - Screen/image coordinate mapping
     /// - Unified cropped window BitBlt + RapidOCR + HUD overlay capture
     /// - WeChat dual-divider pixel detector (vertical pane splitter + horizontal header divider)
-    /// - Unified group @mention candidate popup OCR helper
+    /// - Dynamic pixel-driven UI change &amp; paste-guard polling helpers
     /// </summary>
     internal static class OcrRpaHelper
     {

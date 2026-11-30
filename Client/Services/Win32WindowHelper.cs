@@ -132,7 +132,6 @@ namespace Client.Services
         private static readonly nint HWND_TOPMOST = new(-1);
         private static readonly nint HWND_NOTOPMOST = new(-2);
         private const int WHEEL_DELTA = 120;
-        private const uint WM_CLOSE = 0x0010;
         private const uint WM_MOUSEMOVE = 0x0200;
         private const uint WM_LBUTTONDOWN = 0x0201;
         private const uint WM_LBUTTONUP = 0x0202;
@@ -214,18 +213,6 @@ namespace Client.Services
                 "音频文件 (*.wav;*.mp3;*.m4a;*.silk;*.amr;*.ogg;*.aac;*.wma)\0*.wav;*.mp3;*.m4a;*.silk;*.amr;*.ogg;*.aac;*.wma\0所有文件 (*.*)\0*.*\0\0",
                 "选择要发送为微信语音的音频文件");
 
-        internal static string? PickAnyFilePath(nint ownerHwnd) =>
-            PickFilePath(
-                ownerHwnd,
-                "所有文件 (*.*)\0*.*\0常用文档 (*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.txt;*.zip)\0*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.txt;*.zip\0图片文件 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0\0",
-                "选择要测试发送的本地文件");
-
-        internal static string? PickExecutableFilePath(nint ownerHwnd) =>
-            PickFilePath(
-                ownerHwnd,
-                "微信程序 (Weixin.exe;WeChat.exe)\0Weixin.exe;WeChat.exe\0可执行文件 (*.exe)\0*.exe\0\0",
-                "选择微信主程序 (Weixin.exe / WeChat.exe)");
-
         private static string? PickFilePath(nint ownerHwnd, string filter, string title)
         {
             const int maxChars = 4096;
@@ -276,7 +263,6 @@ namespace Client.Services
         private const int GWL_EXSTYLE = -20;
         private const int WS_MAXIMIZEBOX = 0x00010000;
         private const int WS_THICKFRAME = 0x00040000;
-        private const int WS_EX_TOPMOST = 0x00000008;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
 
         [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
@@ -295,9 +281,6 @@ namespace Client.Services
 
         internal static bool IsWindowToolWindow(nint hWnd) =>
             (GetWindowStyleFlags(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0;
-
-        internal static bool IsWindowTopMost(nint hWnd) =>
-            (GetWindowStyleFlags(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
 
         internal static bool IsWindowResizableOrMaximizable(nint hWnd)
         {
@@ -470,11 +453,6 @@ namespace Client.Services
         }
 
         private const int ERROR_ACCESS_DENIED = 5;
-
-        internal static bool IsTargetProcessElevatedMismatch(nint targetHwnd)
-        {
-            return GetPrivilegeMismatchDetail(targetHwnd) is not null;
-        }
 
         internal static string? GetPrivilegeMismatchDetail(nint targetHwnd)
         {
@@ -745,14 +723,6 @@ namespace Client.Services
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool PostMessage(nint hWnd, uint msg, nuint wParam, nint lParam);
 
-        internal static void CloseWindowGracefully(nint hWnd)
-        {
-            if (IsWindow(hWnd))
-            {
-                _ = PostMessage(hWnd, WM_CLOSE, 0, 0);
-            }
-        }
-
         /// <summary>
         /// Wakes an already-running window in-place from system tray (SW_HIDE), taskbar minimize (IsIconic),
         /// compact small window, or off-screen edge-docking WITHOUT ever spawning a new process.
@@ -859,28 +829,6 @@ namespace Client.Services
         }
 
         internal static bool IsEscapePressed() => (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-
-        internal static bool MoveAndResizeWindow(nint hWnd, int x, int y, int width, int height)
-        {
-            if (!IsWindow(hWnd)) return false;
-            if (!IsWindowVisible(hWnd))
-            {
-                if (TrayWindowWaker.IsQtWindow(hWnd) && !TrayWindowWaker.TryWakeHiddenWindowNatively(hWnd, isEnterprise: false))
-                {
-                    return false;
-                }
-            }
-            if (IsIconic(hWnd) || IsZoomed(hWnd))
-            {
-                _ = ShowWindow(hWnd, SW_RESTORE);
-                Thread.Sleep(80);
-            }
-            _ = ForceBringToForeground(hWnd);
-            if (!IsWindowVisible(hWnd)) return false;
-            bool ok = SetWindowPos(hWnd, nint.Zero, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
-            _ = ForceBringToForeground(hWnd);
-            return ok;
-        }
 
         internal const int StandardOcrWeChatLogicalWidth = 1040;
         internal const int StandardOcrWeChatLogicalHeight = 720;
@@ -999,74 +947,6 @@ namespace Client.Services
             if (!IsWindowVisible(hWnd)) return false;
             _ = SetWindowPos(hWnd, nint.Zero, finalX, finalY, finalW, finalH, SWP_NOZORDER | SWP_NOACTIVATE);
             return true;
-        }
-
-        /// <summary>
-        /// Restores, resizes, and positions the window safely within its CURRENT monitor's work area
-        /// (preventing taskbar clipping, maximized lock-out, and cross-monitor DPI jumps).
-        /// </summary>
-        internal static bool NormalizeWindowOnCurrentMonitor(nint hWnd, int logicalW, int logicalH, int offsetX, int offsetY)
-        {
-            if (!IsWindow(hWnd)) return false;
-            if (!IsWindowVisible(hWnd))
-            {
-                if (TrayWindowWaker.IsQtWindow(hWnd) && !TrayWindowWaker.TryWakeHiddenWindowNatively(hWnd, isEnterprise: false))
-                {
-                    return false;
-                }
-            }
-            if (IsIconic(hWnd) || IsZoomed(hWnd))
-            {
-                _ = ShowWindow(hWnd, SW_RESTORE);
-                Thread.Sleep(110);
-            }
-
-            uint dpi = GetDpiForWindow(hWnd);
-            double scale = dpi > 0 ? dpi / 96.0 : 1.0;
-
-            int targetW = (int)Math.Round(logicalW * scale);
-            int targetH = (int)Math.Round(logicalH * scale);
-            int targetX = (int)Math.Round(offsetX * scale);
-            int targetY = (int)Math.Round(offsetY * scale);
-
-            nint hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
-            if (hMon != nint.Zero)
-            {
-                var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
-                if (GetMonitorInfo(hMon, ref mi) && mi.rcWork.Width > 300 && mi.rcWork.Height > 300)
-                {
-                    int maxW = Math.Max(420, mi.rcWork.Width - 24);
-                    int maxH = Math.Max(360, mi.rcWork.Height - 24);
-                    targetW = Math.Min(targetW, maxW);
-                    targetH = Math.Min(targetH, maxH);
-
-                    int desiredX = mi.rcWork.Left + (int)Math.Round(offsetX * scale);
-                    int desiredY = mi.rcWork.Top + (int)Math.Round(offsetY * scale);
-                    targetX = Math.Clamp(desiredX, mi.rcWork.Left + 4, Math.Max(mi.rcWork.Left + 4, mi.rcWork.Right - targetW - 4));
-                    targetY = Math.Clamp(desiredY, mi.rcWork.Top + 4, Math.Max(mi.rcWork.Top + 4, mi.rcWork.Bottom - targetH - 4));
-                }
-            }
-
-            // Compensate for invisible DWM shadow frame so the visible window aligns cleanly
-            if (GetWindowRect(hWnd, out var rawRect) && GetVisibleWindowRect(hWnd, out var visRect))
-            {
-                int shadowL = Math.Max(0, visRect.Left - rawRect.Left);
-                int shadowR = Math.Max(0, rawRect.Right - visRect.Right);
-                int shadowT = Math.Max(0, visRect.Top - rawRect.Top);
-                int shadowB = Math.Max(0, rawRect.Bottom - visRect.Bottom);
-                if (shadowL + shadowR <= 60 && shadowT + shadowB <= 60)
-                {
-                    targetX -= shadowL;
-                    targetY -= shadowT;
-                    targetW += shadowL + shadowR;
-                    targetH += shadowT + shadowB;
-                }
-            }
-
-            if (!IsWindowVisible(hWnd)) return false;
-            bool ok = SetWindowPos(hWnd, nint.Zero, targetX, targetY, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
-            _ = ForceBringToForeground(hWnd);
-            return ok;
         }
 
         private static bool TryComputeVirtualDesktopNormalized(int screenX, int screenY, out int normX, out int normY)

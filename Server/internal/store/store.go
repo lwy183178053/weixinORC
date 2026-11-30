@@ -18,10 +18,10 @@ import (
 )
 
 const (
-	DefaultOrgLicense     = "ORG_ZHIMEI_TEST_2026"
-	DefaultOrgName        = "智美测试机构"
-	DefaultWeChatLicense  = "LIC_WX_DEMO_0001"
-	DefaultWeComLicense   = "LIC_WC_DEMO_0002"
+	DefaultOrgLicense    = "ORG_ZHIMEI_TEST_2026"
+	DefaultOrgName       = "智美测试机构"
+	DefaultWeChatLicense = "LIC_WX_DEMO_0001"
+	DefaultWeComLicense  = "LIC_WC_DEMO_0002"
 )
 
 type persistedState struct {
@@ -35,23 +35,23 @@ type persistedState struct {
 // Store is the thread-safe central repository for organizations, personal licenses,
 // live WebSocket sessions, messages, contacts, groups, uploaded media, events, and Agent settings.
 type Store struct {
-	mu           sync.RWMutex
-	dataDir      string
-	uploadsDir   string
-	statePath    string
-	nextAcctID   int
-	orgs         map[string]*model.OrgRecord
-	licenses     map[string]*model.PersonalLicenseRecord
-	files        map[string]*model.UploadedFileRecord
-	sessions     map[string]*model.LiveSession // keyed by personal_license
-	messages     []model.MessageRecord
-	contacts     map[string]*model.ContactRecord
-	groups       map[string]*model.GroupRecord
-	events       []model.EventLogRecord
-	agentConfig  model.AgentConfig
-	agentLogs    []model.AgentExecutionRecord
-	downlinkSeq  int64
-	dirVersion   int64
+	mu          sync.RWMutex
+	dataDir     string
+	uploadsDir  string
+	statePath   string
+	nextAcctID  int
+	orgs        map[string]*model.OrgRecord
+	licenses    map[string]*model.PersonalLicenseRecord
+	files       map[string]*model.UploadedFileRecord
+	sessions    map[string]*model.LiveSession // keyed by personal_license
+	messages    []model.MessageRecord
+	contacts    map[string]*model.ContactRecord
+	groups      map[string]*model.GroupRecord
+	events      []model.EventLogRecord
+	agentConfig model.AgentConfig
+	agentLogs   []model.AgentExecutionRecord
+	downlinkSeq int64
+	dirVersion  int64
 }
 
 type GroupBatchInput struct {

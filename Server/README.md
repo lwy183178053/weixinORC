@@ -16,8 +16,11 @@ Server/
 │   ├── ws/conn.go                   # 零依赖 RFC 6455 WebSocket 封装
 │   ├── media/sample.go              # 媒体识别 + 一键测试 PNG / WAV 生成
 │   ├── agent/
-│   │   ├── service.go               # 多模态 Agent 编排与 IM 上下行自动回复闭环
-│   │   ├── llm.go                   # OpenAI 兼容 /chat/completions + 零配置内置仿真
+│   │   ├── service.go               # 多模态 Agent 编排、上下文管理与 IM 上下行自动回复闭环
+│   │   ├── llm.go                   # OpenAI 兼容 /chat/completions + 多轮 Tool-Calling + 视觉自动降级
+│   │   ├── web_search.go            # 免费中文联网搜索（Bing RSS/HTML + 百度百科）与实时时间工具
+│   │   ├── vision.go                # 图像理解（多模态主模型直读 / 独立视觉模型 VLM）
+│   │   ├── stt.go                   # 语音转文字（Whisper/SenseVoice API + Windows 中文离线兜底）
 │   │   ├── image.go                 # 独立图片生成 API (/images/generations)
 │   │   └── tts.go                   # 独立语音合成（Windows 离线 SAPI / OpenAI /audio/speech）
 │   ├── server/

@@ -9,7 +9,7 @@ namespace Client.Services
     /// - Left rail (~56px): 消息 tab + bottom-left「我的企业」multi-enterprise switcher popup
     /// - Top-left search box (Ctrl+F with OCR click fallback) + dropdown (cropped past left rail to avoid nav labels)
     /// - Private &amp; group chats, shared strict title verification (same-row merging + group/private polarity + full-window escalation),
-    ///   OCR-verified group @mentions, image/video/file delivery via CF_HDROP paste, and post-send message.db WAL confirmation.
+    ///   dynamic pixel-driven dropdown &amp; paste guards, plain-text group @mentions, image/video/file delivery via CF_HDROP paste, and post-send message.db WAL confirmation.
     /// </summary>
     public sealed class WeComAutoReplyExecutor
     {
@@ -408,28 +408,30 @@ namespace Client.Services
                     {
                         Win32WindowHelper.SendUnicodeText(cleanText);
                     }
-                    // Allow WXWork 5.x to finish rendering pasted text & activating the Send button
-                    await Task.Delay(320 + slowPad, ct);
-
-                    // Verify text actually appeared inside the input box; if unchanged, re-focus input box and retry paste once!
-                    byte[]? afterInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
-                    if (beforeInputPixels is not null && afterInputPixels is not null &&
-                        OcrRpaHelper.CountDifferingPixels(beforeInputPixels, afterInputPixels) < 12)
+                    // Dynamic paste guard: poll until WXWork renders the pasted text (typically 45~90ms instead of blind 320ms sleep);
+                    // if unchanged within 360ms, re-focus input box and retry paste once!
+                    bool pasteRendered = await OcrRpaHelper.WaitForInputStripChangeAsync(
+                        rawRect, inputY, scale, beforeInputPixels,
+                        leftFraction: 0.28, minDiffPixels: 12, maxWaitMs: 360 + slowPad, ct: ct);
+                    if (!pasteRendered)
                     {
                         AppServices.Logs.Warn("WECOM-RPA", "首次粘贴后检测到企微输入框画面无变化，重新聚焦输入框并重试粘贴...");
                         int retryX = rawRect.Left + (int)Math.Round(rawRect.Width * 0.42);
                         Win32WindowHelper.LeftClickAt(retryX, inputY, hwnd, "重试聚焦企微输入框", skipReactivate: true);
-                        await Task.Delay(260 + slowPad, ct);
+                        await Task.Delay(200 + slowPad, ct);
+                        byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
                         if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
                         {
-                            await Task.Delay(80, ct);
+                            await Task.Delay(60, ct);
                             Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
                         }
                         else
                         {
                             Win32WindowHelper.SendUnicodeText(cleanText);
                         }
-                        await Task.Delay(340 + slowPad, ct);
+                        _ = await OcrRpaHelper.WaitForInputStripChangeAsync(
+                            rawRect, inputY, scale, retryBefore,
+                            leftFraction: 0.28, minDiffPixels: 12, maxWaitMs: 360 + slowPad, ct: ct);
                     }
 
                     if (autoSend)
@@ -750,6 +752,17 @@ namespace Client.Services
                 Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_BACK);
                 await Task.Delay(50, ct);
 
+                // Snapshot dropdown region right before pasting keyword so we react dynamically as soon as WXWork paints results!
+                var dropScreenRect = new Win32WindowHelper.RECT
+                {
+                    Left = rawRect.Left + (int)Math.Floor(rawRect.Width * 0.05),
+                    Top = rawRect.Top + (int)Math.Floor(rawRect.Height * 0.06),
+                    Right = Math.Min(rawRect.Right, rawRect.Left + (int)Math.Ceiling(rawRect.Width * 0.67)),
+                    Bottom = Math.Min(rawRect.Bottom, rawRect.Top + (int)Math.Ceiling(rawRect.Height * 0.90))
+                };
+                byte[]? baselineDropBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                    dropScreenRect.Left, dropScreenRect.Top, dropScreenRect.Width, dropScreenRect.Height);
+
                 touchedClipboard = true;
                 if (Win32WindowHelper.SetClipboardUnicodeText(query))
                 {
@@ -761,16 +774,25 @@ namespace Client.Services
                     Win32WindowHelper.SendUnicodeText(query);
                 }
 
-                // Poll search dropdown — cropped starting at fx=0.05 (past left ~56px rail) so left nav labels
+                // Dynamic pixel-driven dropdown polling — cropped starting at fx=0.05 (past left ~56px rail) so left nav labels
                 // like「邮件」「文档」「日程」「会议」never falsely trigger DropdownStopHeaders!
-                int[] polls = [260, 320, 420, 520];
+                const int maxDynamicPolls = 4;
                 OcrLineResult? matchedLine = null;
                 Win32WindowHelper.RECT matchedRect = default;
                 OcrRecognitionResult? matchedOcr = null;
 
-                for (int p = 0; p < polls.Length; p++)
+                for (int p = 0; p < maxDynamicPolls; p++)
                 {
-                    await Task.Delay(polls[p] + slowPad, ct);
+                    int maxWaitMs = p == 0 ? (600 + slowPad) : (420 + slowPad);
+                    var (_, latestBgra, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                        dropScreenRect, baselineDropBgra,
+                        minDiffPixels: p == 0 ? 45 : 30,
+                        maxWaitMs: maxWaitMs,
+                        pollIntervalMs: 35,
+                        settleMs: 50,
+                        pixelStep: 2,
+                        ct: ct);
+                    if (latestBgra is not null) baselineDropBgra = latestBgra;
                     if (Win32WindowHelper.IsEscapePressed()) return (false, touchedClipboard);
 
                     // Broad capture (fx=0.05..0.67, fy=0.06..0.90) so wide overhanging dropdowns & tall lists never clip
@@ -880,7 +902,7 @@ namespace Client.Services
             double fh,
             string label,
             CancellationToken ct) =>
-            OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, fx, fy, fw, fh, label, ct, settleDelayMs: 35);
+            OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, fx, fy, fw, fh, label, ct, settleDelayMs: 0);
 
         private static OcrLineResult? LocateTargetInWeComDropdown(
             OcrRecognitionResult ocr,

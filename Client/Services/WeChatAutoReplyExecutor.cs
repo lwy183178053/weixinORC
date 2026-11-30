@@ -113,35 +113,10 @@ namespace Client.Services
                     return PrepareFail(cleanGroup, "截取微信顶部栏画面失败，请确认微信窗口未被最小化。", sw);
                 }
 
-                var topBar = topCapture;
-                var (alreadyInGroup, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                    topBar, cleanGroup, isGroup: true, requireGroupHint: true, ct);
-                bool searchBarIdle = HasIdleSearchPlaceholder(topBar);
+                var (alreadyInGroup, topBar, detectedHeader, matchedTitleBounds) = await TryVerifyAlreadyInTargetFastPathAsync(
+                    hwnd, rawRect, topCapture, cleanGroup, isGroup: true, requireGroupHint: true, slowPad, ct);
 
-                if (alreadyInGroup && !searchBarIdle)
-                {
-                    // Right header matches target group, but search box may have stale text/dropdown (or faint gray「搜索」missed).
-                    // Press ESC once, recapture, and if dropdown is confirmed closed, still take the 0-search fast path!
-                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                    await Task.Delay(200 + slowPad, ct);
-                    var afterEsc = await CaptureTopBarRoiAsync(hwnd, rawRect, "收起搜索框后快检", ct);
-                    if (afterEsc is not null)
-                    {
-                        topBar = afterEsc;
-                        (alreadyInGroup, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                            topBar, cleanGroup, isGroup: true, requireGroupHint: true, ct);
-                        searchBarIdle = HasIdleSearchPlaceholder(topBar);
-                        if (alreadyInGroup && !searchBarIdle)
-                        {
-                            var dropProbe = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "确认下拉框已收起", ct);
-                            bool stillOpen = dropProbe is not null &&
-                                             IsSearchDropdownStillOpen(dropProbe.Value.Ocr, dropProbe.Value.CropRect, topBar.CropRect.Top + topBar.HeaderBottomY);
-                            if (!stillOpen) searchBarIdle = true;
-                        }
-                    }
-                }
-
-                if (alreadyInGroup && searchBarIdle)
+                if (alreadyInGroup)
                 {
                     ShowTopBarVerdict(
                         topBar, "顶部宽裕快检",
@@ -247,64 +222,14 @@ namespace Client.Services
                     double targetImgY = matchedGroup.Bounds.Y + matchedGroup.Bounds.Height * 0.5 + dy * scale;
                     var (grpClickX, grpClickY) = OcrRpaHelper.ImageToScreen(dropdownRect, dropdownOcr, targetImgX, targetImgY);
 
-                    // Snapshot dropdown pixels BEFORE clicking so we dynamically detect the exact moment WeChat closes it!
-                    byte[]? beforeClickDropBgra = Win32WindowHelper.CaptureScreenRectBgra(
-                        dropdownRect.Left, dropdownRect.Top, dropdownRect.Width, dropdownRect.Height);
-
-                    var clickDiag = Win32WindowHelper.LeftClickAt(
-                        grpClickX,
-                        grpClickY,
-                        hwnd,
-                        $"点击群聊搜索结果「{cleanGroup}」#{round}",
-                        skipReactivate: true);
-
-                    var (dropChangedAfterClick, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
-                        dropdownRect, beforeClickDropBgra,
-                        minDiffPixels: 90, maxWaitMs: 480 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
+                    var (dropdownClosed, afterClickTop) = await ClickDropdownResultAndConfirmClosedAsync(
+                        hwnd, rawRect, dropdownRect, grpClickX, grpClickY,
+                        searchBottomScreenY, topBar.DividerX, slowPad,
+                        clickLabel: $"点击群聊搜索结果「{cleanGroup}」#{round}",
+                        confirmStageLabel: $"确认切群完成(第{round}轮)",
+                        enterLogContext: $"第 {round} 轮进入群「{cleanGroup}」",
+                        ct: ct);
                     if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
-
-                    // Fast confirmation: if the dropdown pixels vanished cleanly, confirm via one top-bar capture;
-                    // only check dropdown OCR / press Enter if pixels did not clearly close!
-                    bool dropdownClosed = dropChangedAfterClick;
-                    TopBarCaptureResult? afterClickTop = null;
-                    if (!dropdownClosed)
-                    {
-                        afterClickTop = await CaptureTopBarRoiAsync(hwnd, rawRect, $"确认切群完成(第{round}轮)", ct);
-                        dropdownClosed = afterClickTop is not null && HasIdleSearchPlaceholder(afterClickTop);
-                    }
-
-                    if (!dropdownClosed)
-                    {
-                        var dropCheck = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, $"检测下拉框状态(第{round}轮)", ct);
-                        bool stillOpen = dropCheck is not null &&
-                                         IsSearchDropdownStillOpen(dropCheck.Value.Ocr, dropCheck.Value.CropRect, searchBottomScreenY);
-                        if (stillOpen)
-                        {
-                            AppServices.Logs.Info("AUTO",
-                                $"第 {round} 轮点击后下拉框仍未关闭（命中窗口={clickDiag.HitWindowClass}），补发回车确认进入群「{cleanGroup}」...");
-                            byte[]? beforeEnterBgra = Win32WindowHelper.CaptureScreenRectBgra(
-                                dropdownRect.Left, dropdownRect.Top, dropdownRect.Width, dropdownRect.Height);
-                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                            var (enterChanged, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
-                                dropdownRect, beforeEnterBgra,
-                                minDiffPixels: 90, maxWaitMs: 450 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
-
-                            if (enterChanged)
-                            {
-                                dropdownClosed = true;
-                            }
-                            else
-                            {
-                                var afterEnterDrop = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, $"回车后确认下拉框关闭(第{round}轮)", ct);
-                                dropdownClosed = afterEnterDrop is null ||
-                                                 !IsSearchDropdownStillOpen(afterEnterDrop.Value.Ocr, afterEnterDrop.Value.CropRect, searchBottomScreenY);
-                            }
-                        }
-                        else
-                        {
-                            dropdownClosed = true;
-                        }
-                    }
 
                     if (dropdownClosed)
                     {
@@ -392,11 +317,11 @@ namespace Client.Services
 
         /// <summary>
         /// Single canonical outbound OCR+RPA delivery pipeline for personal WeChat (4.x &amp; 3.x).
-        /// Handles private chats &amp; groups, pre-opened session fast-path, mandatory final pre-send title gate
-        /// (with full-window escalation), files/images (CF_HDROP), real OCR-verified @mentions, text paste &amp; send,
+        /// Handles private chats &amp; groups, pre-opened session fast-path, dynamic pixel-driven dropdown &amp; paste guards,
+        /// files/images (CF_HDROP), atomic plain-text @mention prefixing,
         /// WeChat 4.x native voice bubbles via virtual sound card (with automatic audio-file fallback),
         /// ESC abort, clipboard restoration, and WAL delivery confirmation.
-        /// Used uniformly by Zhimei IM downlink, legacy bridge, auto-reply, and workbench UI via ImOutboundService.
+        /// Used uniformly by Zhimei IM downlink, auto-reply, and workbench UI via ImOutboundService.
         /// </summary>
         public async Task<AutoReplyAutomationResult> SendMessageAsync(
             string searchKey,
@@ -648,15 +573,7 @@ namespace Client.Services
                     byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.30);
 
                     clipScope.MarkTouched();
-                    if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
-                    {
-                        await Task.Delay(45, ct);
-                        Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                    }
-                    else
-                    {
-                        Win32WindowHelper.SendUnicodeText(cleanReply);
-                    }
+                    await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 45, ct);
 
                     // Dynamic paste guard: polls every 35ms until text visibly renders in the input box (typically 45~80ms
                     // instead of blind 280ms sleep); if unchanged after 320ms, refocuses and retries pasting once!
@@ -672,15 +589,7 @@ namespace Client.Services
                         Win32WindowHelper.LeftClickAt(retryX, retryY, session.Hwnd, "重试聚焦微信输入框", skipReactivate: true);
                         await Task.Delay(180 + slowPad, ct);
                         byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(visRect, retryY, effScale, leftFraction: 0.30);
-                        if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
-                        {
-                            await Task.Delay(50, ct);
-                            Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                        }
-                        else
-                        {
-                            Win32WindowHelper.SendUnicodeText(cleanReply);
-                        }
+                        await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 50, ct);
                         _ = await OcrRpaHelper.WaitForInputStripChangeAsync(
                             visRect, retryY, effScale, retryBefore,
                             leftFraction: 0.30, minDiffPixels: 10, maxWaitMs: 340 + slowPad, ct: ct);
@@ -876,33 +785,10 @@ namespace Client.Services
                 var topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "跳转私聊顶部宽裕快检", ct);
                 if (topCapture is null) return (false, "截取微信顶部栏失败，请确认微信窗口未最小化。", hwnd, rawRect, scale);
 
-                var topBar = topCapture;
-                var (alreadyOpen, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                    topBar, cleanTitle, isGroup: false, requireGroupHint: false, ct);
-                bool searchIdle = HasIdleSearchPlaceholder(topBar);
+                var (alreadyOpen, topBar, detectedHeader, matchedTitleBounds) = await TryVerifyAlreadyInTargetFastPathAsync(
+                    hwnd, rawRect, topCapture, cleanTitle, isGroup: false, requireGroupHint: false, slowPad, ct);
 
-                if (alreadyOpen && !searchIdle)
-                {
-                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                    await Task.Delay(140 + slowPad, ct);
-                    var afterEsc = await CaptureTopBarRoiAsync(hwnd, rawRect, "收起搜索框后私聊快检", ct);
-                    if (afterEsc is not null)
-                    {
-                        topBar = afterEsc;
-                        (alreadyOpen, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                            topBar, cleanTitle, isGroup: false, requireGroupHint: false, ct);
-                        searchIdle = HasIdleSearchPlaceholder(topBar);
-                        if (alreadyOpen && !searchIdle)
-                        {
-                            var dropProbe = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "确认私聊下拉框已收起", ct);
-                            bool stillOpen = dropProbe is not null &&
-                                             IsSearchDropdownStillOpen(dropProbe.Value.Ocr, dropProbe.Value.CropRect, topBar.CropRect.Top + topBar.HeaderBottomY);
-                            if (!stillOpen) searchIdle = true;
-                        }
-                    }
-                }
-
-                if (alreadyOpen && searchIdle)
+                if (alreadyOpen)
                 {
                     ShowTopBarVerdict(
                         topBar, "跳转私聊顶部宽裕快检",
@@ -981,54 +867,13 @@ namespace Client.Services
                     }
 
                     var (clickX, clickY) = OcrRpaHelper.ImageCenterToScreen(dropRect, dropOcr, matched.Bounds);
-                    byte[]? beforeClickDropBgra = Win32WindowHelper.CaptureScreenRectBgra(
-                        dropRect.Left, dropRect.Top, dropRect.Width, dropRect.Height);
-
-                    Win32WindowHelper.LeftClickAt(clickX, clickY, hwnd, $"点击联系人「{cleanTitle}」", skipReactivate: true);
-
-                    var (dropChangedAfterClick, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
-                        dropRect, beforeClickDropBgra,
-                        minDiffPixels: 90, maxWaitMs: 480 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
-
-                    bool dropdownClosed = dropChangedAfterClick;
-                    TopBarCaptureResult? afterClickTop = null;
-                    if (!dropdownClosed)
-                    {
-                        afterClickTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "确认进入私聊窗口", ct);
-                        dropdownClosed = afterClickTop is not null && HasIdleSearchPlaceholder(afterClickTop);
-                    }
-
-                    if (!dropdownClosed)
-                    {
-                        var dropCheck = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "确认私聊下拉框关闭", ct);
-                        bool stillOpen = dropCheck is not null &&
-                                         IsSearchDropdownStillOpen(dropCheck.Value.Ocr, dropCheck.Value.CropRect, searchBottomY);
-                        if (stillOpen)
-                        {
-                            AppServices.Logs.Info("AUTO", $"点击联系人后下拉框仍未关闭（搜索键=「{query}」），补发回车确认进入...");
-                            byte[]? beforeEnterBgra = Win32WindowHelper.CaptureScreenRectBgra(
-                                dropRect.Left, dropRect.Top, dropRect.Width, dropRect.Height);
-                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                            var (enterChanged, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
-                                dropRect, beforeEnterBgra,
-                                minDiffPixels: 90, maxWaitMs: 450 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
-
-                            if (enterChanged)
-                            {
-                                dropdownClosed = true;
-                            }
-                            else
-                            {
-                                var afterEnterDrop = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "回车后确认私聊下拉框关闭", ct);
-                                dropdownClosed = afterEnterDrop is null ||
-                                                 !IsSearchDropdownStillOpen(afterEnterDrop.Value.Ocr, afterEnterDrop.Value.CropRect, searchBottomY);
-                            }
-                        }
-                        else
-                        {
-                            dropdownClosed = true;
-                        }
-                    }
+                    var (dropdownClosed, afterClickTop) = await ClickDropdownResultAndConfirmClosedAsync(
+                        hwnd, rawRect, dropRect, clickX, clickY,
+                        searchBottomY, topBar.DividerX, slowPad,
+                        clickLabel: $"点击联系人「{cleanTitle}」",
+                        confirmStageLabel: "确认进入私聊窗口",
+                        enterLogContext: $"点击联系人(搜索键=「{query}」)",
+                        ct: ct);
 
                     if (dropdownClosed)
                     {
@@ -1068,6 +913,136 @@ namespace Client.Services
             catch (Exception ex)
             {
                 return (false, $"打开微信聊天窗口异常：{ex.Message}", 0, default, 1.0);
+            }
+        }
+
+        /// <summary>
+        /// Shared fast-path check for both group and private chats: if the right-pane header already matches
+        /// <paramref name="targetTitle"/>, ensures any stale search text/dropdown is dismissed with a single ESC
+        /// before returning <c>AlreadyInTarget = true</c>.
+        /// </summary>
+        private static async Task<(bool AlreadyInTarget, TopBarCaptureResult TopBar, string DetectedHeader, PixelRect? MatchedBounds)> TryVerifyAlreadyInTargetFastPathAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            TopBarCaptureResult initialTopBar,
+            string targetTitle,
+            bool isGroup,
+            bool requireGroupHint,
+            int slowPad,
+            CancellationToken ct)
+        {
+            var topBar = initialTopBar;
+            var (alreadyIn, detectedHeader, matchedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                topBar, targetTitle, isGroup, requireGroupHint, ct);
+            bool searchIdle = HasIdleSearchPlaceholder(topBar);
+
+            if (alreadyIn && !searchIdle)
+            {
+                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
+                await Task.Delay((isGroup ? 170 : 140) + slowPad, ct);
+                var afterEsc = await CaptureTopBarRoiAsync(hwnd, rawRect, isGroup ? "收起搜索框后快检" : "收起搜索框后私聊快检", ct);
+                if (afterEsc is not null)
+                {
+                    topBar = afterEsc;
+                    (alreadyIn, detectedHeader, matchedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                        topBar, targetTitle, isGroup, requireGroupHint, ct);
+                    searchIdle = HasIdleSearchPlaceholder(topBar);
+                    if (alreadyIn && !searchIdle)
+                    {
+                        var dropProbe = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "确认下拉框已收起", ct);
+                        bool stillOpen = dropProbe is not null &&
+                                         IsSearchDropdownStillOpen(dropProbe.Value.Ocr, dropProbe.Value.CropRect, topBar.CropRect.Top + topBar.HeaderBottomY);
+                        if (!stillOpen) searchIdle = true;
+                    }
+                }
+            }
+
+            return (alreadyIn && searchIdle, topBar, detectedHeader, matchedBounds);
+        }
+
+        /// <summary>
+        /// Shared dropdown-click confirmation for both group and private search flows:
+        /// snapshots dropdown pixels before clicking, waits dynamically for visual closure, and only falls back
+        /// to top-bar OCR / dropdown OCR / Enter key if the dropdown did not close cleanly.
+        /// </summary>
+        private static async Task<(bool DropdownClosed, TopBarCaptureResult? AfterClickTop)> ClickDropdownResultAndConfirmClosedAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            Win32WindowHelper.RECT dropdownRect,
+            int clickX,
+            int clickY,
+            int searchBottomScreenY,
+            int detectedDividerX,
+            int slowPad,
+            string clickLabel,
+            string confirmStageLabel,
+            string enterLogContext,
+            CancellationToken ct)
+        {
+            byte[]? beforeClickDropBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                dropdownRect.Left, dropdownRect.Top, dropdownRect.Width, dropdownRect.Height);
+
+            var clickDiag = Win32WindowHelper.LeftClickAt(clickX, clickY, hwnd, clickLabel, skipReactivate: true);
+
+            var (dropChangedAfterClick, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                dropdownRect, beforeClickDropBgra,
+                minDiffPixels: 90, maxWaitMs: 480 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
+            if (Win32WindowHelper.IsEscapePressed()) return (false, null);
+
+            bool dropdownClosed = dropChangedAfterClick;
+            TopBarCaptureResult? afterClickTop = null;
+            if (!dropdownClosed)
+            {
+                afterClickTop = await CaptureTopBarRoiAsync(hwnd, rawRect, confirmStageLabel, ct);
+                dropdownClosed = afterClickTop is not null && HasIdleSearchPlaceholder(afterClickTop);
+            }
+
+            if (!dropdownClosed)
+            {
+                var dropCheck = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, detectedDividerX, "检测下拉框关闭状态", ct);
+                bool stillOpen = dropCheck is not null &&
+                                 IsSearchDropdownStillOpen(dropCheck.Value.Ocr, dropCheck.Value.CropRect, searchBottomScreenY);
+                if (stillOpen)
+                {
+                    AppServices.Logs.Info("AUTO",
+                        $"{enterLogContext}点击后下拉框仍未关闭（命中窗口={clickDiag.HitWindowClass}），补发回车确认进入...");
+                    byte[]? beforeEnterBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                        dropdownRect.Left, dropdownRect.Top, dropdownRect.Width, dropdownRect.Height);
+                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                    var (enterChanged, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                        dropdownRect, beforeEnterBgra,
+                        minDiffPixels: 90, maxWaitMs: 450 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
+
+                    if (enterChanged)
+                    {
+                        dropdownClosed = true;
+                    }
+                    else
+                    {
+                        var afterEnterDrop = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, detectedDividerX, "回车后确认下拉框关闭", ct);
+                        dropdownClosed = afterEnterDrop is null ||
+                                         !IsSearchDropdownStillOpen(afterEnterDrop.Value.Ocr, afterEnterDrop.Value.CropRect, searchBottomScreenY);
+                    }
+                }
+                else
+                {
+                    dropdownClosed = true;
+                }
+            }
+
+            return (dropdownClosed, afterClickTop);
+        }
+
+        private static async Task PasteOrTypeUnicodeTextAsync(string text, int pasteDelayMs, CancellationToken ct)
+        {
+            if (Win32WindowHelper.SetClipboardUnicodeText(text))
+            {
+                await Task.Delay(pasteDelayMs, ct);
+                Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+            }
+            else
+            {
+                Win32WindowHelper.SendUnicodeText(text);
             }
         }
 

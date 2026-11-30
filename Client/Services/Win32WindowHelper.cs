@@ -114,11 +114,13 @@ namespace Client.Services
         internal const ushort VK_BACK = 0x08;
         internal const ushort VK_RETURN = 0x0D;
         internal const ushort VK_CONTROL = 0x11;
+        internal const ushort VK_MENU = 0x12;
         internal const ushort VK_ESCAPE = 0x1B;
         internal const ushort VK_HOME = 0x24;
         internal const ushort VK_A = 0x41;
         internal const ushort VK_F = 0x46;
         internal const ushort VK_V = 0x56;
+        internal const ushort VK_W = 0x57;
         private const uint CF_UNICODETEXT = 13;
         private const uint CF_HDROP = 15;
         private const uint GMEM_MOVEABLE = 0x0002;
@@ -127,14 +129,10 @@ namespace Client.Services
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_NOZORDER = 0x0004;
         private const uint SWP_NOACTIVATE = 0x0010;
-        private const uint SWP_FRAMECHANGED = 0x0020;
-        private const uint SWP_SHOWWINDOW = 0x0040;
         private static readonly nint HWND_TOPMOST = new(-1);
         private static readonly nint HWND_NOTOPMOST = new(-2);
         private const int WHEEL_DELTA = 120;
         private const uint WM_CLOSE = 0x0010;
-        private const uint WM_SYSCOMMAND = 0x0112;
-        private const nuint SC_RESTORE = 0xF120;
         private const uint WM_MOUSEMOVE = 0x0200;
         private const uint WM_LBUTTONDOWN = 0x0201;
         private const uint WM_LBUTTONUP = 0x0202;
@@ -562,6 +560,12 @@ namespace Client.Services
         [DllImport("user32.dll")]
         internal static extern bool GetWindowRect(nint hWnd, out RECT lpRect);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        internal static extern nint FindWindow(string? lpClassName, string? lpWindowName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        internal static extern nint FindWindowEx(nint hWndParent, nint hWndChildAfter, string? lpszClass, string? lpszWindow);
+
         [DllImport("user32.dll")]
         internal static extern bool ShowWindow(nint hWnd, int nCmdShow);
 
@@ -599,8 +603,19 @@ namespace Client.Services
             }
             else if (!IsWindowVisible(hWnd))
             {
-                _ = ShowWindow(hWnd, SW_SHOW);
-                _ = ShowWindow(hWnd, SW_RESTORE);
+                // NEVER call raw ShowWindow(SW_SHOW) on a tray-hidden Qt 6 window (mmui::MainWindow):
+                // it flips WS_VISIBLE behind Qt's back while QWidget::isVisible() stays false, freezing the UI!
+                if (TrayWindowWaker.IsQtWindow(hWnd))
+                {
+                    if (!TrayWindowWaker.TryWakeHiddenWindowNatively(hWnd, isEnterprise: false))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    _ = ShowWindow(hWnd, SW_RESTORE);
+                }
             }
 
             uint targetThread = GetWindowThreadProcessId(hWnd, out uint targetPid);
@@ -645,11 +660,12 @@ namespace Client.Services
                 if (attachedFg) _ = AttachThreadInput(curThread, fgThread, false);
             }
 
-            // If foreground lock STILL held another window above target, perform Z-order bump ONLY AFTER detaching!
-            if (GetForegroundWindow() != hWnd)
+            // If foreground lock STILL held another window above target, perform Z-order bump ONLY AFTER detaching
+            // (and never pass SWP_SHOWWINDOW here so we can't accidentally unhide a hidden Qt window behind Qt's back).
+            if (GetForegroundWindow() != hWnd && IsWindowVisible(hWnd))
             {
-                _ = SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-                _ = SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                _ = SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                _ = SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 _ = BringWindowToTop(hWnd);
                 _ = SetForegroundWindow(hWnd);
             }
@@ -740,34 +756,59 @@ namespace Client.Services
         /// <summary>
         /// Wakes an already-running window in-place from system tray (SW_HIDE), taskbar minimize (IsIconic),
         /// compact small window, or off-screen edge-docking WITHOUT ever spawning a new process.
+        /// For tray-hidden windows (especially Qt 6 WeChat 4.x <c>mmui::MainWindow</c>), wakes natively via
+        /// Windows system tray icon / hotkey so Qt 6 executes its own <c>QWidget::show()</c> and never freezes.
         /// </summary>
-        internal static bool WakeExistingWindow(nint hWnd, int standardLogicalW, int standardLogicalH)
+        internal static bool WakeExistingWindow(
+            nint hWnd,
+            int standardLogicalW,
+            int standardLogicalH,
+            bool isEnterprise = false)
         {
             if (hWnd == nint.Zero || !IsWindow(hWnd)) return false;
 
             bool wasHidden = !IsWindowVisible(hWnd);
             bool wasMin = IsIconic(hWnd);
+            bool isQt = TrayWindowWaker.IsQtWindow(hWnd);
 
             if (wasHidden)
             {
-                _ = ShowWindow(hWnd, SW_SHOW);
-                _ = ShowWindow(hWnd, SW_SHOWNORMAL);
-                _ = ShowWindow(hWnd, SW_RESTORE);
-                _ = PostMessage(hWnd, WM_SYSCOMMAND, SC_RESTORE, 0);
-                _ = SetWindowPos(hWnd, nint.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-                Thread.Sleep(150);
+                // First wake through the app's own native tray icon (and Ctrl+Alt+W fallback for personal WeChat)
+                // so Qt 6 / WeCom executes its own show() handler with full internal state synchronization.
+                bool wokeNatively = TrayWindowWaker.TryWakeHiddenWindowNatively(hWnd, isEnterprise);
+                if (!wokeNatively && !IsWindowVisible(hWnd))
+                {
+                    if (isQt)
+                    {
+                        AppServices.Logs.Warn("WIN",
+                            "未能通过系统托盘或快捷键原生唤起隐藏的微信 4.x (Qt6) 主窗口；已禁止强行调用 ShowWindow(SW_SHOW) 以免造成微信界面卡死。");
+                        return false;
+                    }
+
+                    // Non-Qt legacy fallback (WeChat 3.x DirectUI / WeCom WeWorkWindow)
+                    _ = ShowWindow(hWnd, SW_RESTORE);
+                    Thread.Sleep(160);
+                }
+
+                if (IsWindowVisible(hWnd) && IsIconic(hWnd))
+                {
+                    _ = ShowWindow(hWnd, SW_RESTORE);
+                    Thread.Sleep(160);
+                }
             }
             else if (wasMin)
             {
+                // Taskbar-minimized window: Qt keeps QWidget::isVisible()==true, so a single SW_RESTORE is safe and clean.
                 _ = ShowWindow(hWnd, SW_RESTORE);
-                _ = PostMessage(hWnd, WM_SYSCOMMAND, SC_RESTORE, 0);
-                Thread.Sleep(140);
+                Thread.Sleep(180);
             }
+
+            if (!IsWindowVisible(hWnd)) return false;
 
             if (IsWindowCollapsedOrOffScreen(hWnd))
             {
                 _ = EnsureFixedOcrWindowLayout(hWnd, standardLogicalW, standardLogicalH);
-                Thread.Sleep(150);
+                Thread.Sleep(160);
             }
 
             _ = ForceBringToForeground(hWnd);
@@ -822,13 +863,21 @@ namespace Client.Services
         internal static bool MoveAndResizeWindow(nint hWnd, int x, int y, int width, int height)
         {
             if (!IsWindow(hWnd)) return false;
+            if (!IsWindowVisible(hWnd))
+            {
+                if (TrayWindowWaker.IsQtWindow(hWnd) && !TrayWindowWaker.TryWakeHiddenWindowNatively(hWnd, isEnterprise: false))
+                {
+                    return false;
+                }
+            }
             if (IsIconic(hWnd) || IsZoomed(hWnd))
             {
                 _ = ShowWindow(hWnd, SW_RESTORE);
                 Thread.Sleep(80);
             }
             _ = ForceBringToForeground(hWnd);
-            bool ok = SetWindowPos(hWnd, nint.Zero, x, y, width, height, SWP_SHOWWINDOW);
+            if (!IsWindowVisible(hWnd)) return false;
+            bool ok = SetWindowPos(hWnd, nint.Zero, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
             _ = ForceBringToForeground(hWnd);
             return ok;
         }
@@ -851,15 +900,24 @@ namespace Client.Services
             bool restoredFromZoomOrMin = false;
             if (!IsWindowVisible(hWnd))
             {
-                _ = ShowWindow(hWnd, SW_SHOW);
-                _ = ShowWindow(hWnd, SW_RESTORE);
-                Thread.Sleep(110);
+                if (TrayWindowWaker.IsQtWindow(hWnd))
+                {
+                    if (!TrayWindowWaker.TryWakeHiddenWindowNatively(hWnd, isEnterprise: false))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    _ = ShowWindow(hWnd, SW_RESTORE);
+                    Thread.Sleep(120);
+                }
                 restoredFromZoomOrMin = true;
             }
             else if (IsIconic(hWnd) || IsZoomed(hWnd))
             {
                 _ = ShowWindow(hWnd, SW_RESTORE);
-                Thread.Sleep(110);
+                Thread.Sleep(140);
                 restoredFromZoomOrMin = true;
             }
 
@@ -938,7 +996,8 @@ namespace Client.Services
                 }
             }
 
-            _ = SetWindowPos(hWnd, nint.Zero, finalX, finalY, finalW, finalH, SWP_SHOWWINDOW | SWP_NOZORDER);
+            if (!IsWindowVisible(hWnd)) return false;
+            _ = SetWindowPos(hWnd, nint.Zero, finalX, finalY, finalW, finalH, SWP_NOZORDER | SWP_NOACTIVATE);
             return true;
         }
 
@@ -949,6 +1008,13 @@ namespace Client.Services
         internal static bool NormalizeWindowOnCurrentMonitor(nint hWnd, int logicalW, int logicalH, int offsetX, int offsetY)
         {
             if (!IsWindow(hWnd)) return false;
+            if (!IsWindowVisible(hWnd))
+            {
+                if (TrayWindowWaker.IsQtWindow(hWnd) && !TrayWindowWaker.TryWakeHiddenWindowNatively(hWnd, isEnterprise: false))
+                {
+                    return false;
+                }
+            }
             if (IsIconic(hWnd) || IsZoomed(hWnd))
             {
                 _ = ShowWindow(hWnd, SW_RESTORE);
@@ -997,7 +1063,8 @@ namespace Client.Services
                 }
             }
 
-            bool ok = SetWindowPos(hWnd, nint.Zero, targetX, targetY, targetW, targetH, SWP_SHOWWINDOW);
+            if (!IsWindowVisible(hWnd)) return false;
+            bool ok = SetWindowPos(hWnd, nint.Zero, targetX, targetY, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
             _ = ForceBringToForeground(hWnd);
             return ok;
         }
@@ -1064,6 +1131,9 @@ namespace Client.Services
             // Always follow up with exact physical SetCursorPos so rounding on virtual desktop never drifts even 1px
             _ = SetCursorPos(screenX, screenY);
         }
+
+        internal static bool SendHardwareLeftClickAt(int screenX, int screenY, int holdMs = 45) =>
+            SendHardwareLeftClick(screenX, screenY, holdMs);
 
         private static bool SendHardwareLeftClick(int screenX, int screenY, int holdMs)
         {
@@ -1429,6 +1499,56 @@ namespace Client.Services
                 modUp[0].u.ki.wVk = modifierVk;
                 modUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
                 _ = SendInput(1, modUp, Marshal.SizeOf<INPUT>());
+                Thread.Sleep(20);
+            }
+        }
+
+        internal static void SendKeyCombo3(ushort mod1Vk, ushort mod2Vk, ushort keyVk)
+        {
+            var m1Down = new INPUT[1];
+            m1Down[0].type = INPUT_KEYBOARD;
+            m1Down[0].u.ki.wVk = mod1Vk;
+            _ = SendInput(1, m1Down, Marshal.SizeOf<INPUT>());
+            try
+            {
+                Thread.Sleep(25);
+                var m2Down = new INPUT[1];
+                m2Down[0].type = INPUT_KEYBOARD;
+                m2Down[0].u.ki.wVk = mod2Vk;
+                _ = SendInput(1, m2Down, Marshal.SizeOf<INPUT>());
+                try
+                {
+                    Thread.Sleep(30);
+                    var keyDown = new INPUT[1];
+                    keyDown[0].type = INPUT_KEYBOARD;
+                    keyDown[0].u.ki.wVk = keyVk;
+                    _ = SendInput(1, keyDown, Marshal.SizeOf<INPUT>());
+                    Thread.Sleep(45);
+
+                    var keyUp = new INPUT[1];
+                    keyUp[0].type = INPUT_KEYBOARD;
+                    keyUp[0].u.ki.wVk = keyVk;
+                    keyUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
+                    _ = SendInput(1, keyUp, Marshal.SizeOf<INPUT>());
+                    Thread.Sleep(30);
+                }
+                finally
+                {
+                    var m2Up = new INPUT[1];
+                    m2Up[0].type = INPUT_KEYBOARD;
+                    m2Up[0].u.ki.wVk = mod2Vk;
+                    m2Up[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
+                    _ = SendInput(1, m2Up, Marshal.SizeOf<INPUT>());
+                    Thread.Sleep(20);
+                }
+            }
+            finally
+            {
+                var m1Up = new INPUT[1];
+                m1Up[0].type = INPUT_KEYBOARD;
+                m1Up[0].u.ki.wVk = mod1Vk;
+                m1Up[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
+                _ = SendInput(1, m1Up, Marshal.SizeOf<INPUT>());
                 Thread.Sleep(20);
             }
         }

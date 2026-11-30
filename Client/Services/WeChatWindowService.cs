@@ -188,10 +188,11 @@ namespace Client.Services
                 bool neededRestore = visibleMainWin.IsMinimized || !visibleMainWin.IsForeground || collapsedOrOffScreen;
                 if (neededRestore)
                 {
-                    _ = Win32WindowHelper.WakeExistingWindow(
+                    _ = await Task.Run(() => Win32WindowHelper.WakeExistingWindow(
                         visibleMainWin.Hwnd,
                         Win32WindowHelper.StandardOcrWeComLogicalWidth,
-                        Win32WindowHelper.StandardOcrWeComLogicalHeight);
+                        Win32WindowHelper.StandardOcrWeComLogicalHeight,
+                        isEnterprise: true), ct);
                     await Task.Delay(260, ct);
                 }
 
@@ -231,11 +232,12 @@ namespace Client.Services
 
             foreach (var cand in hiddenMainCandidates)
             {
-                AppServices.Logs.Info("WIN", $"企业微信主窗口在托盘隐藏（PID {cand.ProcessId}, {cand.ClassName}），正在原地恢复（不拉起新进程）...");
-                _ = Win32WindowHelper.WakeExistingWindow(
+                AppServices.Logs.Info("WIN", $"企业微信主窗口在托盘隐藏（PID {cand.ProcessId}, {cand.ClassName}），正在通过系统托盘原生恢复（不拉起新进程）...");
+                _ = await Task.Run(() => Win32WindowHelper.WakeExistingWindow(
                     cand.Hwnd,
                     Win32WindowHelper.StandardOcrWeComLogicalWidth,
-                    Win32WindowHelper.StandardOcrWeComLogicalHeight);
+                    Win32WindowHelper.StandardOcrWeComLogicalHeight,
+                    isEnterprise: true), ct);
                 await Task.Delay(350, ct);
 
                 if (!Win32WindowHelper.IsWindowVisible(cand.Hwnd) || Win32WindowHelper.IsIconic(cand.Hwnd))
@@ -312,11 +314,22 @@ namespace Client.Services
                 bool neededRestore = !mainWin.IsVisible || mainWin.IsMinimized || !mainWin.IsForeground || collapsedOrOffScreen;
                 if (neededRestore)
                 {
-                    // Strictly wake IN-PLACE via Win32 ShowWindow/WM_SYSCOMMAND/on-screen layout — NEVER spawn a second Weixin.exe!
-                    _ = Win32WindowHelper.WakeExistingWindow(
+                    // Strictly wake IN-PLACE natively via system tray icon (for tray-hidden Qt6 WeChat 4.x) or SW_RESTORE
+                    // — NEVER raw ShowWindow(SW_SHOW) on hidden Qt6 (causes frozen red-X UI) and NEVER spawn a second Weixin.exe!
+                    bool wokeOk = await Task.Run(() => Win32WindowHelper.WakeExistingWindow(
                         mainWin.Hwnd,
                         Win32WindowHelper.StandardOcrWeChatLogicalWidth,
-                        Win32WindowHelper.StandardOcrWeChatLogicalHeight);
+                        Win32WindowHelper.StandardOcrWeChatLogicalHeight,
+                        isEnterprise: false), ct);
+                    if (!wokeOk && !Win32WindowHelper.IsWindowVisible(mainWin.Hwnd))
+                    {
+                        return new WeChatEnsureWindowResult
+                        {
+                            Success = false,
+                            Window = mainWin,
+                            Message = "检测到微信当前最小化至系统托盘，自动点击托盘图标及 Ctrl+Alt+W 唤醒均未命中（为避免触发微信 4.x 卡死已禁止强行 ShowWindow），请先点一下右下角微信托盘图标后再试。"
+                        };
+                    }
                     await Task.Delay(260, ct);
                 }
 
@@ -352,10 +365,11 @@ namespace Client.Services
             var loginWin = windows.FirstOrDefault(w => w.DetectedState == WeChatLoginState.LoginPage);
             if (loginWin is not null)
             {
-                _ = Win32WindowHelper.WakeExistingWindow(
+                _ = await Task.Run(() => Win32WindowHelper.WakeExistingWindow(
                     loginWin.Hwnd,
                     Win32WindowHelper.StandardOcrWeChatLogicalWidth,
-                    Win32WindowHelper.StandardOcrWeChatLogicalHeight);
+                    Win32WindowHelper.StandardOcrWeChatLogicalHeight,
+                    isEnterprise: false), ct);
                 return new WeChatEnsureWindowResult
                 {
                     Success = allowLoginPageSuccess,

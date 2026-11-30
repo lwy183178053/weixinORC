@@ -404,6 +404,52 @@ namespace Client.Services
         }
 
         /// <summary>
+        /// Prepends plain-text group @mention prefixes (e.g. <c>"@文羽 "</c>, <c>"@所有人 "</c>) to <paramref name="bodyText"/>
+        /// so the entire reply can be pasted atomically in one Ctrl+V without triggering WeChat/WeCom's fragile @ popup.
+        /// Automatically deduplicates names and avoids double-prefixing when <paramref name="bodyText"/> already starts with <c>@Name</c>.
+        /// </summary>
+        internal static string PrependAtMentionText(string? bodyText, IReadOnlyList<string>? atDisplayNames)
+        {
+            string body = (bodyText ?? string.Empty).Trim();
+            if (atDisplayNames is null || atDisplayNames.Count == 0)
+            {
+                return body;
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var prefixes = new List<string>(atDisplayNames.Count);
+            foreach (string raw in atDisplayNames)
+            {
+                string trimmed = (raw ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(trimmed)) continue;
+
+                string label = trimmed.Equals("notify@all", StringComparison.OrdinalIgnoreCase)
+                    ? "所有人"
+                    : trimmed.TrimStart('@', '＠').Trim();
+                if (string.IsNullOrWhiteSpace(label)) continue;
+                if (!seen.Add(label)) continue;
+
+                string token = "@" + label;
+                // Avoid duplicating "@文羽 @文羽 ..." if the reply text already opens with this mention
+                if (body.StartsWith(token, StringComparison.OrdinalIgnoreCase) &&
+                    (body.Length == token.Length || char.IsWhiteSpace(body[token.Length]) || body[token.Length] is ',' or '，' or ':' or '：'))
+                {
+                    continue;
+                }
+
+                prefixes.Add(token);
+            }
+
+            if (prefixes.Count == 0)
+            {
+                return body;
+            }
+
+            string prefixStr = string.Join(" ", prefixes);
+            return string.IsNullOrEmpty(body) ? prefixStr : $"{prefixStr} {body}";
+        }
+
+        /// <summary>
         /// Finds the bottom-right「发送」/「Send」button line in a composer-corner OCR capture.
         /// </summary>
         internal static OcrLineResult? LocateSendButtonInRoi(OcrRecognitionResult bottomRightOcr)

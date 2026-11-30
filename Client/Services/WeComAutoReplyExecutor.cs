@@ -296,6 +296,10 @@ namespace Client.Services
             string cleanKey = (searchKey ?? string.Empty).Trim();
             string cleanTitle = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
             string cleanText = (text ?? string.Empty).Trim();
+            if (isGroup && !string.IsNullOrWhiteSpace(cleanText) && atDisplayNames is { Count: > 0 })
+            {
+                cleanText = OcrTextMatcher.PrependAtMentionText(cleanText, atDisplayNames);
+            }
 
             var allFiles = new List<string>(2);
             if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath)) allFiles.Add(filePath);
@@ -387,21 +391,10 @@ namespace Client.Services
                     }
                 }
 
-                // Step 4B: Send text (with optional OCR-verified @mentions in group)
+                // Step 4B: Send text (any group @mention names have already been prepended into cleanText as plain text
+                // so the full message pastes atomically in one Ctrl+V with zero @-popup interference)
                 if (!string.IsNullOrWhiteSpace(cleanText))
                 {
-                    if (isGroup && atDisplayNames is { Count: > 0 })
-                    {
-                        foreach (string rawAt in atDisplayNames)
-                        {
-                            string atName = (rawAt ?? string.Empty).Trim();
-                            if (string.IsNullOrWhiteSpace(atName)) continue;
-                            await OcrRpaHelper.TypeVerifiedAtMentionAsync(
-                                hwnd, rawRect, inputX, inputY, atName, slowPad,
-                                minLeftFraction: 0.25, stageLabel: "企微群 @ 候选弹窗识别", logTag: "WECOM-RPA", ct);
-                        }
-                    }
-
                     // Snapshot input box pixels right before pasting (<5ms) so we can verify text actually entered
                     byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
 

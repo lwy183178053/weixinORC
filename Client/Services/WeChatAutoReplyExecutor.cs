@@ -388,6 +388,10 @@ namespace Client.Services
             string cleanKey = (searchKey ?? string.Empty).Trim();
             string cleanTarget = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
             string cleanReply = (text ?? string.Empty).Trim();
+            if (isGroup && !string.IsNullOrWhiteSpace(cleanReply) && atDisplayNames is { Count: > 0 })
+            {
+                cleanReply = OcrTextMatcher.PrependAtMentionText(cleanReply, atDisplayNames);
+            }
 
             var validFiles = (filePaths ?? [])
                 .Where(fp => !string.IsNullOrWhiteSpace(fp) && File.Exists(fp))
@@ -600,7 +604,8 @@ namespace Client.Services
                     }
                 }
 
-                // Step B: Text (with optional real OCR-verified @mentions in group + input-box pixel verification & retry)
+                // Step B: Text (any group @mention names have already been prepended into cleanReply as plain text
+                // so the full message pastes atomically in one Ctrl+V with zero @-popup interference)
                 if (!string.IsNullOrWhiteSpace(cleanReply))
                 {
                     var visRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
@@ -611,21 +616,9 @@ namespace Client.Services
                     await Task.Delay(220 + slowPad, ct);
                     if (CheckEscAborted(out escRes, sw)) return escRes;
 
-                    if (isGroup && atDisplayNames is { Count: > 0 })
-                    {
-                        foreach (string rawAt in atDisplayNames)
-                        {
-                            string atName = (rawAt ?? string.Empty).Trim();
-                            if (string.IsNullOrWhiteSpace(atName)) continue;
-                            await OcrRpaHelper.TypeVerifiedAtMentionAsync(
-                                session.Hwnd, visRect, session.InputX, session.InputY,
-                                atName, slowPad, minLeftFraction: 0.28,
-                                stageLabel: "群内 @ 候选弹窗识别", logTag: "BRIDGE-WX", ct);
-                        }
-                    }
-
-                    // Snapshot input box pixels right before pasting (<5ms) so we can verify text actually rendered
-                    byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.42);
+                    // Snapshot input box pixels right before pasting (<5ms) starting from the left edge of the right-pane
+                    // composer (~30% width) so even short replies like "@文羽 好的" trigger pixel-diff cleanly
+                    byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.30);
 
                     clipScope.MarkTouched();
                     if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
@@ -641,7 +634,7 @@ namespace Client.Services
 
                     // Self-healing paste guard: if the input box pixels didn't change, re-focus squarely inside
                     // WeChat 4.x's white text area (~89.5% height) and retry pasting once before pressing Send!
-                    byte[]? afterInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.42);
+                    byte[]? afterInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.30);
                     if (beforeInputPixels is not null && afterInputPixels is not null &&
                         OcrRpaHelper.CountDifferingPixels(beforeInputPixels, afterInputPixels) < 10)
                     {

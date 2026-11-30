@@ -17,6 +17,11 @@
     <SatelliteResourceLanguages>zh-CN;en-US</SatelliteResourceLanguages>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- Non-AOT / Non-trimmed WinUI 3 build acceleration: avoids ~12s of unused NativeAOT vtable source-gen -->
+    <CsWinRTAotOptimizerEnabled>false</CsWinRTAotOptimizerEnabled>
+    <UseSharedCompilation>true</UseSharedCompilation>
+    <BuildInParallel>true</BuildInParallel>
+    <CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>true</CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>
   </PropertyGroup>
 
   <ItemGroup>
@@ -49,36 +54,67 @@
 
   <!-- Publish Properties -->
   <PropertyGroup>
-    <PublishReadyToRun Condition="'$(Configuration)' == 'Debug'">False</PublishReadyToRun>
-    <PublishReadyToRun Condition="'$(Configuration)' != 'Debug'">True</PublishReadyToRun>
-    <PublishTrimmed Condition="'$(Configuration)' == 'Debug'">False</PublishTrimmed>
-    <PublishTrimmed Condition="'$(Configuration)' != 'Debug'">True</PublishTrimmed>
+    <PublishReadyToRun>False</PublishReadyToRun>
+    <PublishTrimmed>False</PublishTrimmed>
   </PropertyGroup>
 
-  <!-- Compile-time Organization License injection from ..\build_config.ini -->
+  <!-- Compile-time Organization License injection from ..\build_config.ini (incremental: 0ms when unchanged) -->
   <ItemGroup>
     <UpToDateCheckInput Include="..\build_config.ini" Condition="Exists('..\build_config.ini')" />
   </ItemGroup>
 
-  <Target Name="GenerateBuildInjectedOrgConfig" BeforeTargets="MarkupCompilePass1;XamlPreCompile;BeforeCompile;CoreCompile">
+  <Target Name="_ResolveBuildInjectedOrgConfigPaths">
     <PropertyGroup>
       <_BuildConfigIniPath>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\build_config.ini'))</_BuildConfigIniPath>
       <_BuildConfigGenScript>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\scripts\generate_build_config.ps1'))</_BuildConfigGenScript>
       <_BuildConfigGenFile>$(IntermediateOutputPath)BuildInjectedOrgConfig.g.cs</_BuildConfigGenFile>
       <_BuildConfigGenFullPath>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\$(_BuildConfigGenFile)'))</_BuildConfigGenFullPath>
+      <_BuildConfigStampFile>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\$(IntermediateOutputPath)BuildInjectedOrgConfig.stamp'))</_BuildConfigStampFile>
     </PropertyGroup>
+    <Delete Files="$(_BuildConfigStampFile)" Condition="!Exists('$(_BuildConfigGenFullPath)') and Exists('$(_BuildConfigStampFile)')" />
+  </Target>
+
+  <Target Name="GenerateBuildInjectedOrgConfigFile"
+          DependsOnTargets="_ResolveBuildInjectedOrgConfigPaths"
+          Inputs="$(_BuildConfigIniPath);$(_BuildConfigGenScript)"
+          Outputs="$(_BuildConfigStampFile)">
     <Exec EchoOff="true" Command="powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(_BuildConfigGenScript)&quot; -IniPath &quot;$(_BuildConfigIniPath)&quot; -OutputPath &quot;$(_BuildConfigGenFullPath)&quot;" />
+    <Touch Files="$(_BuildConfigStampFile)" AlwaysCreate="true" />
+  </Target>
+
+  <Target Name="GenerateBuildInjectedOrgConfig"
+          DependsOnTargets="_ResolveBuildInjectedOrgConfigPaths;GenerateBuildInjectedOrgConfigFile"
+          BeforeTargets="MarkupCompilePass1;XamlPreCompile;BeforeCompile;CoreCompile">
     <ItemGroup>
       <Compile Remove="$(_BuildConfigGenFile)" />
       <Compile Include="$(_BuildConfigGenFile)" />
     </ItemGroup>
   </Target>
 
-  <!-- Strip 80+ unused WindowsAppSDK foreign locale folders (af-ZA, am-ET, ar-SA, etc.), keeping only zh-CN and en-US -->
-  <Target Name="PruneUnusedLocaleDirsAfterBuild" AfterTargets="Build">
-    <Exec EchoOff="true" Command="powershell -NoProfile -NonInteractive -Command &quot;$d = '$(OutDir)'.TrimEnd('\'); if (Test-Path $d) { Get-ChildItem -LiteralPath $d -Directory | Where-Object { $_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]+)+$' -and $_.Name -notin @('zh-CN','en-US','en-us') } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }&quot;" IgnoreExitCode="true" />
+  <!-- Filter 80+ unused WindowsAppSDK foreign locale .mui/.dll files BEFORE copy (zero PowerShell spawn!) -->
+  <Target Name="FilterUnusedWindowsAppSdkLocales" AfterTargets="AddMicrosoftWindowsAppSDKPayloadFilesFromComponents">
+    <ItemGroup>
+      <None Remove="@(None)"
+            Condition="'%(None.Link)' != '' and $([System.Text.RegularExpressions.Regex]::IsMatch('%(None.Link)', '^[a-z]{2,3}(-[A-Za-z0-9]+)+\\')) and !$([System.Text.RegularExpressions.Regex]::IsMatch('%(None.Link)', '(?i)^(zh-CN|en-US)\\'))" />
+    </ItemGroup>
   </Target>
-  <Target Name="PruneUnusedLocaleDirsAfterPublish" AfterTargets="Publish">
-    <Exec EchoOff="true" Command="powershell -NoProfile -NonInteractive -Command &quot;$d = '$(PublishDir)'.TrimEnd('\'); if (Test-Path $d) { Get-ChildItem -LiteralPath $d -Directory | Where-Object { $_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]+)+$' -and $_.Name -notin @('zh-CN','en-US','en-us') } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }&quot;" IgnoreExitCode="true" />
+
+  <!-- Native MSBuild cleanup for any remaining unused foreign locale folders (keeping only zh-CN and en-US) -->
+  <Target Name="PruneUnusedLocaleDirsAfterBuild" AfterTargets="Build" Condition="Exists('$(OutDir)')">
+    <ItemGroup>
+      <_BuildOutSubDirs Include="$([System.IO.Directory]::GetDirectories('$(OutDir)'))" />
+      <_BuildLocaleDirsToDelete Include="@(_BuildOutSubDirs)"
+                                Condition="$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.Path]::GetFileName('%(Identity)')), '^[a-z]{2,3}(-[A-Za-z0-9]+)+$')) and !$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.Path]::GetFileName('%(Identity)')), '(?i)^(zh-CN|en-US)$'))" />
+    </ItemGroup>
+    <RemoveDir Directories="@(_BuildLocaleDirsToDelete)" Condition="'@(_BuildLocaleDirsToDelete)' != ''" ContinueOnError="true" />
+  </Target>
+
+  <Target Name="PruneUnusedLocaleDirsAfterPublish" AfterTargets="Publish" Condition="Exists('$(PublishDir)')">
+    <ItemGroup>
+      <_PublishOutSubDirs Include="$([System.IO.Directory]::GetDirectories('$(PublishDir)'))" />
+      <_PublishLocaleDirsToDelete Include="@(_PublishOutSubDirs)"
+                                  Condition="$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.Path]::GetFileName('%(Identity)')), '^[a-z]{2,3}(-[A-Za-z0-9]+)+$')) and !$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.Path]::GetFileName('%(Identity)')), '(?i)^(zh-CN|en-US)$'))" />
+    </ItemGroup>
+    <RemoveDir Directories="@(_PublishLocaleDirsToDelete)" Condition="'@(_PublishLocaleDirsToDelete)' != ''" ContinueOnError="true" />
   </Target>
 </Project>

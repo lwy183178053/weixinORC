@@ -2,27 +2,45 @@
 chcp 65001 >nul
 setlocal EnableExtensions
 
-title 智美工作台 - 单机客户端一键打包 (智美工作台.exe)
+title 智美工作台 - 单机客户端极速打包 (全核并行)
 
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 
+set "CPU_CORES=%NUMBER_OF_PROCESSORS%"
+if "%CPU_CORES%"=="" set "CPU_CORES=8"
+
 set "CLIENT_CSPROJ=%ROOT%\Client\Client.csproj"
 set "BUILD_INI=%ROOT%\build_config.ini"
-set "PRINT_CFG_PS=%ROOT%\scripts\print_build_config.ps1"
 set "LAUNCHER_CS=%ROOT%\scripts\Launcher.cs"
 set "APP_ICON=%ROOT%\Client\Assets\AppIcon.ico"
-set "CSC_EXE=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+set "FASTPACKER_CSPROJ=%ROOT%\scripts\FastPacker\FastPacker.csproj"
+set "FASTPACKER_SRC=%ROOT%\scripts\FastPacker\Program.cs"
 set "OUTPUT_DIR=%ROOT%\output"
+set "TOOLS_DIR=%OUTPUT_DIR%\_tools"
+set "FASTPACKER_DIR=%TOOLS_DIR%\FastPacker"
+set "FASTPACKER_EXE=%FASTPACKER_DIR%\FastPacker.exe"
+set "RESTORE_STAMP=%TOOLS_DIR%\client.restore.stamp"
+set "SC_STAMP=%TOOLS_DIR%\release_selfcontained.stamp"
+set "ASSETS_JSON=%ROOT%\Client\obj\project.assets.json"
+set "RELEASE_CLIENT_DLL=%ROOT%\Client\bin\x64\Release\net10.0-windows10.0.26100.0\win-x64\Client.dll"
 set "OUT_CLIENT=%OUTPUT_DIR%\client"
 set "STAGE_ROOT=%OUTPUT_DIR%\_client_stage"
 set "STAGE_APP=%STAGE_ROOT%\app"
 set "OUT_ZIP=%OUTPUT_DIR%\智美工作台-单机版.zip"
-set "OUT_ZIP_TMP=%OUTPUT_DIR%\_release_pack.zip.tmp"
 set "ZIP_ROOT=智美工作台"
 
+set "NO_PAUSE=0"
+set "FORCE_REBUILD=0"
+set "NO_ZIP=0"
+for %%A in (%*) do (
+    if /i "%%~A"=="--no-pause" set "NO_PAUSE=1"
+    if /i "%%~A"=="--rebuild" set "FORCE_REBUILD=1"
+    if /i "%%~A"=="--no-zip" set "NO_ZIP=1"
+)
+
 echo ============================================================
-echo   智美工作台 - 单机客户端一键打包脚本（编译期写入机构授权）
+echo   智美工作台 - 单机客户端一键极速打包（全核 %CPU_CORES% 线程并行）
 echo   配置文件: %BUILD_INI%
 echo   输出目录: %OUTPUT_DIR%
 echo     - 启动入口: %OUT_CLIENT%\智美工作台.exe
@@ -34,29 +52,42 @@ echo.
 if not exist "%BUILD_INI%" (
     echo [错误] 未找到编译期配置文件: %BUILD_INI%
     echo        请先配置机构 License 与服务端地址后再打包。
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
+    goto :fail
 )
-
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%PRINT_CFG_PS%" -IniPath "%BUILD_INI%" -Prefix "  [编译注入]"
-if errorlevel 1 (
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
-)
-echo.
 
 if not exist "%CLIENT_CSPROJ%" (
     echo [错误] 未找到客户端项目文件: %CLIENT_CSPROJ%
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
+    goto :fail
 )
 
 where dotnet >nul 2>&1
 if errorlevel 1 (
     echo [错误] 未在 PATH 中找到 dotnet SDK，请先安装 .NET 10 SDK。
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
+    goto :fail
 )
+
+if not exist "%TOOLS_DIR%" mkdir "%TOOLS_DIR%"
+
+REM 确保全核并行打包助手已编译并缓存（仅首次或源码变更时编译，耗时 ~1.5s）
+if not exist "%FASTPACKER_EXE%" goto :build_fastpacker
+"%FASTPACKER_EXE%" print-config "%BUILD_INI%" "  [编译注入]" "%FASTPACKER_SRC%"
+set "CFG_RC=%ERRORLEVEL%"
+if "%CFG_RC%"=="99" goto :build_fastpacker
+if not "%CFG_RC%"=="0" goto :fail
+goto :fastpacker_ready
+
+:build_fastpacker
+echo [准备] 正在编译缓存并行打包助手 FastPacker ^(仅首次或源码更新时执行^)...
+dotnet build "%FASTPACKER_CSPROJ%" -c Release -m:%CPU_CORES% -o "%FASTPACKER_DIR%" -v quiet
+if errorlevel 1 (
+    echo [错误] 编译并行打包助手失败。
+    goto :fail
+)
+"%FASTPACKER_EXE%" print-config "%BUILD_INI%" "  [编译注入]"
+if errorlevel 1 goto :fail
+
+:fastpacker_ready
+echo.
 
 tasklist /FI "IMAGENAME eq Client.exe" 2>nul | find /I "Client.exe" >nul
 if not errorlevel 1 (
@@ -64,99 +95,89 @@ if not errorlevel 1 (
     echo.
 )
 
-if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
+REM 自动探测 Visual Studio 64位 MSBuild.exe（进程内 XamlCompiler + 节点复用，更快；未安装 VS 时自动回退 dotnet）
+set "VS_MSBUILD="
+for /f "usebackq delims=" %%I in (`"%FASTPACKER_EXE%" find-msbuild`) do (
+    if exist "%%I" set "VS_MSBUILD=%%I"
+)
 
-echo [1/3] 正在发布 WinUI 3 客户端至 app\ 子目录 ^(Release / x64^)...
+REM 极速检测是否需要 Restore 或重新编译
+set "NEED_RESTORE=0"
+set "NEED_BUILD=1"
+"%FASTPACKER_EXE%" check-status "%ROOT%" "%RELEASE_CLIENT_DLL%" "%ASSETS_JSON%" "%RESTORE_STAMP%" "%SC_STAMP%"
+set "STATUS_RC=%ERRORLEVEL%"
+if "%STATUS_RC%"=="2" (
+    set "NEED_RESTORE=1"
+    set "NEED_BUILD=1"
+) else if "%STATUS_RC%"=="1" (
+    set "NEED_RESTORE=0"
+    set "NEED_BUILD=1"
+) else (
+    set "NEED_RESTORE=0"
+    set "NEED_BUILD=0"
+)
+if "%FORCE_REBUILD%"=="1" set "NEED_BUILD=1"
+
+if "%NEED_RESTORE%"=="1" (
+    echo [0/3] 检测到依赖项更新，正在并行还原 NuGet 包...
+    dotnet restore "%CLIENT_CSPROJ%" -r win-x64 -v minimal
+    if errorlevel 1 (
+        echo [错误] NuGet 依赖还原失败。
+        goto :fail
+    )
+    echo ok>"%RESTORE_STAMP%"
+)
+
 if exist "%STAGE_ROOT%" rmdir /s /q "%STAGE_ROOT%"
 mkdir "%STAGE_APP%"
 
-dotnet publish "%CLIENT_CSPROJ%" ^
-    -c Release ^
-    -p:Platform=x64 ^
-    -r win-x64 ^
-    --self-contained true ^
-    -p:WindowsAppSDKSelfContained=true ^
-    -p:PublishTrimmed=false ^
-    -p:PublishReadyToRun=false ^
-    -p:DebugType=None ^
-    -p:DebugSymbols=false ^
-    -o "%STAGE_APP%" ^
-    -v minimal
+if "%NEED_BUILD%"=="0" (
+    echo [1/3] 检测到源码与机构配置均未变动，启用极速免编译发布 ^(NoBuild / %CPU_CORES% 核^)...
+) else if defined VS_MSBUILD (
+    echo [1/3] 正在调用 VS MSBuild 全核编译发布 WinUI 3 客户端 ^(Release / x64 / %CPU_CORES% 核^)...
+) else (
+    echo [1/3] 正在调用 dotnet 全核编译发布 WinUI 3 客户端 ^(Release / x64 / %CPU_CORES% 核^)...
+)
+
+if defined VS_MSBUILD (
+    if "%NEED_BUILD%"=="0" (
+        "%VS_MSBUILD%" "%CLIENT_CSPROJ%" /t:Publish /m:%CPU_CORES% /nr:true /p:NoBuild=true /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:SelfContained=true /p:WindowsAppSDKSelfContained=true /p:PublishTrimmed=false /p:PublishReadyToRun=false /p:DebugType=None /p:DebugSymbols=false /p:BuildInParallel=true /p:UseSharedCompilation=true /p:PublishDir="%STAGE_APP%\\" /v:minimal /nologo
+    ) else (
+        "%VS_MSBUILD%" "%CLIENT_CSPROJ%" /t:Publish /m:%CPU_CORES% /nr:true /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:SelfContained=true /p:WindowsAppSDKSelfContained=true /p:PublishTrimmed=false /p:PublishReadyToRun=false /p:DebugType=None /p:DebugSymbols=false /p:RunAnalyzers=false /p:CsWinRTAotOptimizerEnabled=false /p:BuildInParallel=true /p:UseSharedCompilation=true /p:PublishDir="%STAGE_APP%\\" /v:minimal /nologo
+    )
+) else (
+    if "%NEED_BUILD%"=="0" (
+        dotnet publish "%CLIENT_CSPROJ%" -c Release -p:Platform=x64 -r win-x64 --no-build --self-contained true -p:WindowsAppSDKSelfContained=true -p:PublishTrimmed=false -p:PublishReadyToRun=false -p:DebugType=None -p:DebugSymbols=false -m:%CPU_CORES% -p:BuildInParallel=true -o "%STAGE_APP%" -v minimal
+    ) else (
+        dotnet publish "%CLIENT_CSPROJ%" -c Release -p:Platform=x64 -r win-x64 --no-restore --self-contained true -p:WindowsAppSDKSelfContained=true -p:PublishTrimmed=false -p:PublishReadyToRun=false -p:DebugType=None -p:DebugSymbols=false -p:RunAnalyzers=false -p:CsWinRTAotOptimizerEnabled=false -m:%CPU_CORES% -p:BuildInParallel=true -p:UseSharedCompilation=true -o "%STAGE_APP%" -v minimal
+    )
+)
 
 if errorlevel 1 (
     echo [错误] 客户端发布失败，请检查上方编译日志。
     if exist "%STAGE_ROOT%" rmdir /s /q "%STAGE_ROOT%"
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
+    goto :fail
 )
 
-echo [2/3] 正在精简外语语言包、附带运行库并生成根目录启动器...
-del /s /q "%STAGE_APP%\*.pdb" >nul 2>&1
-del /q "%STAGE_APP%\config.json" >nul 2>&1
-del /q "%STAGE_APP%\org_preset.json" >nul 2>&1
-del /q "%STAGE_APP%\settings.json" >nul 2>&1
+if "%NEED_BUILD%"=="1" echo ok>"%SC_STAMP%"
 
-powershell -NoProfile -NonInteractive -Command "$appDir = $env:STAGE_APP; $removed = 0; Get-ChildItem -LiteralPath $appDir -Directory | Where-Object { $_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]+)+$' -and $_.Name -notin @('zh-CN','en-US','en-us') } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $removed++ }; Write-Host ('[完成] 已精简冗余外语语言目录: ' + $removed + ' 个（仅保留 zh-CN / en-us）'); $crt = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio','C:\Program Files (x86)\Microsoft Visual Studio' -Recurse -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch 'onecore|spectre' } | Sort-Object FullName -Descending | Select-Object -First 1; if ($crt) { foreach ($f in @('vcruntime140.dll','vcruntime140_1.dll','vcruntime140_threads.dll','msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll')) { $src = Join-Path $crt.FullName $f; if (Test-Path $src) { Copy-Item $src $appDir -Force } }; Write-Host ('[完成] 已附带 App-Local VC++ 运行库: ' + $crt.FullName) }"
+echo [2/3] 正在精简产物、附带运行库、复用启动器并全核并行压缩...
+set "PACK_EXTRA="
+if "%NO_ZIP%"=="1" set "PACK_EXTRA=--no-zip"
 
-if exist "%CSC_EXE%" if exist "%LAUNCHER_CS%" (
-    if exist "%APP_ICON%" (
-        "%CSC_EXE%" /nologo /target:winexe /platform:x64 /optimize+ /utf8output "/win32icon:%APP_ICON%" "/out:%STAGE_ROOT%\智美工作台.exe" "%LAUNCHER_CS%"
-    ) else (
-        "%CSC_EXE%" /nologo /target:winexe /platform:x64 /optimize+ /utf8output "/out:%STAGE_ROOT%\智美工作台.exe" "%LAUNCHER_CS%"
-    )
-    if errorlevel 1 (
-        echo [错误] 编译根目录启动器 智美工作台.exe 失败。
-        if exist "%STAGE_ROOT%" rmdir /s /q "%STAGE_ROOT%"
-        if /i not "%~1"=="--no-pause" pause
-        exit /b 1
-    )
-    echo [完成] 已生成清爽根目录启动器: 智美工作台.exe
-) else (
-    echo [警告] 未找到 csc.exe 或 Launcher.cs，将跳过根目录启动器生成。
-)
+"%FASTPACKER_EXE%" pack ^
+    --stage-root "%STAGE_ROOT%" ^
+    --out-client "%OUT_CLIENT%" ^
+    --out-zip "%OUT_ZIP%" ^
+    --zip-root "%ZIP_ROOT%" ^
+    --launcher-cs "%LAUNCHER_CS%" ^
+    --app-icon "%APP_ICON%" ^
+    --tools-cache "%TOOLS_DIR%" ^
+    %PACK_EXTRA%
 
-powershell -NoProfile -NonInteractive -Command "$lines = @('智美员工工作台（双端 IM 连接器客户端）','========================================','1. 双击本目录的「智美工作台.exe」即可启动（所有运行库与资源已统一收纳在 app 文件夹内，请勿删除或移动 app 目录）。','2. 机构授权已在编译打包阶段内置；启动时会自动联网校验机构授权，认证通过后进入工作台。','3. 首次使用请先登录电脑版个人微信和/或企业微信，在左侧「服务 -> 接口服务」填入个人 License 完成绑定即可接入 IM 服务端。','4. AI 回复、大模型、生图与语音合成均由 IM 服务端统一提供，客户端内置虚拟声卡支持个人微信原生语音条发送。'); [System.IO.File]::WriteAllText((Join-Path $env:STAGE_ROOT '使用说明.txt'), ($lines -join [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))"
-
-if exist "%OUT_CLIENT%" (
-    rmdir /s /q "%OUT_CLIENT%"
-    if exist "%OUT_CLIENT%" (
-        echo [错误] 无法清理旧目录 %OUT_CLIENT%，请先关闭正在运行的 Client.exe。
-        if exist "%STAGE_ROOT%" rmdir /s /q "%STAGE_ROOT%"
-        if /i not "%~1"=="--no-pause" pause
-        exit /b 1
-    )
-)
-move /Y "%STAGE_ROOT%" "%OUT_CLIENT%" >nul
 if errorlevel 1 (
-    echo [错误] 移动客户端发布目录失败。
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
-)
-
-if not exist "%OUT_CLIENT%\app\Client.exe" (
-    echo [错误] 未找到发布产物: %OUT_CLIENT%\app\Client.exe
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
-)
-if not exist "%OUT_CLIENT%\app\Client.pri" if not exist "%OUT_CLIENT%\app\resources.pri" (
-    echo [错误] 缺少 WinUI 资源索引文件 ^(Client.pri / resources.pri^)。
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
-)
-if not exist "%OUT_CLIENT%\app\Assets\OcrModels\ch_PP-OCRv5_rec_mobile.onnx" (
-    echo [错误] 缺少本地 OCR 模型文件。
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
-)
-
-echo.
-echo [3/3] 正在生成便携 ZIP 压缩包...
-powershell -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression; Add-Type -AssemblyName System.IO.Compression.FileSystem; $clientDir = (Resolve-Path $env:OUT_CLIENT).Path; $tmpZip = $env:OUT_ZIP_TMP; $finalZip = $env:OUT_ZIP; $rootName = $env:ZIP_ROOT; if (Test-Path $tmpZip) { Remove-Item $tmpZip -Force }; $fs = [System.IO.File]::Open($tmpZip, [System.IO.FileMode]::Create); try { $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false, [System.Text.Encoding]::UTF8); try { foreach ($f in Get-ChildItem $clientDir -Recurse -File) { $rel = $f.FullName.Substring($clientDir.Length + 1).Replace('\', '/'); [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, ($rootName + '/' + $rel), [System.IO.Compression.CompressionLevel]::Optimal) } } finally { $zip.Dispose() } } finally { $fs.Dispose() }; Move-Item $tmpZip $finalZip -Force; $mb = (Get-Item $finalZip).Length / 1MB; Write-Host ('[OK] ZIP generated: {0} ({1:N1} MB)' -f $finalZip, $mb)"
-if errorlevel 1 (
-    echo [错误] ZIP 压缩包生成失败: %OUT_ZIP%
-    if exist "%OUT_ZIP_TMP%" del /q "%OUT_ZIP_TMP%" >nul 2>&1
-    if /i not "%~1"=="--no-pause" pause
-    exit /b 1
+    if exist "%STAGE_ROOT%" rmdir /s /q "%STAGE_ROOT%"
+    goto :fail
 )
 
 echo.
@@ -164,8 +185,12 @@ echo ============================================================
 echo   打包成功（根目录清爽整洁，依赖已收纳至 app\）！
 echo   启动入口: %OUT_CLIENT%\智美工作台.exe
 echo   程序目录: %OUT_CLIENT%\app\Client.exe
-echo   压缩包  : %OUT_ZIP%
+if "%NO_ZIP%"=="0" echo   压缩包  : %OUT_ZIP%
 echo ============================================================
 echo.
-if /i not "%~1"=="--no-pause" pause
+if "%NO_PAUSE%"=="0" pause
 exit /b 0
+
+:fail
+if "%NO_PAUSE%"=="0" pause
+exit /b 1

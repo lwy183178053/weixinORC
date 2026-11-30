@@ -45,9 +45,9 @@ if not errorlevel 1 (
     timeout /t 1 /nobreak >nul
 )
 
-echo [1/2] 正在编译 Go 模拟服务端 (Server\bin\zhimei-mock-im.exe)...
+echo [1/2] 正在全核编译 Go 模拟服务端 (Server\bin\zhimei-mock-im.exe)...
 pushd "%SERVER_DIR%"
-go build -o "%SERVER_EXE%" ./cmd/server
+go build -p %NUMBER_OF_PROCESSORS% -o "%SERVER_EXE%" ./cmd/server
 set "BUILD_RC=%ERRORLEVEL%"
 popd
 if not "%BUILD_RC%"=="0" (

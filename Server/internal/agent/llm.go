@@ -16,16 +16,47 @@ import (
 
 var thinkTagRe = regexp.MustCompile(`(?is)<think>[\s\S]*?</think>`)
 
+type openAIToolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+type openAITool struct {
+	Type     string             `json:"type"`
+	Function openAIToolFunction `json:"function"`
+}
+
+type openAIToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
 type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role             string           `json:"role"`
+	Content          string           `json:"content"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string           `json:"tool_call_id,omitempty"`
+}
+
+type singleTurnResponse struct {
+	Content          string
+	ReasoningContent string
+	ToolCalls        []openAIToolCall
 }
 
 type chatCompletionResult struct {
-	Reply     string
-	Model     string
-	LatencyMs int64
-	IsMock    bool
+	Reply         string
+	Model         string
+	LatencyMs     int64
+	ToolsUsed     []string
+	UsedWebSearch bool
+	IsMock        bool
 }
 
 func buildEndpoint(baseURL, suffix string) string {
@@ -47,7 +78,7 @@ func buildEndpoint(baseURL, suffix string) string {
 
 func extractAPIError(body []byte) string {
 	var parsed struct {
-		Error any `json:"error"`
+		Error any    `json:"error"`
 		Msg   string `json:"message"`
 	}
 	if err := json.Unmarshal(body, &parsed); err == nil {
@@ -80,7 +111,30 @@ func cleanModelText(raw string) string {
 	return strings.TrimSpace(thinkTagRe.ReplaceAllString(raw, ""))
 }
 
+func isToolsUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return (strings.Contains(lower, "http 400") || strings.Contains(lower, "http 422") || strings.Contains(lower, "http 501")) &&
+		(strings.Contains(lower, "tool") || strings.Contains(lower, "function"))
+}
+
+// callChatCompletion runs a single-turn chat completion without tools (used for health checks).
 func (s *Service) callChatCompletion(ctx context.Context, cfg model.AgentConfig, systemPrompt, userPrompt string, maxTokens int) (chatCompletionResult, error) {
+	return s.callChatCompletionWithTools(ctx, cfg, systemPrompt, userPrompt, maxTokens, false)
+}
+
+// callChatCompletionWithTools runs OpenAI-compatible chat completion with an optional multi-round
+// Function Calling loop (web_search + get_current_time), automatic fallback when an upstream model
+// does not support tools, and a strict end-to-end time budget so slow searches never stall replies.
+func (s *Service) callChatCompletionWithTools(
+	ctx context.Context,
+	cfg model.AgentConfig,
+	systemPrompt, userPrompt string,
+	maxTokens int,
+	enableTools bool,
+) (chatCompletionResult, error) {
 	if !cfg.LlmEnabled {
 		return chatCompletionResult{}, fmt.Errorf("对话大模型开关已关闭")
 	}
@@ -95,36 +149,153 @@ func (s *Service) callChatCompletion(ctx context.Context, cfg model.AgentConfig,
 	}
 
 	endpoint := buildEndpoint(cfg.LlmBaseURL, "/chat/completions")
-	payloadObj := map[string]any{
-		"model":      cfg.LlmModel,
-		"max_tokens": maxTokens,
-		"messages": []chatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userPrompt},
-		},
+	perCallTimeout := time.Duration(cfg.LlmTimeoutSec) * time.Second
+	if perCallTimeout < 15*time.Second || perCallTimeout > 180*time.Second {
+		perCallTimeout = 90 * time.Second
 	}
-	payloadBytes, err := json.Marshal(payloadObj)
+
+	totalBudget := perCallTimeout
+	if enableTools && totalBudget < 95*time.Second {
+		totalBudget = 95 * time.Second
+	}
+	loopCtx, cancelLoop := context.WithTimeout(ctx, totalBudget)
+	defer cancelLoop()
+
+	messages := []chatMessage{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: userPrompt},
+	}
+
+	var tools []openAITool
+	if enableTools {
+		tools = buildAgentOpenAITools(cfg.WebSearchEnabled)
+	}
+
+	start := time.Now()
+	var toolsUsed []string
+	usedWebSearch := false
+	webSearchCount := 0
+	totalToolCalls := 0
+	const maxToolRounds = 3
+	const maxTotalToolCalls = 4
+
+	for round := 0; round <= maxToolRounds; round++ {
+		offerTools := len(tools) > 0 && round < maxToolRounds && totalToolCalls < maxTotalToolCalls
+		// Reserve at least 18s for final synthesis if overall deadline is getting close
+		if offerTools {
+			if dl, ok := loopCtx.Deadline(); ok && time.Until(dl) < 18*time.Second {
+				offerTools = false
+			}
+		}
+
+		var roundTools []openAITool
+		if offerTools {
+			roundTools = tools
+		}
+
+		turnRes, err := s.callChatTurnWithRetry(loopCtx, endpoint, cfg.LlmAPIKey, cfg.LlmModel, maxTokens, messages, roundTools, perCallTimeout)
+		if err != nil {
+			// Auto-degrade gracefully if an upstream model/proxy doesn't support OpenAI function calling
+			if offerTools && round == 0 && isToolsUnsupportedError(err) {
+				tools = nil
+				turnRes, err = s.callChatTurnWithRetry(loopCtx, endpoint, cfg.LlmAPIKey, cfg.LlmModel, maxTokens, messages, nil, perCallTimeout)
+			}
+			if err != nil {
+				return chatCompletionResult{}, err
+			}
+		}
+
+		if len(turnRes.ToolCalls) == 0 || !offerTools {
+			reply := cleanModelText(turnRes.Content)
+			if reply == "" {
+				return chatCompletionResult{}, fmt.Errorf("模型返回空内容")
+			}
+			return chatCompletionResult{
+				Reply:         reply,
+				Model:         cfg.LlmModel,
+				LatencyMs:     time.Since(start).Milliseconds(),
+				ToolsUsed:     toolsUsed,
+				UsedWebSearch: usedWebSearch,
+			}, nil
+		}
+
+		// Append assistant tool-call turn (preserving reasoning_content for DeepSeek thinking models)
+		messages = append(messages, chatMessage{
+			Role:             "assistant",
+			Content:          turnRes.Content,
+			ReasoningContent: turnRes.ReasoningContent,
+			ToolCalls:        turnRes.ToolCalls,
+		})
+
+		for _, tc := range turnRes.ToolCalls {
+			totalToolCalls++
+			tcID := strings.TrimSpace(tc.ID)
+			if tcID == "" {
+				tcID = fmt.Sprintf("call_%d_%d", round, totalToolCalls)
+			}
+			resultJSON, trace, wasWeb := s.executeAgentTool(loopCtx, tc.Function.Name, tc.Function.Arguments, cfg.WebSearchEnabled, &webSearchCount)
+			if trace != "" {
+				toolsUsed = append(toolsUsed, trace)
+			}
+			if wasWeb {
+				usedWebSearch = true
+			}
+			messages = append(messages, chatMessage{
+				Role:       "tool",
+				ToolCallID: tcID,
+				Content:    resultJSON,
+			})
+		}
+	}
+
+	// Safety final synthesis pass without tools
+	finalRes, err := s.callChatTurnWithRetry(loopCtx, endpoint, cfg.LlmAPIKey, cfg.LlmModel, maxTokens, messages, nil, perCallTimeout)
 	if err != nil {
 		return chatCompletionResult{}, err
 	}
+	reply := cleanModelText(finalRes.Content)
+	if reply == "" {
+		return chatCompletionResult{}, fmt.Errorf("模型返回空内容")
+	}
+	return chatCompletionResult{
+		Reply:         reply,
+		Model:         cfg.LlmModel,
+		LatencyMs:     time.Since(start).Milliseconds(),
+		ToolsUsed:     toolsUsed,
+		UsedWebSearch: usedWebSearch,
+	}, nil
+}
 
-	timeout := time.Duration(cfg.LlmTimeoutSec) * time.Second
-	if timeout < 15*time.Second || timeout > 180*time.Second {
-		timeout = 90 * time.Second
+func (s *Service) callChatTurnWithRetry(
+	ctx context.Context,
+	endpoint, apiKey, modelName string,
+	maxTokens int,
+	messages []chatMessage,
+	tools []openAITool,
+	timeout time.Duration,
+) (singleTurnResponse, error) {
+	payloadObj := map[string]any{
+		"model":      modelName,
+		"max_tokens": maxTokens,
+		"messages":   messages,
+	}
+	if len(tools) > 0 {
+		payloadObj["tools"] = tools
+		payloadObj["tool_choice"] = "auto"
+	}
+
+	payloadBytes, err := json.Marshal(payloadObj)
+	if err != nil {
+		return singleTurnResponse{}, err
 	}
 
 	backoffs := []time.Duration{750 * time.Millisecond, 1650 * time.Millisecond}
 	var lastErr error
-	start := time.Now()
 
 	for attempt := 1; attempt <= 3; attempt++ {
-		reply, retryable, callErr := s.callChatOnce(ctx, endpoint, cfg.LlmAPIKey, payloadBytes, timeout)
+		res, retryable, callErr := s.callChatOnce(ctx, endpoint, apiKey, payloadBytes, timeout)
 		if callErr == nil {
-			return chatCompletionResult{
-				Reply:     cleanModelText(reply),
-				Model:     cfg.LlmModel,
-				LatencyMs: time.Since(start).Milliseconds(),
-			}, nil
+			return res, nil
 		}
 		lastErr = callErr
 		if !retryable || attempt == 3 || ctx.Err() != nil {
@@ -133,56 +304,59 @@ func (s *Service) callChatCompletion(ctx context.Context, cfg model.AgentConfig,
 		select {
 		case <-time.After(backoffs[attempt-1]):
 		case <-ctx.Done():
-			return chatCompletionResult{}, ctx.Err()
+			return singleTurnResponse{}, ctx.Err()
 		}
 	}
-	return chatCompletionResult{}, lastErr
+	return singleTurnResponse{}, lastErr
 }
 
-func (s *Service) callChatOnce(ctx context.Context, endpoint, apiKey string, payload []byte, timeout time.Duration) (string, bool, error) {
+func (s *Service) callChatOnce(ctx context.Context, endpoint, apiKey string, payload []byte, timeout time.Duration) (singleTurnResponse, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return "", false, err
+		return singleTurnResponse{}, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return "", true, fmt.Errorf("网络请求异常：%w", err)
+		return singleTurnResponse{}, true, fmt.Errorf("网络请求异常：%w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
-		return "", true, fmt.Errorf("读取响应失败：%w", err)
+		return singleTurnResponse{}, true, fmt.Errorf("读取响应失败：%w", err)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		code := resp.StatusCode
 		retryable := code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || code == 520 || code == 522 || code == 524
-		return "", retryable, fmt.Errorf("HTTP %d：%s", code, extractAPIError(body))
+		return singleTurnResponse{}, retryable, fmt.Errorf("HTTP %d：%s", code, extractAPIError(body))
 	}
 
 	var parsed struct {
 		Choices []struct {
 			Message struct {
-				Content any `json:"content"`
+				Content          any              `json:"content"`
+				ReasoningContent string           `json:"reasoning_content"`
+				ToolCalls        []openAIToolCall `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", false, fmt.Errorf("解析模型 JSON 失败：%w", err)
+		return singleTurnResponse{}, false, fmt.Errorf("解析模型 JSON 失败：%w", err)
 	}
 	if len(parsed.Choices) == 0 {
-		return "", true, fmt.Errorf("模型响应缺少 choices 字段")
+		return singleTurnResponse{}, true, fmt.Errorf("模型响应缺少 choices 字段")
 	}
 
+	msg := parsed.Choices[0].Message
 	var text string
-	switch c := parsed.Choices[0].Message.Content.(type) {
+	switch c := msg.Content.(type) {
 	case string:
 		text = c
 	case []any:
@@ -197,10 +371,14 @@ func (s *Service) callChatOnce(ctx context.Context, endpoint, apiKey string, pay
 		text = sb.String()
 	}
 
-	if strings.TrimSpace(text) == "" {
-		return "", true, fmt.Errorf("模型返回空内容")
+	if strings.TrimSpace(text) == "" && len(msg.ToolCalls) == 0 {
+		return singleTurnResponse{}, true, fmt.Errorf("模型返回空内容")
 	}
-	return text, false, nil
+	return singleTurnResponse{
+		Content:          text,
+		ReasoningContent: msg.ReasoningContent,
+		ToolCalls:        msg.ToolCalls,
+	}, false, nil
 }
 
 // TestLLMConnection tests connectivity to the configured main chat LLM.

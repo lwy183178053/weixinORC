@@ -204,11 +204,12 @@ type AgentConfig struct {
 	SystemPrompt           string `json:"system_prompt"`
 
 	// Main Chat LLM (OpenAI-compatible /chat/completions)
-	LlmEnabled    bool   `json:"llm_enabled"`
-	LlmBaseURL    string `json:"llm_base_url"`
-	LlmAPIKey     string `json:"llm_api_key"`
-	LlmModel      string `json:"llm_model"`
-	LlmTimeoutSec int    `json:"llm_timeout_sec"`
+	LlmEnabled       bool   `json:"llm_enabled"`
+	LlmBaseURL       string `json:"llm_base_url"`
+	LlmAPIKey        string `json:"llm_api_key"`
+	LlmModel         string `json:"llm_model"`
+	LlmTimeoutSec    int    `json:"llm_timeout_sec"`
+	WebSearchEnabled bool   `json:"web_search_enabled"`
 
 	// Independent Image Generation API (/images/generations)
 	ImageGenEnabled    bool   `json:"image_gen_enabled"`
@@ -257,6 +258,7 @@ func DefaultAgentConfig() AgentConfig {
 		LlmAPIKey:              "",
 		LlmModel:               "gpt-4o-mini",
 		LlmTimeoutSec:          90,
+		WebSearchEnabled:       true,
 		ImageGenEnabled:        false,
 		ImageGenUseMainAPI:     true,
 		ImageGenBaseURL:        "https://api.openai.com/v1",
@@ -319,5 +321,6 @@ type AgentExecutionRecord struct {
 	LatencyMs       int64    `json:"latency_ms"`
 	Status          string   `json:"status"` // "sent" | "preview" | "skipped" | "failed"
 	Detail          string   `json:"detail,omitempty"`
+	ToolsUsed       []string `json:"tools_used,omitempty"`
 	Warnings        []string `json:"warnings,omitempty"`
 }

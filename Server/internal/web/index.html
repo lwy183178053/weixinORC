@@ -499,9 +499,13 @@
                 <div class="card-title">
                   <span>对话模型 (LLM)</span>
                   <label class="check"><input type="checkbox" id="ag-llm-enabled" /> 启用</label>
+                  <label class="check"><input type="checkbox" id="ag-web-search-enabled" /> 免费联网搜索 (Bing / 百科)</label>
                   <label class="check"><input type="checkbox" id="ag-mock-fallback" /> 无 Key 时仿真回复</label>
                 </div>
-                <button class="btn btn-sm" id="btn-test-llm" onclick="testAgentLLM()">测试连接</button>
+                <div class="row-inline" style="gap:6px;">
+                  <button class="btn btn-sm" id="btn-test-search" onclick="testAgentSearch()">测试联网</button>
+                  <button class="btn btn-sm" id="btn-test-llm" onclick="testAgentLLM()">测试连接</button>
+                </div>
               </div>
               <div class="grid-4">
                 <div class="field"><label>Base URL</label><input class="input" id="ag-llm-url" placeholder="https://api.openai.com/v1" /></div>
@@ -2139,6 +2143,7 @@ async function loadWindowsVoices() {
 function hydrateAgentForm(c) {
   document.getElementById('ag-enabled').checked = !!c.enabled;
   document.getElementById('ag-llm-enabled').checked = !!c.llm_enabled;
+  document.getElementById('ag-web-search-enabled').checked = c.web_search_enabled !== false;
   document.getElementById('ag-mock-fallback').checked = c.mock_reply_when_no_api_key !== false;
   document.getElementById('ag-llm-url').value = c.llm_base_url || 'https://api.openai.com/v1';
   document.getElementById('ag-llm-key').value = c.llm_api_key || '';
@@ -2185,6 +2190,7 @@ function collectAgentConfig() {
   return {
     enabled: document.getElementById('ag-enabled').checked,
     llm_enabled: document.getElementById('ag-llm-enabled').checked,
+    web_search_enabled: document.getElementById('ag-web-search-enabled').checked,
     mock_reply_when_no_api_key: document.getElementById('ag-mock-fallback').checked,
     llm_base_url: document.getElementById('ag-llm-url').value.trim(),
     llm_api_key: document.getElementById('ag-llm-key').value.trim(),
@@ -2253,6 +2259,22 @@ async function testAgentLLM() {
   try {
     const res = await api('/admin/api/agent/test-llm', { config: collectAgentConfig() });
     setInlineMsg('ag-llm-msg', esc(res.message || ''), !!res.success);
+  } finally { btn.disabled = false; }
+}
+
+async function testAgentSearch() {
+  const btn = document.getElementById('btn-test-search');
+  btn.disabled = true;
+  setInlineMsg('ag-llm-msg', '正在测试免费联网搜索（Bing / 百度百科）…', null);
+  try {
+    const res = await api('/admin/api/agent/test-search', { query: '北京今天天气', limit: 3 });
+    let html = esc(res.message || '');
+    if (res.success && Array.isArray(res.results) && res.results.length) {
+      html += '<div style="margin-top:4px;font-size:11.5px;color:var(--ink-2);">' +
+        res.results.map((it, i) => `${i + 1}. <b>${esc(it.title)}</b> — ${esc(it.snippet || '')}`).join('<br/>') +
+        '</div>';
+    }
+    setInlineMsg('ag-llm-msg', html, !!res.success);
   } finally { btn.disabled = false; }
 }
 
@@ -2351,6 +2373,9 @@ async function runAgentTest() {
     });
     const p = res.plan || {};
     let html = `<div><b>${esc(res.message || '')}</b> <span style="color:var(--muted);">· ${esc(p.source_mode || '-')} · ${p.latency_ms || 0}ms</span></div>`;
+    if (Array.isArray(p.tools_used) && p.tools_used.length) {
+      html += `<div style="margin-top:5px;display:flex;gap:4px;flex-wrap:wrap;">${p.tools_used.map(t => `<span class="tag indigo">${esc(t)}</span>`).join('')}</div>`;
+    }
     if (p.reply_text) html += `<div style="margin-top:6px;white-space:pre-wrap;color:var(--ink);">${esc(p.reply_text)}</div>`;
     if (p.image_url) html += `<div style="margin-top:8px;"><a href="${esc(p.image_url)}" target="_blank"><img src="${esc(p.image_url)}" style="max-height:150px;border-radius:8px;" /></a></div>`;
     if (p.audio_url) html += `<div style="margin-top:8px;"><audio controls src="${esc(p.audio_url)}" style="height:32px;width:100%;"></audio></div>`;
@@ -2386,6 +2411,7 @@ function renderLogsView() {
             <span class="mono" style="font-size:11.5px;color:var(--muted);">${esc(r.time)} · ${r.latency_ms || 0}ms</span>
           </div>
           <div style="font-size:12px;color:var(--muted);">问：${esc(r.trigger_message)}</div>
+          ${Array.isArray(r.tools_used) && r.tools_used.length ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${r.tools_used.map(t => `<span class="tag indigo">${esc(t)}</span>`).join('')}</div>` : ''}
           ${r.reply_text ? `<div style="font-size:12.5px;margin-top:3px;">答：${esc(r.reply_text)}</div>` : ''}
           ${r.detail && (r.status === 'skipped' || r.status === 'failed') ? `<div style="font-size:12px;margin-top:3px;color:${r.status === 'failed' ? 'var(--red)' : 'var(--amber)'};">原因：${esc(r.detail)}</div>` : ''}
           ${r.image_url ? `<a href="${esc(r.image_url)}" target="_blank"><img src="${esc(r.image_url)}" style="max-height:110px;border-radius:7px;margin-top:6px;" /></a>` : ''}

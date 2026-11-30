@@ -217,6 +217,11 @@ func (s *Store) load() bool {
 		s.files = ps.Files
 	}
 	if ps.AgentConfig != nil {
+		// Backward-compatible migration: enable free web search by default for older state.json files
+		// that predate the web_search_enabled field.
+		if !strings.Contains(string(raw), `"web_search_enabled"`) {
+			ps.AgentConfig.WebSearchEnabled = true
+		}
 		s.agentConfig = normalizeAgentConfig(*ps.AgentConfig)
 	}
 	return true

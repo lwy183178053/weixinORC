@@ -70,6 +70,52 @@ func (app *App) handleAdminAgentTestLLM(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// POST /admin/api/agent/test-search
+func (app *App) handleAdminAgentTestSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	var req struct {
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
+	}
+	_ = decodeJSONBody(r, &req)
+	query := store.FirstNonEmpty(req.Query, "北京今天天气")
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 3
+	}
+	start := time.Now()
+	results, source, err := agent.PerformWebSearch(r.Context(), query, limit)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":    false,
+			"source":     source,
+			"latency_ms": elapsed,
+			"message":    "联网搜索失败：" + err.Error(),
+		})
+		return
+	}
+	if len(results) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":    false,
+			"source":     source,
+			"latency_ms": elapsed,
+			"message":    fmt.Sprintf("未检索到有效网页结果（通道：%s，耗时 %d ms）", source, elapsed),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":    true,
+		"source":     source,
+		"latency_ms": elapsed,
+		"results":    results,
+		"message":    fmt.Sprintf("联网搜索正常（通道：%s，命中 %d 条，耗时 %d ms）", source, len(results), elapsed),
+	})
+}
+
 // POST /admin/api/agent/test-image
 func (app *App) handleAdminAgentTestImage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -204,6 +250,7 @@ func (app *App) handleAdminAgentTestChat(w http.ResponseWriter, r *http.Request)
 		LatencyMs:       plan.LatencyMs,
 		Status:          status,
 		Detail:          detail,
+		ToolsUsed:       plan.ToolsUsed,
 		Warnings:        plan.Warnings,
 	}
 	app.store.AddAgentLog(logRec)

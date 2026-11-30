@@ -189,6 +189,11 @@
   .tool-btn:hover { background: var(--subtle); color: var(--ink); }
   .tool-btn.recording { background: var(--red); color: #fff; }
   .tool-sep { width: 1px; height: 14px; background: var(--border); margin: 0 4px; }
+  .tool-select { height: 24px; max-width: 170px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--ink-2); font-size: 11.5px; outline: none; cursor: pointer; }
+  .tool-select:focus { border-color: var(--accent); }
+  .mic-meter { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 99px; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .mic-meter-track { width: 46px; height: 6px; border-radius: 99px; background: #fee2e2; overflow: hidden; }
+  .mic-meter-fill { width: 0%; height: 100%; border-radius: 99px; background: #16a34a; transition: width .06s linear; }
 
   .comp-row { display: flex; align-items: flex-end; gap: 8px; }
   .comp-input { flex: 1; min-height: 38px; max-height: 110px; padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); outline: none; resize: none; line-height: 1.45; }
@@ -367,6 +372,8 @@
                 <button class="tool-btn" onclick="document.getElementById('up-img').click()">图片</button>
                 <button class="tool-btn" onclick="document.getElementById('up-audio').click()">语音</button>
                 <button class="tool-btn" id="btn-mic" onclick="toggleMic()">录音</button>
+                <select class="tool-select" id="mic-select" title="选择录音麦克风" style="display:none;" onchange="onMicDeviceChanged()"></select>
+                <span class="mic-meter" id="mic-meter" style="display:none;"><span id="mic-timer">00:00</span><span class="mic-meter-track"><span class="mic-meter-fill" id="mic-level-fill"></span></span></span>
                 <button class="tool-btn" onclick="document.getElementById('up-file').click()">文件</button>
                 <span class="tool-sep"></span>
                 <button class="tool-btn" onclick="stageSample('image')">示例图</button>
@@ -843,7 +850,10 @@ let licFilter = 'all';
 let agentFormHydrated = false;
 let localExamples = [];
 
-let isRecording = false, recStream = null, recCtx = null, recProc = null, recChunks = [];
+let isRecording = false, recStream = null, recCtx = null, recSource = null, recAnalyser = null, recProc = null, recMuteGain = null;
+let recMediaRecorder = null, recMediaBlobs = [], recChunks = [], recNativeRate = 48000;
+let recActiveMicLabel = '', recStartedAt = 0, recMeterRaf = 0, recMaxLiveLevel = 0;
+let preferredMicDeviceId = '';
 
 // ==================== Helpers ====================
 function esc(s) {
@@ -1560,39 +1570,351 @@ async function sendComposer(mediaOnly = false) {
   } finally { btn.disabled = false; }
 }
 
+const VIRTUAL_MIC_KEYWORDS = [
+  'cable output', 'vb-audio', 'voicemeeter', 'virtual audio cable', 'virtual cable',
+  'stereo mix', '立体声混音', 'line 1 (virtual'
+];
+
+function isVirtualMicLabel(label) {
+  const s = String(label || '').toLowerCase();
+  return VIRTUAL_MIC_KEYWORDS.some(k => s.includes(k));
+}
+
+function onMicDeviceChanged() {
+  const sel = document.getElementById('mic-select');
+  if (sel) preferredMicDeviceId = sel.value || '';
+}
+
+async function refreshMicDeviceList(activeDeviceId) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const inputs = devices.filter(d => d.kind === 'audioinput');
+    const sel = document.getElementById('mic-select');
+    if (sel && inputs.length > 0 && inputs.some(d => d.label)) {
+      sel.innerHTML = '';
+      inputs.forEach((d, idx) => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        const baseName = d.label || `麦克风 ${idx + 1}`;
+        opt.textContent = isVirtualMicLabel(baseName) ? `${baseName}（虚拟）` : baseName;
+        sel.appendChild(opt);
+      });
+      const targetId = activeDeviceId || preferredMicDeviceId;
+      if (targetId && inputs.some(d => d.deviceId === targetId)) {
+        sel.value = targetId;
+        preferredMicDeviceId = targetId;
+      }
+      sel.style.display = inputs.length > 1 || (inputs[0] && isVirtualMicLabel(inputs[0].label)) ? 'inline-block' : 'none';
+    }
+    return inputs;
+  } catch {
+    return [];
+  }
+}
+
+async function openBestMicStream() {
+  const baseAudio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  // 1. If user explicitly picked a microphone, try it first
+  if (preferredMicDeviceId) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: { ...baseAudio, deviceId: { exact: preferredMicDeviceId } }
+      });
+    } catch {
+      preferredMicDeviceId = '';
+    }
+  }
+
+  // 2. If device labels are already exposed, proactively pick a real physical microphone over VB-CABLE Output
+  const preInputs = await refreshMicDeviceList('');
+  const prePhysical = preInputs.find(d => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications' && d.label && !isVirtualMicLabel(d.label));
+  if (prePhysical) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: { ...baseAudio, deviceId: { exact: prePhysical.deviceId } }
+      });
+    } catch {}
+  }
+
+  // 3. Fallback to browser default stream (triggers permission prompt on first use)
+  let stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudio });
+  const track = stream.getAudioTracks()[0];
+  const curLabel = track ? track.label : '';
+
+  // 4. After permission grant, labels become visible — if browser handed back VB-CABLE Output / virtual mic,
+  //    immediately switch to a real physical microphone so recording isn't dead silence!
+  const postInputs = await refreshMicDeviceList(track?.getSettings?.().deviceId || '');
+  if (isVirtualMicLabel(curLabel)) {
+    const physical = postInputs.find(d => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications' && d.label && !isVirtualMicLabel(d.label));
+    if (physical) {
+      try {
+        const realStream = await navigator.mediaDevices.getUserMedia({
+          audio: { ...baseAudio, deviceId: { exact: physical.deviceId } }
+        });
+        stream.getTracks().forEach(t => t.stop());
+        stream = realStream;
+        preferredMicDeviceId = physical.deviceId;
+        await refreshMicDeviceList(physical.deviceId);
+        toast(`已自动避开虚拟声卡，改用「${physical.label}」录音`);
+      } catch {}
+    } else {
+      toast(`当前麦克风为虚拟声卡「${curLabel}」，可能录不到人声，请插入物理麦克风`, true);
+    }
+  }
+  return stream;
+}
+
+function stopRecMeter() {
+  if (recMeterRaf) { cancelAnimationFrame(recMeterRaf); recMeterRaf = 0; }
+  const meter = document.getElementById('mic-meter');
+  const fill = document.getElementById('mic-level-fill');
+  if (meter) meter.style.display = 'none';
+  if (fill) fill.style.width = '0%';
+}
+
+function startRecMeter() {
+  const meter = document.getElementById('mic-meter');
+  const timerEl = document.getElementById('mic-timer');
+  const fill = document.getElementById('mic-level-fill');
+  if (meter) meter.style.display = 'inline-flex';
+  const timeBuf = recAnalyser ? new Float32Array(recAnalyser.fftSize) : null;
+
+  function tick() {
+    if (!isRecording) return;
+    const sec = Math.max(0, Math.floor((Date.now() - recStartedAt) / 1000));
+    const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+    const ss = String(sec % 60).padStart(2, '0');
+    if (timerEl) timerEl.textContent = `${mm}:${ss}`;
+
+    if (recAnalyser && timeBuf && fill) {
+      recAnalyser.getFloatTimeDomainData(timeBuf);
+      let peak = 0;
+      for (let i = 0; i < timeBuf.length; i++) {
+        const a = Math.abs(timeBuf[i]);
+        if (a > peak) peak = a;
+      }
+      if (peak > recMaxLiveLevel) recMaxLiveLevel = peak;
+      const pct = Math.min(100, Math.round(Math.pow(Math.min(1, peak * 3.2), 0.7) * 100));
+      fill.style.width = pct + '%';
+    }
+    recMeterRaf = requestAnimationFrame(tick);
+  }
+  recMeterRaf = requestAnimationFrame(tick);
+}
+
+function cleanupRecResources() {
+  stopRecMeter();
+  try { if (recProc) { recProc.onaudioprocess = null; recProc.disconnect(); } } catch {}
+  try { if (recAnalyser) recAnalyser.disconnect(); } catch {}
+  try { if (recMuteGain) recMuteGain.disconnect(); } catch {}
+  try { if (recSource) recSource.disconnect(); } catch {}
+  try { if (recStream) recStream.getTracks().forEach(t => t.stop()); } catch {}
+  try { if (recCtx && recCtx.state !== 'closed') recCtx.close(); } catch {}
+  recProc = null; recAnalyser = null; recMuteGain = null; recSource = null; recStream = null; recCtx = null; recMediaRecorder = null;
+}
+
 async function toggleMic() {
   const btn = document.getElementById('btn-mic');
   if (!isRecording) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast('浏览器限制非 localhost 的 HTTP 页面访问麦克风，请用 http://127.0.0.1:18080 打开或点「语音」上传音频', true);
+      return;
+    }
     try {
-      recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      recCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-      const src = recCtx.createMediaStreamSource(recStream);
+      recStream = await openBestMicStream();
+      const track = recStream.getAudioTracks()[0];
+      recActiveMicLabel = track ? (track.label || '默认麦克风') : '默认麦克风';
+      await refreshMicDeviceList(track?.getSettings?.().deviceId || '');
+
+      // Use native hardware sample rate (typically 48kHz on Windows) and explicitly resume()!
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      recCtx = new AudioCtx();
+      if (recCtx.state === 'suspended') {
+        await recCtx.resume();
+      }
+      recNativeRate = recCtx.sampleRate || 48000;
+
+      // Retain ALL audio nodes in outer scope so Chromium GC never drops the mic source mid-recording
+      recSource = recCtx.createMediaStreamSource(recStream);
+      recAnalyser = recCtx.createAnalyser();
+      recAnalyser.fftSize = 1024;
       recProc = recCtx.createScriptProcessor(4096, 1, 1);
+      recMuteGain = recCtx.createGain();
+      recMuteGain.gain.value = 0;
+
       recChunks = [];
-      recProc.onaudioprocess = e => recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-      src.connect(recProc); recProc.connect(recCtx.destination);
+      recMediaBlobs = [];
+      recMaxLiveLevel = 0;
+      recProc.onaudioprocess = e => {
+        if (!isRecording) return;
+        const ch0 = e.inputBuffer.getChannelData(0);
+        recChunks.push(new Float32Array(ch0));
+      };
+
+      recSource.connect(recAnalyser);
+      recSource.connect(recProc);
+      recProc.connect(recMuteGain);
+      recMuteGain.connect(recCtx.destination);
+
+      // Primary recorder: native MediaRecorder (reliable across Chrome/Edge WASAPI sample rates)
+      recMediaRecorder = null;
+      if (typeof MediaRecorder !== 'undefined') {
+        const mimeCandidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', ''];
+        const chosenMime = mimeCandidates.find(m => !m || MediaRecorder.isTypeSupported(m)) || '';
+        try {
+          recMediaRecorder = chosenMime
+            ? new MediaRecorder(recStream, { mimeType: chosenMime })
+            : new MediaRecorder(recStream);
+          recMediaRecorder.ondataavailable = e => {
+            if (e.data && e.data.size > 0) recMediaBlobs.push(e.data);
+          };
+          recMediaRecorder.start(200);
+        } catch {
+          recMediaRecorder = null;
+        }
+      }
+
       isRecording = true;
+      recStartedAt = Date.now();
       btn.textContent = '停止录音';
       btn.classList.add('recording');
-    } catch (e) { toast('无法访问麦克风：' + e.message, true); }
+      startRecMeter();
+    } catch (e) {
+      cleanupRecResources();
+      toast('无法访问麦克风：' + (e.message || e.name || '权限被拒绝'), true);
+    }
   } else {
     isRecording = false;
     btn.textContent = '录音';
     btn.classList.remove('recording');
-    try { recProc.disconnect(); recStream.getTracks().forEach(t => t.stop()); } catch {}
-    const sr = recCtx ? recCtx.sampleRate : 16000;
-    try { recCtx.close(); } catch {}
-    const wavBlob = encodeWAV(recChunks, sr);
-    const fd = new FormData();
-    fd.append('file', wavBlob, 'mic_' + Date.now() + '.wav');
-    const res = await fetch('/files/upload', { method: 'POST', body: fd });
-    const data = await res.json();
-    if (data.success) {
-      stagedMedia = { type: 'audio', url: data.file_url, name: data.original_filename };
-      renderStagedBar();
-      toast('录音已就绪');
-    } else toast('上传录音失败', true);
+    btn.disabled = true;
+
+    try {
+      // Wait for MediaRecorder to flush final audio frames cleanly before closing tracks
+      let mediaBlob = null;
+      if (recMediaRecorder && recMediaRecorder.state !== 'inactive') {
+        await new Promise(resolve => {
+          const mr = recMediaRecorder;
+          const done = () => resolve();
+          mr.onstop = done;
+          mr.onerror = done;
+          try { mr.stop(); } catch { resolve(); }
+          setTimeout(resolve, 800);
+        });
+        if (recMediaBlobs.length > 0) {
+          mediaBlob = new Blob(recMediaBlobs, { type: recMediaBlobs[0].type || 'audio/webm' });
+        }
+      }
+
+      const fallbackChunks = recChunks.slice();
+      const nativeSr = recNativeRate || 48000;
+      const micLabel = recActiveMicLabel;
+      cleanupRecResources();
+
+      // Prefer decoding native MediaRecorder blob -> mono 16kHz PCM; fall back to Web Audio chunks
+      let pcm16k = null;
+      if (mediaBlob && mediaBlob.size > 0) {
+        try {
+          const ab = await mediaBlob.arrayBuffer();
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          const decCtx = new AudioCtx();
+          try {
+            const audioBuf = await decCtx.decodeAudioData(ab.slice(0));
+            const mono = mixToMono(audioBuf);
+            pcm16k = downsampleFloat32(mono, audioBuf.sampleRate, 16000);
+          } finally {
+            try { await decCtx.close(); } catch {}
+          }
+        } catch {}
+      }
+
+      if (!pcm16k || pcm16k.length === 0) {
+        const merged = mergeFloatChunks(fallbackChunks);
+        pcm16k = downsampleFloat32(merged, nativeSr, 16000);
+      }
+
+      const durationSec = pcm16k.length / 16000;
+      if (durationSec < 0.25) {
+        toast('录音时间太短，请说话至少 1 秒后再点停止', true);
+        return;
+      }
+
+      // Inspect real peak amplitude so we never silently upload a 0-volume WAV
+      let peak = 0;
+      for (let i = 0; i < pcm16k.length; i++) {
+        const a = Math.abs(pcm16k[i]);
+        if (a > peak) peak = a;
+      }
+      if (peak < 0.0015) {
+        toast(`未检测到声音（当前麦克风：${micLabel}），请检查麦克风是否静音或在工具栏切换物理麦克风`, true);
+        return;
+      }
+
+      // Gentle auto-gain boost if mic input is quiet so both browser playback and WeChat voice bubble sound crisp
+      if (peak < 0.30) {
+        const gain = Math.min(6.0, 0.72 / peak);
+        for (let i = 0; i < pcm16k.length; i++) {
+          pcm16k[i] = Math.max(-0.98, Math.min(0.98, pcm16k[i] * gain));
+        }
+      }
+
+      const wavBlob = encodeWAV([pcm16k], 16000);
+      const fd = new FormData();
+      fd.append('file', wavBlob, 'mic_' + Date.now() + '.wav');
+      const res = await fetch('/files/upload', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (data.success) {
+        stagedMedia = { type: 'audio', url: data.file_url, name: data.original_filename };
+        renderStagedBar();
+        toast(`录音完成（${durationSec.toFixed(1)} 秒 · ${micLabel}），可先试听再发送`);
+      } else {
+        toast('上传录音失败：' + (data.message || ''), true);
+      }
+    } catch (e) {
+      cleanupRecResources();
+      toast('处理录音失败：' + (e.message || e), true);
+    } finally {
+      btn.disabled = false;
+    }
   }
+}
+
+function mergeFloatChunks(chunks) {
+  const total = chunks.reduce((s, c) => s + c.length, 0);
+  const out = new Float32Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.length; }
+  return out;
+}
+
+function mixToMono(audioBuffer) {
+  const chCount = audioBuffer.numberOfChannels || 1;
+  const len = audioBuffer.length;
+  if (chCount === 1) return new Float32Array(audioBuffer.getChannelData(0));
+  const mono = new Float32Array(len);
+  for (let ch = 0; ch < chCount; ch++) {
+    const data = audioBuffer.getChannelData(ch);
+    for (let i = 0; i < len; i++) mono[i] += data[i] / chCount;
+  }
+  return mono;
+}
+
+function downsampleFloat32(samples, inRate, outRate) {
+  if (!samples || samples.length === 0) return new Float32Array(0);
+  if (!inRate || inRate === outRate) return samples;
+  const ratio = inRate / outRate;
+  const outLen = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = samples[Math.min(idx, samples.length - 1)];
+    const s1 = samples[Math.min(idx + 1, samples.length - 1)];
+    out[i] = s0 + (s1 - s0) * frac;
+  }
+  return out;
 }
 
 function encodeWAV(chunks, sampleRate) {

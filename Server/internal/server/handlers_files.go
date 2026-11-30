@@ -81,10 +81,22 @@ func (app *App) handleFileServe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ext := strings.ToLower(filepath.Ext(fileID)); ext != "" {
-		if mt := mime.TypeByExtension(ext); mt != "" {
-			w.Header().Set("Content-Type", mt)
+		switch ext {
+		case ".wav":
+			w.Header().Set("Content-Type", "audio/wav")
+		case ".mp3":
+			w.Header().Set("Content-Type", "audio/mpeg")
+		case ".ogg":
+			w.Header().Set("Content-Type", "audio/ogg")
+		case ".webm":
+			w.Header().Set("Content-Type", "audio/webm")
+		default:
+			if mt := mime.TypeByExtension(ext); mt != "" {
+				w.Header().Set("Content-Type", mt)
+			}
 		}
 	}
+	w.Header().Set("Accept-Ranges", "bytes")
 	http.ServeFile(w, r, fullPath)
 }
 

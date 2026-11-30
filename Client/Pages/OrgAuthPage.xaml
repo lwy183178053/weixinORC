@@ -65,39 +65,26 @@
                     Grid.Row="0"
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center"
-                    Spacing="13">
+                    Spacing="14">
                     <Border
-                        Width="56"
-                        Height="56"
+                        Width="58"
+                        Height="58"
                         HorizontalAlignment="Center"
                         Background="#24FFFFFF"
                         BorderBrush="#42FFFFFF"
                         BorderThickness="1"
                         CornerRadius="16">
-                        <Image Width="34" Height="34" Source="ms-appx:///Assets/AppIcon.png" />
+                        <Image Width="36" Height="36" Source="ms-appx:///Assets/AppIcon.png" />
                     </Border>
 
-                    <StackPanel HorizontalAlignment="Center" Spacing="7">
-                        <TextBlock
-                            HorizontalAlignment="Center"
-                            CharacterSpacing="16"
-                            FontSize="20"
-                            FontWeight="Bold"
-                            Foreground="#FFFFFF"
-                            Text="智美工作台"
-                            TextAlignment="Center" />
-                        <Border
-                            HorizontalAlignment="Center"
-                            Padding="11,4"
-                            Background="#1EFFFFFF"
-                            CornerRadius="99">
-                            <TextBlock
-                                FontSize="11"
-                                FontWeight="Medium"
-                                Foreground="#E0E7FF"
-                                Text="双端 IM 连接器" />
-                        </Border>
-                    </StackPanel>
+                    <TextBlock
+                        HorizontalAlignment="Center"
+                        CharacterSpacing="16"
+                        FontSize="20"
+                        FontWeight="Bold"
+                        Foreground="#FFFFFF"
+                        Text="智美工作台"
+                        TextAlignment="Center" />
                 </StackPanel>
 
                 <!-- Minimal Centered Org Identity Pill (Hover Tooltip Shows Technical Details) -->

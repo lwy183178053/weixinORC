@@ -296,6 +296,10 @@ namespace Client.Services
             string cleanKey = (searchKey ?? string.Empty).Trim();
             string cleanTitle = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
             string cleanText = (text ?? string.Empty).Trim();
+            if (isGroup && !string.IsNullOrWhiteSpace(cleanText) && atDisplayNames is { Count: > 0 })
+            {
+                cleanText = OcrTextMatcher.PrependAtMentionText(cleanText, atDisplayNames);
+            }
 
             var allFiles = new List<string>(2);
             if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath)) allFiles.Add(filePath);
@@ -387,49 +391,22 @@ namespace Client.Services
                     }
                 }
 
-                // Step 4B: Send text (with pixel-verified native @mentions in group + automatic plain-text fallback)
+                // Step 4B: Send text (any group @mention nicknames have already been prepended into cleanText as plain text
+                // so the full message pastes atomically in one Ctrl+V with zero @-popup interference)
                 if (!string.IsNullOrWhiteSpace(cleanText))
                 {
-                    var fallbackPlainAtNames = new List<string>();
-                    bool hasNativeAtInInput = false;
-                    if (isGroup && atDisplayNames is { Count: > 0 })
-                    {
-                        foreach (string rawAt in atDisplayNames)
-                        {
-                            string atName = (rawAt ?? string.Empty).Trim();
-                            if (string.IsNullOrWhiteSpace(atName)) continue;
-
-                            bool inserted = await OcrRpaHelper.TryInsertNativeAtMentionAsync(
-                                hwnd, rawRect, scale, inputY,
-                                atName, slowPad, hasNativeAtInInput,
-                                stageLabel: "企微群 @ 候选弹窗识别", logTag: "WECOM-RPA", ct);
-                            if (inserted)
-                            {
-                                hasNativeAtInInput = true;
-                            }
-                            else
-                            {
-                                fallbackPlainAtNames.Add(atName);
-                            }
-                        }
-                    }
-
-                    string textToPaste = fallbackPlainAtNames.Count > 0
-                        ? OcrTextMatcher.PrependAtMentionText(cleanText, fallbackPlainAtNames)
-                        : cleanText;
-
                     // Snapshot input box pixels right before pasting (<5ms) so we can verify text actually entered
                     byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
 
                     clipScope.MarkTouched();
-                    if (Win32WindowHelper.SetClipboardUnicodeText(textToPaste))
+                    if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
                     {
                         await Task.Delay(80, ct);
                         Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
                     }
                     else
                     {
-                        Win32WindowHelper.SendUnicodeText(textToPaste);
+                        Win32WindowHelper.SendUnicodeText(cleanText);
                     }
                     // Allow WXWork 5.x to finish rendering pasted text & activating the Send button
                     await Task.Delay(320 + slowPad, ct);
@@ -443,14 +420,14 @@ namespace Client.Services
                         int retryX = rawRect.Left + (int)Math.Round(rawRect.Width * 0.42);
                         Win32WindowHelper.LeftClickAt(retryX, inputY, hwnd, "重试聚焦企微输入框", skipReactivate: true);
                         await Task.Delay(260 + slowPad, ct);
-                        if (Win32WindowHelper.SetClipboardUnicodeText(textToPaste))
+                        if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
                         {
                             await Task.Delay(80, ct);
                             Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
                         }
                         else
                         {
-                            Win32WindowHelper.SendUnicodeText(textToPaste);
+                            Win32WindowHelper.SendUnicodeText(cleanText);
                         }
                         await Task.Delay(340 + slowPad, ct);
                     }

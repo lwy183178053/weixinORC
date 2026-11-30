@@ -571,6 +571,7 @@ namespace Client.Pages
                 {
                     UserId = m.UserId,
                     DisplayName = m.DisplayName,
+                    AtMentionName = !string.IsNullOrWhiteSpace(m.PublicMentionName) ? m.PublicMentionName : m.UserId,
                     RoleText = isOwner ? "群主" : (m.IsAdmin ? "管理员" : string.Empty),
                     AvatarUrl = m.AvatarUrl,
                     AvatarImage = cachedMemberImg
@@ -648,10 +649,12 @@ namespace Client.Pages
 
         private void MembersListView_ItemClick(object sender, ItemClickEventArgs e)
         {
-            if (e.ClickedItem is not WeComGroupMemberRow member || string.IsNullOrWhiteSpace(member.DisplayName)) return;
-            if (!_pendingAtNames.Any(n => string.Equals(n, member.DisplayName, StringComparison.OrdinalIgnoreCase)))
+            if (e.ClickedItem is not WeComGroupMemberRow member) return;
+            string mentionName = !string.IsNullOrWhiteSpace(member.AtMentionName) ? member.AtMentionName : member.DisplayName;
+            if (string.IsNullOrWhiteSpace(mentionName)) return;
+            if (!_pendingAtNames.Any(n => string.Equals(n, mentionName, StringComparison.OrdinalIgnoreCase)))
             {
-                _pendingAtNames.Add(member.DisplayName);
+                _pendingAtNames.Add(mentionName);
                 UpdatePendingAtBar();
             }
             SendInputBox.Focus(FocusState.Programmatic);
@@ -674,7 +677,7 @@ namespace Client.Pages
             }
             else
             {
-                PendingAtText.Text = "将真实 @：" + string.Join(" ", _pendingAtNames.Select(n => $"@{n}"));
+                PendingAtText.Text = "将 @ 提及：" + string.Join(" ", _pendingAtNames.Select(n => $"@{n}"));
                 PendingAtBar.Visibility = Visibility.Visible;
             }
         }

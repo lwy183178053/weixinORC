@@ -239,6 +239,7 @@ namespace Client.Models
 
         public string UserId { get; init; } = string.Empty;
         public string DisplayName { get; init; } = string.Empty;
+        public string AtMentionName { get; init; } = string.Empty;
         public string SubText { get; init; } = string.Empty;
         public string RoleText { get; init; } = string.Empty;
         public string AvatarUrl { get; init; } = string.Empty;

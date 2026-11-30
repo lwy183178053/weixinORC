@@ -113,11 +113,9 @@ namespace Client.Services
         private const uint KEYEVENTF_UNICODE = 0x0004;
         internal const ushort VK_BACK = 0x08;
         internal const ushort VK_RETURN = 0x0D;
-        internal const ushort VK_SHIFT = 0x10;
         internal const ushort VK_CONTROL = 0x11;
         internal const ushort VK_ESCAPE = 0x1B;
         internal const ushort VK_HOME = 0x24;
-        internal const ushort VK_2 = 0x32;
         internal const ushort VK_A = 0x41;
         internal const ushort VK_F = 0x46;
         internal const ushort VK_V = 0x56;

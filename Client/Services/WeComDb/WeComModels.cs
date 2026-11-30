@@ -53,6 +53,15 @@ namespace Client.Services.WeComDb
             !string.IsNullOrWhiteSpace(RealName) ? RealName :
             !string.IsNullOrWhiteSpace(EnglishName) ? EnglishName :
             UserId;
+
+        /// <summary>
+        /// Public name safe for plain-text group @mentions (never uses local private <see cref="Remark"/>).
+        /// </summary>
+        public string PublicMentionName =>
+            !string.IsNullOrWhiteSpace(Name) ? Name.Trim() :
+            !string.IsNullOrWhiteSpace(RealName) ? RealName.Trim() :
+            !string.IsNullOrWhiteSpace(EnglishName) ? EnglishName.Trim() :
+            string.Empty;
     }
 
     public sealed class WeComGroupMember
@@ -74,6 +83,14 @@ namespace Client.Services.WeComDb
             !string.IsNullOrWhiteSpace(Remark) ? Remark :
             !string.IsNullOrWhiteSpace(Name) ? Name :
             UserId;
+
+        /// <summary>
+        /// Public name safe for plain-text group @mentions (in-group nickname -> WeCom name; never local private <see cref="Remark"/>).
+        /// </summary>
+        public string PublicMentionName =>
+            !string.IsNullOrWhiteSpace(GroupNickname) ? GroupNickname.Trim() :
+            !string.IsNullOrWhiteSpace(Name) ? Name.Trim() :
+            string.Empty;
     }
 
     public sealed class WeComGroup

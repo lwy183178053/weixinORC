@@ -466,24 +466,45 @@ namespace Client.Services
                     }
                     else
                     {
+                        // Resolve strictly to public nickname (GroupNickname -> WeChat NickName -> Alias),
+                        // NEVER local private Remark, so plain-text "@昵称 " never leaks personal remarks to the group.
                         string? mapped = grp?.Members
                             .FirstOrDefault(m => string.Equals(m.Username, a, StringComparison.OrdinalIgnoreCase))
-                            ?.DisplayName;
+                            ?.PublicMentionName;
                         if (string.IsNullOrWhiteSpace(mapped) &&
                             cachedGrp is not null &&
-                            cachedGrp.MemberDisplayNames.TryGetValue(a, out var cachedMemberName))
+                            cachedGrp.MemberMentionNames.TryGetValue(a, out var cachedMemberMention))
                         {
-                            mapped = cachedMemberName;
+                            mapped = cachedMemberMention;
                         }
                         if (string.IsNullOrWhiteSpace(mapped))
                         {
-                            mapped = reader?.FindContact(a)?.DisplayName;
+                            mapped = reader?.FindContact(a)?.PublicMentionName;
                         }
                         if (string.IsNullOrWhiteSpace(mapped) &&
                             AppServices.WeChat4Sync.TryGetCachedContactTarget(a, out var cachedAtContact) &&
                             cachedAtContact is not null)
                         {
-                            mapped = cachedAtContact.DisplayName;
+                            mapped = !string.IsNullOrWhiteSpace(cachedAtContact.NickName)
+                                ? cachedAtContact.NickName
+                                : cachedAtContact.Alias;
+                        }
+                        // If a caller supplied a local Remark string instead of wxid, translate it to public nickname too
+                        if (string.IsNullOrWhiteSpace(mapped) && grp is not null)
+                        {
+                            bool alreadyPublicName = grp.Members.Any(m =>
+                                string.Equals(m.GroupNickname, a, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(m.NickName, a, StringComparison.OrdinalIgnoreCase));
+                            if (!alreadyPublicName)
+                            {
+                                string? byRemark = grp.Members
+                                    .FirstOrDefault(m => string.Equals(m.Remark, a, StringComparison.OrdinalIgnoreCase))
+                                    ?.PublicMentionName;
+                                if (!string.IsNullOrWhiteSpace(byRemark))
+                                {
+                                    mapped = byRemark;
+                                }
+                            }
                         }
                         resolvedAtNames.Add(!string.IsNullOrWhiteSpace(mapped) ? mapped : a);
                     }
@@ -692,12 +713,31 @@ namespace Client.Services
                     }
                     else
                     {
-                        string mapped = grp?.Members
+                        // Resolve strictly to public nickname (GroupNickname -> WeCom Name), never local private Remark
+                        string? mapped = grp?.Members
                             .FirstOrDefault(m => string.Equals(m.UserId, a, StringComparison.OrdinalIgnoreCase))
-                            ?.DisplayName
-                            ?? reader?.FindUser(a)?.DisplayName
-                            ?? a;
-                        resolvedAtNames.Add(mapped);
+                            ?.PublicMentionName;
+                        if (string.IsNullOrWhiteSpace(mapped))
+                        {
+                            mapped = reader?.FindUser(a)?.PublicMentionName;
+                        }
+                        if (string.IsNullOrWhiteSpace(mapped) && grp is not null)
+                        {
+                            bool alreadyPublicName = grp.Members.Any(m =>
+                                string.Equals(m.GroupNickname, a, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(m.Name, a, StringComparison.OrdinalIgnoreCase));
+                            if (!alreadyPublicName)
+                            {
+                                string? byRemark = grp.Members
+                                    .FirstOrDefault(m => string.Equals(m.Remark, a, StringComparison.OrdinalIgnoreCase))
+                                    ?.PublicMentionName;
+                                if (!string.IsNullOrWhiteSpace(byRemark))
+                                {
+                                    mapped = byRemark;
+                                }
+                            }
+                        }
+                        resolvedAtNames.Add(!string.IsNullOrWhiteSpace(mapped) ? mapped : a);
                     }
                 }
             }

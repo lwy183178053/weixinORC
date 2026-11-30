@@ -2723,6 +2723,26 @@ namespace Client.Services.ZhimeiConnector
                     _outboundEchoFingerprints.TryRemove(key, out _);
                     return true;
                 }
+
+                // Also match "@Nickname With Spaces <bodyText>" where an internal space inside the public nickname
+                // prevented StripLeadingAtMentionsForEcho from stripping the entire nickname prefix.
+                string trimmedContent = (content ?? string.Empty).TrimStart();
+                if (trimmedContent.StartsWith("@", StringComparison.Ordinal) || trimmedContent.StartsWith("＠", StringComparison.Ordinal))
+                {
+                    string prefix = $"{platform}|{normTid}|";
+                    string compactEcho = CollapseWhitespaceForEcho(trimmedContent).ToLowerInvariant();
+                    foreach (var kv in _outboundEchoFingerprints)
+                    {
+                        if ((now - kv.Value) > TimeSpan.FromSeconds(75)) continue;
+                        if (!kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                        string expectedBody = kv.Key[prefix.Length..];
+                        if (expectedBody.Length >= 2 && compactEcho.Contains(expectedBody, StringComparison.Ordinal))
+                        {
+                            _outboundEchoFingerprints.TryRemove(kv.Key, out _);
+                            return true;
+                        }
+                    }
+                }
                 return false;
             }
 
@@ -2756,12 +2776,17 @@ namespace Client.Services.ZhimeiConnector
         private static string StripLeadingAtMentionsForEcho(string? raw)
         {
             string s = (raw ?? string.Empty).Trim();
-            while (s.StartsWith("@", StringComparison.Ordinal))
+            while (s.StartsWith("@", StringComparison.Ordinal) || s.StartsWith("＠", StringComparison.Ordinal))
             {
                 int sep = s.IndexOfAny([' ', '\u2005', '\u00A0', '\t', '\r', '\n']);
                 if (sep <= 0 || sep >= s.Length - 1) break;
                 s = s[(sep + 1)..].TrimStart();
             }
+            return CollapseWhitespaceForEcho(s);
+        }
+
+        private static string CollapseWhitespaceForEcho(string s)
+        {
             var sb = new StringBuilder(s.Length);
             foreach (char c in s)
             {

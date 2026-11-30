@@ -200,6 +200,16 @@ namespace Client.Services.WeChat4Db
                 ? NickName
                 : !string.IsNullOrWhiteSpace(Alias) ? Alias : Username;
 
+        /// <summary>
+        /// Public name safe for plain-text group @mentions (WeChat nickname -> WeChat ID).
+        /// Deliberately excludes local private <see cref="Remark"/> so personal remarks are never exposed in group chats.
+        /// </summary>
+        public string PublicMentionName => !string.IsNullOrWhiteSpace(NickName)
+            ? NickName.Trim()
+            : !string.IsNullOrWhiteSpace(Alias)
+                ? Alias.Trim()
+                : string.Empty;
+
         public string AvatarInitial => DisplayName.Length > 0 ? DisplayName[..1].ToUpperInvariant() : "友";
 
         public string AvatarUrl => !string.IsNullOrWhiteSpace(BigHeadUrl) ? BigHeadUrl : SmallHeadUrl;
@@ -251,6 +261,18 @@ namespace Client.Services.WeChat4Db
                 : !string.IsNullOrWhiteSpace(NickName)
                     ? NickName
                     : !string.IsNullOrWhiteSpace(Alias) ? Alias : Username;
+
+        /// <summary>
+        /// Public name safe for plain-text group @mentions (in-group nickname -> WeChat nickname -> WeChat ID).
+        /// Deliberately excludes local private <see cref="Remark"/> so personal remarks are never exposed in group chats.
+        /// </summary>
+        public string PublicMentionName => !string.IsNullOrWhiteSpace(GroupNickname)
+            ? GroupNickname.Trim()
+            : !string.IsNullOrWhiteSpace(NickName)
+                ? NickName.Trim()
+                : !string.IsNullOrWhiteSpace(Alias)
+                    ? Alias.Trim()
+                    : string.Empty;
     }
 
     public sealed class WeChat4Group : INotifyPropertyChanged

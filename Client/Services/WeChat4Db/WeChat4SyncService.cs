@@ -140,25 +140,31 @@ namespace Client.Services.WeChat4Db
             foreach (var g in reader.Groups)
             {
                 if (string.IsNullOrWhiteSpace(g.Username)) continue;
-                var memberMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var memberMentionMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var m in g.Members)
                 {
-                    if (!string.IsNullOrWhiteSpace(m.Username) && !string.IsNullOrWhiteSpace(m.DisplayName))
+                    if (string.IsNullOrWhiteSpace(m.Username)) continue;
+
+                    string mentionName = m.PublicMentionName;
+                    if (!string.IsNullOrWhiteSpace(mentionName) && !IsRawWeChatId(mentionName))
                     {
-                        memberMap[m.Username] = m.DisplayName;
-                        // Also seed contact cache from group members so newly-added friends from a group resolve immediately
-                        if (!IsRawWeChatId(m.DisplayName) || !IsRawWeChatId(m.Alias))
-                        {
-                            string mName = !IsRawWeChatId(m.DisplayName) ? m.DisplayName.Trim() : string.Empty;
-                            string mAlias = !IsRawWeChatId(m.Alias) ? m.Alias.Trim() : string.Empty;
-                            _contactTargetCache.AddOrUpdate(
+                        memberMentionMap[m.Username] = mentionName;
+                    }
+
+                    // Also seed contact cache from group members so newly-added friends from a group resolve immediately
+                    string mName = !IsRawWeChatId(m.DisplayName) ? m.DisplayName.Trim() : string.Empty;
+                    string mNick = !IsRawWeChatId(m.NickName) ? m.NickName.Trim() : string.Empty;
+                    string mAlias = !IsRawWeChatId(m.Alias) ? m.Alias.Trim() : string.Empty;
+                    if (!string.IsNullOrWhiteSpace(mName) || !string.IsNullOrWhiteSpace(mNick) || !string.IsNullOrWhiteSpace(mAlias))
+                    {
+                        _contactTargetCache.AddOrUpdate(
+                            m.Username,
+                            _ => new CachedWeChatContactTarget(m.Username, mName, mAlias, mNick),
+                            (_, prev) => new CachedWeChatContactTarget(
                                 m.Username,
-                                _ => new CachedWeChatContactTarget(m.Username, mName, mAlias),
-                                (_, prev) => new CachedWeChatContactTarget(
-                                    m.Username,
-                                    !string.IsNullOrWhiteSpace(prev.DisplayName) ? prev.DisplayName : mName,
-                                    !string.IsNullOrWhiteSpace(prev.Alias) ? prev.Alias : mAlias));
-                        }
+                                !string.IsNullOrWhiteSpace(prev.DisplayName) ? prev.DisplayName : mName,
+                                !string.IsNullOrWhiteSpace(prev.Alias) ? prev.Alias : mAlias,
+                                !string.IsNullOrWhiteSpace(prev.NickName) ? prev.NickName : mNick));
                     }
                 }
                 string gName = !string.IsNullOrWhiteSpace(g.GroupName) && !IsRawWeChatId(g.GroupName)
@@ -166,11 +172,11 @@ namespace Client.Services.WeChat4Db
                     : string.Empty;
                 if (!string.IsNullOrWhiteSpace(gName))
                 {
-                    _groupTargetCache[g.Username] = new CachedWeChatGroupTarget(g.Username, gName, memberMap);
+                    _groupTargetCache[g.Username] = new CachedWeChatGroupTarget(g.Username, gName, memberMentionMap);
                 }
-                else if (_groupTargetCache.TryGetValue(g.Username, out var existing) && memberMap.Count > 0)
+                else if (_groupTargetCache.TryGetValue(g.Username, out var existing) && memberMentionMap.Count > 0)
                 {
-                    _groupTargetCache[g.Username] = existing with { MemberDisplayNames = memberMap };
+                    _groupTargetCache[g.Username] = existing with { MemberMentionNames = memberMentionMap };
                 }
             }
 
@@ -179,16 +185,18 @@ namespace Client.Services.WeChat4Db
             {
                 if (string.IsNullOrWhiteSpace(f.Username) || f.IsGroup) continue;
                 string name = !IsRawWeChatId(f.DisplayName) ? f.DisplayName.Trim() : string.Empty;
+                string nick = !IsRawWeChatId(f.NickName) ? f.NickName.Trim() : string.Empty;
                 string alias = !IsRawWeChatId(f.Alias) ? f.Alias.Trim() : string.Empty;
-                if (!string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(alias))
+                if (!string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(nick) || !string.IsNullOrWhiteSpace(alias))
                 {
                     _contactTargetCache.AddOrUpdate(
                         f.Username,
-                        _ => new CachedWeChatContactTarget(f.Username, name, alias),
+                        _ => new CachedWeChatContactTarget(f.Username, name, alias, nick),
                         (_, prev) => new CachedWeChatContactTarget(
                             f.Username,
                             !string.IsNullOrWhiteSpace(name) ? name : prev.DisplayName,
-                            !string.IsNullOrWhiteSpace(alias) ? alias : prev.Alias));
+                            !string.IsNullOrWhiteSpace(alias) ? alias : prev.Alias,
+                            !string.IsNullOrWhiteSpace(nick) ? nick : prev.NickName));
                 }
             }
         }
@@ -2143,12 +2151,13 @@ namespace Client.Services.WeChat4Db
     public sealed record CachedWeChatGroupTarget(
         string Username,
         string GroupName,
-        IReadOnlyDictionary<string, string> MemberDisplayNames);
+        IReadOnlyDictionary<string, string> MemberMentionNames);
 
     public sealed record CachedWeChatContactTarget(
         string Username,
         string DisplayName,
-        string Alias);
+        string Alias,
+        string NickName = "");
 
     internal static class WeChatSyncDtoHelpers
     {

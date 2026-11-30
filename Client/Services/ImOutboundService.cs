@@ -188,8 +188,7 @@ namespace Client.Services
     /// Single canonical OCR + Win32 RPA outbound/downlink hub for the entire desktop application.
     /// Unifies ALL outbound callers into ONE serialized, collision-free pipeline:
     ///   1. Zhimei IM WebSocket Downlink (ZhimeiImConnectorService)
-    ///   2. Dual-Platform Group @ AI Auto-Reply (GroupAutoReplyService)
-    ///   3. Workbench Chat &amp; Group Pages (CustomersPage / GroupsPage / WeComContactsPage / WeComGroupsPage)
+    ///   2. Workbench Chat &amp; Group Pages (CustomersPage / GroupsPage / WeComContactsPage / WeComGroupsPage)
     ///
     /// Guarantees:
     /// - ONE global desktop RPA semaphore (mouse/keyboard/clipboard flows never collide across callers)
@@ -296,25 +295,6 @@ namespace Client.Services
                     Message = $"统一发送异常：{ex.Message}",
                     ElapsedMs = totalSw.ElapsedMilliseconds
                 };
-            }
-            finally
-            {
-                _desktopRpaGate.Release();
-            }
-        }
-
-        public async Task<PreparedGroupSession> PrepareWeChatGroupAsync(
-            string groupName,
-            AutoReplyConfigData config,
-            CancellationToken ct = default)
-        {
-            await _desktopRpaGate.WaitAsync(ImOutboundPriority.Low, ct);
-            try
-            {
-                var session = await _weChatExecutor.PrepareGroupChatAsync(groupName, config, ct);
-                long epoch = Interlocked.Increment(ref _weChatUiMutationEpoch);
-                session.UiEpoch = epoch;
-                return session;
             }
             finally
             {

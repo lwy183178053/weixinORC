@@ -1,0 +1,1392 @@
+package store
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"zhimei-mock-im-server/internal/model"
+	"zhimei-mock-im-server/internal/ws"
+)
+
+const (
+	DefaultOrgLicense     = "ORG_ZHIMEI_TEST_2026"
+	DefaultOrgName        = "智美测试机构"
+	DefaultWeChatLicense  = "LIC_WX_DEMO_0001"
+	DefaultWeComLicense   = "LIC_WC_DEMO_0002"
+)
+
+type persistedState struct {
+	NextThirdAccountID int                                     `json:"next_third_account_id"`
+	Orgs               map[string]*model.OrgRecord             `json:"orgs"`
+	Licenses           map[string]*model.PersonalLicenseRecord `json:"licenses"`
+	Files              map[string]*model.UploadedFileRecord    `json:"files"`
+	AgentConfig        *model.AgentConfig                      `json:"agent_config,omitempty"`
+}
+
+// Store is the thread-safe central repository for organizations, personal licenses,
+// live WebSocket sessions, messages, contacts, groups, uploaded media, events, and Agent settings.
+type Store struct {
+	mu           sync.RWMutex
+	dataDir      string
+	uploadsDir   string
+	statePath    string
+	nextAcctID   int
+	orgs         map[string]*model.OrgRecord
+	licenses     map[string]*model.PersonalLicenseRecord
+	files        map[string]*model.UploadedFileRecord
+	sessions     map[string]*model.LiveSession // keyed by personal_license
+	messages     []model.MessageRecord
+	contacts     map[string]*model.ContactRecord
+	groups       map[string]*model.GroupRecord
+	events       []model.EventLogRecord
+	agentConfig  model.AgentConfig
+	agentLogs    []model.AgentExecutionRecord
+	downlinkSeq  int64
+	dirVersion   int64
+}
+
+type GroupBatchInput struct {
+	ExternalID         string
+	Name               string
+	AvatarURL          string
+	MemberCount        int
+	LastActiveTs       int64
+	LastMessageSummary string
+}
+
+func New(dataDir string) (*Store, error) {
+	uploadsDir := filepath.Join(dataDir, "uploads")
+	if err := os.MkdirAll(uploadsDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	s := &Store{
+		dataDir:     dataDir,
+		uploadsDir:  uploadsDir,
+		statePath:   filepath.Join(dataDir, "state.json"),
+		nextAcctID:  1001,
+		orgs:        make(map[string]*model.OrgRecord),
+		licenses:    make(map[string]*model.PersonalLicenseRecord),
+		files:       make(map[string]*model.UploadedFileRecord),
+		sessions:    make(map[string]*model.LiveSession),
+		contacts:    make(map[string]*model.ContactRecord),
+		groups:      make(map[string]*model.GroupRecord),
+		agentConfig: model.DefaultAgentConfig(),
+	}
+
+	hadStateFile := s.load()
+
+	// Seed default test organization & dual-platform licenses ONLY on very first boot
+	// (never re-seed after admin intentionally deletes all orgs; admin can restore anytime with 1 click).
+	if !hadStateFile && len(s.orgs) == 0 {
+		s.seedDefaultsLocked()
+		s.saveLocked()
+	}
+
+	s.AddEvent("OK", "SYSTEM", "", "智美模拟 IM & Agent 服务端初始化完成",
+		fmt.Sprintf("已加载 %d 个机构、%d 张个人 License，后端 Agent=%s",
+			len(s.orgs), len(s.licenses), boolLabel(s.agentConfig.Enabled, "开启", "暂停")))
+	return s, nil
+}
+
+func (s *Store) seedDefaultsLocked() {
+	org := &model.OrgRecord{
+		OrgLicense: DefaultOrgLicense,
+		OrgName:    DefaultOrgName,
+		Note:       "默认内置测试机构（已与根目录 build_config.ini 保持一致，开箱即可验证通过）",
+		CreatedAt:  NowISO(),
+	}
+	s.orgs[org.OrgLicense] = org
+
+	if _, exists := s.licenses[DefaultWeChatLicense]; !exists {
+		s.licenses[DefaultWeChatLicense] = &model.PersonalLicenseRecord{
+			PersonalLicense: DefaultWeChatLicense,
+			OrgLicense:      org.OrgLicense,
+			ThirdAccountID:  s.nextAcctID,
+			Label:           "默认测试-个人微信",
+			CreatedAt:       NowISO(),
+		}
+		s.nextAcctID++
+	}
+	if _, exists := s.licenses[DefaultWeComLicense]; !exists {
+		s.licenses[DefaultWeComLicense] = &model.PersonalLicenseRecord{
+			PersonalLicense: DefaultWeComLicense,
+			OrgLicense:      org.OrgLicense,
+			ThirdAccountID:  s.nextAcctID,
+			Label:           "默认测试-企业微信",
+			CreatedAt:       NowISO(),
+		}
+		s.nextAcctID++
+	}
+}
+
+// RestoreDefaults ensures the default test org and dual test personal licenses exist for instant testing.
+func (s *Store) RestoreDefaults() (*model.OrgRecord, []*model.PersonalLicenseRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.orgs[DefaultOrgLicense]; ok {
+		existing.Disabled = false
+	}
+	s.seedDefaultsLocked()
+	s.saveLocked()
+	s.addEventLocked("OK", "ORG", "", "已一键恢复默认测试机构与双端个人 License", DefaultOrgLicense)
+	return s.orgs[DefaultOrgLicense], []*model.PersonalLicenseRecord{
+		s.licenses[DefaultWeChatLicense],
+		s.licenses[DefaultWeComLicense],
+	}
+}
+
+func (s *Store) UploadsDir() string { return s.uploadsDir }
+func (s *Store) DataDir() string    { return s.dataDir }
+func (s *Store) NextDownlinkSeq() int64 {
+	return atomic.AddInt64(&s.downlinkSeq, 1)
+}
+
+func NowISO() string {
+	return time.Now().Format("2006-01-02T15:04:05")
+}
+
+func RandomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return strings.ToUpper(hex.EncodeToString(b))
+}
+
+func PlatformLabel(p string) string {
+	if strings.EqualFold(p, "wechat_work") {
+		return "企业微信"
+	}
+	if strings.EqualFold(p, "wechat") {
+		return "个人微信"
+	}
+	return p
+}
+
+func FirstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func MaskKey(k string) string {
+	k = strings.TrimSpace(k)
+	if len(k) <= 8 {
+		return k
+	}
+	return k[:4] + "****" + k[len(k)-4:]
+}
+
+func boolLabel(b bool, t, f string) string {
+	if b {
+		return t
+	}
+	return f
+}
+
+func (s *Store) load() bool {
+	raw, err := os.ReadFile(s.statePath)
+	if err != nil {
+		return false
+	}
+	var ps persistedState
+	if err := json.Unmarshal(raw, &ps); err != nil {
+		return true
+	}
+	if ps.NextThirdAccountID > s.nextAcctID {
+		s.nextAcctID = ps.NextThirdAccountID
+	}
+	if ps.Orgs != nil {
+		s.orgs = ps.Orgs
+	}
+	if ps.Licenses != nil {
+		s.licenses = ps.Licenses
+	}
+	if ps.Files != nil {
+		s.files = ps.Files
+	}
+	if ps.AgentConfig != nil {
+		s.agentConfig = normalizeAgentConfig(*ps.AgentConfig)
+	}
+	return true
+}
+
+func (s *Store) saveLocked() {
+	cfgCopy := s.agentConfig
+	ps := persistedState{
+		NextThirdAccountID: s.nextAcctID,
+		Orgs:               s.orgs,
+		Licenses:           s.licenses,
+		Files:              s.files,
+		AgentConfig:        &cfgCopy,
+	}
+	raw, err := json.MarshalIndent(ps, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := s.statePath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err == nil {
+		_ = os.Rename(tmp, s.statePath)
+	}
+}
+
+func normalizeAgentConfig(c model.AgentConfig) model.AgentConfig {
+	if c.ReplyMode != "text_only" && c.ReplyMode != "always_voice" {
+		c.ReplyMode = "auto"
+	}
+	c.SystemPrompt = strings.TrimSpace(c.SystemPrompt)
+	if c.SystemPrompt == "" {
+		c.SystemPrompt = model.DefaultSystemPrompt
+	}
+	if c.MaxReplyChars < 40 {
+		c.MaxReplyChars = 400
+	}
+	if c.MaxReplyChars > 2000 {
+		c.MaxReplyChars = 2000
+	}
+	if c.CooldownSeconds < 0 {
+		c.CooldownSeconds = 0
+	}
+	if c.CooldownSeconds > 600 {
+		c.CooldownSeconds = 600
+	}
+	c.LlmBaseURL = strings.TrimRight(strings.TrimSpace(c.LlmBaseURL), "/")
+	if c.LlmBaseURL == "" {
+		c.LlmBaseURL = "https://api.openai.com/v1"
+	}
+	c.LlmAPIKey = strings.TrimSpace(c.LlmAPIKey)
+	c.LlmModel = strings.TrimSpace(c.LlmModel)
+	if c.LlmModel == "" {
+		c.LlmModel = "gpt-4o-mini"
+	}
+	if c.LlmTimeoutSec < 15 || c.LlmTimeoutSec > 180 {
+		c.LlmTimeoutSec = 90
+	}
+
+	c.ImageGenBaseURL = strings.TrimRight(strings.TrimSpace(c.ImageGenBaseURL), "/")
+	if c.ImageGenBaseURL == "" {
+		c.ImageGenBaseURL = "https://api.openai.com/v1"
+	}
+	c.ImageGenAPIKey = strings.TrimSpace(c.ImageGenAPIKey)
+	c.ImageGenModel = strings.TrimSpace(c.ImageGenModel)
+	if c.ImageGenModel == "" {
+		c.ImageGenModel = "gpt-image-1"
+	}
+	c.ImageGenSize = strings.TrimSpace(c.ImageGenSize)
+	if c.ImageGenSize == "" {
+		c.ImageGenSize = "1024x1024"
+	}
+
+	if !strings.EqualFold(c.TtsProviderMode, "openai_api") {
+		c.TtsProviderMode = "windows_local"
+	} else {
+		c.TtsProviderMode = "openai_api"
+	}
+	c.TtsBaseURL = strings.TrimRight(strings.TrimSpace(c.TtsBaseURL), "/")
+	if c.TtsBaseURL == "" {
+		c.TtsBaseURL = "https://api.openai.com/v1"
+	}
+	c.TtsAPIKey = strings.TrimSpace(c.TtsAPIKey)
+	c.TtsModel = strings.TrimSpace(c.TtsModel)
+	if c.TtsModel == "" {
+		c.TtsModel = "tts-1"
+	}
+	c.TtsVoice = strings.TrimSpace(c.TtsVoice)
+	if c.TtsVoice == "" {
+		c.TtsVoice = "alloy"
+	}
+	if c.TtsSpeed < 0.5 || c.TtsSpeed > 2.0 {
+		c.TtsSpeed = 1.0
+	}
+	if c.Examples == nil {
+		c.Examples = []model.AgentExample{}
+	}
+	for i := range c.Examples {
+		if strings.TrimSpace(c.Examples[i].ID) == "" {
+			c.Examples[i].ID = "ex_" + RandomHex(4)
+		}
+	}
+	return c
+}
+
+// ---- Events ----
+
+func (s *Store) AddEvent(level, category, platform, summary, detail string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addEventLocked(level, category, platform, summary, detail)
+}
+
+func (s *Store) addEventLocked(level, category, platform, summary, detail string) {
+	rec := model.EventLogRecord{
+		Time:     time.Now().Format("15:04:05"),
+		Level:    level,
+		Category: category,
+		Platform: platform,
+		Summary:  summary,
+		Detail:   detail,
+	}
+	s.events = append([]model.EventLogRecord{rec}, s.events...)
+	if len(s.events) > 250 {
+		s.events = s.events[:250]
+	}
+}
+
+func (s *Store) ClearLogs() {
+	s.mu.Lock()
+	s.messages = nil
+	s.events = nil
+	s.agentLogs = nil
+	s.addEventLocked("INFO", "SYSTEM", "", "已清空消息、事件与 Agent 执行日志", "")
+	s.mu.Unlock()
+}
+
+// ---- Agent Config & Execution Logs ----
+
+func (s *Store) GetAgentConfig() model.AgentConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := s.agentConfig
+	cp.Examples = make([]model.AgentExample, len(s.agentConfig.Examples))
+	copy(cp.Examples, s.agentConfig.Examples)
+	return cp
+}
+
+func (s *Store) SaveAgentConfig(updated model.AgentConfig) model.AgentConfig {
+	norm := normalizeAgentConfig(updated)
+	s.mu.Lock()
+	s.agentConfig = norm
+	s.saveLocked()
+	s.addEventLocked("OK", "AGENT", "", fmt.Sprintf("已更新后端 Agent 配置（总开关=%s / 模式=%s / 主模型=%s / 生图=%s / 语音=%s）",
+		boolLabel(norm.Enabled, "开", "关"), norm.ReplyMode, norm.LlmModel,
+		boolLabel(norm.ImageGenEnabled, "开", "关"), boolLabel(norm.TtsEnabled, norm.TtsProviderMode, "关")), "")
+	s.mu.Unlock()
+	return norm
+}
+
+func (s *Store) AddAgentLog(rec model.AgentExecutionRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.agentLogs = append([]model.AgentExecutionRecord{rec}, s.agentLogs...)
+	if len(s.agentLogs) > 200 {
+		s.agentLogs = s.agentLogs[:200]
+	}
+}
+
+func (s *Store) ListAgentLogs() []model.AgentExecutionRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]model.AgentExecutionRecord, len(s.agentLogs))
+	copy(out, s.agentLogs)
+	return out
+}
+
+func (s *Store) ClearAgentLogs() {
+	s.mu.Lock()
+	s.agentLogs = nil
+	s.mu.Unlock()
+}
+
+// ---- Organizations & Personal Licenses ----
+
+func (s *Store) CreateOrg(name, note, customKey string) *model.OrgRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := strings.TrimSpace(customKey)
+	if key == "" {
+		key = "ORG_" + RandomHex(6)
+	}
+	if strings.TrimSpace(name) == "" {
+		suffix := key
+		if len(suffix) > 4 {
+			suffix = suffix[len(suffix)-4:]
+		}
+		name = "机构-" + suffix
+	}
+	org := &model.OrgRecord{
+		OrgLicense: key,
+		OrgName:    strings.TrimSpace(name),
+		Note:       strings.TrimSpace(note),
+		CreatedAt:  NowISO(),
+	}
+	s.orgs[key] = org
+	s.saveLocked()
+	s.addEventLocked("OK", "ORG", "", fmt.Sprintf("签发机构 License：%s（%s）", org.OrgName, org.OrgLicense), "")
+	return org
+}
+
+func (s *Store) SetOrgDisabled(orgLicense string, disabled bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	org, ok := s.orgs[orgLicense]
+	if !ok {
+		return false
+	}
+	org.Disabled = disabled
+	if disabled {
+		for key, sess := range s.sessions {
+			if strings.EqualFold(sess.OrgLicense, org.OrgLicense) {
+				_ = SendEnvelope(sess.WS, model.WSEnvelope{
+					Type:      "auth_failed",
+					MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+					Timestamp: NowISO(),
+					Data: map[string]any{
+						"error_code": 2001,
+						"reason":     "所属机构授权已被停用，请联系管理员",
+					},
+				})
+				_ = sess.WS.CloseWithReason(4001, "organization disabled")
+				delete(s.sessions, key)
+			}
+		}
+	}
+	s.saveLocked()
+	s.addEventLocked("WARN", "ORG", "", fmt.Sprintf("机构 %s（%s）%s", org.OrgName, org.OrgLicense, boolLabel(disabled, "已停用", "已启用")), "")
+	return true
+}
+
+func (s *Store) DeleteOrg(orgLicense string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	org, ok := s.orgs[orgLicense]
+	if !ok {
+		return false
+	}
+	removedLics := 0
+	for key, lic := range s.licenses {
+		if strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
+			delete(s.licenses, key)
+			removedLics++
+		}
+	}
+	for key, sess := range s.sessions {
+		if strings.EqualFold(sess.OrgLicense, org.OrgLicense) {
+			_ = SendEnvelope(sess.WS, model.WSEnvelope{
+				Type:      "auth_failed",
+				MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+				Timestamp: NowISO(),
+				Data: map[string]any{
+					"error_code": 2001,
+					"reason":     "所属机构授权已被服务端删除，无法继续使用",
+				},
+			})
+			_ = sess.WS.CloseWithReason(4001, "organization deleted")
+			delete(s.sessions, key)
+		}
+	}
+	delete(s.orgs, orgLicense)
+	s.saveLocked()
+	s.addEventLocked("WARN", "ORG", "", fmt.Sprintf("已删除机构 %s（%s）及其下属 %d 张个人 License", org.OrgName, org.OrgLicense, removedLics), "")
+	return true
+}
+
+func (s *Store) CreatePersonalLicense(orgLicense, label, customKey string) (*model.PersonalLicenseRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	org, ok := s.orgs[orgLicense]
+	if !ok {
+		return nil, fmt.Errorf("机构 License 不存在：%s", orgLicense)
+	}
+	key := strings.TrimSpace(customKey)
+	if key == "" {
+		key = "LIC_" + RandomHex(8)
+	}
+	if _, exists := s.licenses[key]; exists {
+		return nil, fmt.Errorf("个人 License 已存在：%s", key)
+	}
+	id := s.nextAcctID
+	s.nextAcctID++
+	if strings.TrimSpace(label) == "" {
+		label = fmt.Sprintf("员工坐席 #%d", id)
+	}
+	rec := &model.PersonalLicenseRecord{
+		PersonalLicense: key,
+		OrgLicense:      org.OrgLicense,
+		ThirdAccountID:  id,
+		Label:           strings.TrimSpace(label),
+		CreatedAt:       NowISO(),
+	}
+	s.licenses[key] = rec
+	s.saveLocked()
+	s.addEventLocked("OK", "LICENSE", "", fmt.Sprintf("签发个人 License：%s（%s / account_id=%d）", rec.Label, rec.PersonalLicense, rec.ThirdAccountID), org.OrgName)
+	return rec, nil
+}
+
+func (s *Store) SetLicenseDisabled(personalLicense string, disabled bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lic, ok := s.licenses[personalLicense]
+	if !ok {
+		return false
+	}
+	lic.Disabled = disabled
+	if disabled {
+		if sess, alive := s.sessions[personalLicense]; alive {
+			_ = sess.WS.CloseWithReason(4002, "license disabled")
+			delete(s.sessions, personalLicense)
+		}
+	}
+	s.saveLocked()
+	s.addEventLocked("WARN", "LICENSE", lic.Platform, fmt.Sprintf("个人 License %s %s", personalLicense, boolLabel(disabled, "已停用", "已启用")), lic.Label)
+	return true
+}
+
+func (s *Store) ResetLicenseBinding(personalLicense string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lic, ok := s.licenses[personalLicense]
+	if !ok {
+		return false
+	}
+	if sess, alive := s.sessions[personalLicense]; alive {
+		_ = sess.WS.CloseWithReason(4000, "binding reset by admin")
+		delete(s.sessions, personalLicense)
+	}
+	lic.Bound = false
+	lic.Platform = ""
+	lic.BoundUserID = ""
+	lic.BoundDisplayName = ""
+	lic.BoundAvatarURL = ""
+	lic.BoundAt = ""
+	s.saveLocked()
+	s.addEventLocked("WARN", "LICENSE", "", fmt.Sprintf("测试端已重置个人 License 绑定：%s", personalLicense), lic.Label)
+	return true
+}
+
+func (s *Store) DeletePersonalLicense(personalLicense string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.licenses[personalLicense]; !ok {
+		return false
+	}
+	if sess, alive := s.sessions[personalLicense]; alive {
+		_ = sess.WS.CloseWithReason(4002, "license deleted")
+		delete(s.sessions, personalLicense)
+	}
+	delete(s.licenses, personalLicense)
+	s.saveLocked()
+	s.addEventLocked("WARN", "LICENSE", "", fmt.Sprintf("已删除个人 License：%s", personalLicense), "")
+	return true
+}
+
+func (s *Store) VerifyOrg(orgLicense string) (int, string, *model.OrgRecord) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	orgKey := strings.TrimSpace(orgLicense)
+	if orgKey == "" {
+		return 2001, "客户端未配置有效的机构 License", nil
+	}
+	org, ok := s.orgs[orgKey]
+	if !ok {
+		return 2001, "机构授权不存在或已被服务端删除，无法使用本客户端", nil
+	}
+	if org.Disabled {
+		return 2001, "所属机构授权已被停用，请联系管理员", org
+	}
+	return 0, "OK", org
+}
+
+func (s *Store) InspectLicense(orgLicense, personalLicense string) (int, string, *model.OrgRecord, *model.PersonalLicenseRecord) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	orgKey := strings.TrimSpace(orgLicense)
+	licKey := strings.TrimSpace(personalLicense)
+
+	org, ok := s.orgs[orgKey]
+	if !ok {
+		return 2001, "机构 License 无效或未在服务端登记", nil, nil
+	}
+	if org.Disabled {
+		return 2001, "所属机构授权已停用，请联系管理员", org, nil
+	}
+	lic, ok := s.licenses[licKey]
+	if !ok || !strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
+		return 2003, "个人 License 无效或不属于当前机构", org, nil
+	}
+	if lic.Disabled {
+		return 2002, "该个人 License 已被停用", org, lic
+	}
+	return 0, "OK", org, lic
+}
+
+func (s *Store) BindLicense(orgLicense, personalLicense, platform, userID, displayName, avatarURL string) (int, string, *model.OrgRecord, *model.PersonalLicenseRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	orgKey := strings.TrimSpace(orgLicense)
+	licKey := strings.TrimSpace(personalLicense)
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	uid := strings.TrimSpace(userID)
+	dname := strings.TrimSpace(displayName)
+	avatar := strings.TrimSpace(avatarURL)
+
+	org, ok := s.orgs[orgKey]
+	if !ok || org.Disabled {
+		return 2001, "机构 License 无效或已停用", org, nil
+	}
+	lic, ok := s.licenses[licKey]
+	if !ok || !strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
+		return 2003, "个人 License 无效或不属于当前机构", org, nil
+	}
+	if lic.Disabled {
+		return 2002, "该个人 License 已被停用", org, lic
+	}
+	if plat != "wechat" && plat != "wechat_work" {
+		return 2005, "不支持的平台类型，仅允许 wechat 或 wechat_work", org, lic
+	}
+	if uid == "" {
+		return 2007, "未能获取到当前登录的微信/企微账号标识", org, lic
+	}
+
+	if lic.Bound {
+		if !strings.EqualFold(lic.Platform, plat) {
+			return 2005, fmt.Sprintf("该个人 License 已永久绑定【%s：%s】，不可更换为%s",
+				PlatformLabel(lic.Platform), FirstNonEmpty(lic.BoundDisplayName, lic.BoundUserID), PlatformLabel(plat)), org, lic
+		}
+		if !strings.EqualFold(lic.BoundUserID, uid) {
+			return 2006, fmt.Sprintf("该个人 License 已绑定账号【%s（%s）】，与当前登录账号【%s（%s）】不一致，不可改绑",
+				FirstNonEmpty(lic.BoundDisplayName, lic.BoundUserID), lic.BoundUserID, FirstNonEmpty(dname, uid), uid), org, lic
+		}
+		if dname != "" {
+			lic.BoundDisplayName = dname
+		}
+		if avatar != "" {
+			lic.BoundAvatarURL = avatar
+		}
+		s.saveLocked()
+		s.addEventLocked("OK", "BIND", plat, fmt.Sprintf("已校验原绑定 License：%s → %s", lic.PersonalLicense, FirstNonEmpty(lic.BoundDisplayName, uid)), uid)
+		return 0, "校验通过（已保持原绑定）", org, lic
+	}
+
+	lic.Bound = true
+	lic.Platform = plat
+	lic.BoundUserID = uid
+	lic.BoundDisplayName = FirstNonEmpty(dname, uid)
+	lic.BoundAvatarURL = avatar
+	lic.BoundAt = NowISO()
+	s.saveLocked()
+	s.addEventLocked("OK", "BIND", plat, fmt.Sprintf("首次永久绑定成功：%s → %s（%s）", lic.PersonalLicense, lic.BoundDisplayName, PlatformLabel(plat)), uid)
+	return 0, "首次绑定成功", org, lic
+}
+
+// ---- Sessions, Messages, Contacts, Groups, Files ----
+
+func (s *Store) RegisterSession(sess *model.LiveSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old, exists := s.sessions[sess.PersonalLicense]; exists && old.WS != sess.WS {
+		_ = SendEnvelope(old.WS, model.WSEnvelope{
+			Type:      "auth_failed",
+			MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+			Timestamp: NowISO(),
+			Data: map[string]any{
+				"error_code": 2008,
+				"reason":     "该个人 License 已被新连接实例接管",
+			},
+		})
+		_ = old.WS.CloseWithReason(4008, "replaced by new instance")
+	}
+	s.sessions[sess.PersonalLicense] = sess
+	s.addEventLocked("OK", "WS_CONN", sess.Platform,
+		fmt.Sprintf("%s 连接器认证成功（%s / account_id=%d）", PlatformLabel(sess.Platform), FirstNonEmpty(sess.DisplayName, sess.UserID), sess.ThirdAccountID),
+		sess.ConnectorID)
+}
+
+func (s *Store) UnregisterSession(sess *model.LiveSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.sessions[sess.PersonalLicense]; ok && cur == sess {
+		delete(s.sessions, sess.PersonalLicense)
+		s.addEventLocked("WARN", "WS_DISC", sess.Platform,
+			fmt.Sprintf("%s 连接器已断开（%s）", PlatformLabel(sess.Platform), FirstNonEmpty(sess.DisplayName, sess.UserID)),
+			sess.ConnectorID)
+	}
+}
+
+func (s *Store) GetSession(personalLicense string) (*model.LiveSession, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess, ok := s.sessions[strings.TrimSpace(personalLicense)]
+	return sess, ok
+}
+
+func (s *Store) TouchHeartbeat(sess *model.LiveSession) {
+	s.mu.Lock()
+	sess.LastHeartbeatAt = NowISO()
+	s.mu.Unlock()
+}
+
+func (s *Store) RecordMessage(rec model.MessageRecord, eventLevel, eventCat, eventSummary string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.messages = append([]model.MessageRecord{rec}, s.messages...)
+	if len(s.messages) > 300 {
+		s.messages = s.messages[:300]
+	}
+	s.dirVersion++
+	if eventSummary != "" {
+		s.addEventLocked(eventLevel, eventCat, rec.Platform, eventSummary, rec.ID)
+	}
+}
+
+func (s *Store) UpdateDownlinkStatus(origID, platform, status, errMsg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		if s.messages[i].ID == origID && s.messages[i].Direction == "downlink" {
+			s.messages[i].Status = status
+			s.messages[i].ErrorMessage = errMsg
+			break
+		}
+	}
+	lvl := "OK"
+	summary := fmt.Sprintf("下行消息回执成功：%s", origID)
+	if status == "failed" {
+		lvl = "ERR"
+		summary = fmt.Sprintf("下行消息发送失败：%s（%s）", origID, errMsg)
+	}
+	s.addEventLocked(lvl, "RECEIPT", platform, summary, errMsg)
+}
+
+// ListConversationMessages returns recent messages (chronological oldest -> newest) for a given conversation.
+func (s *Store) ListConversationMessages(platform, personalLicense, externalID string, limit int) []model.MessageRecord {
+	if limit <= 0 {
+		limit = 20
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	collected := make([]model.MessageRecord, 0, limit)
+	for _, m := range s.messages {
+		if strings.EqualFold(m.Platform, platform) &&
+			strings.EqualFold(m.PersonalLicense, personalLicense) &&
+			strings.EqualFold(m.ExternalID, externalID) {
+			collected = append(collected, m)
+			if len(collected) >= limit {
+				break
+			}
+		}
+	}
+	// Reverse to chronological order
+	for i, j := 0, len(collected)-1; i < j; i, j = i+1, j-1 {
+		collected[i], collected[j] = collected[j], collected[i]
+	}
+	return collected
+}
+
+func isLocalUploadedFileURL(u string) bool {
+	return strings.Contains(u, "/files/f_")
+}
+
+func mergeAvatarURL(existing, incoming string) string {
+	ex := strings.TrimSpace(existing)
+	inc := strings.TrimSpace(incoming)
+	if inc == "" {
+		return ex
+	}
+	if ex != "" && isLocalUploadedFileURL(ex) && !isLocalUploadedFileURL(inc) {
+		return ex
+	}
+	return inc
+}
+
+func (s *Store) upsertContactLocked(c *model.ContactRecord) {
+	if c == nil || c.Key == "" {
+		return
+	}
+	if old, exists := s.contacts[c.Key]; exists {
+		c.AvatarURL = mergeAvatarURL(old.AvatarURL, c.AvatarURL)
+		if c.Name == "" {
+			c.Name = old.Name
+		}
+		if c.RemarkName == "" {
+			c.RemarkName = old.RemarkName
+		}
+		if c.Phone == "" {
+			c.Phone = old.Phone
+		}
+		if c.WeChat == "" {
+			c.WeChat = old.WeChat
+		}
+		if old.LastActiveTs > c.LastActiveTs {
+			c.LastActiveTs = old.LastActiveTs
+		}
+		if c.LastMessageSummary == "" {
+			c.LastMessageSummary = old.LastMessageSummary
+		}
+	}
+	s.contacts[c.Key] = c
+}
+
+func (s *Store) UpsertContact(c *model.ContactRecord) {
+	s.mu.Lock()
+	s.upsertContactLocked(c)
+	s.dirVersion++
+	s.mu.Unlock()
+}
+
+func (s *Store) UpsertContactsBatch(items []*model.ContactRecord) {
+	if len(items) == 0 {
+		return
+	}
+	s.mu.Lock()
+	for _, c := range items {
+		s.upsertContactLocked(c)
+	}
+	s.dirVersion++
+	s.mu.Unlock()
+}
+
+func (s *Store) UpdateSessionReady(sess *model.LiveSession, ready bool, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess.WeChatReady = ready
+	sess.ReadyReason = reason
+	lvl := "OK"
+	state := "就绪可发送"
+	if !ready {
+		lvl = "WARN"
+		state = "未就绪"
+	}
+	s.addEventLocked(lvl, "EVENT", sess.Platform, fmt.Sprintf("客户端就绪状态变更：%s", state), reason)
+}
+
+func (s *Store) UpdateSessionProfile(sess *model.LiveSession, nick, avatar string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if nick != "" {
+		sess.DisplayName = nick
+	}
+	if avatar != "" {
+		sess.AvatarURL = mergeAvatarURL(sess.AvatarURL, avatar)
+	}
+	if lic, ok := s.licenses[sess.PersonalLicense]; ok {
+		if nick != "" {
+			lic.BoundDisplayName = nick
+		}
+		if avatar != "" {
+			lic.BoundAvatarURL = mergeAvatarURL(lic.BoundAvatarURL, avatar)
+		}
+		s.saveLocked()
+	}
+	s.addEventLocked("OK", "EVENT", sess.Platform, "账号资料同步完成", sess.DisplayName)
+}
+
+func (s *Store) upsertGroupLocked(platform string, thirdAccountID int, gid, name, avatarURL string, memberCount int, lastActiveTs int64, lastSummary string, members []map[string]any) {
+	key := fmt.Sprintf("%s|%d|%s", platform, thirdAccountID, gid)
+	g, exists := s.groups[key]
+	if !exists {
+		g = &model.GroupRecord{
+			Key:            key,
+			Platform:       platform,
+			ThirdAccountID: thirdAccountID,
+			ExternalID:     gid,
+		}
+		s.groups[key] = g
+	}
+	g.Name = FirstNonEmpty(name, g.Name, gid)
+	g.AvatarURL = mergeAvatarURL(g.AvatarURL, avatarURL)
+	if memberCount > 0 {
+		g.MemberCount = memberCount
+	}
+	if lastActiveTs > g.LastActiveTs {
+		g.LastActiveTs = lastActiveTs
+	}
+	if strings.TrimSpace(lastSummary) != "" {
+		g.LastMessageSummary = strings.TrimSpace(lastSummary)
+	}
+	if members != nil {
+		g.Members = members
+		if len(members) > 0 {
+			g.MemberCount = len(members)
+		}
+	}
+	g.UpdatedAt = NowISO()
+}
+
+func (s *Store) UpsertGroup(platform string, thirdAccountID int, gid, name, avatarURL string, memberCount int, lastActiveTs int64, lastSummary string, members []map[string]any) {
+	s.mu.Lock()
+	s.upsertGroupLocked(platform, thirdAccountID, gid, name, avatarURL, memberCount, lastActiveTs, lastSummary, members)
+	s.dirVersion++
+	s.mu.Unlock()
+}
+
+func (s *Store) UpsertGroupsBatch(platform string, thirdAccountID int, items []GroupBatchInput) {
+	if len(items) == 0 {
+		return
+	}
+	s.mu.Lock()
+	for _, it := range items {
+		if strings.TrimSpace(it.ExternalID) == "" {
+			continue
+		}
+		s.upsertGroupLocked(platform, thirdAccountID, strings.TrimSpace(it.ExternalID), it.Name, it.AvatarURL, it.MemberCount, it.LastActiveTs, it.LastMessageSummary, nil)
+	}
+	s.dirVersion++
+	s.mu.Unlock()
+}
+
+func (s *Store) UpdateAvatarsBatch(sess *model.LiveSession, items []model.AvatarUpdateItem) int {
+	if sess == nil || len(items) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	updated := 0
+	for _, it := range items {
+		extID := strings.TrimSpace(it.ExternalID)
+		url := strings.TrimSpace(it.AvatarURL)
+		if extID == "" || url == "" {
+			continue
+		}
+		key := fmt.Sprintf("%s|%d|%s", sess.Platform, sess.ThirdAccountID, extID)
+		if strings.EqualFold(it.TargetType, "group") {
+			if g, ok := s.groups[key]; ok {
+				g.AvatarURL = url
+				updated++
+			}
+		} else {
+			if c, ok := s.contacts[key]; ok {
+				c.AvatarURL = url
+				updated++
+			}
+			if strings.EqualFold(extID, sess.UserID) {
+				sess.AvatarURL = url
+				if lic, ok := s.licenses[sess.PersonalLicense]; ok {
+					lic.BoundAvatarURL = url
+				}
+				updated++
+			}
+		}
+	}
+	if updated > 0 {
+		s.dirVersion++
+	}
+	return updated
+}
+
+func (s *Store) GetGroupMembers(personalLicense, externalID string) ([]map[string]any, int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	platform, acctID := s.resolveAccountScopeLocked(personalLicense)
+	if platform == "" || acctID <= 0 {
+		return nil, 0
+	}
+	key := fmt.Sprintf("%s|%d|%s", platform, acctID, strings.TrimSpace(externalID))
+	if g, ok := s.groups[key]; ok {
+		return g.Members, g.MemberCount
+	}
+	return nil, 0
+}
+
+func (s *Store) resolveAccountScopeLocked(personalLicense string) (string, int) {
+	licKey := strings.TrimSpace(personalLicense)
+	if sess, ok := s.sessions[licKey]; ok && sess != nil {
+		return sess.Platform, sess.ThirdAccountID
+	}
+	if lic, ok := s.licenses[licKey]; ok && lic != nil && lic.Bound {
+		return lic.Platform, lic.ThirdAccountID
+	}
+	// Fallback to first online session
+	for _, sess := range s.sessions {
+		if sess != nil {
+			return sess.Platform, sess.ThirdAccountID
+		}
+	}
+	return "", 0
+}
+
+func (s *Store) QueryDirectory(personalLicense, kind, query string, limit int) (items []model.DirectoryItem, total int, contactsCount int, groupsCount int, dirVer int64) {
+	if limit <= 0 {
+		limit = 80
+	}
+	if limit > 300 {
+		limit = 300
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k == "" {
+		k = "all"
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dirVer = s.dirVersion
+
+	platform, acctID := s.resolveAccountScopeLocked(personalLicense)
+	if platform == "" || acctID <= 0 {
+		return []model.DirectoryItem{}, 0, 0, 0, dirVer
+	}
+
+	// Build live message recency map for this channel (latest message wins)
+	type liveInfo struct {
+		preview string
+		ts      int64
+		name    string
+		ttype   string
+	}
+	liveByExt := make(map[string]liveInfo)
+	for i, m := range s.messages {
+		if !strings.EqualFold(m.Platform, platform) || m.ThirdAccountID != acctID {
+			continue
+		}
+		ext := strings.TrimSpace(m.ExternalID)
+		if ext == "" {
+			continue
+		}
+		if _, exists := liveByExt[ext]; exists {
+			continue
+		}
+		pv := strings.TrimSpace(m.Content)
+		switch m.ContentType {
+		case "image":
+			pv = "[图片]"
+		case "audio":
+			pv = "[语音]"
+		case "file":
+			pv = "[文件]"
+		case "video":
+			pv = "[视频]"
+		}
+		if len([]rune(pv)) > 36 {
+			pv = string([]rune(pv)[:36]) + "…"
+		}
+		// Synthetic high timestamp preserving message order (newest first)
+		ts := time.Now().Unix() + int64(len(s.messages)-i)
+		liveByExt[ext] = liveInfo{
+			preview: pv,
+			ts:      ts,
+			name:    m.ContactName,
+			ttype:   FirstNonEmpty(m.TargetType, "person"),
+		}
+	}
+
+	matched := make([]model.DirectoryItem, 0, 128)
+	seen := make(map[string]struct{}, 128)
+
+	matchesQuery := func(fields ...string) bool {
+		if q == "" {
+			return true
+		}
+		for _, f := range fields {
+			if f != "" && strings.Contains(strings.ToLower(f), q) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Contacts
+	for _, c := range s.contacts {
+		if c.Platform != platform || c.ThirdAccountID != acctID {
+			continue
+		}
+		contactsCount++
+		if k != "all" && k != "person" {
+			continue
+		}
+		display := FirstNonEmpty(c.RemarkName, c.Name, c.WeChat, c.ExternalID)
+		if !matchesQuery(display, c.Name, c.RemarkName, c.ExternalID, c.WeChat, c.Phone) {
+			continue
+		}
+		item := model.DirectoryItem{
+			ExternalID:   c.ExternalID,
+			TargetType:   "person",
+			Platform:     c.Platform,
+			Name:         c.Name,
+			RemarkName:   c.RemarkName,
+			DisplayName:  display,
+			AvatarURL:    c.AvatarURL,
+			WeChat:       c.WeChat,
+			Phone:        c.Phone,
+			LastPreview:  c.LastMessageSummary,
+			LastActiveTs: c.LastActiveTs,
+		}
+		if lv, ok := liveByExt[c.ExternalID]; ok {
+			item.HasLiveMsg = true
+			if lv.preview != "" {
+				item.LastPreview = lv.preview
+			}
+			if lv.ts > item.LastActiveTs {
+				item.LastActiveTs = lv.ts
+			}
+		}
+		seen["person|"+c.ExternalID] = struct{}{}
+		matched = append(matched, item)
+	}
+
+	// 2. Groups
+	for _, g := range s.groups {
+		if g.Platform != platform || g.ThirdAccountID != acctID {
+			continue
+		}
+		groupsCount++
+		if k != "all" && k != "group" {
+			continue
+		}
+		display := FirstNonEmpty(g.Name, g.ExternalID)
+		if !matchesQuery(display, g.ExternalID) {
+			continue
+		}
+		item := model.DirectoryItem{
+			ExternalID:    g.ExternalID,
+			TargetType:    "group",
+			Platform:      g.Platform,
+			Name:          g.Name,
+			DisplayName:   display,
+			AvatarURL:     g.AvatarURL,
+			MemberCount:   g.MemberCount,
+			MembersLoaded: len(g.Members),
+			LastPreview:   g.LastMessageSummary,
+			LastActiveTs:  g.LastActiveTs,
+		}
+		if lv, ok := liveByExt[g.ExternalID]; ok {
+			item.HasLiveMsg = true
+			if lv.preview != "" {
+				item.LastPreview = lv.preview
+			}
+			if lv.ts > item.LastActiveTs {
+				item.LastActiveTs = lv.ts
+			}
+		}
+		seen["group|"+g.ExternalID] = struct{}{}
+		matched = append(matched, item)
+	}
+
+	// 3. Any live conversation not yet synced into contacts/groups
+	for ext, lv := range liveByExt {
+		tt := lv.ttype
+		if tt != "group" {
+			tt = "person"
+		}
+		if k != "all" && k != tt {
+			continue
+		}
+		if _, ok := seen[tt+"|"+ext]; ok {
+			continue
+		}
+		display := FirstNonEmpty(lv.name, ext)
+		if !matchesQuery(display, ext) {
+			continue
+		}
+		matched = append(matched, model.DirectoryItem{
+			ExternalID:   ext,
+			TargetType:   tt,
+			Platform:     platform,
+			Name:         display,
+			DisplayName:  display,
+			LastPreview:  lv.preview,
+			LastActiveTs: lv.ts,
+			HasLiveMsg:   true,
+		})
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].HasLiveMsg != matched[j].HasLiveMsg {
+			return matched[i].HasLiveMsg
+		}
+		if matched[i].LastActiveTs != matched[j].LastActiveTs {
+			return matched[i].LastActiveTs > matched[j].LastActiveTs
+		}
+		if matched[i].MemberCount != matched[j].MemberCount {
+			return matched[i].MemberCount > matched[j].MemberCount
+		}
+		return strings.ToLower(matched[i].DisplayName) < strings.ToLower(matched[j].DisplayName)
+	})
+
+	total = len(matched)
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	return matched, total, contactsCount, groupsCount, dirVer
+}
+
+func (s *Store) GetGroupName(platform string, thirdAccountID int, gid string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	key := fmt.Sprintf("%s|%d|%s", platform, thirdAccountID, gid)
+	if g, ok := s.groups[key]; ok && strings.TrimSpace(g.Name) != "" {
+		return g.Name
+	}
+	return ""
+}
+
+func (s *Store) SaveFileRecord(rec *model.UploadedFileRecord) {
+	if rec == nil {
+		return
+	}
+	// Keep auto-uploaded contact/group avatars cleanly on disk without cluttering media library or state.json
+	if strings.HasPrefix(strings.ToLower(rec.OriginalFilename), "avatar_") {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.files[rec.FileID] = rec
+	s.saveLocked()
+	s.addEventLocked("OK", "FILE", "", fmt.Sprintf("文件已保存：%s（%d KB）", rec.OriginalFilename, (rec.FileSize+1023)/1024), rec.FileURL)
+}
+
+func (s *Store) snapshotSessionsLocked() []model.LiveSessionDTO {
+	sessions := make([]model.LiveSessionDTO, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		orgName := ""
+		if o, ok := s.orgs[sess.OrgLicense]; ok {
+			orgName = o.OrgName
+		}
+		licLabel := ""
+		if l, ok := s.licenses[sess.PersonalLicense]; ok {
+			licLabel = l.Label
+		}
+		sessions = append(sessions, model.LiveSessionDTO{
+			ConnectorID:     sess.ConnectorID,
+			OrgLicense:      sess.OrgLicense,
+			OrgName:         orgName,
+			PersonalLicense: sess.PersonalLicense,
+			LicenseLabel:    licLabel,
+			ThirdAccountID:  sess.ThirdAccountID,
+			Platform:        sess.Platform,
+			UserID:          sess.UserID,
+			DisplayName:     sess.DisplayName,
+			AvatarURL:       sess.AvatarURL,
+			Version:         sess.Version,
+			InstanceID:      sess.InstanceID,
+			ConnectedAt:     sess.ConnectedAt,
+			LastHeartbeatAt: sess.LastHeartbeatAt,
+			WeChatReady:     sess.WeChatReady,
+			ReadyReason:     sess.ReadyReason,
+		})
+	}
+	sort.Slice(sessions, func(i, j int) bool { return sessions[i].ThirdAccountID < sessions[j].ThirdAccountID })
+	return sessions
+}
+
+// SnapshotSummary returns a lightweight payload for high-frequency live polling (no bulky contacts/groups).
+func (s *Store) SnapshotSummary() map[string]any {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	sessions := s.snapshotSessionsLocked()
+	msgLimit := len(s.messages)
+	if msgLimit > 150 {
+		msgLimit = 150
+	}
+	msgs := make([]model.MessageRecord, msgLimit)
+	copy(msgs, s.messages[:msgLimit])
+
+	return map[string]any{
+		"sessions":    sessions,
+		"messages":    msgs,
+		"dir_version": s.dirVersion,
+		"counts": map[string]int{
+			"orgs":       len(s.orgs),
+			"licenses":   len(s.licenses),
+			"sessions":   len(sessions),
+			"contacts":   len(s.contacts),
+			"groups":     len(s.groups),
+			"messages":   len(s.messages),
+			"events":     len(s.events),
+			"agent_logs": len(s.agentLogs),
+			"files":      len(s.files),
+		},
+		"agent_brief": map[string]any{
+			"enabled":    s.agentConfig.Enabled,
+			"reply_mode": s.agentConfig.ReplyMode,
+			"llm_model":  s.agentConfig.LlmModel,
+			"has_key":    strings.TrimSpace(s.agentConfig.LlmAPIKey) != "",
+		},
+		"defaults": map[string]string{
+			"org_license":    DefaultOrgLicense,
+			"org_name":       DefaultOrgName,
+			"wechat_license": DefaultWeChatLicense,
+			"wecom_license":  DefaultWeComLicense,
+		},
+	}
+}
+
+func (s *Store) SnapshotOverview() map[string]any {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	orgs := make([]*model.OrgRecord, 0, len(s.orgs))
+	for _, o := range s.orgs {
+		cp := *o
+		orgs = append(orgs, &cp)
+	}
+	sort.Slice(orgs, func(i, j int) bool { return orgs[i].CreatedAt > orgs[j].CreatedAt })
+
+	lics := make([]*model.PersonalLicenseRecord, 0, len(s.licenses))
+	for _, l := range s.licenses {
+		cp := *l
+		lics = append(lics, &cp)
+	}
+	sort.Slice(lics, func(i, j int) bool { return lics[i].ThirdAccountID < lics[j].ThirdAccountID })
+
+	sessions := s.snapshotSessionsLocked()
+
+	files := make([]*model.UploadedFileRecord, 0, len(s.files))
+	for _, f := range s.files {
+		cp := *f
+		files = append(files, &cp)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].UploadTime > files[j].UploadTime })
+
+	msgs := make([]model.MessageRecord, len(s.messages))
+	copy(msgs, s.messages)
+
+	events := make([]model.EventLogRecord, len(s.events))
+	copy(events, s.events)
+
+	agentLogs := make([]model.AgentExecutionRecord, len(s.agentLogs))
+	copy(agentLogs, s.agentLogs)
+
+	cfgCopy := s.agentConfig
+	cfgCopy.Examples = make([]model.AgentExample, len(s.agentConfig.Examples))
+	copy(cfgCopy.Examples, s.agentConfig.Examples)
+
+	return map[string]any{
+		"orgs":        orgs,
+		"licenses":    lics,
+		"sessions":    sessions,
+		"messages":    msgs,
+		"files":       files,
+		"events":      events,
+		"agent":       cfgCopy,
+		"agent_logs":  agentLogs,
+		"dir_version": s.dirVersion,
+		"counts": map[string]int{
+			"orgs":       len(s.orgs),
+			"licenses":   len(s.licenses),
+			"sessions":   len(sessions),
+			"contacts":   len(s.contacts),
+			"groups":     len(s.groups),
+			"messages":   len(s.messages),
+			"events":     len(s.events),
+			"agent_logs": len(s.agentLogs),
+			"files":      len(s.files),
+		},
+		"defaults": map[string]string{
+			"org_license":    DefaultOrgLicense,
+			"org_name":       DefaultOrgName,
+			"wechat_license": DefaultWeChatLicense,
+			"wecom_license":  DefaultWeComLicense,
+		},
+	}
+}
+
+// SendEnvelope marshals and sends a WebSocket envelope frame.
+func SendEnvelope(conn *ws.Conn, env model.WSEnvelope) error {
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	return conn.WriteText(string(raw))
+}

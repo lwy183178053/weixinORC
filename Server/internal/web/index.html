@@ -1,0 +1,2085 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>智美 IM 测试台</title>
+<style>
+  :root {
+    --bg: #f7f8fa;
+    --surface: #ffffff;
+    --subtle: #f3f4f6;
+    --hover: #f9fafb;
+    --border: #e5e7eb;
+    --border-light: #f0f1f3;
+    --ink: #111827;
+    --ink-2: #4b5563;
+    --muted: #9ca3af;
+    --accent: #4f46e5;
+    --accent-hover: #4338ca;
+    --accent-soft: #eef2ff;
+    --green: #10b981;
+    --green-soft: #ecfdf5;
+    --red: #ef4444;
+    --red-soft: #fef2f2;
+    --amber: #f59e0b;
+    --amber-soft: #fffbeb;
+    --wx: #07c160;
+    --wc: #2563eb;
+    --radius: 10px;
+    --radius-sm: 7px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); font-family: var(--font); font-size: 13px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  button, input, select, textarea { font-family: inherit; font-size: 13px; color: var(--ink); }
+
+  /* App Shell */
+  .shell { display: flex; height: 100vh; width: 100vw; }
+  .nav { width: 196px; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+  .brand { height: 52px; padding: 0 16px; display: flex; align-items: center; gap: 9px; border-bottom: 1px solid var(--border-light); }
+  .brand-mark { width: 26px; height: 26px; border-radius: 7px; background: var(--accent); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; }
+  .brand-name { font-weight: 600; font-size: 14px; letter-spacing: -0.01em; }
+  .nav-list { flex: 1; padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; }
+  .nav-btn { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 11px; border: none; border-radius: 7px; background: transparent; color: var(--ink-2); font-size: 13px; font-weight: 500; cursor: pointer; text-align: left; transition: background .12s, color .12s; }
+  .nav-btn:hover { background: var(--subtle); color: var(--ink); }
+  .nav-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .nav-btn svg { width: 16px; height: 16px; flex-shrink: 0; opacity: .82; }
+  .nav-btn.active svg { opacity: 1; }
+  .nav-count { margin-left: auto; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .nav-btn.active .nav-count { color: var(--accent); }
+  .nav-foot { padding: 12px 14px; border-top: 1px solid var(--border-light); font-size: 12px; color: var(--ink-2); display: flex; flex-direction: column; gap: 6px; }
+  .foot-row { display: flex; align-items: center; gap: 7px; }
+
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .view { display: none; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; }
+  .view.active { display: flex; }
+
+  /* Common Primitives */
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
+  .dot.green { background: var(--green); }
+  .dot.red { background: var(--red); }
+  .dot.amber { background: var(--amber); }
+
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 32px; padding: 0 12px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface); color: var(--ink); font-size: 12.5px; font-weight: 500; cursor: pointer; transition: all .12s; white-space: nowrap; }
+  .btn:hover:not(:disabled) { background: var(--subtle); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn-ghost { border-color: transparent; background: transparent; color: var(--ink-2); }
+  .btn-ghost:hover:not(:disabled) { background: var(--subtle); color: var(--ink); }
+  .btn-danger { color: var(--red); border-color: #fecaca; background: var(--surface); }
+  .btn-danger:hover:not(:disabled) { background: var(--red-soft); }
+  .btn-sm { height: 27px; padding: 0 9px; font-size: 12px; }
+  .btn-xs { height: 24px; padding: 0 7px; font-size: 11.5px; }
+  .btn.recording { background: var(--red); border-color: var(--red); color: #fff; animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .72; } }
+
+  .input, .select, .textarea { width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); outline: none; transition: border-color .12s, box-shadow .12s; }
+  .input:focus, .select:focus, .textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79,70,229,.10); }
+  .textarea { height: auto; padding: 8px 10px; resize: vertical; line-height: 1.5; }
+  .input:disabled, .select:disabled { background: var(--subtle); color: var(--muted); }
+
+  .tag { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: 5px; font-size: 11px; font-weight: 500; background: var(--subtle); color: var(--ink-2); white-space: nowrap; }
+  .tag.wx { background: #ecfdf5; color: #047857; }
+  .tag.wc { background: #eff6ff; color: #1d4ed8; }
+  .tag.green { background: var(--green-soft); color: #047857; }
+  .tag.red { background: var(--red-soft); color: #b91c1c; }
+  .tag.amber { background: var(--amber-soft); color: #b45309; }
+  .tag.indigo { background: var(--accent-soft); color: var(--accent); }
+  .mono { font-family: var(--mono); }
+
+  /* Switch */
+  .switch { position: relative; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .switch-track { width: 34px; height: 19px; border-radius: 99px; background: #d1d5db; transition: background .15s; position: relative; flex-shrink: 0; }
+  .switch-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 15px; height: 15px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.15); transition: transform .15s; }
+  .switch input:checked + .switch-track { background: var(--accent); }
+  .switch input:checked + .switch-track::after { transform: translateX(15px); }
+  .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; font-size: 12.5px; color: var(--ink-2); }
+  .check input { accent-color: var(--accent); width: 14px; height: 14px; cursor: pointer; }
+
+  /* Avatar Component */
+  .av { position: relative; flex-shrink: 0; border-radius: 9px; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; font-weight: 600; color: #fff; user-select: none; background: #e5e7eb; }
+  .av img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .av-sm { width: 24px; height: 24px; font-size: 11px; border-radius: 6px; }
+  .av-md { width: 34px; height: 34px; font-size: 13px; border-radius: 8px; }
+  .av-lg { width: 40px; height: 40px; font-size: 15px; border-radius: 10px; }
+  .av-badge { position: absolute; right: 0; bottom: 0; width: 15px; height: 15px; border-radius: 5px 0 0 0; background: rgba(17,24,39,.72); color: #fff; font-size: 9px; display: flex; align-items: center; justify-content: center; font-weight: 600; z-index: 2; }
+
+  /* Topbar inside views */
+  .topbar { height: 52px; flex-shrink: 0; background: var(--surface); border-bottom: 1px solid var(--border); padding: 0 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; overflow-x: auto; }
+  .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .page-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+
+  /* Segmented Control */
+  .seg { display: inline-flex; background: var(--subtle); padding: 2px; border-radius: 7px; gap: 2px; }
+  .seg button { border: none; background: transparent; color: var(--ink-2); padding: 4px 10px; border-radius: 5px; font-size: 12px; font-weight: 500; cursor: pointer; transition: all .12s; white-space: nowrap; }
+  .seg button.active { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+
+  /* ==================== VIEW 1: CHAT & DOWNLINK ==================== */
+  .sess-pill { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 10px 0 5px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; transition: all .12s; flex-shrink: 0; }
+  .sess-pill:hover { background: var(--hover); }
+  .sess-pill.active { border-color: var(--accent); background: var(--accent-soft); }
+  .sess-name { font-weight: 500; font-size: 12.5px; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .chat-wrap { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+  .dir-pane { width: 304px; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+  .dir-head { padding: 10px 12px 8px; border-bottom: 1px solid var(--border-light); display: flex; flex-direction: column; gap: 8px; }
+  .search-box { position: relative; }
+  .search-box input { width: 100%; height: 32px; padding: 0 28px 0 30px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); outline: none; font-size: 12.5px; }
+  .search-box input:focus { background: var(--surface); border-color: var(--accent); }
+  .search-ico { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--muted); width: 14px; height: 14px; pointer-events: none; }
+  .search-clr { position: absolute; right: 7px; top: 50%; transform: translateY(-50%); border: none; background: none; color: var(--muted); cursor: pointer; font-size: 14px; display: none; padding: 0 3px; }
+  .dir-list { flex: 1; overflow-y: auto; padding: 4px 6px; }
+  .dir-row { display: flex; align-items: center; gap: 10px; padding: 8px 9px; border-radius: 8px; cursor: pointer; transition: background .1s; margin-bottom: 1px; }
+  .dir-row:hover { background: var(--hover); }
+  .dir-row.active { background: var(--accent-soft); }
+  .dir-meta { flex: 1; min-width: 0; }
+  .dir-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .dir-name { font-weight: 500; font-size: 13px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dir-row.active .dir-name { color: var(--accent); font-weight: 600; }
+  .dir-cnt { font-size: 11px; color: var(--muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .dir-sub { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
+  .dir-foot { padding: 8px 12px; border-top: 1px solid var(--border-light); font-size: 11.5px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; }
+
+  .chat-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
+  .chat-hdr { height: 54px; flex-shrink: 0; background: var(--surface); border-bottom: 1px solid var(--border); padding: 0 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .chat-target { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .chat-target-title { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-target-id { font-size: 11.5px; color: var(--muted); font-family: var(--mono); cursor: pointer; }
+  .chat-target-id:hover { color: var(--accent); }
+
+  .chat-body { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+  .bubble-row { display: flex; flex-direction: column; max-width: 72%; }
+  .bubble-row.in { align-self: flex-start; align-items: flex-start; }
+  .bubble-row.out { align-self: flex-end; align-items: flex-end; }
+  .bubble-meta { font-size: 11px; color: var(--muted); margin-bottom: 3px; display: flex; align-items: center; gap: 6px; padding: 0 2px; }
+  .bubble { padding: 9px 12px; border-radius: 12px; font-size: 13px; line-height: 1.55; word-break: break-word; white-space: pre-wrap; max-width: 100%; }
+  .bubble-row.in .bubble { background: var(--surface); border: 1px solid var(--border); border-top-left-radius: 4px; color: var(--ink); }
+  .bubble-row.out .bubble { background: var(--accent); color: #fff; border-top-right-radius: 4px; }
+  .bubble-row.out .bubble a { color: #e0e7ff; }
+  .bubble img.msg-img { display: block; max-width: 240px; max-height: 220px; border-radius: 8px; cursor: pointer; }
+  .bubble audio { height: 32px; max-width: 240px; display: block; }
+  .bubble-status { font-size: 11px; margin-top: 3px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+  .bubble-status.ok { color: var(--green); }
+  .bubble-status.err { color: var(--red); }
+
+  .stream-row { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; cursor: pointer; transition: border-color .12s; }
+  .stream-row:hover { border-color: #c7d2fe; }
+
+  .composer { flex-shrink: 0; background: var(--surface); border-top: 1px solid var(--border); padding: 8px 16px 12px; display: flex; flex-direction: column; gap: 7px; }
+  .at-bar { display: none; align-items: center; gap: 6px; flex-wrap: wrap; max-height: 66px; overflow-y: auto; padding-bottom: 2px; }
+  .at-bar.open { display: flex; }
+  .at-chip { height: 23px; padding: 0 8px; border-radius: 99px; border: 1px solid var(--border); background: var(--bg); color: var(--ink-2); font-size: 11.5px; cursor: pointer; transition: all .1s; }
+  .at-chip:hover { border-color: var(--accent); color: var(--accent); }
+  .at-chip.selected { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+  .staged-bar { display: none; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); }
+  .staged-bar.open { display: flex; }
+  .staged-bar img { height: 42px; border-radius: 6px; }
+  .staged-bar audio { height: 30px; }
+
+  .comp-tools { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .comp-tools-l { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+  .tool-btn { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px; border: none; border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 12px; cursor: pointer; }
+  .tool-btn:hover { background: var(--subtle); color: var(--ink); }
+  .tool-btn.recording { background: var(--red); color: #fff; }
+  .tool-sep { width: 1px; height: 14px; background: var(--border); margin: 0 4px; }
+
+  .comp-row { display: flex; align-items: flex-end; gap: 8px; }
+  .comp-input { flex: 1; min-height: 38px; max-height: 110px; padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); outline: none; resize: none; line-height: 1.45; }
+  .comp-input:focus { background: var(--surface); border-color: var(--accent); }
+
+  /* ==================== CONTENT PAGES (SCROLLABLE) ==================== */
+  .page-scroll { flex: 1; overflow-y: auto; padding: 20px 24px 36px; }
+  .container { max-width: 1120px; margin: 0 auto; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; margin-bottom: 14px; }
+  .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+  .card-title { font-size: 13.5px; font-weight: 600; color: var(--ink); display: flex; align-items: center; gap: 8px; }
+
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field label { font-size: 12px; color: var(--ink-2); font-weight: 500; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .grid-4 { display: grid; grid-template-columns: 1.5fr 1.5fr 1fr 0.6fr; gap: 10px; }
+  .row-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* License Split */
+  .lic-split { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; }
+  .org-card-list { display: flex; flex-direction: column; gap: 4px; }
+  .org-row { padding: 10px 12px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; transition: all .12s; }
+  .org-row:hover { background: var(--hover); }
+  .org-row.active { background: var(--accent-soft); border-color: #c7d2fe; }
+  .org-row-top { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; }
+  .org-row-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .org-row-key { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .org-row-meta { font-size: 11px; color: var(--ink-2); margin-top: 4px; display: flex; gap: 10px; }
+
+  /* Clean Flat Table */
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 11.5px; font-weight: 500; color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 10px 10px; border-bottom: 1px solid var(--border-light); vertical-align: middle; font-size: 12.5px; }
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: var(--hover); }
+
+  /* Password input with eye toggle */
+  .pwd-wrap { position: relative; }
+  .pwd-wrap input { padding-right: 34px; }
+  .pwd-eye { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: none; background: transparent; color: var(--muted); cursor: pointer; padding: 3px; font-size: 11.5px; }
+  .pwd-eye:hover { color: var(--ink); }
+
+  /* Inline test feedback */
+  .inline-msg { margin-top: 8px; font-size: 12px; padding: 7px 10px; border-radius: 7px; background: var(--subtle); color: var(--ink-2); display: none; }
+  .inline-msg.show { display: block; }
+  .inline-msg.ok { background: var(--green-soft); color: #065f46; }
+  .inline-msg.err { background: var(--red-soft); color: #991b1b; }
+
+  /* Empty state */
+  .empty { text-align: center; padding: 36px 16px; color: var(--muted); font-size: 12.5px; }
+
+  /* Modal */
+  .modal-bg { position: fixed; inset: 0; background: rgba(17,24,39,.36); display: none; align-items: center; justify-content: center; z-index: 100; padding: 16px; }
+  .modal-bg.open { display: flex; }
+  .modal { width: 100%; max-width: 460px; background: var(--surface); border-radius: 12px; border: 1px solid var(--border); box-shadow: 0 20px 45px rgba(0,0,0,.16); overflow: hidden; }
+  .modal.wide { max-width: 560px; }
+  .modal-hd { padding: 14px 18px; border-bottom: 1px solid var(--border-light); display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 14px; }
+  .modal-bd { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; max-height: 75vh; overflow-y: auto; }
+  .modal-ft { padding: 12px 18px; border-top: 1px solid var(--border-light); display: flex; justify-content: flex-end; gap: 8px; background: var(--hover); }
+  .x-btn { border: none; background: transparent; color: var(--muted); font-size: 18px; line-height: 1; cursor: pointer; padding: 2px 4px; }
+  .x-btn:hover { color: var(--ink); }
+
+  pre.code { background: #111827; color: #e5e7eb; padding: 12px 14px; border-radius: 8px; font-family: var(--mono); font-size: 12px; overflow-x: auto; line-height: 1.55; }
+
+  /* Toast */
+  .toast { position: fixed; top: 16px; right: 18px; background: #111827; color: #fff; padding: 9px 14px; border-radius: 8px; font-size: 12.5px; box-shadow: 0 10px 25px rgba(0,0,0,.18); opacity: 0; transform: translateY(-6px); pointer-events: none; transition: all .18s; z-index: 200; }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.err { background: #dc2626; }
+
+  @media (max-width: 960px) {
+    .nav { width: 62px; }
+    .brand-name, .nav-label, .nav-count, .nav-foot { display: none; }
+    .dir-pane { width: 240px; }
+    .lic-split, .grid-2, .grid-4 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Minimalist Light Sidebar -->
+  <aside class="nav">
+    <div class="brand">
+      <div class="brand-mark">智</div>
+      <div class="brand-name">智美 IM 测试台</div>
+    </div>
+    <nav class="nav-list">
+      <button class="nav-btn active" data-view="chat" onclick="switchView('chat')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+        <span class="nav-label">对话联调</span>
+        <span class="nav-count" id="nc-sessions">0</span>
+      </button>
+      <button class="nav-btn" data-view="licenses" onclick="switchView('licenses')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10h4M7 14h10"/></svg>
+        <span class="nav-label">授权管理</span>
+        <span class="nav-count" id="nc-licenses">0</span>
+      </button>
+      <button class="nav-btn" data-view="agent" onclick="switchView('agent')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg>
+        <span class="nav-label">Agent 配置</span>
+        <span class="dot" id="nc-agent-dot" style="margin-left:auto;"></span>
+      </button>
+      <button class="nav-btn" data-view="logs" onclick="switchView('logs')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+        <span class="nav-label">运行日志</span>
+        <span class="nav-count" id="nc-events">0</span>
+      </button>
+    </nav>
+    <div class="nav-foot">
+      <div class="foot-row"><span class="dot green"></span><span id="foot-online">0 通道在线</span></div>
+      <div class="foot-row" style="color:var(--muted);font-size:11.5px;"><span id="foot-agent">Agent 未加载</span></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- ==================== VIEW 1: 对话联调 (WeChat Dual-Pane) ==================== -->
+    <section class="view active" id="view-chat">
+      <div class="topbar">
+        <div class="topbar-left" id="session-pills">
+          <span style="color:var(--muted);font-size:12.5px;">暂无在线连接器</span>
+        </div>
+        <div class="topbar-right">
+          <button class="btn btn-sm" id="btn-sync-all" onclick="triggerSyncAll()">同步列表</button>
+          <button class="btn btn-sm" onclick="openModal('modal-manual-target')">指定 ID</button>
+          <button class="btn btn-sm" id="btn-toggle-stream" onclick="toggleGlobalStream()">全部消息</button>
+        </div>
+      </div>
+
+      <div class="chat-wrap">
+        <!-- Left Directory Pane -->
+        <aside class="dir-pane">
+          <div class="dir-head">
+            <div class="search-box">
+              <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+              <input type="text" id="dir-search" placeholder="搜索好友、群名或 ID" oninput="onDirSearchInput()" />
+              <button class="search-clr" id="dir-search-clr" onclick="clearDirSearch()">×</button>
+            </div>
+            <div class="seg" style="width:100%;" id="dir-kind-seg">
+              <button class="active" style="flex:1;" data-kind="all" onclick="setDirKind('all')">全部</button>
+              <button style="flex:1;" data-kind="person" onclick="setDirKind('person')">联系人</button>
+              <button style="flex:1;" data-kind="group" onclick="setDirKind('group')">群聊</button>
+            </div>
+          </div>
+          <div class="dir-list" id="dir-list">
+            <div class="empty">连接客户端后自动加载联系人与群聊</div>
+          </div>
+          <div class="dir-foot">
+            <span id="dir-stats">联系人 0 · 群聊 0</span>
+            <button class="btn btn-ghost btn-xs" id="btn-dir-more" style="display:none;" onclick="loadMoreDirectory()">加载更多</button>
+          </div>
+        </aside>
+
+        <!-- Right Conversation Pane -->
+        <section class="chat-pane">
+          <div class="chat-hdr" id="chat-hdr">
+            <div class="chat-target" id="chat-target-info">
+              <div style="color:var(--muted);font-size:13px;">在左侧选择联系人或群聊开始下行测试</div>
+            </div>
+            <div class="row-inline" id="chat-hdr-actions"></div>
+          </div>
+
+          <div class="chat-body" id="chat-body">
+            <div class="empty" style="margin:auto;">选择左侧会话，即可查看实时上行消息并直接发送文本、图片、语音或文件</div>
+          </div>
+
+          <!-- Hidden file inputs -->
+          <input type="file" id="up-img" accept="image/*" style="display:none;" onchange="handleComposerUpload(this,'image')" />
+          <input type="file" id="up-audio" accept="audio/*" style="display:none;" onchange="handleComposerUpload(this,'audio')" />
+          <input type="file" id="up-file" style="display:none;" onchange="handleComposerUpload(this,'file')" />
+
+          <div class="composer" id="composer">
+            <div class="at-bar" id="at-bar"></div>
+            <div class="staged-bar" id="staged-bar"></div>
+            <div class="comp-tools">
+              <div class="comp-tools-l">
+                <button class="tool-btn" onclick="document.getElementById('up-img').click()">图片</button>
+                <button class="tool-btn" onclick="document.getElementById('up-audio').click()">语音</button>
+                <button class="tool-btn" id="btn-mic" onclick="toggleMic()">录音</button>
+                <button class="tool-btn" onclick="document.getElementById('up-file').click()">文件</button>
+                <span class="tool-sep"></span>
+                <button class="tool-btn" onclick="stageSample('image')">示例图</button>
+                <button class="tool-btn" onclick="stageSample('audio')">示例语音</button>
+              </div>
+              <span style="font-size:11.5px;color:var(--muted);" id="comp-hint">Enter 发送 · Shift+Enter 换行</span>
+            </div>
+            <div class="comp-row">
+              <textarea class="comp-input" id="comp-text" rows="1" placeholder="输入下行消息..." onkeydown="onComposerKeydown(event)"></textarea>
+              <button class="btn btn-primary" id="btn-send" onclick="sendComposer()">发送</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: 授权管理 (Minimalist Org & License) ==================== -->
+    <section class="view" id="view-licenses">
+      <div class="topbar">
+        <div class="topbar-left">
+          <span class="page-title">授权管理</span>
+          <span class="tag" id="lic-stat-orgs">0 机构</span>
+          <span class="tag" id="lic-stat-total">0 License</span>
+          <span class="tag green" id="lic-stat-online">0 在线</span>
+        </div>
+        <div class="topbar-right">
+          <button class="btn btn-sm" onclick="restoreDefaults()">恢复默认</button>
+          <button class="btn btn-primary btn-sm" onclick="openModal('modal-new-org')">+ 新建机构</button>
+        </div>
+      </div>
+
+      <div class="page-scroll">
+        <div class="container">
+          <div class="lic-split">
+            <!-- Org List -->
+            <div class="card" style="padding:10px;">
+              <div class="org-card-list" id="org-list"></div>
+            </div>
+
+            <!-- Selected Org Detail -->
+            <div id="org-detail-wrap">
+              <div class="card" id="org-detail-card" style="display:none;">
+                <div class="card-hd" style="margin-bottom:10px;">
+                  <div style="min-width:0;">
+                    <div class="row-inline" style="gap:8px;">
+                      <span style="font-size:15px;font-weight:600;" id="d-org-name">-</span>
+                      <span id="d-org-status"></span>
+                    </div>
+                    <div class="row-inline" style="margin-top:5px;gap:8px;">
+                      <span class="mono" style="font-size:12px;color:var(--ink-2);background:var(--subtle);padding:2px 8px;border-radius:5px;" id="d-org-key">-</span>
+                      <button class="btn btn-ghost btn-xs" onclick="copySelectedOrgKey()">复制</button>
+                      <span style="font-size:12px;color:var(--muted);" id="d-org-note"></span>
+                    </div>
+                  </div>
+                  <div class="row-inline">
+                    <button class="btn btn-sm" onclick="openIniModal()">build_config.ini</button>
+                    <button class="btn btn-sm" id="btn-org-toggle" onclick="toggleOrgState()">停用</button>
+                    <button class="btn btn-danger btn-sm" onclick="deleteOrg()">删除</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card" id="org-lics-card" style="display:none;padding:14px 16px;">
+                <div class="card-hd">
+                  <div class="seg" id="lic-filter-seg">
+                    <button class="active" data-f="all" onclick="setLicFilter('all')">全部</button>
+                    <button data-f="online" onclick="setLicFilter('online')">在线</button>
+                    <button data-f="bound" onclick="setLicFilter('bound')">已绑定</button>
+                    <button data-f="unbound" onclick="setLicFilter('unbound')">未绑定</button>
+                  </div>
+                  <button class="btn btn-primary btn-sm" id="btn-open-new-lic" onclick="openModal('modal-new-lic')">+ 签发 License</button>
+                </div>
+                <div style="overflow-x:auto;">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>备注</th>
+                        <th>Personal License</th>
+                        <th>绑定账号</th>
+                        <th>状态</th>
+                        <th style="text-align:right;">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="lic-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="card empty" id="org-empty" style="display:none;">暂无机构，点击右上角「新建机构」或「恢复默认」</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: Agent 配置 (Clean, Low-Text) ==================== -->
+    <section class="view" id="view-agent">
+      <div class="topbar">
+        <div class="topbar-left">
+          <span class="page-title">Agent 配置</span>
+          <label class="switch" style="margin-left:6px;">
+            <input type="checkbox" id="ag-enabled" onchange="saveAgentConfig(false)" />
+            <span class="switch-track"></span>
+            <span style="font-size:12.5px;color:var(--ink-2);" id="ag-enabled-lbl">自动回复</span>
+          </label>
+          <div class="seg" style="margin-left:10px;" id="ag-tab-seg">
+            <button class="active" data-t="models" onclick="switchAgentTab('models')">模型与能力</button>
+            <button data-t="rules" onclick="switchAgentTab('rules')">触发与话术</button>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="btn btn-sm" onclick="openModal('modal-agent-test')">在线测试</button>
+          <button class="btn btn-primary btn-sm" onclick="saveAgentConfig(true)">保存配置</button>
+        </div>
+      </div>
+
+      <div class="page-scroll">
+        <div class="container">
+          <!-- Tab 1: Models & Capabilities -->
+          <div id="ag-pane-models">
+            <div class="card">
+              <div class="card-hd">
+                <div class="card-title">
+                  <span>对话模型 (LLM)</span>
+                  <label class="check"><input type="checkbox" id="ag-llm-enabled" /> 启用</label>
+                  <label class="check"><input type="checkbox" id="ag-mock-fallback" /> 无 Key 时仿真回复</label>
+                </div>
+                <button class="btn btn-sm" id="btn-test-llm" onclick="testAgentLLM()">测试连接</button>
+              </div>
+              <div class="grid-4">
+                <div class="field"><label>Base URL</label><input class="input" id="ag-llm-url" placeholder="https://api.openai.com/v1" /></div>
+                <div class="field"><label>API Key</label>
+                  <div class="pwd-wrap"><input class="input" type="password" id="ag-llm-key" placeholder="sk-..." /><button class="pwd-eye" type="button" onclick="togglePwd('ag-llm-key',this)">显示</button></div>
+                </div>
+                <div class="field"><label>Model</label><input class="input" id="ag-llm-model" placeholder="gpt-4o-mini" /></div>
+                <div class="field"><label>超时(秒)</label><input class="input" type="number" id="ag-llm-timeout" min="15" max="180" value="90" /></div>
+              </div>
+              <div class="inline-msg" id="ag-llm-msg"></div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-hd">
+                  <div class="card-title">
+                    <span>图像生成</span>
+                    <label class="check"><input type="checkbox" id="ag-img-enabled" /> 启用</label>
+                  </div>
+                  <label class="check"><input type="checkbox" id="ag-img-use-main" onchange="syncAgentFieldStates()" /> 复用主模型 Key</label>
+                </div>
+                <div id="ag-img-custom" class="grid-2" style="margin-bottom:10px;">
+                  <div class="field"><label>Base URL</label><input class="input" id="ag-img-url" placeholder="https://api.openai.com/v1" /></div>
+                  <div class="field"><label>API Key</label>
+                    <div class="pwd-wrap"><input class="input" type="password" id="ag-img-key" placeholder="sk-..." /><button class="pwd-eye" type="button" onclick="togglePwd('ag-img-key',this)">显示</button></div>
+                  </div>
+                </div>
+                <div class="grid-2" style="margin-bottom:10px;">
+                  <div class="field"><label>Model</label><input class="input" id="ag-img-model" placeholder="gpt-image-1" /></div>
+                  <div class="field"><label>尺寸</label>
+                    <select class="select" id="ag-img-size">
+                      <option value="1024x1024">1024 × 1024</option>
+                      <option value="1024x1536">1024 × 1536</option>
+                      <option value="1536x1024">1536 × 1024</option>
+                      <option value="512x512">512 × 512</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="row-inline">
+                  <input class="input" style="flex:1;" id="ag-img-prompt" value="一张清新极简风格的产品海报" placeholder="输入生图提示词" />
+                  <button class="btn btn-sm" id="btn-test-img" onclick="testAgentImage()">试画</button>
+                </div>
+                <div class="inline-msg" id="ag-img-msg"></div>
+                <div id="ag-img-preview" style="margin-top:8px;"></div>
+              </div>
+
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-hd">
+                  <div class="card-title">
+                    <span>语音合成 (TTS)</span>
+                    <label class="check"><input type="checkbox" id="ag-tts-enabled" /> 启用</label>
+                  </div>
+                  <select class="select" style="width:auto;height:28px;font-size:12px;" id="ag-tts-mode" onchange="syncAgentFieldStates()">
+                    <option value="windows_local">Windows 离线语音</option>
+                    <option value="openai_api">OpenAI / 兼容 API</option>
+                  </select>
+                </div>
+
+                <div id="ag-tts-win" class="grid-2" style="margin-bottom:10px;">
+                  <div class="field"><label>系统音色</label><select class="select" id="ag-tts-win-voice"><option value="">默认中文音色</option></select></div>
+                  <div class="field"><label>语速 (0.5 - 2.0)</label><input class="input" type="number" id="ag-tts-speed" min="0.5" max="2.0" step="0.1" value="1.0" /></div>
+                </div>
+
+                <div id="ag-tts-api" style="display:none;">
+                  <div style="margin-bottom:8px;"><label class="check"><input type="checkbox" id="ag-tts-use-main" onchange="syncAgentFieldStates()" /> 复用主模型 Key</label></div>
+                  <div id="ag-tts-custom" class="grid-2" style="margin-bottom:10px;">
+                    <div class="field"><label>Base URL</label><input class="input" id="ag-tts-url" placeholder="https://api.openai.com/v1" /></div>
+                    <div class="field"><label>API Key</label>
+                      <div class="pwd-wrap"><input class="input" type="password" id="ag-tts-key" placeholder="sk-..." /><button class="pwd-eye" type="button" onclick="togglePwd('ag-tts-key',this)">显示</button></div>
+                    </div>
+                  </div>
+                  <div class="grid-2" style="margin-bottom:10px;">
+                    <div class="field"><label>Model</label><input class="input" id="ag-tts-model" placeholder="tts-1" /></div>
+                    <div class="field"><label>Voice</label><input class="input" id="ag-tts-voice" placeholder="alloy" /></div>
+                  </div>
+                </div>
+
+                <div class="row-inline">
+                  <input class="input" style="flex:1;" id="ag-tts-text" value="您好，智美语音通道测试正常。" placeholder="输入试听文本" />
+                  <button class="btn btn-sm" id="btn-test-tts" onclick="testAgentTTS()">试听</button>
+                </div>
+                <div class="inline-msg" id="ag-tts-msg"></div>
+                <div id="ag-tts-preview" style="margin-top:8px;"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Trigger Rules & Examples -->
+          <div id="ag-pane-rules" style="display:none;">
+            <div class="card">
+              <div class="card-hd"><div class="card-title">触发策略</div></div>
+              <div class="row-inline" style="gap:16px;margin-bottom:14px;">
+                <label class="check"><input type="checkbox" id="ag-reply-wechat" /> 个人微信</label>
+                <label class="check"><input type="checkbox" id="ag-reply-wecom" /> 企业微信</label>
+                <label class="check"><input type="checkbox" id="ag-reply-direct" /> 私聊</label>
+                <label class="check"><input type="checkbox" id="ag-reply-group" /> 群聊</label>
+                <label class="check"><input type="checkbox" id="ag-group-mention" /> 群聊仅 @ 触发</label>
+                <label class="check"><input type="checkbox" id="ag-voice-also-text" /> 语音附带文字</label>
+              </div>
+              <div class="grid-4" style="grid-template-columns:1.2fr 1.2fr 0.7fr 0.7fr;">
+                <div class="field"><label>回复模式</label>
+                  <select class="select" id="ag-reply-mode">
+                    <option value="auto">智能多模态</option>
+                    <option value="text_only">仅文字</option>
+                    <option value="always_voice">优先语音</option>
+                  </select>
+                </div>
+                <div class="field"><label>群触发别名（逗号分隔）</label><input class="input" id="ag-extra-names" placeholder="智美,小美,助手" /></div>
+                <div class="field"><label>冷却(秒)</label><input class="input" type="number" id="ag-cooldown" min="0" max="600" /></div>
+                <div class="field"><label>字数上限</label><input class="input" type="number" id="ag-max-chars" min="40" max="2000" /></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd"><div class="card-title">人设与安全</div></div>
+              <div class="field" style="margin-bottom:10px;">
+                <label>System Prompt</label>
+                <textarea class="textarea" id="ag-sys-prompt" rows="3"></textarea>
+              </div>
+              <div class="grid-2">
+                <div class="field"><label>敏感词跳过（逗号分隔）</label><input class="input" id="ag-blocked-kw" placeholder="投诉,退款,人工" /></div>
+                <div class="field"><label>异常兜底回复（留空则不发）</label><input class="input" id="ag-fallback" placeholder="留空表示异常时跳过" /></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd">
+                <div class="card-title">参考话术 <span class="tag" id="ag-ex-count">0</span></div>
+                <button class="btn btn-sm" onclick="openModal('modal-new-example')">+ 新增话术</button>
+              </div>
+              <div style="overflow-x:auto;">
+                <table>
+                  <thead><tr><th>分类</th><th>触发词</th><th>回复内容</th><th>模式</th><th style="text-align:right;">操作</th></tr></thead>
+                  <tbody id="ag-ex-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: 运行日志 ==================== -->
+    <section class="view" id="view-logs">
+      <div class="topbar">
+        <div class="topbar-left">
+          <span class="page-title">运行日志</span>
+          <div class="seg" style="margin-left:8px;" id="log-tab-seg">
+            <button class="active" data-t="events" onclick="switchLogTab('events')">事件</button>
+            <button data-t="agent" onclick="switchLogTab('agent')">Agent 记录</button>
+            <button data-t="files" onclick="switchLogTab('files')">媒体文件</button>
+            <button data-t="api" onclick="switchLogTab('api')">接口地址</button>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="btn btn-sm" onclick="refreshOverview()">刷新</button>
+          <button class="btn btn-danger btn-sm" onclick="clearAllLogs()">清空日志</button>
+        </div>
+      </div>
+
+      <div class="page-scroll">
+        <div class="container">
+          <div class="card" id="log-pane-events" style="padding:8px 16px;"></div>
+          <div class="card" id="log-pane-agent" style="display:none;padding:8px 16px;"></div>
+          <div class="card" id="log-pane-files" style="display:none;padding:12px 16px;">
+            <table>
+              <thead><tr><th>文件名</th><th>类型</th><th>大小</th><th>链接</th><th>预览</th></tr></thead>
+              <tbody id="files-tbody"></tbody>
+            </table>
+          </div>
+          <div class="card" id="log-pane-api" style="display:none;">
+            <div class="grid-2" style="margin-bottom:12px;">
+              <div class="field"><label>HTTP Base URL</label><input class="input mono" id="api-http-base" readonly /></div>
+              <div class="field"><label>WebSocket URL</label><input class="input mono" id="api-ws-url" readonly /></div>
+            </div>
+            <table>
+              <thead><tr><th>协议端点</th><th>说明</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">POST /api/v1/license/org/verify</td><td>机构授权启动校验</td></tr>
+                <tr><td class="mono">POST /api/v1/license/status</td><td>个人 License 状态查询</td></tr>
+                <tr><td class="mono">POST /api/v1/license/bind</td><td>个人 License 绑定微信/企微账号</td></tr>
+                <tr><td class="mono">WS /platform/ws</td><td>全双工上行/下行/同步通道</td></tr>
+                <tr><td class="mono">POST /files/upload · GET /files/{id}</td><td>媒体文件上传与下载</td></tr>
+                <tr><td class="mono">GET /admin/api/directory</td><td>快速检索联系人与群聊（含头像）</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ==================== MODALS ==================== -->
+
+<!-- Manual Target Modal -->
+<div class="modal-bg" id="modal-manual-target" onclick="if(event.target===this)closeModal('modal-manual-target')">
+  <div class="modal">
+    <div class="modal-hd"><span>手动指定发送目标</span><button class="x-btn" onclick="closeModal('modal-manual-target')">×</button></div>
+    <div class="modal-bd">
+      <div class="field"><label>目标类型</label>
+        <select class="select" id="mt-type"><option value="person">联系人（私聊）</option><option value="group">群聊</option></select>
+      </div>
+      <div class="field"><label>目标标识（external_id / 昵称 / 群名）</label>
+        <input class="input" id="mt-id" placeholder="例如 wxid_xxx 或 123456@chatroom" />
+      </div>
+      <div class="field"><label>显示名称（可选）</label>
+        <input class="input" id="mt-name" placeholder="留空则直接显示 ID" />
+      </div>
+    </div>
+    <div class="modal-ft">
+      <button class="btn" onclick="closeModal('modal-manual-target')">取消</button>
+      <button class="btn btn-primary" onclick="confirmManualTarget()">进入对话</button>
+    </div>
+  </div>
+</div>
+
+<!-- New Org Modal -->
+<div class="modal-bg" id="modal-new-org" onclick="if(event.target===this)closeModal('modal-new-org')">
+  <div class="modal">
+    <div class="modal-hd"><span>新建机构</span><button class="x-btn" onclick="closeModal('modal-new-org')">×</button></div>
+    <div class="modal-bd">
+      <div class="field"><label>机构名称</label><input class="input" id="no-name" placeholder="如：智美北京旗舰店" /></div>
+      <div class="field"><label>机构 License（留空自动生成）</label><input class="input mono" id="no-key" placeholder="ORG_..." /></div>
+      <div class="field"><label>备注（可选）</label><input class="input" id="no-note" placeholder="简短备注" /></div>
+    </div>
+    <div class="modal-ft">
+      <button class="btn" onclick="closeModal('modal-new-org')">取消</button>
+      <button class="btn btn-primary" onclick="createOrg()">创建</button>
+    </div>
+  </div>
+</div>
+
+<!-- New License Modal -->
+<div class="modal-bg" id="modal-new-lic" onclick="if(event.target===this)closeModal('modal-new-lic')">
+  <div class="modal">
+    <div class="modal-hd"><span>签发个人 License</span><button class="x-btn" onclick="closeModal('modal-new-lic')">×</button></div>
+    <div class="modal-bd">
+      <div class="field"><label>备注名称</label><input class="input" id="nl-label" placeholder="如：客服微信 01" /></div>
+      <div class="field"><label>自定义 Key（仅单张签发时生效，留空自动生成）</label><input class="input mono" id="nl-key" placeholder="LIC_..." /></div>
+    </div>
+    <div class="modal-ft">
+      <button class="btn" onclick="closeModal('modal-new-lic')">取消</button>
+      <button class="btn" onclick="createLicense(2)">批量签发 2 张</button>
+      <button class="btn btn-primary" onclick="createLicense(1)">签发 1 张</button>
+    </div>
+  </div>
+</div>
+
+<!-- build_config.ini Modal -->
+<div class="modal-bg" id="modal-ini" onclick="if(event.target===this)closeModal('modal-ini')">
+  <div class="modal wide">
+    <div class="modal-hd"><span>build_config.ini</span><button class="x-btn" onclick="closeModal('modal-ini')">×</button></div>
+    <div class="modal-bd">
+      <pre class="code" id="ini-code"></pre>
+    </div>
+    <div class="modal-ft">
+      <button class="btn" onclick="closeModal('modal-ini')">关闭</button>
+      <button class="btn btn-primary" onclick="copyText(document.getElementById('ini-code').textContent,'已复制 build_config.ini')">复制配置</button>
+    </div>
+  </div>
+</div>
+
+<!-- New Agent Example Modal -->
+<div class="modal-bg" id="modal-new-example" onclick="if(event.target===this)closeModal('modal-new-example')">
+  <div class="modal">
+    <div class="modal-hd"><span>新增参考话术</span><button class="x-btn" onclick="closeModal('modal-new-example')">×</button></div>
+    <div class="modal-bd">
+      <div class="grid-2">
+        <div class="field"><label>分类</label><input class="input" id="ex-cat" value="常见问题" /></div>
+        <div class="field" style="justify-content:flex-end;padding-bottom:6px;">
+          <label class="check"><input type="checkbox" id="ex-direct" /> 关键词命中直出</label>
+        </div>
+      </div>
+      <div class="field"><label>触发词（多个用 / 或逗号分隔）</label><input class="input" id="ex-q" placeholder="工作时间 / 几点上班" /></div>
+      <div class="field"><label>参考回复</label><textarea class="textarea" id="ex-a" rows="3" placeholder="输入标准话术..."></textarea></div>
+    </div>
+    <div class="modal-ft">
+      <button class="btn" onclick="closeModal('modal-new-example')">取消</button>
+      <button class="btn btn-primary" onclick="addAgentExample()">添加并保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- Agent Online Test Modal -->
+<div class="modal-bg" id="modal-agent-test" onclick="if(event.target===this)closeModal('modal-agent-test')">
+  <div class="modal wide">
+    <div class="modal-hd"><span>Agent 在线测试</span><button class="x-btn" onclick="closeModal('modal-agent-test')">×</button></div>
+    <div class="modal-bd">
+      <div class="row-inline">
+        <input class="input" style="flex:1;" id="at-q" value="请问工作时间是几点？" placeholder="输入测试消息（可测试生图或语音回复）" onkeydown="if(event.key==='Enter')runAgentTest()" />
+        <button class="btn btn-primary" id="btn-at-run" onclick="runAgentTest()">运行</button>
+      </div>
+      <label class="check" id="at-send-wrap"><input type="checkbox" id="at-send" /> 同时下发到当前选中的对话目标</label>
+      <div class="inline-msg" id="at-res"></div>
+    </div>
+    <div class="modal-ft">
+      <button class="btn" onclick="closeModal('modal-agent-test')">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// ==================== State ====================
+let activeView = 'chat';
+let activeAgentTab = 'models';
+let activeLogTab = 'events';
+
+let summary = { sessions: [], messages: [], counts: {}, dir_version: -1, agent_brief: {}, server_http_base: '', server_ws_url: '' };
+let overview = { orgs: [], licenses: [], files: [], events: [], agent: null, agent_logs: [] };
+
+let selectedSessionKey = '';
+let selectedTarget = null; // { external_id, target_type, display_name, avatar_url, member_count, platform }
+let globalStreamMode = false;
+
+let dirKind = 'all';
+let dirQuery = '';
+let dirLimit = 80;
+let dirItems = [];
+let dirTotal = 0;
+let dirContactsCount = 0;
+let dirGroupsCount = 0;
+let lastDirVersion = -1;
+let dirSearchTimer = null;
+
+let groupMembersCache = {}; // key -> [{ external_id, display_name }]
+let selectedAtIds = new Set();
+let stagedMedia = null; // { type, url, name }
+let avatarRequestedAt = new Map(); // key -> timestamp ms
+let lastChatRenderSig = '';
+let lastSessRenderSig = '';
+
+let selectedOrgLicense = '';
+let licFilter = 'all';
+let agentFormHydrated = false;
+let localExamples = [];
+
+let isRecording = false, recStream = null, recCtx = null, recProc = null, recChunks = [];
+
+// ==================== Helpers ====================
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+const AV_COLORS = ['#6366f1','#0ea5e9','#10b981','#f59e0b','#ec4899','#8b5cf6','#14b8a6','#f97316'];
+function pickColor(str) {
+  let h = 0;
+  const s = String(str || 'A');
+  for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  return AV_COLORS[Math.abs(h) % AV_COLORS.length];
+}
+
+function renderAvatar(url, name, sizeCls, isGroup) {
+  const ch = (String(name || (isGroup ? '群' : '?')).trim()[0] || '?').toUpperCase();
+  const bg = pickColor(name || ch);
+  const badge = isGroup ? '<span class="av-badge">群</span>' : '';
+  if (url) {
+    return `<div class="av ${sizeCls}" style="background:${bg};">
+      <img src="${esc(url)}" referrerpolicy="no-referrer" loading="lazy" onerror="this.remove();" />
+      <span style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:0;">${esc(ch)}</span>
+      ${badge}
+    </div>`.replace('<img ', '<img style="position:relative;z-index:1;" ');
+  }
+  return `<div class="av ${sizeCls}" style="background:${bg};">${esc(ch)}${badge}</div>`;
+}
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(window._tTimer);
+  window._tTimer = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+async function api(url, body) {
+  const opts = body !== undefined
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    : { method: 'GET' };
+  const res = await fetch(url, opts);
+  return await res.json();
+}
+
+function copyText(text, label = '已复制') {
+  if (!text) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(label)).catch(() => fallbackCopy(text, label));
+  } else fallbackCopy(text, label);
+}
+function fallbackCopy(text, label) {
+  const ta = document.createElement('textarea');
+  ta.value = text; document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); toast(label); } catch {}
+  document.body.removeChild(ta);
+}
+
+function openModal(id) {
+  if (id === 'modal-agent-test') {
+    const lbl = document.getElementById('at-send-wrap');
+    const cb = document.getElementById('at-send');
+    if (selectedSessionKey && selectedTarget) {
+      lbl.innerHTML = `<input type="checkbox" id="at-send" ${cb && cb.checked ? 'checked' : ''} /> 同时下发到：<b>${esc(selectedTarget.display_name)}</b>`;
+    } else {
+      lbl.innerHTML = `<input type="checkbox" id="at-send" disabled /> 同时下发到当前对话（请先在对话联调页选择目标）`;
+    }
+  }
+  document.getElementById(id).classList.add('open');
+}
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+function togglePwd(id, btn) {
+  const inp = document.getElementById(id);
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  btn.textContent = show ? '隐藏' : '显示';
+}
+function platTag(p) {
+  return p === 'wechat_work' ? '<span class="tag wc">企微</span>' : '<span class="tag wx">个微</span>';
+}
+function fmtTs(ts) {
+  if (!ts || ts <= 0) return '';
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  if (d.toDateString() === now.toDateString()) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+// ==================== Navigation ====================
+function switchView(v) {
+  activeView = v;
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === v));
+  document.querySelectorAll('.view').forEach(el => el.classList.toggle('active', el.id === 'view-' + v));
+  if (v !== 'chat') refreshOverview();
+}
+function switchAgentTab(t) {
+  activeAgentTab = t;
+  document.querySelectorAll('#ag-tab-seg button').forEach(b => b.classList.toggle('active', b.dataset.t === t));
+  document.getElementById('ag-pane-models').style.display = t === 'models' ? 'block' : 'none';
+  document.getElementById('ag-pane-rules').style.display = t === 'rules' ? 'block' : 'none';
+}
+function switchLogTab(t) {
+  activeLogTab = t;
+  document.querySelectorAll('#log-tab-seg button').forEach(b => b.classList.toggle('active', b.dataset.t === t));
+  for (const k of ['events', 'agent', 'files', 'api']) {
+    document.getElementById('log-pane-' + k).style.display = k === t ? 'block' : 'none';
+  }
+}
+
+// ==================== Polling & Data Sync ====================
+async function pollSummary() {
+  try {
+    const data = await api('/admin/api/summary');
+    summary = data;
+    updateShellIndicators();
+    renderSessionPills();
+
+    const prevVer = lastDirVersion;
+    if (selectedSessionKey && (data.dir_version !== prevVer || dirItems.length === 0)) {
+      lastDirVersion = data.dir_version;
+      await fetchDirectory();
+    }
+    renderChatArea();
+  } catch {}
+}
+
+async function refreshOverview(forceHydrateAgent = false) {
+  try {
+    const data = await api('/admin/api/overview');
+    overview = data;
+    if (data.server_http_base) {
+      document.getElementById('api-http-base').value = data.server_http_base;
+      document.getElementById('api-ws-url').value = data.server_ws_url || '';
+    }
+    if (data.agent && (!agentFormHydrated || forceHydrateAgent)) {
+      hydrateAgentForm(data.agent);
+      agentFormHydrated = true;
+    }
+    renderLicensesView();
+    renderLogsView();
+  } catch {}
+}
+
+function updateShellIndicators() {
+  const c = summary.counts || {};
+  document.getElementById('nc-sessions').textContent = c.sessions ?? 0;
+  document.getElementById('nc-licenses').textContent = c.licenses ?? 0;
+  document.getElementById('nc-events').textContent = c.events ?? 0;
+  document.getElementById('foot-online').textContent = `${c.sessions ?? 0} 通道在线`;
+
+  const ab = summary.agent_brief || {};
+  const dot = document.getElementById('nc-agent-dot');
+  dot.className = 'dot ' + (ab.enabled ? 'green' : '');
+  document.getElementById('foot-agent').textContent = ab.enabled
+    ? `Agent 运行中 · ${ab.has_key ? ab.llm_model : '仿真模式'}`
+    : 'Agent 已暂停';
+}
+
+// ==================== VIEW 1: Sessions & Fast Directory ====================
+function getActiveSession() {
+  return (summary.sessions || []).find(s => s.personal_license === selectedSessionKey) || null;
+}
+
+function renderSessionPills() {
+  const sessions = summary.sessions || [];
+  if (!selectedSessionKey || !sessions.some(s => s.personal_license === selectedSessionKey)) {
+    selectedSessionKey = sessions.length > 0 ? sessions[0].personal_license : '';
+  }
+  const sig = JSON.stringify(sessions.map(s => [s.personal_license, s.display_name, s.avatar_url, s.wechat_ready, s.platform])) + '|' + selectedSessionKey;
+  if (sig === lastSessRenderSig) return;
+  lastSessRenderSig = sig;
+
+  const box = document.getElementById('session-pills');
+  if (sessions.length === 0) {
+    box.innerHTML = `<span style="color:var(--muted);font-size:12.5px;">暂无在线连接器 · 请在客户端连接后开始联调</span>
+      <button class="btn btn-ghost btn-xs" onclick="switchView('licenses')">查看 License →</button>`;
+    dirItems = [];
+    renderDirectoryList();
+    return;
+  }
+
+  box.innerHTML = sessions.map(s => {
+    const active = s.personal_license === selectedSessionKey ? ' active' : '';
+    const dotCls = s.wechat_ready ? 'green' : 'amber';
+    const name = s.display_name || s.user_id || s.personal_license;
+    return `<div class="sess-pill${active}" data-lic="${esc(s.personal_license)}" onclick="selectSession(this.dataset.lic)">
+      ${renderAvatar(s.avatar_url, name, 'av-sm', false)}
+      <span class="dot ${dotCls}"></span>
+      <span class="sess-name" title="${esc(name)}">${esc(name)}</span>
+      ${platTag(s.platform)}
+    </div>`;
+  }).join('');
+}
+
+async function selectSession(licKey) {
+  if (selectedSessionKey === licKey) return;
+  selectedSessionKey = licKey;
+  selectedTarget = null;
+  selectedAtIds.clear();
+  dirLimit = 80;
+  lastSessRenderSig = '';
+  lastChatRenderSig = '';
+  renderSessionPills();
+  await fetchDirectory();
+  renderChatHeader();
+  renderChatArea(true);
+}
+
+function onDirSearchInput() {
+  const inp = document.getElementById('dir-search');
+  dirQuery = inp.value.trim();
+  document.getElementById('dir-search-clr').style.display = dirQuery ? 'block' : 'none';
+  dirLimit = 80;
+  clearTimeout(dirSearchTimer);
+  dirSearchTimer = setTimeout(() => fetchDirectory(), 160);
+}
+function clearDirSearch() {
+  document.getElementById('dir-search').value = '';
+  onDirSearchInput();
+}
+function setDirKind(k) {
+  dirKind = k;
+  dirLimit = 80;
+  document.querySelectorAll('#dir-kind-seg button').forEach(b => b.classList.toggle('active', b.dataset.kind === k));
+  fetchDirectory();
+}
+function loadMoreDirectory() {
+  dirLimit = Math.min(300, dirLimit + 80);
+  fetchDirectory();
+}
+
+async function fetchDirectory() {
+  if (!selectedSessionKey) return;
+  try {
+    const qs = new URLSearchParams({
+      personal_license: selectedSessionKey,
+      kind: dirKind,
+      q: dirQuery,
+      limit: String(dirLimit)
+    });
+    const res = await api('/admin/api/directory?' + qs.toString());
+    if (!res.success) return;
+    dirItems = res.items || [];
+    dirTotal = res.total || 0;
+    dirContactsCount = res.contacts_count || 0;
+    dirGroupsCount = res.groups_count || 0;
+    lastDirVersion = res.dir_version ?? lastDirVersion;
+
+    // Keep selectedTarget synced with refreshed avatar/name
+    if (selectedTarget) {
+      const updated = dirItems.find(x => x.external_id === selectedTarget.external_id && x.target_type === selectedTarget.target_type);
+      if (updated) {
+        const avatarChanged = updated.avatar_url !== selectedTarget.avatar_url || updated.member_count !== selectedTarget.member_count;
+        selectedTarget = { ...selectedTarget, ...updated };
+        if (avatarChanged) renderChatHeader();
+      }
+    }
+    renderDirectoryList();
+    requestVisibleMissingAvatars();
+  } catch {}
+}
+
+function renderDirectoryList() {
+  const el = document.getElementById('dir-list');
+  document.getElementById('dir-stats').textContent = `联系人 ${dirContactsCount} · 群聊 ${dirGroupsCount}`;
+  document.getElementById('btn-dir-more').style.display = dirTotal > dirItems.length ? 'inline-flex' : 'none';
+
+  if (!selectedSessionKey) {
+    el.innerHTML = '<div class="empty">连接客户端后自动加载联系人与群聊</div>';
+    return;
+  }
+  if (dirItems.length === 0) {
+    el.innerHTML = dirQuery
+      ? `<div class="empty">未找到匹配「${esc(dirQuery)}」的联系人或群聊</div>`
+      : '<div class="empty">暂无同步数据，可点击右上角「同步列表」</div>';
+    return;
+  }
+
+  const prevScroll = el.scrollTop;
+  el.innerHTML = dirItems.map((it, idx) => {
+    const isSel = !globalStreamMode && selectedTarget && selectedTarget.external_id === it.external_id && selectedTarget.target_type === it.target_type;
+    const isGrp = it.target_type === 'group';
+    const rightMeta = isGrp && it.member_count ? `${it.member_count}人` : fmtTs(it.last_active_ts);
+    const sub = it.last_preview || (isGrp ? it.external_id : (it.wechat || it.phone || it.external_id));
+    return `<div class="dir-row${isSel ? ' active' : ''}" onclick="selectDirItem(${idx})">
+      ${renderAvatar(it.avatar_url, it.display_name, 'av-lg', isGrp)}
+      <div class="dir-meta">
+        <div class="dir-top">
+          <div class="dir-name" title="${esc(it.display_name)}">${esc(it.display_name)}</div>
+          <div class="dir-cnt">${esc(rightMeta)}</div>
+        </div>
+        <div class="dir-sub">${esc(sub)}</div>
+      </div>
+    </div>`;
+  }).join('');
+  el.scrollTop = prevScroll;
+}
+
+// Silently ask the online client to upload real avatars for visible rows lacking an avatar_url
+function requestVisibleMissingAvatars() {
+  if (!selectedSessionKey || !dirItems.length) return;
+  const now = Date.now();
+  const missing = [];
+  for (const it of dirItems.slice(0, 18)) {
+    if (it.avatar_url) continue;
+    const k = `${selectedSessionKey}|${it.target_type}|${it.external_id}`;
+    const last = avatarRequestedAt.get(k) || 0;
+    if (now - last < 45000) continue;
+    avatarRequestedAt.set(k, now);
+    missing.push({ external_id: it.external_id, target_type: it.target_type });
+    if (missing.length >= 12) break;
+  }
+  if (missing.length > 0) {
+    api('/admin/api/command', {
+      personal_license: selectedSessionKey,
+      command: 'sync_avatars',
+      items: missing,
+      quiet: true
+    }).catch(() => {});
+  }
+}
+
+async function selectDirItem(idx) {
+  const it = dirItems[idx];
+  if (!it) return;
+  globalStreamMode = false;
+  document.getElementById('btn-toggle-stream').classList.remove('btn-primary');
+  selectedTarget = { ...it };
+  selectedAtIds.clear();
+  renderDirectoryList();
+  renderChatHeader();
+  renderChatArea(true);
+
+  if (!it.avatar_url && selectedSessionKey) {
+    api('/admin/api/command', {
+      personal_license: selectedSessionKey,
+      command: 'sync_avatar',
+      external_id: it.external_id,
+      target_type: it.target_type,
+      quiet: true
+    }).catch(() => {});
+  }
+  if (it.target_type === 'group') {
+    await loadGroupMembers(it.external_id, !it.members_loaded);
+  } else {
+    renderAtBar();
+  }
+  document.getElementById('comp-text').focus();
+}
+
+function confirmManualTarget() {
+  const ext = document.getElementById('mt-id').value.trim();
+  const ttype = document.getElementById('mt-type').value;
+  const name = document.getElementById('mt-name').value.trim();
+  if (!ext) return toast('请输入目标 ID 或名称', true);
+  closeModal('modal-manual-target');
+  document.getElementById('mt-id').value = '';
+  document.getElementById('mt-name').value = '';
+  globalStreamMode = false;
+  document.getElementById('btn-toggle-stream').classList.remove('btn-primary');
+  const sess = getActiveSession();
+  selectedTarget = {
+    external_id: ext,
+    target_type: ttype,
+    display_name: name || ext,
+    avatar_url: '',
+    member_count: 0,
+    platform: sess ? sess.platform : 'wechat'
+  };
+  selectedAtIds.clear();
+  renderDirectoryList();
+  renderChatHeader();
+  renderAtBar();
+  renderChatArea(true);
+}
+
+function toggleGlobalStream() {
+  globalStreamMode = !globalStreamMode;
+  document.getElementById('btn-toggle-stream').classList.toggle('btn-primary', globalStreamMode);
+  renderDirectoryList();
+  renderChatHeader();
+  renderChatArea(true);
+}
+
+async function triggerSyncAll() {
+  if (!selectedSessionKey) return toast('当前无在线连接器', true);
+  const btn = document.getElementById('btn-sync-all');
+  btn.disabled = true;
+  try {
+    const res = await api('/admin/api/command', { personal_license: selectedSessionKey, command: 'sync_all' });
+    if (res.success) toast('已触发全量快速同步');
+    else toast(res.message || '同步失败', true);
+  } finally { setTimeout(() => { btn.disabled = false; }, 800); }
+}
+
+function renderChatHeader() {
+  const info = document.getElementById('chat-target-info');
+  const acts = document.getElementById('chat-hdr-actions');
+  if (globalStreamMode) {
+    info.innerHTML = `<div class="chat-target-title">全部实时消息流</div><span class="tag">${(summary.messages || []).length} 条</span>`;
+    acts.innerHTML = `<button class="btn btn-sm" onclick="clearAllLogs()">清空记录</button>`;
+    return;
+  }
+  if (!selectedTarget) {
+    info.innerHTML = `<div style="color:var(--muted);font-size:13px;">在左侧选择联系人或群聊开始下行测试</div>`;
+    acts.innerHTML = '';
+    return;
+  }
+  const isGrp = selectedTarget.target_type === 'group';
+  const badge = isGrp
+    ? `<span class="tag indigo">群聊${selectedTarget.member_count ? ' · ' + selectedTarget.member_count + '人' : ''}</span>`
+    : `<span class="tag">联系人</span>`;
+  info.innerHTML = `
+    ${renderAvatar(selectedTarget.avatar_url, selectedTarget.display_name, 'av-md', isGrp)}
+    <div style="min-width:0;">
+      <div class="row-inline" style="gap:6px;">
+        <span class="chat-target-title">${esc(selectedTarget.display_name)}</span>
+        ${badge}
+      </div>
+      <div class="chat-target-id" title="点击复制 ID" onclick="copyText(selectedTarget.external_id,'已复制目标 ID')">${esc(selectedTarget.external_id)}</div>
+    </div>`;
+
+  let actHtml = `<button class="btn btn-ghost btn-sm" onclick="refreshCurrentAvatar()">刷新头像</button>`;
+  if (isGrp) {
+    actHtml = `<button class="btn btn-ghost btn-sm" onclick="loadGroupMembers(selectedTarget.external_id, true)">拉取群成员</button>` + actHtml;
+  }
+  acts.innerHTML = actHtml;
+}
+
+async function refreshCurrentAvatar() {
+  if (!selectedSessionKey || !selectedTarget) return;
+  const res = await api('/admin/api/command', {
+    personal_license: selectedSessionKey,
+    command: 'sync_avatar',
+    external_id: selectedTarget.external_id,
+    target_type: selectedTarget.target_type
+  });
+  if (res.success) toast('已请求刷新头像');
+}
+
+async function loadGroupMembers(extId, requestFromClient) {
+  if (!selectedSessionKey || !extId) return;
+  const cacheKey = selectedSessionKey + '|' + extId;
+  try {
+    const res = await api(`/admin/api/group-members?personal_license=${encodeURIComponent(selectedSessionKey)}&external_id=${encodeURIComponent(extId)}`);
+    if (res.success && Array.isArray(res.items) && res.items.length > 0) {
+      groupMembersCache[cacheKey] = res.items;
+      renderAtBar();
+      if (!requestFromClient) return;
+    }
+  } catch {}
+
+  if (requestFromClient) {
+    await api('/admin/api/command', {
+      personal_license: selectedSessionKey,
+      command: 'sync_group_members',
+      group_external_id: extId
+    }).catch(() => {});
+    toast('已请求同步群成员');
+    setTimeout(async () => {
+      try {
+        const res = await api(`/admin/api/group-members?personal_license=${encodeURIComponent(selectedSessionKey)}&external_id=${encodeURIComponent(extId)}`);
+        if (res.success && Array.isArray(res.items)) {
+          groupMembersCache[cacheKey] = res.items;
+          renderAtBar();
+        }
+      } catch {}
+    }, 900);
+  } else {
+    renderAtBar();
+  }
+}
+
+function renderAtBar() {
+  const bar = document.getElementById('at-bar');
+  if (!selectedTarget || selectedTarget.target_type !== 'group' || globalStreamMode) {
+    bar.classList.remove('open');
+    bar.innerHTML = '';
+    return;
+  }
+  bar.classList.add('open');
+  const members = groupMembersCache[selectedSessionKey + '|' + selectedTarget.external_id] || [];
+  let html = `<span style="font-size:11.5px;color:var(--muted);">@提及</span>`;
+  html += `<button class="at-chip${selectedAtIds.has('all') ? ' selected' : ''}" onclick="toggleAt('all')">@所有人</button>`;
+  for (const m of members.slice(0, 24)) {
+    const id = m.external_id || m.wx_id || m.user_id || '';
+    const name = m.group_nickname || m.display_name || m.name || m.remark || id;
+    if (!id) continue;
+    const sel = selectedAtIds.has(id) ? ' selected' : '';
+    html += `<button class="at-chip${sel}" data-id="${esc(id)}" onclick="toggleAt(this.dataset.id)">@${esc(name)}</button>`;
+  }
+  if (members.length === 0) {
+    html += `<button class="btn btn-ghost btn-xs" onclick="loadGroupMembers(selectedTarget.external_id, true)">加载成员</button>`;
+  }
+  bar.innerHTML = html;
+}
+
+function toggleAt(id) {
+  if (selectedAtIds.has(id)) selectedAtIds.delete(id);
+  else selectedAtIds.add(id);
+  renderAtBar();
+}
+
+function renderMessageContent(m) {
+  if (m.content_type === 'image' && /^https?:\/\//i.test(m.content || '')) {
+    return `<a href="${esc(m.content)}" target="_blank"><img class="msg-img" src="${esc(m.content)}" /></a>`;
+  }
+  if (m.content_type === 'audio' && /^https?:\/\//i.test(m.content || '')) {
+    return `<audio controls src="${esc(m.content)}"></audio>`;
+  }
+  if (m.content_type === 'file' && /^https?:\/\//i.test(m.content || '')) {
+    const fn = (m.content_attributes && m.content_attributes.original_filename) || m.content.split('/').pop() || '文件';
+    return `<a href="${esc(m.content)}" target="_blank" style="text-decoration:underline;">📎 ${esc(fn)}</a>`;
+  }
+  return esc(m.content || '');
+}
+
+function renderChatArea(force = false) {
+  const allMsgs = summary.messages || [];
+  const el = document.getElementById('chat-body');
+
+  if (globalStreamMode) {
+    const sig = 'STREAM|' + allMsgs.map(m => m.id + ':' + m.status).join(',');
+    if (!force && sig === lastChatRenderSig) return;
+    lastChatRenderSig = sig;
+    if (allMsgs.length === 0) {
+      el.innerHTML = '<div class="empty" style="margin:auto;">暂无上下行消息记录</div>';
+      return;
+    }
+    el.innerHTML = allMsgs.map((m, i) => {
+      const dir = m.direction === 'uplink' ? '<span class="tag indigo">上行</span>' : '<span class="tag green">下行</span>';
+      const st = m.status === 'failed' ? `<span class="tag red">失败</span>` : (m.status === 'pending' ? `<span class="tag amber">发送中</span>` : '');
+      return `<div class="stream-row" onclick="jumpFromStream(${i})">
+        <div class="row-inline" style="justify-content:space-between;margin-bottom:4px;">
+          <div class="row-inline" style="gap:6px;">
+            ${dir} ${platTag(m.platform)}
+            <b>${esc(m.contact_name || m.external_id)}</b>
+            <span class="mono" style="font-size:11px;color:var(--muted);">${esc(m.external_id)}</span>
+            ${st}
+          </div>
+          <span class="mono" style="font-size:11px;color:var(--muted);">${esc((m.timestamp || '').slice(11, 19) || m.timestamp)}</span>
+        </div>
+        <div style="font-size:12.5px;color:var(--ink-2);">${renderMessageContent(m)}</div>
+      </div>`;
+    }).join('');
+    return;
+  }
+
+  if (!selectedTarget) {
+    if (force || lastChatRenderSig !== 'NONE') {
+      lastChatRenderSig = 'NONE';
+      el.innerHTML = '<div class="empty" style="margin:auto;">选择左侧会话，即可查看实时上行消息并直接发送文本、图片、语音或文件</div>';
+    }
+    return;
+  }
+
+  const sess = getActiveSession();
+  const list = allMsgs.filter(m =>
+    (!sess || m.platform === sess.platform) &&
+    String(m.external_id || '').toLowerCase() === String(selectedTarget.external_id || '').toLowerCase()
+  ).slice().reverse();
+
+  const sig = 'CHAT|' + selectedTarget.external_id + '|' + list.map(m => m.id + ':' + m.status).join(',');
+  if (!force && sig === lastChatRenderSig) return;
+  lastChatRenderSig = sig;
+
+  if (list.length === 0) {
+    el.innerHTML = '<div class="empty" style="margin:auto;">暂无本次会话消息，可在下方直接发送下行消息</div>';
+    return;
+  }
+
+  el.innerHTML = list.map(m => {
+    const isOut = m.direction === 'downlink';
+    const timeStr = (m.timestamp || '').slice(11, 19) || m.timestamp || '';
+    const sender = !isOut && selectedTarget.target_type === 'group' ? (m.contact_name || m.sender_external_id || '') : '';
+    const atTxt = (m.at_list && m.at_list.length) ? `<span class="tag amber">@${esc(m.at_list.join(','))}</span>` : '';
+    let stHtml = '';
+    if (isOut) {
+      if (m.status === 'sent') stHtml = '<div class="bubble-status ok">已送达</div>';
+      else if (m.status === 'failed') stHtml = `<div class="bubble-status err">失败：${esc(m.error_message || '发送异常')}</div>`;
+      else stHtml = '<div class="bubble-status">发送中…</div>';
+    }
+    return `<div class="bubble-row ${isOut ? 'out' : 'in'}">
+      <div class="bubble-meta">${sender ? `<span>${esc(sender)}</span>` : ''}${atTxt}<span>${esc(timeStr)}</span></div>
+      <div class="bubble">${renderMessageContent(m)}</div>
+      ${stHtml}
+    </div>`;
+  }).join('');
+  el.scrollTop = el.scrollHeight;
+}
+
+function jumpFromStream(idx) {
+  const m = (summary.messages || [])[idx];
+  if (!m) return;
+  if (m.personal_license && (summary.sessions || []).some(s => s.personal_license === m.personal_license)) {
+    selectedSessionKey = m.personal_license;
+    lastSessRenderSig = '';
+    renderSessionPills();
+  }
+  const found = dirItems.find(x => x.external_id.toLowerCase() === (m.external_id || '').toLowerCase());
+  globalStreamMode = false;
+  document.getElementById('btn-toggle-stream').classList.remove('btn-primary');
+  selectedTarget = found ? { ...found } : {
+    external_id: m.external_id,
+    target_type: m.target_type || 'person',
+    display_name: m.contact_name || m.external_id,
+    avatar_url: '',
+    member_count: 0,
+    platform: m.platform
+  };
+  selectedAtIds.clear();
+  renderDirectoryList();
+  renderChatHeader();
+  renderAtBar();
+  renderChatArea(true);
+}
+
+// ==================== Composer: Text / Media / Mic ====================
+function onComposerKeydown(e) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    sendComposer();
+  }
+}
+
+async function handleComposerUpload(input, type) {
+  if (!input.files || !input.files[0]) return;
+  const file = input.files[0];
+  input.value = '';
+  const fd = new FormData();
+  fd.append('file', file);
+  try {
+    const res = await fetch('/files/upload', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!data.success) return toast(data.message || '上传失败', true);
+    stagedMedia = { type, url: data.file_url, name: data.original_filename || file.name };
+    renderStagedBar();
+  } catch (e) { toast('上传异常：' + e.message, true); }
+}
+
+async function stageSample(kind) {
+  const res = await api('/admin/api/generate-sample', { kind });
+  if (!res.success) return toast(res.message || '生成失败', true);
+  stagedMedia = { type: kind, url: res.file.file_url, name: res.file.original_filename };
+  renderStagedBar();
+}
+
+function clearStagedMedia() {
+  stagedMedia = null;
+  renderStagedBar();
+}
+
+function renderStagedBar() {
+  const bar = document.getElementById('staged-bar');
+  if (!stagedMedia) { bar.classList.remove('open'); bar.innerHTML = ''; return; }
+  bar.classList.add('open');
+  let prev = `<span class="tag indigo">${esc(stagedMedia.name)}</span>`;
+  if (stagedMedia.type === 'image') prev = `<img src="${esc(stagedMedia.url)}" />`;
+  else if (stagedMedia.type === 'audio') prev = `<audio controls src="${esc(stagedMedia.url)}"></audio>`;
+  bar.innerHTML = `${prev}
+    <span style="flex:1;font-size:12px;color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(stagedMedia.name)}</span>
+    <button class="btn btn-primary btn-xs" onclick="sendComposer(true)">发送媒体</button>
+    <button class="x-btn" onclick="clearStagedMedia()">×</button>`;
+}
+
+async function sendComposer(mediaOnly = false) {
+  if (!selectedSessionKey) return toast('请先在客户端连接微信/企微通道', true);
+  if (!selectedTarget) return toast('请先在左侧选择发送目标', true);
+
+  const textEl = document.getElementById('comp-text');
+  const text = textEl.value.trim();
+  const atList = selectedTarget.target_type === 'group' ? Array.from(selectedAtIds) : [];
+
+  if (!stagedMedia && !text) return;
+
+  const btn = document.getElementById('btn-send');
+  btn.disabled = true;
+  try {
+    if (stagedMedia) {
+      const m = stagedMedia;
+      const res = await api('/admin/api/send', {
+        personal_license: selectedSessionKey,
+        external_id: selectedTarget.external_id,
+        target_type: selectedTarget.target_type,
+        content_type: m.type,
+        content: m.url,
+        content_attributes: { original_filename: m.name, file_url: m.url },
+        at_list: []
+      });
+      if (!res.success) { toast(res.message || '发送失败', true); return; }
+      clearStagedMedia();
+    }
+    if (!mediaOnly && text) {
+      const res = await api('/admin/api/send', {
+        personal_license: selectedSessionKey,
+        external_id: selectedTarget.external_id,
+        target_type: selectedTarget.target_type,
+        content_type: 'text',
+        content: text,
+        at_list: atList
+      });
+      if (!res.success) { toast(res.message || '发送失败', true); return; }
+      textEl.value = '';
+      selectedAtIds.clear();
+      renderAtBar();
+    }
+    await pollSummary();
+  } finally { btn.disabled = false; }
+}
+
+async function toggleMic() {
+  const btn = document.getElementById('btn-mic');
+  if (!isRecording) {
+    try {
+      recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+      const src = recCtx.createMediaStreamSource(recStream);
+      recProc = recCtx.createScriptProcessor(4096, 1, 1);
+      recChunks = [];
+      recProc.onaudioprocess = e => recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      src.connect(recProc); recProc.connect(recCtx.destination);
+      isRecording = true;
+      btn.textContent = '停止录音';
+      btn.classList.add('recording');
+    } catch (e) { toast('无法访问麦克风：' + e.message, true); }
+  } else {
+    isRecording = false;
+    btn.textContent = '录音';
+    btn.classList.remove('recording');
+    try { recProc.disconnect(); recStream.getTracks().forEach(t => t.stop()); } catch {}
+    const sr = recCtx ? recCtx.sampleRate : 16000;
+    try { recCtx.close(); } catch {}
+    const wavBlob = encodeWAV(recChunks, sr);
+    const fd = new FormData();
+    fd.append('file', wavBlob, 'mic_' + Date.now() + '.wav');
+    const res = await fetch('/files/upload', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (data.success) {
+      stagedMedia = { type: 'audio', url: data.file_url, name: data.original_filename };
+      renderStagedBar();
+      toast('录音已就绪');
+    } else toast('上传录音失败', true);
+  }
+}
+
+function encodeWAV(chunks, sampleRate) {
+  const len = chunks.reduce((s, c) => s + c.length, 0);
+  const buf = new ArrayBuffer(44 + len * 2);
+  const v = new DataView(buf);
+  const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  ws(0, 'RIFF'); v.setUint32(4, 36 + len * 2, true); ws(8, 'WAVE'); ws(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); ws(36, 'data'); v.setUint32(40, len * 2, true);
+  let off = 44;
+  for (const ch of chunks) {
+    for (let i = 0; i < ch.length; i++) {
+      const s = Math.max(-1, Math.min(1, ch[i]));
+      v.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      off += 2;
+    }
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+// ==================== VIEW 2: 授权管理 ====================
+function renderLicensesView() {
+  const orgs = overview.orgs || [];
+  const lics = overview.licenses || [];
+  const onlineSet = new Set((summary.sessions || []).map(s => s.personal_license));
+
+  document.getElementById('lic-stat-orgs').textContent = `${orgs.length} 机构`;
+  document.getElementById('lic-stat-total').textContent = `${lics.length} License`;
+  document.getElementById('lic-stat-online').textContent = `${onlineSet.size} 在线`;
+
+  if (!selectedOrgLicense || !orgs.some(o => o.org_license === selectedOrgLicense)) {
+    selectedOrgLicense = orgs.length > 0 ? orgs[0].org_license : '';
+  }
+
+  const listEl = document.getElementById('org-list');
+  if (orgs.length === 0) {
+    listEl.innerHTML = '<div class="empty" style="padding:20px 8px;">暂无机构</div>';
+  } else {
+    listEl.innerHTML = orgs.map(o => {
+      const children = lics.filter(l => l.org_license === o.org_license);
+      const onCnt = children.filter(l => onlineSet.has(l.personal_license)).length;
+      const act = o.org_license === selectedOrgLicense ? ' active' : '';
+      return `<div class="org-row${act}" data-key="${esc(o.org_license)}" onclick="selectOrg(this.dataset.key)">
+        <div class="org-row-top">
+          <span class="dot ${o.disabled ? 'red' : 'green'}"></span>
+          <span class="org-row-name">${esc(o.org_name)}</span>
+        </div>
+        <div class="org-row-key">${esc(o.org_license)}</div>
+        <div class="org-row-meta">
+          <span>${children.length} 授权</span>
+          <span style="color:${onCnt ? 'var(--green)' : 'var(--muted)'};">${onCnt} 在线</span>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  const org = orgs.find(o => o.org_license === selectedOrgLicense) || null;
+  document.getElementById('org-empty').style.display = org ? 'none' : 'block';
+  document.getElementById('org-detail-card').style.display = org ? 'block' : 'none';
+  document.getElementById('org-lics-card').style.display = org ? 'block' : 'none';
+  if (!org) return;
+
+  document.getElementById('d-org-name').textContent = org.org_name;
+  document.getElementById('d-org-status').innerHTML = org.disabled
+    ? '<span class="tag red">已停用</span>'
+    : '<span class="tag green">生效中</span>';
+  document.getElementById('d-org-key').textContent = org.org_license;
+  document.getElementById('d-org-note').textContent = org.note || '';
+  document.getElementById('btn-org-toggle').textContent = org.disabled ? '启用' : '停用';
+  document.getElementById('btn-open-new-lic').disabled = !!org.disabled;
+
+  const orgLics = lics.filter(l => l.org_license === org.org_license);
+  const filtered = orgLics.filter(l => {
+    if (licFilter === 'online') return onlineSet.has(l.personal_license);
+    if (licFilter === 'bound') return !!l.bound;
+    if (licFilter === 'unbound') return !l.bound;
+    return true;
+  });
+
+  const tbody = document.getElementById('lic-tbody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty">${orgLics.length ? '当前筛选无记录' : '暂无个人 License，点击右上角签发'}</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered.map(l => {
+    const isOn = onlineSet.has(l.personal_license);
+    const bindHtml = l.bound
+      ? `<div class="row-inline" style="gap:7px;flex-wrap:nowrap;">
+          ${renderAvatar(l.bound_avatar_url, l.bound_display_name || l.bound_user_id, 'av-sm', false)}
+          <div style="min-width:0;">
+            <div class="row-inline" style="gap:5px;"><b>${esc(l.bound_display_name || l.bound_user_id)}</b>${platTag(l.platform)}</div>
+            <div class="mono" style="font-size:11px;color:var(--muted);">${esc(l.bound_user_id)}</div>
+          </div>
+        </div>`
+      : '<span style="color:var(--muted);">未绑定</span>';
+
+    const statusHtml = l.disabled
+      ? '<span class="row-inline" style="gap:5px;"><span class="dot red"></span>已停用</span>'
+      : (isOn
+        ? '<span class="row-inline" style="gap:5px;color:var(--green);"><span class="dot green"></span>在线</span>'
+        : '<span class="row-inline" style="gap:5px;color:var(--muted);"><span class="dot"></span>离线</span>');
+
+    return `<tr>
+      <td><b>${esc(l.label)}</b><div class="mono" style="font-size:11px;color:var(--muted);">#${l.third_account_id}</div></td>
+      <td>
+        <div class="row-inline" style="gap:6px;">
+          <span class="mono">${esc(l.personal_license)}</span>
+          <button class="btn btn-ghost btn-xs" data-k="${esc(l.personal_license)}" onclick="copyText(this.dataset.k,'已复制 License')">复制</button>
+        </div>
+      </td>
+      <td>${bindHtml}</td>
+      <td>${statusHtml}</td>
+      <td style="text-align:right;white-space:nowrap;">
+        ${l.bound ? `<button class="btn btn-ghost btn-xs" data-k="${esc(l.personal_license)}" onclick="licAction(this.dataset.k,'reset_binding')">解绑</button>` : ''}
+        <button class="btn btn-ghost btn-xs" data-k="${esc(l.personal_license)}" onclick="licAction(this.dataset.k,'${l.disabled ? 'enable' : 'disable'}')">${l.disabled ? '启用' : '停用'}</button>
+        <button class="btn btn-ghost btn-xs" style="color:var(--red);" data-k="${esc(l.personal_license)}" onclick="licAction(this.dataset.k,'delete')">删除</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function selectOrg(k) { selectedOrgLicense = k; renderLicensesView(); }
+function setLicFilter(f) {
+  licFilter = f;
+  document.querySelectorAll('#lic-filter-seg button').forEach(b => b.classList.toggle('active', b.dataset.f === f));
+  renderLicensesView();
+}
+function copySelectedOrgKey() { if (selectedOrgLicense) copyText(selectedOrgLicense, '已复制机构 License'); }
+function openIniModal() {
+  const org = (overview.orgs || []).find(o => o.org_license === selectedOrgLicense);
+  if (!org) return;
+  const httpBase = overview.server_http_base || summary.server_http_base || location.origin;
+  const wsUrl = overview.server_ws_url || summary.server_ws_url || httpBase.replace(/^http/, 'ws') + '/platform/ws';
+  document.getElementById('ini-code').textContent = `[Build]\nOrgName=${org.org_name}\nOrgLicense=${org.org_license}\nImWsUrl=${wsUrl}\nImHttpBaseUrl=${httpBase}\nConnectorVersion=1.3.0`;
+  openModal('modal-ini');
+}
+
+async function restoreDefaults() {
+  const res = await api('/admin/api/restore-defaults', {});
+  if (res.success) {
+    selectedOrgLicense = res.org ? res.org.org_license : '';
+    toast('已恢复默认测试机构与 License');
+    await refreshOverview();
+  }
+}
+async function createOrg() {
+  const res = await api('/admin/api/orgs', {
+    org_name: document.getElementById('no-name').value.trim(),
+    org_license: document.getElementById('no-key').value.trim(),
+    note: document.getElementById('no-note').value.trim()
+  });
+  if (res.success) {
+    document.getElementById('no-name').value = '';
+    document.getElementById('no-key').value = '';
+    document.getElementById('no-note').value = '';
+    closeModal('modal-new-org');
+    selectedOrgLicense = res.org.org_license;
+    toast('机构已创建');
+    await refreshOverview();
+  } else toast(res.message || '创建失败', true);
+}
+async function toggleOrgState() {
+  const org = (overview.orgs || []).find(o => o.org_license === selectedOrgLicense);
+  if (!org) return;
+  const next = !org.disabled;
+  if (next && !confirm(`确定停用机构「${org.org_name}」？该机构下在线客户端将被断开。`)) return;
+  await api('/admin/api/orgs/toggle', { org_license: org.org_license, disabled: next });
+  toast(next ? '已停用' : '已启用');
+  await refreshOverview();
+}
+async function deleteOrg() {
+  const org = (overview.orgs || []).find(o => o.org_license === selectedOrgLicense);
+  if (!org) return;
+  if (!confirm(`确定删除机构「${org.org_name}」及其下属全部 License？`)) return;
+  await api('/admin/api/orgs/delete', { org_license: org.org_license });
+  selectedOrgLicense = '';
+  toast('已删除机构');
+  await refreshOverview();
+}
+async function createLicense(count) {
+  if (!selectedOrgLicense) return toast('请先选择机构', true);
+  const res = await api('/admin/api/licenses', {
+    org_license: selectedOrgLicense,
+    label: document.getElementById('nl-label').value.trim(),
+    personal_license: count === 1 ? document.getElementById('nl-key').value.trim() : '',
+    count
+  });
+  if (res.success) {
+    document.getElementById('nl-label').value = '';
+    document.getElementById('nl-key').value = '';
+    closeModal('modal-new-lic');
+    toast(count > 1 ? `已签发 ${count} 张 License` : '已签发 License');
+    await refreshOverview();
+  } else toast(res.message || '签发失败', true);
+}
+async function licAction(key, action) {
+  if (action === 'delete' && !confirm('确定删除该 License？')) return;
+  if (action === 'reset_binding' && !confirm('确定重置该 License 的绑定记录？')) return;
+  await api('/admin/api/licenses/action', { personal_license: key, action });
+  toast('已完成');
+  await refreshOverview();
+}
+
+// ==================== VIEW 3: Agent Config ====================
+async function loadWindowsVoices() {
+  try {
+    const res = await api('/admin/api/agent/voices');
+    const sel = document.getElementById('ag-tts-win-voice');
+    const cur = sel.value;
+    let html = '<option value="">默认中文音色</option>';
+    for (const v of (res.voices || [])) {
+      html += `<option value="${esc(v.name)}">${esc(v.name)} (${esc(v.culture)})</option>`;
+    }
+    sel.innerHTML = html;
+    if (cur) sel.value = cur;
+  } catch {}
+}
+
+function hydrateAgentForm(c) {
+  document.getElementById('ag-enabled').checked = !!c.enabled;
+  document.getElementById('ag-llm-enabled').checked = !!c.llm_enabled;
+  document.getElementById('ag-mock-fallback').checked = c.mock_reply_when_no_api_key !== false;
+  document.getElementById('ag-llm-url').value = c.llm_base_url || 'https://api.openai.com/v1';
+  document.getElementById('ag-llm-key').value = c.llm_api_key || '';
+  document.getElementById('ag-llm-model').value = c.llm_model || 'gpt-4o-mini';
+  document.getElementById('ag-llm-timeout').value = c.llm_timeout_sec || 90;
+
+  document.getElementById('ag-img-enabled').checked = !!c.image_gen_enabled;
+  document.getElementById('ag-img-use-main').checked = c.image_gen_use_main_api !== false;
+  document.getElementById('ag-img-url').value = c.image_gen_base_url || 'https://api.openai.com/v1';
+  document.getElementById('ag-img-key').value = c.image_gen_api_key || '';
+  document.getElementById('ag-img-model').value = c.image_gen_model || 'gpt-image-1';
+  document.getElementById('ag-img-size').value = c.image_gen_size || '1024x1024';
+
+  document.getElementById('ag-tts-enabled').checked = !!c.tts_enabled;
+  document.getElementById('ag-tts-mode').value = c.tts_provider_mode || 'windows_local';
+  document.getElementById('ag-tts-win-voice').value = c.windows_tts_voice_name || '';
+  document.getElementById('ag-tts-speed').value = c.tts_speed || 1.0;
+  document.getElementById('ag-tts-use-main').checked = c.tts_use_main_api !== false;
+  document.getElementById('ag-tts-url').value = c.tts_base_url || 'https://api.openai.com/v1';
+  document.getElementById('ag-tts-key').value = c.tts_api_key || '';
+  document.getElementById('ag-tts-model').value = c.tts_model || 'tts-1';
+  document.getElementById('ag-tts-voice').value = c.tts_voice || 'alloy';
+
+  document.getElementById('ag-reply-wechat').checked = c.reply_wechat !== false;
+  document.getElementById('ag-reply-wecom').checked = c.reply_wecom !== false;
+  document.getElementById('ag-reply-direct').checked = c.reply_direct_chat !== false;
+  document.getElementById('ag-reply-group').checked = c.reply_group_chat !== false;
+  document.getElementById('ag-group-mention').checked = c.group_require_mention !== false;
+  document.getElementById('ag-voice-also-text').checked = !!c.voice_reply_also_send_text;
+  document.getElementById('ag-reply-mode').value = c.reply_mode || 'auto';
+  document.getElementById('ag-extra-names').value = c.extra_trigger_names || '';
+  document.getElementById('ag-cooldown').value = c.cooldown_seconds ?? 6;
+  document.getElementById('ag-max-chars').value = c.max_reply_chars ?? 400;
+  document.getElementById('ag-sys-prompt').value = c.system_prompt || '';
+  document.getElementById('ag-blocked-kw').value = c.blocked_keywords || '';
+  document.getElementById('ag-fallback').value = c.fallback_reply || '';
+
+  localExamples = Array.isArray(c.examples) ? c.examples.map(x => ({ ...x })) : [];
+  renderExamplesTable();
+  syncAgentFieldStates();
+}
+
+function collectAgentConfig() {
+  return {
+    enabled: document.getElementById('ag-enabled').checked,
+    llm_enabled: document.getElementById('ag-llm-enabled').checked,
+    mock_reply_when_no_api_key: document.getElementById('ag-mock-fallback').checked,
+    llm_base_url: document.getElementById('ag-llm-url').value.trim(),
+    llm_api_key: document.getElementById('ag-llm-key').value.trim(),
+    llm_model: document.getElementById('ag-llm-model').value.trim(),
+    llm_timeout_sec: parseInt(document.getElementById('ag-llm-timeout').value, 10) || 90,
+    image_gen_enabled: document.getElementById('ag-img-enabled').checked,
+    image_gen_use_main_api: document.getElementById('ag-img-use-main').checked,
+    image_gen_base_url: document.getElementById('ag-img-url').value.trim(),
+    image_gen_api_key: document.getElementById('ag-img-key').value.trim(),
+    image_gen_model: document.getElementById('ag-img-model').value.trim(),
+    image_gen_size: document.getElementById('ag-img-size').value,
+    tts_enabled: document.getElementById('ag-tts-enabled').checked,
+    tts_provider_mode: document.getElementById('ag-tts-mode').value,
+    windows_tts_voice_name: document.getElementById('ag-tts-win-voice').value,
+    tts_speed: parseFloat(document.getElementById('ag-tts-speed').value) || 1.0,
+    tts_use_main_api: document.getElementById('ag-tts-use-main').checked,
+    tts_base_url: document.getElementById('ag-tts-url').value.trim(),
+    tts_api_key: document.getElementById('ag-tts-key').value.trim(),
+    tts_model: document.getElementById('ag-tts-model').value.trim(),
+    tts_voice: document.getElementById('ag-tts-voice').value.trim(),
+    reply_wechat: document.getElementById('ag-reply-wechat').checked,
+    reply_wecom: document.getElementById('ag-reply-wecom').checked,
+    reply_direct_chat: document.getElementById('ag-reply-direct').checked,
+    reply_group_chat: document.getElementById('ag-reply-group').checked,
+    group_require_mention: document.getElementById('ag-group-mention').checked,
+    voice_reply_also_send_text: document.getElementById('ag-voice-also-text').checked,
+    reply_mode: document.getElementById('ag-reply-mode').value,
+    extra_trigger_names: document.getElementById('ag-extra-names').value.trim(),
+    cooldown_seconds: parseInt(document.getElementById('ag-cooldown').value, 10) || 0,
+    max_reply_chars: parseInt(document.getElementById('ag-max-chars').value, 10) || 400,
+    system_prompt: document.getElementById('ag-sys-prompt').value.trim(),
+    blocked_keywords: document.getElementById('ag-blocked-kw').value.trim(),
+    fallback_reply: document.getElementById('ag-fallback').value.trim(),
+    examples: localExamples
+  };
+}
+
+function syncAgentFieldStates() {
+  const imgMain = document.getElementById('ag-img-use-main').checked;
+  document.getElementById('ag-img-custom').style.display = imgMain ? 'none' : 'grid';
+  const ttsApi = document.getElementById('ag-tts-mode').value === 'openai_api';
+  document.getElementById('ag-tts-win').style.display = ttsApi ? 'none' : 'grid';
+  document.getElementById('ag-tts-api').style.display = ttsApi ? 'block' : 'none';
+  const ttsMain = document.getElementById('ag-tts-use-main').checked;
+  document.getElementById('ag-tts-custom').style.display = ttsMain ? 'none' : 'grid';
+}
+
+async function saveAgentConfig(showToast = true) {
+  const res = await api('/admin/api/agent/config', collectAgentConfig());
+  if (res.success) {
+    if (showToast) toast('已保存 Agent 配置');
+    pollSummary();
+  } else if (showToast) toast(res.message || '保存失败', true);
+}
+
+function setInlineMsg(id, html, ok) {
+  const el = document.getElementById(id);
+  el.className = 'inline-msg show' + (ok === true ? ' ok' : (ok === false ? ' err' : ''));
+  el.innerHTML = html;
+}
+
+async function testAgentLLM() {
+  const btn = document.getElementById('btn-test-llm');
+  btn.disabled = true;
+  setInlineMsg('ag-llm-msg', '正在测试连接…', null);
+  try {
+    const res = await api('/admin/api/agent/test-llm', { config: collectAgentConfig() });
+    setInlineMsg('ag-llm-msg', esc(res.message || ''), !!res.success);
+  } finally { btn.disabled = false; }
+}
+
+async function testAgentImage() {
+  const btn = document.getElementById('btn-test-img');
+  btn.disabled = true;
+  setInlineMsg('ag-img-msg', '正在生成图像…', null);
+  document.getElementById('ag-img-preview').innerHTML = '';
+  try {
+    const res = await api('/admin/api/agent/test-image', {
+      prompt: document.getElementById('ag-img-prompt').value.trim(),
+      config: collectAgentConfig()
+    });
+    setInlineMsg('ag-img-msg', esc(res.message || ''), !!res.success);
+    if (res.success && res.file && res.file.file_url) {
+      document.getElementById('ag-img-preview').innerHTML = `<a href="${esc(res.file.file_url)}" target="_blank"><img src="${esc(res.file.file_url)}" style="max-height:140px;border-radius:8px;border:1px solid var(--border);" /></a>`;
+    }
+  } finally { btn.disabled = false; }
+}
+
+async function testAgentTTS() {
+  const btn = document.getElementById('btn-test-tts');
+  btn.disabled = true;
+  setInlineMsg('ag-tts-msg', '正在合成语音…', null);
+  document.getElementById('ag-tts-preview').innerHTML = '';
+  try {
+    const res = await api('/admin/api/agent/test-tts', {
+      text: document.getElementById('ag-tts-text').value.trim(),
+      config: collectAgentConfig()
+    });
+    setInlineMsg('ag-tts-msg', esc(res.message || ''), !!res.success);
+    if (res.success && res.file && res.file.file_url) {
+      document.getElementById('ag-tts-preview').innerHTML = `<audio controls src="${esc(res.file.file_url)}" style="height:32px;width:100%;"></audio>`;
+    }
+  } finally { btn.disabled = false; }
+}
+
+function renderExamplesTable() {
+  document.getElementById('ag-ex-count').textContent = localExamples.length;
+  const tbody = document.getElementById('ag-ex-tbody');
+  if (!localExamples.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无参考话术</td></tr>';
+    return;
+  }
+  tbody.innerHTML = localExamples.map((ex, i) => `<tr>
+    <td><span class="tag">${esc(ex.category || '通用')}</span></td>
+    <td><b>${esc(ex.question_pattern)}</b></td>
+    <td style="color:var(--ink-2);max-width:340px;">${esc(ex.answer_example)}</td>
+    <td>${ex.direct_match ? '<span class="tag green">直出</span>' : '<span class="tag indigo">参考</span>'}</td>
+    <td style="text-align:right;white-space:nowrap;">
+      <label class="check" style="margin-right:8px;"><input type="checkbox" ${ex.enabled ? 'checked' : ''} onchange="toggleEx(${i},this.checked)" /> 启用</label>
+      <button class="btn btn-ghost btn-xs" style="color:var(--red);" onclick="delEx(${i})">删除</button>
+    </td>
+  </tr>`).join('');
+}
+
+async function addAgentExample() {
+  const q = document.getElementById('ex-q').value.trim();
+  const a = document.getElementById('ex-a').value.trim();
+  if (!q || !a) return toast('请填写触发词与回复内容', true);
+  localExamples.unshift({
+    id: 'ex_' + Date.now(),
+    category: document.getElementById('ex-cat').value.trim() || '通用',
+    question_pattern: q,
+    answer_example: a,
+    direct_match: document.getElementById('ex-direct').checked,
+    enabled: true
+  });
+  document.getElementById('ex-q').value = '';
+  document.getElementById('ex-a').value = '';
+  closeModal('modal-new-example');
+  renderExamplesTable();
+  await saveAgentConfig(true);
+}
+async function toggleEx(i, on) { localExamples[i].enabled = on; await saveAgentConfig(false); }
+async function delEx(i) { localExamples.splice(i, 1); renderExamplesTable(); await saveAgentConfig(true); }
+
+async function runAgentTest() {
+  const q = document.getElementById('at-q').value.trim();
+  if (!q) return;
+  const sendNow = document.getElementById('at-send').checked;
+  if (sendNow && (!selectedSessionKey || !selectedTarget)) {
+    return toast('请先在对话联调页选中在线通道与目标', true);
+  }
+  const btn = document.getElementById('btn-at-run');
+  btn.disabled = true;
+  setInlineMsg('at-res', '正在运行 Agent…', null);
+  try {
+    await saveAgentConfig(false);
+    const res = await api('/admin/api/agent/test-chat', {
+      question: q,
+      send_to_connector: sendNow,
+      personal_license: sendNow ? selectedSessionKey : '',
+      target_type: sendNow ? selectedTarget.target_type : 'person',
+      external_id: sendNow ? selectedTarget.external_id : ''
+    });
+    const p = res.plan || {};
+    let html = `<div><b>${esc(res.message || '')}</b> <span style="color:var(--muted);">· ${esc(p.source_mode || '-')} · ${p.latency_ms || 0}ms</span></div>`;
+    if (p.reply_text) html += `<div style="margin-top:6px;white-space:pre-wrap;color:var(--ink);">${esc(p.reply_text)}</div>`;
+    if (p.image_url) html += `<div style="margin-top:8px;"><a href="${esc(p.image_url)}" target="_blank"><img src="${esc(p.image_url)}" style="max-height:150px;border-radius:8px;" /></a></div>`;
+    if (p.audio_url) html += `<div style="margin-top:8px;"><audio controls src="${esc(p.audio_url)}" style="height:32px;width:100%;"></audio></div>`;
+    setInlineMsg('at-res', html, !!res.success);
+    if (sendNow) pollSummary();
+  } finally { btn.disabled = false; }
+}
+
+// ==================== VIEW 4: Logs & Files ====================
+function renderLogsView() {
+  const evs = overview.events || [];
+  document.getElementById('log-pane-events').innerHTML = evs.length === 0
+    ? '<div class="empty">暂无事件记录</div>'
+    : evs.map(ev => {
+        const cls = ev.level === 'ERR' ? 'red' : (ev.level === 'WARN' ? 'amber' : (ev.level === 'OK' ? 'green' : ''));
+        return `<div style="display:flex;gap:10px;align-items:baseline;padding:8px 0;border-bottom:1px solid var(--border-light);font-size:12.5px;">
+          <span class="mono" style="color:var(--muted);font-size:11.5px;flex-shrink:0;">${esc(ev.time)}</span>
+          <span class="tag ${cls}" style="flex-shrink:0;">${esc(ev.category)}</span>
+          <div style="flex:1;min-width:0;">${esc(ev.summary)}${ev.detail ? `<span class="mono" style="margin-left:8px;font-size:11.5px;color:var(--muted);">${esc(ev.detail)}</span>` : ''}</div>
+        </div>`;
+      }).join('');
+
+  const alogs = overview.agent_logs || [];
+  document.getElementById('log-pane-agent').innerHTML = alogs.length === 0
+    ? '<div class="empty">暂无 Agent 执行记录</div>'
+    : alogs.map(r => {
+        const st = r.status === 'sent' ? '<span class="tag green">已下发</span>'
+          : (r.status === 'preview' ? '<span class="tag indigo">测试</span>'
+          : (r.status === 'skipped' ? '<span class="tag amber">跳过</span>' : '<span class="tag red">失败</span>'));
+        return `<div style="padding:10px 0;border-bottom:1px solid var(--border-light);">
+          <div class="row-inline" style="justify-content:space-between;margin-bottom:4px;">
+            <div class="row-inline" style="gap:6px;">${platTag(r.platform)} ${st} <b>${esc(r.contact_name || r.external_id)}</b> <span class="tag">${esc(r.source_mode)}</span></div>
+            <span class="mono" style="font-size:11.5px;color:var(--muted);">${esc(r.time)} · ${r.latency_ms || 0}ms</span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);">问：${esc(r.trigger_message)}</div>
+          ${r.reply_text ? `<div style="font-size:12.5px;margin-top:3px;">答：${esc(r.reply_text)}</div>` : ''}
+          ${r.image_url ? `<a href="${esc(r.image_url)}" target="_blank"><img src="${esc(r.image_url)}" style="max-height:110px;border-radius:7px;margin-top:6px;" /></a>` : ''}
+          ${r.audio_url ? `<audio controls src="${esc(r.audio_url)}" style="height:30px;margin-top:6px;"></audio>` : ''}
+        </div>`;
+      }).join('');
+
+  const files = overview.files || [];
+  document.getElementById('files-tbody').innerHTML = files.length === 0
+    ? '<tr><td colspan="5" class="empty">暂无媒体文件</td></tr>'
+    : files.map(f => `<tr>
+        <td><b>${esc(f.original_filename)}</b></td>
+        <td><span class="tag">${esc(f.file_category)}</span></td>
+        <td class="mono">${Math.max(1, Math.round(f.file_size / 1024))} KB</td>
+        <td><a href="${esc(f.file_url)}" target="_blank" class="mono" style="color:var(--accent);">${esc(f.file_id)}</a></td>
+        <td>${f.file_category === 'image' ? `<img src="${esc(f.file_url)}" style="height:32px;border-radius:5px;" />` : (f.file_category === 'audio' ? `<audio controls src="${esc(f.file_url)}" style="height:26px;max-width:170px;"></audio>` : '-')}</td>
+      </tr>`).join('');
+}
+
+async function clearAllLogs() {
+  await api('/admin/api/clear-logs', {});
+  toast('已清空日志');
+  await pollSummary();
+  await refreshOverview();
+}
+
+// ==================== Boot ====================
+(async function boot() {
+  await Promise.all([pollSummary(), refreshOverview(), loadWindowsVoices()]);
+  setInterval(pollSummary, 2000);
+  setInterval(() => { if (activeView === 'logs' || activeView === 'licenses') refreshOverview(); }, 4500);
+})();
+</script>
+</body>
+</html>

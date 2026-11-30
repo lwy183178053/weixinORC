@@ -79,24 +79,10 @@ namespace Client.Dialogs
             }
             RefreshVirtualAudioCardUi();
 
-            // Load direct LLM settings
-            var ai = AppServices.Backend.DirectAi;
-            ai.Load();
-            AiEnabledToggle.IsOn = ai.Current.Enabled;
-            AiBaseUrlBox.Text = ai.Current.BaseUrl;
-            AiApiKeyBox.Password = ai.Current.ApiKey;
-            AiModelBox.Text = ai.Current.Model;
-            AiSystemPromptBox.Text = ai.Current.SystemPrompt;
-
-            if (ai.IsConfigured)
-            {
-                SetAiTestStatus($"当前已配置模型「{ai.Current.Model}」（API Key 已本地 DPAPI 加密保存）", "SuccessBgBrush", "SuccessTextBrush");
-            }
-
             // Load local storage stats
             RefreshStorageSummary();
             UpdateAppearanceControls();
-            SelectCategory(_initialCategory is "ai" or "storage" or "logs" ? _initialCategory : "general");
+            SelectCategory(_initialCategory is "storage" or "logs" ? _initialCategory : "general");
         }
 
         private void RefreshStorageSummary()
@@ -104,7 +90,6 @@ namespace Client.Dialogs
             var store = AppServices.Backend.Store;
             var (c, g, cm, gm) = store.GetWorkspaceCounts();
             LocalDbPathText.Text = $"本地数据库：{store.DatabasePath}";
-            LocalAiCfgPathText.Text = $"大模型配置：{AppServices.Backend.DirectAi.ConfigFilePath}";
             LocalDbStatsText.Text = $"当前已归档：{c} 位客户 · {g} 个群聊 · {cm + gm} 条本地聊天记录";
         }
 
@@ -155,9 +140,9 @@ namespace Client.Dialogs
             _isLoadingVCardUi = true;
             try
             {
-                var ag = AppServices.AutoReplyAgent.Config;
-                AutoSwitchDefaultMicCheck.IsChecked = ag.AutoSwitchDefaultMicOnVoiceSend;
-                AutoBootstrapVCardCheck.IsChecked = AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup;
+                var cfg = AppServices.Settings.Current;
+                AutoSwitchDefaultMicCheck.IsChecked = cfg.AutoSwitchDefaultMicOnVoiceSend;
+                AutoBootstrapVCardCheck.IsChecked = cfg.AutoBootstrapVirtualCableOnStartup;
 
                 SettingsVCardDeviceCombo.Items.Clear();
                 SettingsVCardDeviceCombo.Items.Add(new ComboBoxItem
@@ -178,7 +163,7 @@ namespace Client.Dialogs
                 for (int i = 0; i < SettingsVCardDeviceCombo.Items.Count; i++)
                 {
                     if (SettingsVCardDeviceCombo.Items[i] is ComboBoxItem ci &&
-                        string.Equals(ci.Tag as string, ag.VirtualAudioDeviceName ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                        string.Equals(ci.Tag as string, cfg.VirtualAudioDeviceName ?? string.Empty, StringComparison.OrdinalIgnoreCase))
                     {
                         selectedIdx = i;
                         break;
@@ -186,11 +171,11 @@ namespace Client.Dialogs
                 }
                 SettingsVCardDeviceCombo.SelectedIndex = selectedIdx;
 
-                bool pairReady = AppServices.VirtualAudio.IsVirtualCablePairReady(ag.VirtualAudioDeviceName);
+                bool pairReady = AppServices.VirtualAudio.IsVirtualCablePairReady(cfg.VirtualAudioDeviceName);
                 VCardStatusPill.Background = (Brush)Application.Current.Resources[pairReady ? "SuccessBgBrush" : "WarningBgBrush"];
                 VCardStatusPillText.Foreground = (Brush)Application.Current.Resources[pairReady ? "SuccessTextBrush" : "WarningTextBrush"];
                 VCardStatusPillText.Text = pairReady ? "已就绪" : "未加载";
-                VCardSummaryText.Text = AppServices.VirtualAudio.GetStatusSummary(ag.VirtualAudioDeviceName);
+                VCardSummaryText.Text = AppServices.VirtualAudio.GetStatusSummary(cfg.VirtualAudioDeviceName);
                 InstallVCardButton.Content = pairReady ? "重新校验声卡" : "加载内置声卡";
             }
             finally
@@ -203,19 +188,15 @@ namespace Client.Dialogs
         {
             if (_isLoadingVCardUi) return;
             string selected = ((SettingsVCardDeviceCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? string.Empty;
-            var ag = AppServices.AutoReplyAgent.Config;
-            ag.VirtualAudioDeviceName = selected;
-            AppServices.AutoReplyAgent.SaveConfig(ag);
+            AppServices.Settings.Current.VirtualAudioDeviceName = selected;
+            AppServices.Settings.Save();
             RefreshVirtualAudioCardUi();
         }
 
         private void VCardOptionCheck_Changed(object sender, RoutedEventArgs e)
         {
             if (_isLoadingVCardUi) return;
-            var ag = AppServices.AutoReplyAgent.Config;
-            ag.AutoSwitchDefaultMicOnVoiceSend = AutoSwitchDefaultMicCheck.IsChecked == true;
-            AppServices.AutoReplyAgent.SaveConfig(ag);
-
+            AppServices.Settings.Current.AutoSwitchDefaultMicOnVoiceSend = AutoSwitchDefaultMicCheck.IsChecked == true;
             AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup = AutoBootstrapVCardCheck.IsChecked == true;
             AppServices.Settings.Save();
         }
@@ -255,7 +236,7 @@ namespace Client.Dialogs
             try
             {
                 var (ok, msg) = await AppServices.VirtualAudio.RunFullDiagnosticCheckAsync(
-                    AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName);
+                    AppServices.Settings.Current.VirtualAudioDeviceName);
                 RefreshVirtualAudioCardUi();
                 ShowVCardBanner(msg, isSuccess: ok);
             }
@@ -339,13 +320,11 @@ namespace Client.Dialogs
             bool isLogs = tag == "logs";
 
             GeneralPanel.Visibility = tag == "general" ? Visibility.Visible : Visibility.Collapsed;
-            AiPanel.Visibility = tag == "ai" ? Visibility.Visible : Visibility.Collapsed;
             StoragePanel.Visibility = tag == "storage" ? Visibility.Visible : Visibility.Collapsed;
             LogsPanel.Visibility = isLogs ? Visibility.Visible : Visibility.Collapsed;
 
             (SectionTitleText.Text, SectionSubtitleText.Text) = tag switch
             {
-                "ai" => ("大模型直连配置", "客户端直接调用 OpenAI 兼容接口，无需独立后端服务"),
                 "storage" => ("本地存储", "本机 SQLite 存档位置与媒体缓存统计"),
                 "logs" => ("运行日志", "全系统统一日志面板，按分类集中查看、筛选与导出"),
                 _ => ("通用", "工作台基础偏好配置")
@@ -374,7 +353,6 @@ namespace Client.Dialogs
             var inactiveFg = (Brush)Application.Current.Resources["TextSecondaryBrush"];
 
             SetNavState(NavGeneralButton, NavGeneralIcon, NavGeneralText, _activeSection == "general", activeBg, activeFg, inactiveBg, inactiveFg);
-            SetNavState(NavAiButton, NavAiIcon, NavAiText, _activeSection == "ai", activeBg, activeFg, inactiveBg, inactiveFg);
             SetNavState(NavStorageButton, NavStorageIcon, NavStorageText, _activeSection == "storage", activeBg, activeFg, inactiveBg, inactiveFg);
             SetNavState(NavLogsButton, NavLogsIcon, NavLogsText, _activeSection == "logs", activeBg, activeFg, inactiveBg, inactiveFg);
         }
@@ -385,78 +363,6 @@ namespace Client.Dialogs
             icon.Foreground = active ? activeFg : inactiveFg;
             text.Foreground = active ? activeFg : inactiveFg;
             text.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-        }
-
-        // ==================== Direct Local LLM Settings ====================
-
-        private bool SaveAiFormToLocal(out string errMsg)
-        {
-            string baseUrl = AiBaseUrlBox.Text.Trim().TrimEnd('/');
-            string apiKey = AiApiKeyBox.Password.Trim();
-            string model = AiModelBox.Text.Trim();
-            string sysPrompt = AiSystemPromptBox.Text.Trim();
-            bool enabled = AiEnabledToggle.IsOn;
-
-            if (!string.IsNullOrWhiteSpace(baseUrl) &&
-                (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) ||
-                 (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)))
-            {
-                errMsg = "接口地址格式无效，请输入 http:// 或 https:// 开头的地址。";
-                return false;
-            }
-
-            AppServices.Backend.DirectAi.Save(new LocalAiSettingsData
-            {
-                Enabled = enabled,
-                BaseUrl = baseUrl,
-                ApiKey = apiKey,
-                Model = model,
-                SystemPrompt = string.IsNullOrWhiteSpace(sysPrompt) ? LocalAiSettingsData.DefaultSystemPrompt : sysPrompt,
-                TimeoutSec = AppServices.Backend.DirectAi.Current.TimeoutSec
-            });
-
-            errMsg = string.Empty;
-            return true;
-        }
-
-        private void SaveAiSettingsBtn_Click(object sender, RoutedEventArgs e)
-        {
-            if (!SaveAiFormToLocal(out var err))
-            {
-                SetAiTestStatus($"✕ {err}", "DangerBgBrush", "DangerTextBrush");
-                return;
-            }
-            SetAiTestStatus("✓ 已保存本地大模型配置（API Key 已通过 Windows DPAPI 加密写入本地）。", "SuccessBgBrush", "SuccessTextBrush");
-        }
-
-        private async void TestAiConnectionBtn_Click(object sender, RoutedEventArgs e)
-        {
-            if (!SaveAiFormToLocal(out var err))
-            {
-                SetAiTestStatus($"✕ {err}", "DangerBgBrush", "DangerTextBrush");
-                return;
-            }
-
-            TestAiConnectionBtn.IsEnabled = false;
-            SaveAiSettingsBtn.IsEnabled = false;
-            SetAiTestStatus("正在直连测试大模型接口连通性...", "AppInputBgBrush", "TextSecondaryBrush");
-            try
-            {
-                var (ok, _, msg) = await AppServices.Backend.DirectAi.TestConnectionAsync();
-                SetAiTestStatus(msg, ok ? "SuccessBgBrush" : "DangerBgBrush", ok ? "SuccessTextBrush" : "DangerTextBrush");
-            }
-            finally
-            {
-                TestAiConnectionBtn.IsEnabled = true;
-                SaveAiSettingsBtn.IsEnabled = true;
-            }
-        }
-
-        private void SetAiTestStatus(string message, string bgKey, string fgKey)
-        {
-            AiTestStatusText.Text = message;
-            AiTestBanner.Background = (Brush)Application.Current.Resources[bgKey];
-            AiTestStatusText.Foreground = (Brush)Application.Current.Resources[fgKey];
         }
 
         // ==================== Storage & Logs ====================
@@ -577,7 +483,7 @@ namespace Client.Dialogs
             if (LogsListView is not null && _activeSection == "logs") ReloadLogs();
         }
 
-        private async void RunSelfCheck_Click(object sender, RoutedEventArgs e)
+        private void RunSelfCheck_Click(object sender, RoutedEventArgs e)
         {
             try
             {
@@ -611,17 +517,7 @@ namespace Client.Dialogs
                     AppServices.Logs.Error("OCR", AppServices.Ocr.RapidEngine.AvailabilityNote);
 
                 AppServices.Logs.Info("IM", $"接口通道状态：个微={AppServices.ZhimeiConnector.WeChat.StateText} · 企微={AppServices.ZhimeiConnector.WeCom.StateText}");
-
-                if (AppServices.Backend.DirectAi.IsConfigured)
-                {
-                    var (ok, _, msg) = await AppServices.Backend.DirectAi.TestConnectionAsync();
-                    if (ok) AppServices.Logs.Success("AI", msg);
-                    else AppServices.Logs.Error("AI", msg);
-                }
-                else
-                {
-                    AppServices.Logs.Warn("AI", "本地大模型尚未配置，请前往「设置 → 大模型」填写接口地址、API Key 与模型名称。");
-                }
+                AppServices.Logs.Info("VOICE", $"虚拟声卡状态：{AppServices.VirtualAudio.GetStatusSummary(AppServices.Settings.Current.VirtualAudioDeviceName)}");
             }
             catch (Exception ex)
             {

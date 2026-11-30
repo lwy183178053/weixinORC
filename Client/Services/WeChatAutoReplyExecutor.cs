@@ -89,7 +89,7 @@ namespace Client.Services
         /// </summary>
         public async Task<PreparedGroupSession> PrepareGroupChatAsync(
             string groupName,
-            AutoReplyConfigData config,
+            AppSettingsData config,
             CancellationToken ct = default)
         {
             var sw = Stopwatch.StartNew();
@@ -113,10 +113,10 @@ namespace Client.Services
                 return PrepareFail(cleanGroup, deskStatus.Message, sw);
             }
 
-            int slowPad = config.SlowStableMode ? 260 : 0;
+            int slowPad = config.RpaSlowStableMode ? 260 : 0;
             bool prevOverlayEnabled = ClickVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = config.ShowClickOverlay;
-            string? savedSearchClipboard = config.RestoreClipboardAfterSend
+            ClickVisualOverlay.IsEnabled = config.RpaShowClickOverlay;
+            string? savedSearchClipboard = config.RpaRestoreClipboardAfterSend
                 ? Win32WindowHelper.TryGetClipboardUnicodeText()
                 : null;
             bool touchedClipboard = false;
@@ -324,7 +324,7 @@ namespace Client.Services
                         }
                     }
 
-                    if (idleAfter && (titleOk || !config.VerifyGroupTitleBeforePaste))
+                    if (idleAfter && titleOk)
                     {
                         switchedOk = true;
                         AppServices.Logs.Success("AUTO",
@@ -346,7 +346,7 @@ namespace Client.Services
                     // Fallback #2 (crucial for unnamed / WeCom external @im.chatroom groups that don't show up cleanly in keyword search):
                     // Scan the visible left chat session list pane directly!
                     var (listOk, listHeader) = await TryLocateGroupInSessionListAsync(
-                        hwnd, rawRect, cleanGroup, config.VerifyGroupTitleBeforePaste, slowPad, ct);
+                        hwnd, rawRect, cleanGroup, true, slowPad, ct);
                     if (listOk)
                     {
                         switchedOk = true;
@@ -401,7 +401,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlayEnabled;
-                if (touchedClipboard && config.RestoreClipboardAfterSend && savedSearchClipboard is not null)
+                if (touchedClipboard && config.RpaRestoreClipboardAfterSend && savedSearchClipboard is not null)
                 {
                     try
                     {
@@ -434,7 +434,7 @@ namespace Client.Services
             CancellationToken ct = default)
         {
             var sw = Stopwatch.StartNew();
-            var config = AppServices.GroupAutoReply.Config;
+            var config = AppServices.Settings.Current;
             string cleanKey = (searchKey ?? string.Empty).Trim();
             string cleanTarget = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
             string cleanReply = (text ?? string.Empty).Trim();
@@ -480,10 +480,10 @@ namespace Client.Services
                 }
             }
 
-            int slowPad = config.SlowStableMode ? 250 : 0;
+            int slowPad = config.RpaSlowStableMode ? 250 : 0;
             bool prevOverlayEnabled = ClickVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = config.ShowClickOverlay;
-            string? savedClipboardText = config.RestoreClipboardAfterSend
+            ClickVisualOverlay.IsEnabled = config.RpaShowClickOverlay;
+            string? savedClipboardText = config.RpaRestoreClipboardAfterSend
                 ? Win32WindowHelper.TryGetClipboardUnicodeText()
                 : null;
             bool touchedClipboard = false;
@@ -523,14 +523,10 @@ namespace Client.Services
                         if (Win32WindowHelper.GetWindowRect(preparedSession.Hwnd, out var curRect) &&
                             curRect.Width >= 300 && curRect.Height >= 250)
                         {
-                            bool stillTarget = true;
-                            if (config.VerifyGroupTitleBeforePaste)
-                            {
-                                var topCheck = await CaptureTopBarRoiAsync(preparedSession.Hwnd, curRect, "发送前复核群标题", ct);
-                                stillTarget = topCheck is not null &&
-                                              VerifyOpenedChatTitle(topCheck.Value.Ocr, cleanTarget).Ok &&
-                                              HasIdleSearchPlaceholder(topCheck.Value.Ocr);
-                            }
+                            var topCheck = await CaptureTopBarRoiAsync(preparedSession.Hwnd, curRect, "发送前复核群标题", ct);
+                            bool stillTarget = topCheck is not null &&
+                                               VerifyOpenedChatTitle(topCheck.Value.Ocr, cleanTarget).Ok &&
+                                               HasIdleSearchPlaceholder(topCheck.Value.Ocr);
 
                             if (stillTarget)
                             {
@@ -831,7 +827,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlayEnabled;
-                if (touchedClipboard && config.RestoreClipboardAfterSend && savedClipboardText is not null)
+                if (touchedClipboard && config.RpaRestoreClipboardAfterSend && savedClipboardText is not null)
                 {
                     try
                     {
@@ -864,9 +860,9 @@ namespace Client.Services
             int slowPad,
             CancellationToken ct)
         {
-            var agentCfg = AppServices.AutoReplyAgent.Config;
-            var virtualDev = agentCfg.PreferNativeWeChatVoiceBubble
-                ? AppServices.VirtualAudio.ResolveTargetDevice(agentCfg.VirtualAudioDeviceName)
+            var audioCfg = AppServices.Settings.Current;
+            var virtualDev = audioCfg.PreferNativeWeChatVoiceBubble
+                ? AppServices.VirtualAudio.ResolveTargetDevice(audioCfg.VirtualAudioDeviceName)
                 : null;
 
             if (virtualDev is not null)
@@ -880,7 +876,7 @@ namespace Client.Services
                 {
                     // Switch system default microphone to paired virtual mic (CABLE Output) right before clicking WeChat's voice button,
                     // and GUARANTEE restoring the user's original microphone immediately when done or aborted!
-                    using var micScope = agentCfg.AutoSwitchDefaultMicOnVoiceSend
+                    using var micScope = audioCfg.AutoSwitchDefaultMicOnVoiceSend
                         ? AppServices.VirtualAudio.BeginTemporaryDefaultCaptureScope(virtualDev.Name)
                         : null;
                     if (micScope is { Switched: true })
@@ -957,7 +953,7 @@ namespace Client.Services
                     }
                 }
             }
-            else if (agentCfg.PreferNativeWeChatVoiceBubble && virtualDev is null)
+            else if (audioCfg.PreferNativeWeChatVoiceBubble && virtualDev is null)
             {
                 AppServices.Logs.Info("VOICE", "未检测到虚拟声卡播放设备（如 VB-CABLE Input），自动降级为发送音频文件。");
             }
@@ -1224,7 +1220,7 @@ namespace Client.Services
             bool isGroup,
             CancellationToken ct = default)
         {
-            var cfg = AppServices.GroupAutoReply.Config;
+            var cfg = AppServices.Settings.Current;
             string cleanKey = (searchKey ?? string.Empty).Trim();
             string cleanTitle = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
             if (string.IsNullOrWhiteSpace(cleanKey))
@@ -1243,10 +1239,10 @@ namespace Client.Services
                 return (false, $"本地图文识别组件不可用：{AppServices.Ocr.RapidEngine.AvailabilityNote}");
             }
 
-            int slowPad = cfg.SlowStableMode ? 240 : 0;
+            int slowPad = cfg.RpaSlowStableMode ? 240 : 0;
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = cfg.ShowClickOverlay;
-            string? savedClipboard = cfg.RestoreClipboardAfterSend
+            ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay;
+            string? savedClipboard = cfg.RpaRestoreClipboardAfterSend
                 ? Win32WindowHelper.TryGetClipboardUnicodeText()
                 : null;
             bool touchedClipboard = false;
@@ -1352,7 +1348,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlay;
-                if (touchedClipboard && cfg.RestoreClipboardAfterSend && savedClipboard is not null)
+                if (touchedClipboard && cfg.RpaRestoreClipboardAfterSend && savedClipboard is not null)
                 {
                     try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
                 }

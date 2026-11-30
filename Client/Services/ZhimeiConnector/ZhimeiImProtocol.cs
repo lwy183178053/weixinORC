@@ -32,7 +32,9 @@ namespace Client.Services.ZhimeiConnector
         public string CommandName { get; init; } = string.Empty;
         public string MessageId { get; init; } = string.Empty;
         public string GroupExternalId { get; init; } = string.Empty;
+        public string TargetType { get; init; } = string.Empty;
         public List<string> MemberIds { get; init; } = [];
+        public List<(string ExternalId, string TargetType)> AvatarTargets { get; init; } = [];
         public string RawJson { get; init; } = string.Empty;
     }
 
@@ -498,7 +500,8 @@ namespace Client.Services.ZhimeiConnector
             }
 
             if (cmdName is not ("sync_account_profile" or "sync_contacts" or "sync_group_list"
-                or "get_group_info" or "sync_group_members" or "get_group_member_names"))
+                or "get_group_info" or "sync_group_members" or "get_group_member_names"
+                or "sync_avatar" or "sync_avatars" or "sync_all"))
             {
                 return null;
             }
@@ -507,6 +510,7 @@ namespace Client.Services.ZhimeiConnector
                 GetStr(data, "chat_room_id",
                 GetStr(data, "group_id",
                 GetStr(data, "external_id"))));
+            string targetType = GetStr(data, "target_type").ToLowerInvariant();
 
             var memberIds = new List<string>();
             foreach (string k in new[] { "wx_id_list", "member_ids", "user_ids" })
@@ -525,12 +529,40 @@ namespace Client.Services.ZhimeiConnector
                 }
             }
 
+            var avatarTargets = new List<(string ExternalId, string TargetType)>();
+            if (data.TryGetProperty("items", out var itemsEl) && itemsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var it in itemsEl.EnumerateArray())
+                {
+                    if (it.ValueKind != JsonValueKind.Object) continue;
+                    string ext = GetStr(it, "external_id", GetStr(it, "group_external_id"));
+                    string tt = GetStr(it, "target_type", "person").ToLowerInvariant();
+                    if (!string.IsNullOrWhiteSpace(ext))
+                    {
+                        avatarTargets.Add((ext, tt == "group" ? "group" : "person"));
+                    }
+                }
+            }
+            if (cmdName == "sync_avatar" && !string.IsNullOrWhiteSpace(groupId))
+            {
+                string resolvedType = targetType is "group" or "person"
+                    ? targetType
+                    : ((groupId.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase) ||
+                        groupId.EndsWith("@im.chatroom", StringComparison.OrdinalIgnoreCase) ||
+                        groupId.StartsWith("R:", StringComparison.OrdinalIgnoreCase))
+                        ? "group"
+                        : "person");
+                avatarTargets.Add((groupId, resolvedType));
+            }
+
             return new ImSystemCommand
             {
                 CommandName = cmdName,
                 MessageId = GetStr(root, "message_id"),
                 GroupExternalId = groupId,
+                TargetType = targetType,
                 MemberIds = memberIds,
+                AvatarTargets = avatarTargets,
                 RawJson = rawJson
             };
         }

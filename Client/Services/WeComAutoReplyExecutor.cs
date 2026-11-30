@@ -222,12 +222,12 @@ namespace Client.Services
             var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
             if (!deskStatus.IsInteractive) return (false, deskStatus.Message);
 
-            int slowPad = AppServices.GroupAutoReply.Config.SlowStableMode ? 220 : 0;
+            int slowPad = AppServices.Settings.Current.RpaSlowStableMode ? 220 : 0;
             var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeComWindowReadyAsync(slowPad, ct);
             if (!readyOk) return (false, readyErr);
 
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = AppServices.GroupAutoReply.Config.ShowClickOverlay;
+            ClickVisualOverlay.IsEnabled = AppServices.Settings.Current.RpaShowClickOverlay;
             try
             {
                 var (ok, msg, _, _, _) = await SwitchEnterpriseInWindowAsync(hwnd, rawRect, scale, cleanCorp, slowPad, ct);
@@ -258,11 +258,11 @@ namespace Client.Services
             var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
             if (!deskStatus.IsInteractive) return (false, deskStatus.Message);
 
-            var cfg = AppServices.GroupAutoReply.Config;
-            int slowPad = cfg.SlowStableMode ? 220 : 0;
+            var cfg = AppServices.Settings.Current;
+            int slowPad = cfg.RpaSlowStableMode ? 220 : 0;
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = cfg.ShowClickOverlay;
-            string? savedClipboard = cfg.RestoreClipboardAfterSend ? Win32WindowHelper.TryGetClipboardUnicodeText() : null;
+            ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay;
+            string? savedClipboard = cfg.RpaRestoreClipboardAfterSend ? Win32WindowHelper.TryGetClipboardUnicodeText() : null;
             bool touchedClipboard = false;
 
             try
@@ -290,7 +290,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlay;
-                if (touchedClipboard && cfg.RestoreClipboardAfterSend && savedClipboard is not null)
+                if (touchedClipboard && cfg.RpaRestoreClipboardAfterSend && savedClipboard is not null)
                 {
                     try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
                 }
@@ -336,11 +336,11 @@ namespace Client.Services
             var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
             if (!deskStatus.IsInteractive) return (false, false, deskStatus.Message);
 
-            var cfg = AppServices.GroupAutoReply.Config;
-            int slowPad = cfg.SlowStableMode ? 240 : 0;
+            var cfg = AppServices.Settings.Current;
+            int slowPad = cfg.RpaSlowStableMode ? 240 : 0;
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = cfg.ShowClickOverlay;
-            string? savedClipboard = cfg.RestoreClipboardAfterSend
+            ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay;
+            string? savedClipboard = cfg.RpaRestoreClipboardAfterSend
                 ? Win32WindowHelper.TryGetClipboardUnicodeText()
                 : null;
             bool touchedClipboard = false;
@@ -509,7 +509,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlay;
-                if (touchedClipboard && cfg.RestoreClipboardAfterSend && savedClipboard is not null)
+                if (touchedClipboard && cfg.RpaRestoreClipboardAfterSend && savedClipboard is not null)
                 {
                     try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
                 }

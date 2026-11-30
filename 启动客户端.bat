@@ -2,10 +2,14 @@
 chcp 65001 >nul
 setlocal EnableExtensions
 
+title 智美工作台 - 本地开发启动
+
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "CSPROJ=%ROOT%\Client\Client.csproj"
 set "BUILD_INI=%ROOT%\build_config.ini"
+set "PRINT_CFG_PS=%ROOT%\scripts\print_build_config.ps1"
+set "CHECK_REBUILD_PS=%ROOT%\scripts\check_client_rebuild.ps1"
 set "CLIENT_DIR=%ROOT%\Client\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64"
 set "CLIENT_EXE=%CLIENT_DIR%\Client.exe"
 
@@ -17,20 +21,24 @@ if not exist "%BUILD_INI%" (
 )
 
 echo ============================================================
-echo   智美员工工作台 - 本地开发启动脚本
-echo   编译配置: %BUILD_INI%
-powershell -NoProfile -NonInteractive -Command "$p = '%BUILD_INI%'; $m = @{}; foreach ($l in [IO.File]::ReadAllLines($p,[Text.Encoding]::UTF8)) { $t=$l.Trim(); if ($t -and -not $t.StartsWith(';') -and -not $t.StartsWith('#') -and -not $t.StartsWith('[') -and $t.Contains('=')) { $i=$t.IndexOf('='); $m[$t.Substring(0,$i).Trim()]=$t.Substring($i+1).Trim() } }; $lic=$m['OrgLicense']; $mask = if ($lic.Length -gt 8) { $lic.Substring(0,4)+'****'+$lic.Substring($lic.Length-4) } else { $lic }; Write-Host ('  所属机构: ' + $m['OrgName']); Write-Host ('  机构授权: ' + $mask + ' (编译期写入)'); Write-Host ('  WS  地址: ' + $m['ImWsUrl']); Write-Host ('  HTTP地址: ' + $m['ImHttpBaseUrl'])"
+echo   智美工作台 - 本地开发一键启动
+echo   配置文件   : %BUILD_INI%
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%PRINT_CFG_PS%" -IniPath "%BUILD_INI%" -Prefix "  [机构配置]"
+if errorlevel 1 (
+    pause
+    exit /b 1
+)
 echo ============================================================
 echo.
 
 set "NEED_BUILD=0"
 if /i "%~1"=="--rebuild" set "NEED_BUILD=1"
-if not exist "%CLIENT_EXE%" set "NEED_BUILD=1"
+if /i "%~1"=="--build-only" set "NEED_BUILD=1"
 
 if "%NEED_BUILD%"=="0" (
-    powershell -NoProfile -NonInteractive -Command "if ((Get-Item -LiteralPath '%BUILD_INI%').LastWriteTimeUtc -gt (Get-Item -LiteralPath '%CLIENT_EXE%').LastWriteTimeUtc) { exit 2 } else { exit 0 }"
+    powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%CHECK_REBUILD_PS%" -RootDir "%ROOT%" -ClientExe "%CLIENT_EXE%"
     if errorlevel 2 (
-        echo [提示] 检测到 build_config.ini 已更新，将自动重新编译以注入新机构 License...
+        echo [提示] 检测到客户端代码或 build_config.ini 已更新，正在自动编译...
         set "NEED_BUILD=1"
     )
 )
@@ -54,17 +62,23 @@ if "%NEED_BUILD%"=="1" (
     if errorlevel 1 (
         echo.
         echo [错误] 客户端编译失败，请检查上方日志。
-        pause
+        if /i not "%~1"=="--build-only" pause
         exit /b 1
     )
 )
 
 if not exist "%CLIENT_EXE%" (
     echo [错误] 编译后未找到可执行文件: %CLIENT_EXE%
-    pause
+    if /i not "%~1"=="--build-only" pause
     exit /b 1
 )
 
-echo [OK] 正在启动 Client.exe...
+if /i "%~1"=="--build-only" (
+    echo [OK] 客户端编译校验通过: %CLIENT_EXE%
+    exit /b 0
+)
+
+echo [OK] 正在启动智美工作台客户端...
+echo      (请确保已先双击根目录「启动模拟服务端.bat」以通过启动机构认证)
 start "" /D "%CLIENT_DIR%" "%CLIENT_EXE%"
 exit /b 0

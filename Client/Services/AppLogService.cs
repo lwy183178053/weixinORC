@@ -19,7 +19,6 @@ namespace Client.Services
     public enum AppLogCategory
     {
         Im,         // 接口通道（个微/企微 WS、授权绑定、上下行与同步）
-        AutoReply,  // 自动回复（触发、AI 生成、生图）
         Sync,       // 双端同步（个微/企微数据库与监听）
         Friend,     // 好友通过（OCR 自动同意好友）
         Automation, // 操控与语音（OCR/RPA 外发、虚拟声卡）
@@ -108,10 +107,6 @@ namespace Client.Services
             {
                 return AppLogCategory.Im;
             }
-            if (m is "REPLY" or "AGENT" or "AI" or "IMG")
-            {
-                return AppLogCategory.AutoReply;
-            }
             if (m.StartsWith("WX4", StringComparison.Ordinal) || m == "WECOM")
             {
                 return AppLogCategory.Sync;
@@ -130,7 +125,6 @@ namespace Client.Services
         public static string GetCategoryLabel(AppLogCategory category) => category switch
         {
             AppLogCategory.Im => "接口通道",
-            AppLogCategory.AutoReply => "自动回复",
             AppLogCategory.Sync => "双端同步",
             AppLogCategory.Friend => "好友通过",
             AppLogCategory.Automation => "操控与语音",
@@ -142,7 +136,6 @@ namespace Client.Services
             switch ((tag ?? string.Empty).Trim().ToLowerInvariant())
             {
                 case "im": category = AppLogCategory.Im; return true;
-                case "autoreply": category = AppLogCategory.AutoReply; return true;
                 case "sync": category = AppLogCategory.Sync; return true;
                 case "friend": category = AppLogCategory.Friend; return true;
                 case "automation": category = AppLogCategory.Automation; return true;

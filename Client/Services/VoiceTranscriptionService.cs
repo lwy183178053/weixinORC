@@ -54,28 +54,7 @@ namespace Client.Services
                 };
             }
 
-            // Tier 1: Cloud AI transcription (high accuracy for Chinese speech & punctuation)
-            string? cloudErr = null;
-            try
-            {
-                var apiRes = await AppServices.Backend.TranscribeChatAudioAsync(audioUrl, ct);
-                if (apiRes.IsSuccess && apiRes.Data is not null && !string.IsNullOrWhiteSpace(apiRes.Data.Text))
-                {
-                    return new VoiceTranscriptionResult
-                    {
-                        Success = true,
-                        Text = apiRes.Data.Text.Trim(),
-                        EngineLabel = "智能语音识别"
-                    };
-                }
-                cloudErr = apiRes.ErrorMessage;
-            }
-            catch (Exception ex)
-            {
-                cloudErr = ex.Message;
-            }
-
-            // Tier 2: Local Windows built-in zh-CN offline recognizer fallback
+            // Local Windows built-in zh-CN offline speech recognizer (zero external AI API needed)
             try
             {
                 byte[]? audioBytes = await AppServices.Backend.DownloadChatAudioBytesAsync(audioUrl, ct);
@@ -84,9 +63,7 @@ namespace Client.Services
                     return new VoiceTranscriptionResult
                     {
                         Success = false,
-                        ErrorMessage = string.IsNullOrWhiteSpace(cloudErr)
-                            ? "未能下载语音文件。"
-                            : $"转文字失败：{cloudErr}"
+                        ErrorMessage = "未能读取本地语音文件。"
                     };
                 }
 
@@ -102,7 +79,7 @@ namespace Client.Services
                     };
                 }
 
-                string detail = !string.IsNullOrWhiteSpace(localErr) ? localErr : (cloudErr ?? "未识别出清晰语音");
+                string detail = !string.IsNullOrWhiteSpace(localErr) ? localErr : "未识别出清晰语音";
                 return new VoiceTranscriptionResult
                 {
                     Success = false,

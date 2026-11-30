@@ -182,8 +182,7 @@ namespace Client.Services
                         var cfg = AppServices.Settings.Current;
                         if (!cfg.AutoAcceptFriendEnabled) break;
 
-                        if (AppServices.GroupAutoReply.IsExecuting ||
-                            AppServices.ImOutbound.IsDesktopRpaBusy ||
+                        if (AppServices.ImOutbound.IsDesktopRpaBusy ||
                             AppServices.ImOutbound.HasPendingHighPriority ||
                             AppServices.IsModalDialogOpen)
                         {

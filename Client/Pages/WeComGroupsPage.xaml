@@ -211,7 +211,6 @@
                                                         <ColumnDefinition Width="Auto" />
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
 
                                                     <FontIcon
@@ -232,19 +231,7 @@
                                                         Text="{x:Bind DisplayTitleWithCount}"
                                                         TextTrimming="CharacterEllipsis" />
 
-                                                    <Border
-                                                        Grid.Column="2"
-                                                        Margin="3,0,0,0"
-                                                        Padding="4,1"
-                                                        VerticalAlignment="Center"
-                                                        Background="{StaticResource SuccessBgBrush}"
-                                                        CornerRadius="4"
-                                                        ToolTipService.ToolTip="已开启 AI 自动回复"
-                                                        Visibility="{x:Bind AutoReplyBadgeVisibility, Mode=OneWay}">
-                                                        <TextBlock FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource SuccessTextBrush}" Text="AI" />
-                                                    </Border>
-
-                                                    <TextBlock Grid.Column="3" Margin="4,0,0,0" VerticalAlignment="Center" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeShort}" />
+                                                    <TextBlock Grid.Column="2" Margin="4,0,0,0" VerticalAlignment="Center" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeShort}" />
                                                 </Grid>
 
                                                 <TextBlock Grid.Row="1" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind PreviewLine}" TextTrimming="CharacterEllipsis" />
@@ -261,7 +248,7 @@
                             <FontIcon FontSize="16" Foreground="{StaticResource TextMutedBrush}" Glyph="&#xE716;" />
                         </Border>
                         <TextBlock x:Name="EmptySidebarTitleText" HorizontalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无已导入企微群聊" />
-                        <TextBlock x:Name="EmptySidebarText" HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" LineHeight="17" Text="点击上方「+」按企业勾选导入群聊，支持多企业切换与 AI 自动回复" TextAlignment="Center" TextWrapping="Wrap" />
+                        <TextBlock x:Name="EmptySidebarText" HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" LineHeight="17" Text="点击上方「+」按企业勾选导入群聊，支持多企业切换与实时收发" TextAlignment="Center" TextWrapping="Wrap" />
                     </StackPanel>
                 </Grid>
             </Grid>
@@ -558,7 +545,7 @@
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <!-- Right Header (Unified with GroupsPage: Title + AI Auto-Reply & Delete Actions) -->
+                <!-- Right Header: Title + Delete Action -->
                 <Border Grid.Row="0" Padding="16,0" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="0,0,0,1">
                     <Grid ColumnSpacing="8">
                         <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
@@ -572,20 +559,6 @@
                             Orientation="Horizontal"
                             Spacing="6"
                             Visibility="Collapsed">
-                            <Button
-                                x:Name="AutoReplyToggleButton"
-                                Height="28"
-                                Padding="10,0"
-                                Click="AutoReplyToggleButton_Click"
-                                CornerRadius="14"
-                                IsEnabled="False"
-                                Style="{StaticResource SecondaryOutlineButtonStyle}"
-                                ToolTipService.ToolTip="开启后，群内有人 @我 时自动切换企业并由本地 Agent 回复">
-                                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                    <Ellipse x:Name="AutoReplyToggleDot" Width="6" Height="6" Fill="{StaticResource TextMutedBrush}" />
-                                    <TextBlock x:Name="AutoReplyToggleText" FontSize="11.5" Text="AI回复 关" />
-                                </StackPanel>
-                            </Button>
                             <Button
                                 x:Name="DeleteGroupButton"
                                 Width="28"
@@ -607,7 +580,7 @@
                         <FontIcon FontSize="20" Foreground="{StaticResource InfoTextBrush}" Glyph="&#xE716;" />
                     </Border>
                     <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未选择群组" />
-                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择企微群查看成员、@提及与自动回复设置" TextAlignment="Center" TextWrapping="Wrap" />
+                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择企微群查看成员、群公告与快捷 @提及" TextAlignment="Center" TextWrapping="Wrap" />
                 </StackPanel>
 
                 <ScrollViewer x:Name="DetailContentScroll" Grid.Row="1" Padding="16,14" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">

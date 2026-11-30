@@ -181,7 +181,6 @@ namespace Client.Services.WeComDb
             }
             if (removedKeys.Count > 0)
             {
-                AppServices.GroupAutoReply.RemoveWeComGroupAutoReplyKeys(removedKeys);
                 ImportedSelectionChanged?.Invoke();
             }
             return removedKeys.Count;

@@ -214,8 +214,6 @@
                                                     <ColumnDefinition Width="Auto" />
                                                     <ColumnDefinition Width="*" />
                                                     <ColumnDefinition Width="Auto" />
-                                                    <ColumnDefinition Width="Auto" />
-                                                    <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
                                                 <FontIcon
                                                     Grid.Column="0"
@@ -227,29 +225,7 @@
                                                     ToolTipService.ToolTip="微信置顶群聊"
                                                     Visibility="{x:Bind PinnedBadgeVisibility, Mode=OneWay}" />
                                                 <TextBlock Grid.Column="1" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="{x:Bind DisplayTitleWithCount}" TextTrimming="CharacterEllipsis" />
-                                                <Border
-                                                    Grid.Column="2"
-                                                    Margin="3,0,0,0"
-                                                    Padding="4,1"
-                                                    VerticalAlignment="Center"
-                                                    Background="{StaticResource InfoBgBrush}"
-                                                    CornerRadius="4"
-                                                    ToolTipService.ToolTip="已开启本群新人自动欢迎"
-                                                    Visibility="{x:Bind WelcomeBadgeVisibility, Mode=OneWay}">
-                                                    <TextBlock FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource InfoTextBrush}" Text="迎" />
-                                                </Border>
-                                                <Border
-                                                    Grid.Column="3"
-                                                    Margin="3,0,0,0"
-                                                    Padding="4,1"
-                                                    VerticalAlignment="Center"
-                                                    Background="{StaticResource SuccessBgBrush}"
-                                                    CornerRadius="4"
-                                                    ToolTipService.ToolTip="已开启 AI 自动回复"
-                                                    Visibility="{x:Bind AutoReplyBadgeVisibility, Mode=OneWay}">
-                                                    <TextBlock FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource SuccessTextBrush}" Text="AI" />
-                                                </Border>
-                                                <TextBlock Grid.Column="4" Margin="4,0,0,0" VerticalAlignment="Center" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeShort}" />
+                                                <TextBlock Grid.Column="2" Margin="4,0,0,0" VerticalAlignment="Center" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Text="{x:Bind TimeShort}" />
                                             </Grid>
 
                                             <Grid Grid.Row="1" ColumnSpacing="6">
@@ -295,7 +271,7 @@
                             <FontIcon FontSize="16" Foreground="{StaticResource TextMutedBrush}" Glyph="&#xE716;" />
                         </Border>
                         <TextBlock x:Name="EmptyListTitleText" HorizontalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="暂无已导入群聊" />
-                        <TextBlock x:Name="EmptyListSubText" HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" LineHeight="17" Text="点击上方「+」从本地微信导入群聊，支持消息同步与 AI 自动回复" TextAlignment="Center" TextWrapping="Wrap" />
+                        <TextBlock x:Name="EmptyListSubText" HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" LineHeight="17" Text="点击上方「+」从本地微信导入群聊，支持消息同步与实时收发" TextAlignment="Center" TextWrapping="Wrap" />
                     </StackPanel>
                 </Grid>
             </Grid>
@@ -795,7 +771,7 @@
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <!-- Right Header (Unified with WeComGroupsPage: Title + AI Auto-Reply & Delete Actions) -->
+                <!-- Right Header: Title + Delete Action -->
                 <Border Grid.Row="0" Padding="16,0" Background="{StaticResource AppSurfaceBrush}" BorderBrush="{StaticResource AppBorderBrush}" BorderThickness="0,0,0,1">
                     <Grid ColumnSpacing="8">
                         <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
@@ -809,20 +785,6 @@
                             Orientation="Horizontal"
                             Spacing="6"
                             Visibility="Collapsed">
-                            <Button
-                                x:Name="AutoReplyToggleButton"
-                                Height="28"
-                                Padding="10,0"
-                                Click="AutoReplyToggleButton_Click"
-                                CornerRadius="14"
-                                IsEnabled="False"
-                                Style="{StaticResource SecondaryOutlineButtonStyle}"
-                                ToolTipService.ToolTip="开启后，群内有人 @我 时自动生成 AI 回复并发送">
-                                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                    <Ellipse x:Name="AutoReplyToggleDot" Width="6" Height="6" Fill="{StaticResource TextMutedBrush}" />
-                                    <TextBlock x:Name="AutoReplyToggleText" FontSize="11.5" Text="AI回复 关" />
-                                </StackPanel>
-                            </Button>
                             <Button
                                 x:Name="DeleteGroupButton"
                                 Width="28"
@@ -845,7 +807,7 @@
                         <FontIcon FontSize="20" Foreground="{StaticResource InfoTextBrush}" Glyph="&#xE716;" />
                     </Border>
                     <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未选择群组" />
-                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择微信群查看成员与自动回复设置" TextAlignment="Center" TextWrapping="Wrap" />
+                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择微信群查看群成员与群公告" TextAlignment="Center" TextWrapping="Wrap" />
                 </StackPanel>
 
                 <!-- Group Profile & Members (Unified layout with WeComGroupsPage) -->
@@ -989,48 +951,6 @@
                                         Foreground="{StaticResource TextSecondaryBrush}"
                                         IsTextSelectionEnabled="True"
                                         LineHeight="18"
-                                        TextWrapping="Wrap" />
-                                </StackPanel>
-                            </Border>
-
-                            <!-- Per-Group Auto-Welcome Quick Config Card -->
-                            <Border
-                                Padding="12"
-                                Background="{StaticResource AppSurfaceAltBrush}"
-                                BorderBrush="{StaticResource AppBorderBrush}"
-                                BorderThickness="1"
-                                CornerRadius="10">
-                                <StackPanel Spacing="7">
-                                    <Grid ColumnSpacing="8">
-                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                            <FontIcon FontSize="12.5" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE8FA;" />
-                                            <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="本群新人自动欢迎" />
-                                            <Border
-                                                x:Name="ViewWelcomeStatusPill"
-                                                Padding="6,1.5"
-                                                Background="{StaticResource AppInputBgBrush}"
-                                                CornerRadius="4">
-                                                <TextBlock x:Name="ViewWelcomeStatusText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Text="未开启" />
-                                            </Border>
-                                        </StackPanel>
-                                        <Button
-                                            x:Name="ViewConfigureWelcomeButton"
-                                            Height="26"
-                                            Padding="9,0"
-                                            HorizontalAlignment="Right"
-                                            Click="ConfigureGroupWelcomeButton_Click"
-                                            Content="配置欢迎语"
-                                            CornerRadius="6"
-                                            FontSize="11.5"
-                                            Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    </Grid>
-                                    <TextBlock
-                                        x:Name="ViewWelcomePreviewText"
-                                        FontSize="11.5"
-                                        Foreground="{StaticResource TextMutedBrush}"
-                                        MaxLines="2"
-                                        Text="未开启"
-                                        TextTrimming="CharacterEllipsis"
                                         TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>

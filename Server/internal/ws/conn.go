@@ -1,4 +1,4 @@
-package main
+package ws
 
 import (
 	"bufio"
@@ -26,16 +26,16 @@ const (
 	maxFrameLen = 16 * 1024 * 1024 // 16 MB
 )
 
-// WSConn is a lightweight, zero-dependency RFC 6455 server WebSocket connection.
-type WSConn struct {
+// Conn is a lightweight, zero-dependency RFC 6455 server WebSocket connection.
+type Conn struct {
 	conn   net.Conn
 	br     *bufio.Reader
 	wmu    sync.Mutex
 	closed bool
 }
 
-// UpgradeWebSocket performs an RFC 6455 HTTP/1.1 WebSocket upgrade.
-func UpgradeWebSocket(w http.ResponseWriter, r *http.Request) (*WSConn, error) {
+// Upgrade performs an RFC 6455 HTTP/1.1 WebSocket upgrade.
+func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 	if !headerContainsToken(r.Header, "Connection", "upgrade") ||
 		!strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
 		http.Error(w, "Expected WebSocket upgrade", http.StatusBadRequest)
@@ -76,7 +76,7 @@ func UpgradeWebSocket(w http.ResponseWriter, r *http.Request) (*WSConn, error) {
 		return nil, err
 	}
 
-	return &WSConn{
+	return &Conn{
 		conn: conn,
 		br:   rw.Reader,
 	}, nil
@@ -94,32 +94,29 @@ func headerContainsToken(h http.Header, key, token string) bool {
 }
 
 // ReadText reads the next complete text message (handling fragmentation & control frames).
-func (ws *WSConn) ReadText() (string, error) {
+func (c *Conn) ReadText() (string, error) {
 	var msgBuf []byte
 	var msgOp byte
 
 	for {
-		fin, op, payload, err := ws.readFrame()
+		fin, op, payload, err := c.readFrame()
 		if err != nil {
 			return "", err
 		}
 
 		switch op {
 		case opPing:
-			_ = ws.writeFrame(opPong, payload)
+			_ = c.writeFrame(opPong, payload)
 			continue
 		case opPong:
 			continue
 		case opClose:
-			_ = ws.writeFrame(opClose, nil)
+			_ = c.writeFrame(opClose, nil)
 			return "", io.EOF
 		case opText, opBinary:
 			msgOp = op
 			msgBuf = append(msgBuf[:0], payload...)
 			if fin {
-				if msgOp == opText {
-					return string(msgBuf), nil
-				}
 				return string(msgBuf), nil
 			}
 		case opCont:
@@ -137,9 +134,9 @@ func (ws *WSConn) ReadText() (string, error) {
 	}
 }
 
-func (ws *WSConn) readFrame() (fin bool, op byte, payload []byte, err error) {
+func (c *Conn) readFrame() (fin bool, op byte, payload []byte, err error) {
 	var hdr [2]byte
-	if _, err = io.ReadFull(ws.br, hdr[:]); err != nil {
+	if _, err = io.ReadFull(c.br, hdr[:]); err != nil {
 		return false, 0, nil, err
 	}
 
@@ -151,13 +148,13 @@ func (ws *WSConn) readFrame() (fin bool, op byte, payload []byte, err error) {
 	switch length {
 	case 126:
 		var ext [2]byte
-		if _, err = io.ReadFull(ws.br, ext[:]); err != nil {
+		if _, err = io.ReadFull(c.br, ext[:]); err != nil {
 			return false, 0, nil, err
 		}
 		length = uint64(binary.BigEndian.Uint16(ext[:]))
 	case 127:
 		var ext [8]byte
-		if _, err = io.ReadFull(ws.br, ext[:]); err != nil {
+		if _, err = io.ReadFull(c.br, ext[:]); err != nil {
 			return false, 0, nil, err
 		}
 		length = binary.BigEndian.Uint64(ext[:])
@@ -169,14 +166,14 @@ func (ws *WSConn) readFrame() (fin bool, op byte, payload []byte, err error) {
 
 	var maskKey [4]byte
 	if masked {
-		if _, err = io.ReadFull(ws.br, maskKey[:]); err != nil {
+		if _, err = io.ReadFull(c.br, maskKey[:]); err != nil {
 			return false, 0, nil, err
 		}
 	}
 
 	payload = make([]byte, length)
 	if length > 0 {
-		if _, err = io.ReadFull(ws.br, payload); err != nil {
+		if _, err = io.ReadFull(c.br, payload); err != nil {
 			return false, 0, nil, err
 		}
 		if masked {
@@ -190,37 +187,37 @@ func (ws *WSConn) readFrame() (fin bool, op byte, payload []byte, err error) {
 }
 
 // WriteText sends an unmasked text frame (server -> client).
-func (ws *WSConn) WriteText(text string) error {
-	return ws.writeFrame(opText, []byte(text))
+func (c *Conn) WriteText(text string) error {
+	return c.writeFrame(opText, []byte(text))
 }
 
 // CloseWithReason sends a close frame and closes the underlying TCP socket.
-func (ws *WSConn) CloseWithReason(code uint16, reason string) error {
+func (c *Conn) CloseWithReason(code uint16, reason string) error {
 	payload := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(payload[:2], code)
 	copy(payload[2:], reason)
-	_ = ws.writeFrame(opClose, payload)
-	return ws.Close()
+	_ = c.writeFrame(opClose, payload)
+	return c.Close()
 }
 
-func (ws *WSConn) Close() error {
-	ws.wmu.Lock()
-	defer ws.wmu.Unlock()
-	if ws.closed {
+func (c *Conn) Close() error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if c.closed {
 		return nil
 	}
-	ws.closed = true
-	return ws.conn.Close()
+	c.closed = true
+	return c.conn.Close()
 }
 
-func (ws *WSConn) writeFrame(op byte, payload []byte) error {
-	ws.wmu.Lock()
-	defer ws.wmu.Unlock()
-	if ws.closed {
+func (c *Conn) writeFrame(op byte, payload []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if c.closed {
 		return net.ErrClosed
 	}
 
-	_ = ws.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	n := len(payload)
 	var header [10]byte
 	header[0] = 0x80 | (op & 0x0F)
@@ -238,11 +235,11 @@ func (ws *WSConn) writeFrame(op byte, payload []byte) error {
 		hdrLen = 10
 	}
 
-	if _, err := ws.conn.Write(header[:hdrLen]); err != nil {
+	if _, err := c.conn.Write(header[:hdrLen]); err != nil {
 		return err
 	}
 	if n > 0 {
-		if _, err := ws.conn.Write(payload); err != nil {
+		if _, err := c.conn.Write(payload); err != nil {
 			return err
 		}
 	}

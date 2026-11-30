@@ -1,0 +1,221 @@
+package server
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"zhimei-mock-im-server/internal/agent"
+	"zhimei-mock-im-server/internal/model"
+	"zhimei-mock-im-server/internal/store"
+)
+
+// GET / POST /admin/api/agent/config
+func (app *App) handleAdminAgentConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"config":  app.store.GetAgentConfig(),
+		})
+	case http.MethodPost:
+		var cfg model.AgentConfig
+		if err := decodeJSONBody(r, &cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的配置 JSON：" + err.Error()})
+			return
+		}
+		saved := app.store.SaveAgentConfig(cfg)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"config":  saved,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+	}
+}
+
+// GET /admin/api/agent/voices
+func (app *App) handleAdminAgentVoices(w http.ResponseWriter, r *http.Request) {
+	voices := agent.ListWindowsVoices(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"voices":  voices,
+	})
+}
+
+// POST /admin/api/agent/test-llm
+func (app *App) handleAdminAgentTestLLM(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	var cfg model.AgentConfig
+	if err := decodeJSONBody(r, &cfg); err == nil && strings.TrimSpace(cfg.LlmBaseURL) != "" {
+		cfg = app.store.SaveAgentConfig(cfg)
+	} else {
+		cfg = app.store.GetAgentConfig()
+	}
+	ok, elapsed, msg := app.agent.TestLLMConnection(r.Context(), cfg)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":    ok,
+		"latency_ms": elapsed,
+		"message":    msg,
+	})
+}
+
+// POST /admin/api/agent/test-image
+func (app *App) handleAdminAgentTestImage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	var req struct {
+		Prompt string             `json:"prompt"`
+		Config *model.AgentConfig `json:"config,omitempty"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	cfg := app.store.GetAgentConfig()
+	if req.Config != nil {
+		cfg = app.store.SaveAgentConfig(*req.Config)
+	}
+	prompt := store.FirstNonEmpty(req.Prompt, "一张清新现代风格的春天春日花艺海报，明亮柔和光线")
+	rec, detail, err := app.agent.GenerateImage(r.Context(), cfg, prompt)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"message": detail,
+		"file":    rec,
+	})
+}
+
+// POST /admin/api/agent/test-tts
+func (app *App) handleAdminAgentTestTTS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	var req struct {
+		Text   string             `json:"text"`
+		Config *model.AgentConfig `json:"config,omitempty"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	cfg := app.store.GetAgentConfig()
+	if req.Config != nil {
+		cfg = app.store.SaveAgentConfig(*req.Config)
+	}
+	text := store.FirstNonEmpty(req.Text, "您好，这里是智美 IM 服务端语音合成测试，当前语音通道运行正常。")
+	rec, detail, err := app.agent.SynthesizeVoice(r.Context(), cfg, text)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"message": detail,
+		"file":    rec,
+	})
+}
+
+// POST /admin/api/agent/test-chat
+func (app *App) handleAdminAgentTestChat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	var req struct {
+		Question        string `json:"question"`
+		SendToConnector bool   `json:"send_to_connector"`
+		PersonalLicense string `json:"personal_license"`
+		TargetType      string `json:"target_type"`
+		ExternalID      string `json:"external_id"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	question := strings.TrimSpace(req.Question)
+	if question == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "请输入测试消息内容"})
+		return
+	}
+
+	platform := "wechat"
+	if sess, ok := app.store.GetSession(req.PersonalLicense); ok && sess != nil {
+		platform = sess.Platform
+	}
+	targetType := store.FirstNonEmpty(req.TargetType, "person")
+
+	plan := app.agent.RunPlan(r.Context(), agent.PlanRequest{
+		Platform:        platform,
+		PersonalLicense: req.PersonalLicense,
+		TargetType:      targetType,
+		ExternalID:      strings.TrimSpace(req.ExternalID),
+		ContactName:     "控制台测试",
+		SenderName:      "联调测试员",
+		TriggerMessage:  question,
+	})
+
+	status := "preview"
+	detail := fmt.Sprintf("控制台模拟测试完成（%s）", plan.MediaSummary)
+	if !plan.Success {
+		status = "failed"
+		detail = plan.ErrorMessage
+	} else if req.SendToConnector {
+		if err := app.agent.DispatchPlan(req.PersonalLicense, req.ExternalID, targetType, nil, plan); err != nil {
+			status = "failed"
+			detail = "已生成但下行发送失败：" + err.Error()
+		} else {
+			status = "sent"
+			detail = fmt.Sprintf("已生成并下发至客户端（%s）", plan.MediaSummary)
+		}
+	}
+
+	logRec := model.AgentExecutionRecord{
+		ID:              "ag_" + store.RandomHex(4),
+		Time:            time.Now().Format("15:04:05"),
+		Platform:        platform,
+		PersonalLicense: req.PersonalLicense,
+		TargetType:      targetType,
+		ExternalID:      strings.TrimSpace(req.ExternalID),
+		ContactName:     "联调测试",
+		TriggerMessage:  question,
+		ReplyText:       plan.ReplyText,
+		ImageURL:        plan.ImageURL,
+		AudioURL:        plan.AudioURL,
+		SourceMode:      plan.SourceMode,
+		MediaSummary:    plan.MediaSummary,
+		Model:           plan.Model,
+		LatencyMs:       plan.LatencyMs,
+		Status:          status,
+		Detail:          detail,
+		Warnings:        plan.Warnings,
+	}
+	app.store.AddAgentLog(logRec)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": plan.Success && status != "failed",
+		"plan":    plan,
+		"record":  logRec,
+		"message": detail,
+	})
+}
+
+// POST /admin/api/agent/clear-logs
+func (app *App) handleAdminAgentClearLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	app.store.ClearAgentLogs()
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}

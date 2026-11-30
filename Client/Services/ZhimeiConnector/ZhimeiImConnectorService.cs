@@ -74,6 +74,9 @@ namespace Client.Services.ZhimeiConnector
         private readonly ConcurrentDictionary<string, DateTimeOffset> _processedDownlinkIds = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, DateTimeOffset> _outboundEchoFingerprints = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, ConcurrentQueue<DateTimeOffset>> _outboundMediaEchoTickets = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string> _uploadedAvatarUrlCache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _avatarHydrationInFlight = new(StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim _avatarHydrationGate = new(3, 3);
 
         // Personal WeChat delta watcher baseline (prevents historical messages from flooding AI)
         private readonly Dictionary<string, long> _wxSessionWatermark = new(StringComparer.OrdinalIgnoreCase);
@@ -229,6 +232,7 @@ namespace Client.Services.ZhimeiConnector
                 ws = _activeSocket;
                 _activeSocket = null;
             }
+            _avatarHydrationInFlight.Clear();
 
             if (ws is not null && ws.State == WebSocketState.Open)
             {
@@ -725,7 +729,7 @@ namespace Client.Services.ZhimeiConnector
             }
             if (identity.AvatarBytes is { Length: > 0 })
             {
-                var up = await UploadFileBytesAsync(identity.AvatarBytes, "self_avatar.jpg", "image/jpeg", ct);
+                var up = await UploadFileBytesAsync(identity.AvatarBytes, "avatar_self.jpg", "image/jpeg", ct);
                 if (up.Success && !string.IsNullOrWhiteSpace(up.FileUrl))
                 {
                     return up.FileUrl;
@@ -1077,6 +1081,9 @@ namespace Client.Services.ZhimeiConnector
             {
                 switch (cmd.CommandName)
                 {
+                    case "sync_all":
+                        await ExecuteInitialAndFullSyncAsync(ws, ct);
+                        break;
                     case "sync_account_profile":
                         await SendAccountProfileSyncResultAsync(ws, ct);
                         break;
@@ -1095,6 +1102,13 @@ namespace Client.Services.ZhimeiConnector
                     case "get_group_member_names":
                         await SendGroupMemberNamesResultAsync(ws, cmd.GroupExternalId, cmd.MemberIds, ct);
                         break;
+                    case "sync_avatar":
+                    case "sync_avatars":
+                        if (cmd.AvatarTargets.Count > 0)
+                        {
+                            await HydrateAvatarTargetsAsync(ws, cmd.AvatarTargets, ct);
+                        }
+                        break;
                 }
             }
             catch (Exception ex)
@@ -1106,6 +1120,24 @@ namespace Client.Services.ZhimeiConnector
         private async Task SendAccountProfileSyncResultAsync(ClientWebSocket ws, CancellationToken ct)
         {
             var id = await DetectLocalLoginAsync(ct, Slot.BoundAccountId);
+            string avatarUrl = !string.IsNullOrWhiteSpace(id.AvatarUrl) ? id.AvatarUrl : BoundAccountAvatarUrl;
+            if (id.Found && !string.IsNullOrWhiteSpace(id.ThirdPartyUserId))
+            {
+                string hydratedSelf = await TryHydrateAndUploadSingleAvatarAsync("person", id.ThirdPartyUserId, ct);
+                if (!string.IsNullOrWhiteSpace(hydratedSelf))
+                {
+                    avatarUrl = hydratedSelf;
+                }
+                else if (string.IsNullOrWhiteSpace(avatarUrl) && id.AvatarBytes is { Length: > 0 })
+                {
+                    avatarUrl = await UploadSelfAvatarIfNeededAsync(id, ct);
+                }
+                if (!string.IsNullOrWhiteSpace(avatarUrl))
+                {
+                    BoundAccountAvatarUrl = avatarUrl;
+                }
+            }
+
             byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("account_profile_sync_result", BoundAccountId, w =>
             {
                 w.WriteStartObject();
@@ -1117,7 +1149,7 @@ namespace Client.Services.ZhimeiConnector
                 w.WriteString("third_party_user_id", id.ThirdPartyUserId);
                 w.WriteString("wx_id", id.ThirdPartyUserId);
                 w.WriteString("nick_name", id.DisplayName);
-                w.WriteString("avatar_url", !string.IsNullOrWhiteSpace(id.AvatarUrl) ? id.AvatarUrl : BoundAccountAvatarUrl);
+                w.WriteString("avatar_url", avatarUrl);
                 w.WriteString("platform", BoundPlatform);
                 w.WriteEndObject();
                 w.WriteEndObject();
@@ -1127,11 +1159,17 @@ namespace Client.Services.ZhimeiConnector
 
         private async Task SendGroupListSyncResultAsync(ClientWebSocket ws, CancellationToken ct)
         {
+            var topAvatarTargets = new List<(string ExternalId, string TargetType)>(36);
+
             if (BoundPlatform == "wechat_work")
             {
                 await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: false, ct: ct);
                 var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
-                var groups = reader?.Groups ?? [];
+                var groups = (reader?.Groups ?? [])
+                    .OrderByDescending(g => g.LastMessageTime)
+                    .ThenByDescending(g => g.Members.Count)
+                    .ThenBy(g => g.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+                    .ToList();
                 byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("group_list_sync_result", BoundAccountId, w =>
                 {
                     w.WriteStartObject();
@@ -1140,14 +1178,17 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteStartArray();
                     foreach (var g in groups)
                     {
+                        string av = GetCachedOrRawAvatarUrl("group", g.ConversationId, g.AvatarUrl);
                         w.WriteStartObject();
                         w.WriteString("external_id", g.ConversationId);
                         w.WriteString("chat_room_id", g.ConversationId);
                         w.WriteString("room_id", g.RoomId);
                         w.WriteString("name", g.DisplayName);
                         w.WriteString("remark", g.Remark);
-                        w.WriteString("avatar_url", g.AvatarUrl);
+                        w.WriteString("avatar_url", av);
                         w.WriteNumber("member_count", g.Members.Count);
+                        w.WriteNumber("last_active_ts", g.LastMessageTime);
+                        if (!string.IsNullOrWhiteSpace(g.LastMessageSummary)) w.WriteString("last_message_summary", g.LastMessageSummary);
                         w.WriteString("group_category", g.GroupCategory);
                         w.WriteBoolean("is_external_group", g.IsExternalGroup);
                         w.WriteBoolean("is_full_snapshot", g.IsFullSnapshot);
@@ -1158,6 +1199,12 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteEndObject();
                 }, ConnectorId, ActiveThirdAccountId);
                 await SendWsFrameSafeAsync(ws, frame, ct);
+
+                foreach (var g in groups.Take(36))
+                {
+                    if (!HasUploadedAvatarCached("group", g.ConversationId))
+                        topAvatarTargets.Add((g.ConversationId, "group"));
+                }
                 string corpNote = !string.IsNullOrWhiteSpace(reader?.SelfCorpName) ? $"（企业：{reader.SelfCorpName}）" : string.Empty;
                 AddLog("OK", "SYNC", $"已上报企微群列表 {groups.Count} 个{corpNote}。");
             }
@@ -1165,7 +1212,11 @@ namespace Client.Services.ZhimeiConnector
             {
                 await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false, ct: ct);
                 var reader = AppServices.WeChat4Sync.ActiveReader;
-                var groups = reader?.Groups ?? [];
+                var groups = (reader?.Groups ?? [])
+                    .OrderByDescending(g => g.LastMessageTime)
+                    .ThenByDescending(g => g.HasMessages)
+                    .ThenBy(g => g.GroupName, StringComparer.CurrentCultureIgnoreCase)
+                    .ToList();
                 byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("group_list_sync_result", BoundAccountId, w =>
                 {
                     w.WriteStartObject();
@@ -1174,12 +1225,15 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteStartArray();
                     foreach (var g in groups)
                     {
+                        string av = GetCachedOrRawAvatarUrl("group", g.Username, g.AvatarUrl);
                         w.WriteStartObject();
                         w.WriteString("external_id", g.Username);
                         w.WriteString("chat_room_id", g.Username);
                         w.WriteString("name", g.GroupName);
-                        w.WriteString("avatar_url", g.AvatarUrl);
+                        w.WriteString("avatar_url", av);
                         w.WriteNumber("member_count", g.MemberCount);
+                        w.WriteNumber("last_active_ts", g.LastMessageTime);
+                        if (!string.IsNullOrWhiteSpace(g.LastMessageSummary)) w.WriteString("last_message_summary", g.LastMessageSummary);
                         w.WriteString("group_category", g.GroupCategory);
                         w.WriteBoolean("is_wecom_group", g.IsWeComGroup);
                         w.WriteBoolean("has_wecom_members", g.HasWeComMembers);
@@ -1191,7 +1245,18 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteEndObject();
                 }, ConnectorId, ActiveThirdAccountId);
                 await SendWsFrameSafeAsync(ws, frame, ct);
+
+                foreach (var g in groups.Take(36))
+                {
+                    if (!HasUploadedAvatarCached("group", g.Username))
+                        topAvatarTargets.Add((g.Username, "group"));
+                }
                 AddLog("OK", "SYNC", $"已上报个微群列表 {groups.Count} 个（企微外部群 {groups.Count(x => x.IsWeComGroup)} 个）。");
+            }
+
+            if (topAvatarTargets.Count > 0)
+            {
+                ScheduleBackgroundAvatarHydration(ws, topAvatarTargets, ct);
             }
         }
 
@@ -1398,12 +1463,61 @@ namespace Client.Services.ZhimeiConnector
         private async Task SendAllContactsUpdateAsync(ClientWebSocket ws, CancellationToken ct)
         {
             int sent = 0;
+            var topAvatarTargets = new List<(string ExternalId, string TargetType)>(36);
+
             if (BoundPlatform == "wechat_work")
             {
                 await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: false, ct: ct);
                 var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
                 if (reader is null) return;
-                foreach (var u in reader.Users)
+
+                var users = reader.Users
+                    .OrderByDescending(u => u.LastMessageTime)
+                    .ThenBy(u => u.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+                    .ToList();
+
+                // 1. Fast single-frame batch snapshot so test/modern IM servers populate all contacts in <50ms
+                byte[] batchFrame = ZhimeiImProtocol.BuildPlatformEvent("contact_list_sync_result", BoundAccountId, w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteBoolean("success", true);
+                    w.WritePropertyName("items");
+                    w.WriteStartArray();
+                    foreach (var u in users)
+                    {
+                        w.WriteStartObject();
+                        w.WriteString("external_id", u.UserId);
+                        w.WriteString("name", u.Name);
+                        w.WriteString("remark_name", u.Remark);
+                        w.WriteString("notes", u.Description);
+                        w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("person", u.UserId, u.AvatarUrl));
+                        w.WriteString("phone", u.Phone);
+                        w.WriteString("wechat", u.Account);
+                        w.WriteNumber("gender", u.Gender);
+                        w.WriteNumber("last_active_ts", u.LastMessageTime);
+                        if (!string.IsNullOrWhiteSpace(u.LastMessageSummary)) w.WriteString("last_message_summary", u.LastMessageSummary);
+                        w.WriteString("contact_category", u.ContactCategory);
+                        w.WriteBoolean("is_external", u.IsExternal);
+                        w.WriteString("company", u.ExternalCorpName);
+                        w.WriteEndObject();
+                    }
+                    w.WriteEndArray();
+                    w.WriteEndObject();
+                }, ConnectorId, ActiveThirdAccountId);
+                await SendWsFrameSafeAsync(ws, batchFrame, ct);
+
+                foreach (var u in users.Take(36))
+                {
+                    if (!HasUploadedAvatarCached("person", u.UserId))
+                        topAvatarTargets.Add((u.UserId, "person"));
+                }
+                if (topAvatarTargets.Count > 0)
+                {
+                    ScheduleBackgroundAvatarHydration(ws, topAvatarTargets, ct);
+                }
+
+                // 2. Standard per-contact protocol frames (protocol compatibility, no artificial sleep)
+                foreach (var u in users)
                 {
                     ct.ThrowIfCancellationRequested();
                     byte[] frame = ZhimeiImProtocol.BuildContactUpdate(
@@ -1411,7 +1525,7 @@ namespace Client.Services.ZhimeiConnector
                         name: u.Name,
                         remarkName: u.Remark,
                         notes: u.Description,
-                        avatarUrl: u.AvatarUrl,
+                        avatarUrl: GetCachedOrRawAvatarUrl("person", u.UserId, u.AvatarUrl),
                         phone: u.Phone,
                         wechat: u.Account,
                         email: u.Email,
@@ -1424,13 +1538,15 @@ namespace Client.Services.ZhimeiConnector
                             w.WriteString("company", u.ExternalCorpName);
                             w.WriteString("owner_corp", u.OwnerCorpName);
                             w.WriteString("unionid", u.UnionId);
+                            w.WriteNumber("last_active_ts", u.LastMessageTime);
+                            if (!string.IsNullOrWhiteSpace(u.LastMessageSummary)) w.WriteString("last_message_summary", u.LastMessageSummary);
                             w.WriteEndObject();
                         },
                         connectorId: ConnectorId,
                         thirdAccountId: ActiveThirdAccountId);
                     if (!await SendWsFrameSafeAsync(ws, frame, ct)) return;
                     sent++;
-                    if (sent % 50 == 0) await Task.Delay(20, ct);
+                    if (sent % 150 == 0) await Task.Yield();
                 }
             }
             else
@@ -1438,16 +1554,66 @@ namespace Client.Services.ZhimeiConnector
                 await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false, ct: ct);
                 var reader = AppServices.WeChat4Sync.ActiveReader;
                 if (reader is null) return;
-                foreach (var f in reader.Friends)
+
+                var friends = reader.Friends
+                    .OrderByDescending(f => f.LastMessageTime)
+                    .ThenByDescending(f => f.HasMessages)
+                    .ThenBy(f => f.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+                    .ToList();
+
+                // 1. Fast single-frame batch snapshot so test/modern IM servers populate all contacts in <50ms
+                byte[] batchFrame = ZhimeiImProtocol.BuildPlatformEvent("contact_list_sync_result", BoundAccountId, w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteBoolean("success", true);
+                    w.WritePropertyName("items");
+                    w.WriteStartArray();
+                    foreach (var f in friends)
+                    {
+                        int gender = f.Gender == "男" ? 1 : f.Gender == "女" ? 2 : 0;
+                        w.WriteStartObject();
+                        w.WriteString("external_id", f.Username);
+                        w.WriteString("name", f.NickName);
+                        w.WriteString("remark_name", f.Remark);
+                        w.WriteString("notes", f.Description);
+                        w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("person", f.Username, f.AvatarUrl));
+                        w.WriteString("phone", f.Phone);
+                        w.WriteString("wechat", f.Alias);
+                        w.WriteNumber("gender", gender);
+                        w.WriteNumber("last_active_ts", f.LastMessageTime);
+                        if (!string.IsNullOrWhiteSpace(f.LastMessageSummary)) w.WriteString("last_message_summary", f.LastMessageSummary);
+                        w.WriteString("contact_category", f.ContactCategory);
+                        w.WriteBoolean("is_wecom_contact", f.IsWeComContact);
+                        w.WriteString("region", f.Region);
+                        w.WriteString("tags", f.Tags);
+                        w.WriteEndObject();
+                    }
+                    w.WriteEndArray();
+                    w.WriteEndObject();
+                }, ConnectorId, ActiveThirdAccountId);
+                await SendWsFrameSafeAsync(ws, batchFrame, ct);
+
+                foreach (var f in friends.Take(36))
+                {
+                    if (!HasUploadedAvatarCached("person", f.Username))
+                        topAvatarTargets.Add((f.Username, "person"));
+                }
+                if (topAvatarTargets.Count > 0)
+                {
+                    ScheduleBackgroundAvatarHydration(ws, topAvatarTargets, ct);
+                }
+
+                // 2. Standard per-contact protocol frames
+                foreach (var f in friends)
                 {
                     ct.ThrowIfCancellationRequested();
                     if (!await SendSingleWeChatContactUpdateAsync(ws, f, ct)) break;
                     _wxSyncedContactSnapshots[f.Username] = ComputeWeChatContactFingerprint(f);
                     sent++;
-                    if (sent % 50 == 0) await Task.Delay(20, ct);
+                    if (sent % 150 == 0) await Task.Yield();
                 }
             }
-            AddLog("OK", "SYNC", $"已完成联系人同步上报：{sent} 条 contact_update。");
+            AddLog("OK", "SYNC", $"已完成联系人同步上报：{sent} 条。");
         }
 
         private async Task TriggerIncrementalContactsSyncAsync(ClientWebSocket ws, CancellationToken ct)
@@ -1487,7 +1653,7 @@ namespace Client.Services.ZhimeiConnector
                 name: f.NickName,
                 remarkName: f.Remark,
                 notes: f.Description,
-                avatarUrl: f.AvatarUrl,
+                avatarUrl: GetCachedOrRawAvatarUrl("person", f.Username, f.AvatarUrl),
                 phone: f.Phone,
                 wechat: f.Alias,
                 email: string.Empty,
@@ -1499,6 +1665,8 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteBoolean("is_wecom_contact", f.IsWeComContact);
                     w.WriteString("region", f.Region);
                     w.WriteString("tags", f.Tags);
+                    w.WriteNumber("last_active_ts", f.LastMessageTime);
+                    if (!string.IsNullOrWhiteSpace(f.LastMessageSummary)) w.WriteString("last_message_summary", f.LastMessageSummary);
                     w.WriteEndObject();
                 },
                 connectorId: ConnectorId,
@@ -1508,6 +1676,223 @@ namespace Client.Services.ZhimeiConnector
 
         private static string ComputeWeChatContactFingerprint(WeChat4Contact f) =>
             $"{f.NickName}|{f.Remark}|{f.Description}|{f.Phone}|{f.Alias}|{f.AvatarUrl}|{f.Tags}|{f.Region}";
+
+        // =========================================================================
+        // Background & On-Demand Real Avatar Upload (Local DB / Group 9-Grid Collage)
+        // =========================================================================
+
+        private string BuildAvatarCacheKey(string targetType, string externalId) =>
+            $"{BoundPlatform}|{(targetType == "group" ? "group" : "person")}|{externalId.Trim()}";
+
+        private bool HasUploadedAvatarCached(string targetType, string externalId) =>
+            !string.IsNullOrWhiteSpace(externalId) &&
+            _uploadedAvatarUrlCache.TryGetValue(BuildAvatarCacheKey(targetType, externalId), out string? url) &&
+            !string.IsNullOrWhiteSpace(url);
+
+        private string GetCachedOrRawAvatarUrl(string targetType, string externalId, string? rawUrl)
+        {
+            if (!string.IsNullOrWhiteSpace(externalId) &&
+                _uploadedAvatarUrlCache.TryGetValue(BuildAvatarCacheKey(targetType, externalId), out string? cached) &&
+                !string.IsNullOrWhiteSpace(cached))
+            {
+                return cached;
+            }
+            return rawUrl ?? string.Empty;
+        }
+
+        private void ScheduleBackgroundAvatarHydration(
+            ClientWebSocket ws,
+            IReadOnlyList<(string ExternalId, string TargetType)> targets,
+            CancellationToken ct)
+        {
+            if (targets.Count == 0 || ws.State != WebSocketState.Open) return;
+            var snapshot = targets.ToList();
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await HydrateAvatarTargetsAsync(ws, snapshot, ct);
+                }
+                catch (OperationCanceledException) { }
+                catch { }
+            }, ct);
+        }
+
+        private async Task HydrateAvatarTargetsAsync(
+            ClientWebSocket ws,
+            IReadOnlyList<(string ExternalId, string TargetType)> targets,
+            CancellationToken ct)
+        {
+            if (targets.Count == 0 || ws.State != WebSocketState.Open) return;
+
+            var pendingBatch = new ConcurrentQueue<(string TargetType, string ExternalId, string AvatarUrl)>();
+            var flushLock = new SemaphoreSlim(1, 1);
+
+            async Task FlushBatchAsync(bool force)
+            {
+                if (!force && pendingBatch.Count < 4) return;
+                await flushLock.WaitAsync(ct);
+                try
+                {
+                    var items = new List<(string TargetType, string ExternalId, string AvatarUrl)>(12);
+                    while (pendingBatch.TryDequeue(out var item))
+                    {
+                        items.Add(item);
+                    }
+                    if (items.Count == 0 || ws.State != WebSocketState.Open) return;
+
+                    byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("avatar_batch_updated", BoundAccountId, w =>
+                    {
+                        w.WriteStartObject();
+                        w.WritePropertyName("items");
+                        w.WriteStartArray();
+                        foreach (var it in items)
+                        {
+                            w.WriteStartObject();
+                            w.WriteString("target_type", it.TargetType);
+                            w.WriteString("external_id", it.ExternalId);
+                            w.WriteString("avatar_url", it.AvatarUrl);
+                            w.WriteEndObject();
+                        }
+                        w.WriteEndArray();
+                        w.WriteEndObject();
+                    }, ConnectorId, ActiveThirdAccountId);
+                    await SendWsFrameSafeAsync(ws, frame, ct);
+                }
+                finally
+                {
+                    flushLock.Release();
+                }
+            }
+
+            var tasks = new List<Task>(targets.Count);
+            foreach (var (rawId, rawType) in targets)
+            {
+                string extId = (rawId ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(extId)) continue;
+                string targetType = string.Equals(rawType, "group", StringComparison.OrdinalIgnoreCase) ? "group" : "person";
+                string cacheKey = BuildAvatarCacheKey(targetType, extId);
+
+                if (_uploadedAvatarUrlCache.TryGetValue(cacheKey, out string? already) && !string.IsNullOrWhiteSpace(already))
+                {
+                    pendingBatch.Enqueue((targetType, extId, already));
+                    continue;
+                }
+                if (!_avatarHydrationInFlight.TryAdd(cacheKey, 1)) continue;
+
+                tasks.Add(Task.Run(async () =>
+                {
+                    bool entered = false;
+                    try
+                    {
+                        await _avatarHydrationGate.WaitAsync(ct);
+                        entered = true;
+                        if (ws.State != WebSocketState.Open) return;
+
+                        string url = await TryHydrateAndUploadSingleAvatarAsync(targetType, extId, ct);
+                        if (!string.IsNullOrWhiteSpace(url))
+                        {
+                            pendingBatch.Enqueue((targetType, extId, url));
+                            await FlushBatchAsync(force: false);
+                        }
+                    }
+                    catch (OperationCanceledException) { }
+                    catch { }
+                    finally
+                    {
+                        if (entered) _avatarHydrationGate.Release();
+                        _avatarHydrationInFlight.TryRemove(cacheKey, out _);
+                    }
+                }, ct));
+            }
+
+            try
+            {
+                await Task.WhenAll(tasks);
+                await FlushBatchAsync(force: true);
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                flushLock.Dispose();
+            }
+        }
+
+        private async Task<string> TryHydrateAndUploadSingleAvatarAsync(string targetType, string externalId, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(externalId)) return string.Empty;
+            string cacheKey = BuildAvatarCacheKey(targetType, externalId);
+            if (_uploadedAvatarUrlCache.TryGetValue(cacheKey, out string? cached) && !string.IsNullOrWhiteSpace(cached))
+            {
+                return cached;
+            }
+
+            byte[]? bytes = null;
+            try
+            {
+                if (BoundPlatform == "wechat_work")
+                {
+                    var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
+                    if (reader is not null)
+                    {
+                        if (targetType == "group")
+                        {
+                            var g = reader.FindGroup(externalId);
+                            if (g is not null)
+                            {
+                                bytes = await reader.TryGetGroupAvatarOrCollageBytesAsync(g, ct);
+                            }
+                        }
+                        else
+                        {
+                            var u = reader.FindUser(externalId);
+                            bytes = await reader.TryGetUserAvatarBytesAsync(externalId, u?.AvatarUrl, u?.ConversationId, ct);
+                        }
+                    }
+                }
+                else
+                {
+                    var reader = AppServices.WeChat4Sync.ActiveReader;
+                    if (reader is not null)
+                    {
+                        bytes = targetType == "group"
+                            ? await reader.TryGetGroupAvatarOrCollageBytesAsync(externalId, ct)
+                            : await reader.TryGetAvatarBytesAsync(externalId, ct);
+                    }
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { }
+
+            if (bytes is not { Length: >= 32 }) return string.Empty;
+
+            bool isPng = bytes.Length >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
+            string ext = isPng ? ".png" : ".jpg";
+            string mime = isPng ? "image/png" : "image/jpeg";
+            string safeShort = SanitizeAvatarFilenameToken(externalId);
+            var up = await UploadFileBytesAsync(bytes, $"avatar_{targetType}_{safeShort}{ext}", mime, ct);
+            if (up.Success && !string.IsNullOrWhiteSpace(up.FileUrl))
+            {
+                _uploadedAvatarUrlCache[cacheKey] = up.FileUrl;
+                return up.FileUrl;
+            }
+            return string.Empty;
+        }
+
+        private static string SanitizeAvatarFilenameToken(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "item";
+            var sb = new StringBuilder(24);
+            foreach (char c in raw)
+            {
+                if (char.IsLetterOrDigit(c) || c == '_' || c == '-')
+                {
+                    sb.Append(c);
+                    if (sb.Length >= 24) break;
+                }
+            }
+            return sb.Length > 0 ? sb.ToString() : "item";
+        }
 
         // =========================================================================
         // Upstream Message Watchers (Personal WeChat WAL + WeCom EventDetected)
@@ -1999,9 +2384,10 @@ namespace Client.Services.ZhimeiConnector
                         }
                         else
                         {
+                            var audioCfg = AppServices.Settings.Current;
                             bool canNativeVoice =
-                                AppServices.AutoReplyAgent.Config.PreferNativeWeChatVoiceBubble &&
-                                AppServices.VirtualAudio.HasVirtualCableInstalled(AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName);
+                                audioCfg.PreferNativeWeChatVoiceBubble &&
+                                AppServices.VirtualAudio.HasVirtualCableInstalled(audioCfg.VirtualAudioDeviceName);
                             AddLog("INFO", "DOWN", canNativeVoice
                                 ? "检测到虚拟声卡就绪，将通过微信 4.x 原生绿色语音条发送下行音频（自动切麦灌流并恢复）。"
                                 : "当前未就绪虚拟声卡，将自动降级为音频文件附件发送下行音频。");
@@ -2036,10 +2422,11 @@ namespace Client.Services.ZhimeiConnector
                 }
 
                 // Register echo suppression BEFORE sending (covers text, @mentions, AND image/audio/video/file!)
+                var settings = AppServices.Settings.Current;
                 bool expectNativeVoice = !isWeCom &&
                     contentType == "audio" &&
-                    AppServices.AutoReplyAgent.Config.PreferNativeWeChatVoiceBubble &&
-                    AppServices.VirtualAudio.HasVirtualCableInstalled(AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName);
+                    settings.PreferNativeWeChatVoiceBubble &&
+                    AppServices.VirtualAudio.HasVirtualCableInstalled(settings.VirtualAudioDeviceName);
                 string echoContentType = contentType == "audio" && !expectNativeVoice ? "file" : contentType;
                 RecordOutboundEcho(echoPlatform, echoTargetIds, echoContentType, textToSend);
 
@@ -2434,6 +2821,7 @@ namespace Client.Services.ZhimeiConnector
             _disposed = true;
             Stop("app_exit");
             _wsSendLock.Dispose();
+            _avatarHydrationGate.Dispose();
         }
     }
 }

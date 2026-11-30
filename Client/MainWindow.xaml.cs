@@ -13,8 +13,8 @@ namespace Client
 {
     public sealed partial class MainWindow : Window
     {
-        private const int AuthLogicalWidth = 420;
-        private const int AuthLogicalHeight = 520;
+        private const int AuthLogicalWidth = 700;
+        private const int AuthLogicalHeight = 360;
         private const int DefaultLogicalWidth = 1440;
         private const int DefaultLogicalHeight = 900;
         private const int MinLogicalWidth = 1120;

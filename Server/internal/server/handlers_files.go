@@ -1,0 +1,127 @@
+package server
+
+import (
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"zhimei-mock-im-server/internal/media"
+	"zhimei-mock-im-server/internal/store"
+)
+
+const maxUploadSize = 10 * 1024 * 1024 // 10 MB
+
+// POST /files/upload
+func (app *App) handleFileUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "method not allowed"})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize+1024*1024)
+	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "message": "文件超过 10MB 限制或表单格式错误"})
+		return
+	}
+
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "缺少 multipart 字段 file"})
+		return
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxUploadSize+1))
+	if err != nil || len(data) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "文件内容为空或读取失败"})
+		return
+	}
+	if int64(len(data)) > maxUploadSize {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "message": "文件大小超过 10MB 上限"})
+		return
+	}
+
+	origName := filepath.Base(strings.TrimSpace(hdr.Filename))
+	if origName == "" || origName == "." {
+		origName = "upload.bin"
+	}
+
+	rec, err := app.SaveMediaBytes(app.requestBaseURL(r), origName, data)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":           true,
+		"file_id":           rec.FileID,
+		"file_url":          rec.FileURL,
+		"original_filename": rec.OriginalFilename,
+		"file_size":         rec.FileSize,
+		"file_category":     rec.FileCategory,
+		"mime_type":         rec.MimeType,
+		"upload_time":       rec.UploadTime,
+	})
+}
+
+// GET /files/{file_id}
+func (app *App) handleFileServe(w http.ResponseWriter, r *http.Request) {
+	fileID := strings.TrimPrefix(r.URL.Path, "/files/")
+	fileID = filepath.Base(strings.TrimSpace(fileID))
+	if fileID == "" || fileID == "." || strings.Contains(fileID, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	fullPath := filepath.Join(app.store.UploadsDir(), fileID)
+	if _, err := os.Stat(fullPath); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if ext := strings.ToLower(filepath.Ext(fileID)); ext != "" {
+		if mt := mime.TypeByExtension(ext); mt != "" {
+			w.Header().Set("Content-Type", mt)
+		}
+	}
+	http.ServeFile(w, r, fullPath)
+}
+
+// POST /admin/api/generate-sample
+func (app *App) handleAdminGenerateSample(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	var req struct {
+		Kind string `json:"kind"` // "image" | "audio"
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+
+	var (
+		name string
+		raw  []byte
+	)
+	switch req.Kind {
+	case "image":
+		name = "test_sample_" + store.RandomHex(3) + ".png"
+		raw = media.BuildSamplePNG()
+	case "audio":
+		name = "test_voice_" + store.RandomHex(3) + ".wav"
+		raw = media.BuildSampleWAV(3)
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "kind 必须是 image 或 audio"})
+		return
+	}
+
+	rec, err := app.SaveMediaBytes(app.requestBaseURL(r), name, raw)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "file": rec})
+}

@@ -40,13 +40,12 @@ namespace Client.Pages
             MainWindow.Instance?.SetDragRegion(WorkbenchDragRegion);
             RefreshHeaderAndFooter();
             UpdateThemeToggleVisual(AppServices.Settings.IsDarkMode);
-            AppServices.GroupAutoReply.EnsureInitialized();
             AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
             AppServices.WeComSync.StartWatching();
             AppServices.FriendAutoAccept.StartIfConfigured();
             AppServices.ZhimeiConnector.StartIfConfigured();
             if (AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup &&
-                !AppServices.VirtualAudio.IsVirtualCablePairReady(AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName))
+                !AppServices.VirtualAudio.IsVirtualCablePairReady(AppServices.Settings.Current.VirtualAudioDeviceName))
             {
                 _ = Task.Run(async () =>
                 {
@@ -275,7 +274,6 @@ namespace Client.Pages
                     "groups" => (typeof(GroupsPage), "微信 · 微信群聊"),
                     "wecom_contacts" => (typeof(WeComContactsPage), "微信 · 企微个人"),
                     "wecom_groups" => (typeof(WeComGroupsPage), "微信 · 企微群聊"),
-                    "autoreply" => (typeof(AutoReplyPage), "服务 · 自动回复"),
                     _ => (typeof(ConnectorBridgePage), "服务 · 智美 IM 接口服务")
                 };
 
@@ -355,7 +353,6 @@ namespace Client.Pages
 
             SetRailItemState(RailCustomersButton, RailCustomersIcon, RailCustomersLabel, _activeTag == "customers", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailGroupsButton, RailGroupsIcon, RailGroupsLabel, _activeTag == "groups", activeBg, activeFg, inactiveBg, inactiveFg);
-            SetRailItemState(RailAutoReplyButton, RailAutoReplyIcon, RailAutoReplyLabel, _activeTag == "autoreply", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailWeComContactsButton, RailWeComContactsIcon, RailWeComContactsLabel, _activeTag == "wecom_contacts", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailWeComGroupsButton, RailWeComGroupsIcon, RailWeComGroupsLabel, _activeTag == "wecom_groups", activeBg, activeFg, inactiveBg, inactiveFg);
             SetRailItemState(RailBridgeButton, RailBridgeIcon, RailBridgeLabel, _activeTag == "bridge", activeBg, activeFg, inactiveBg, inactiveFg);

@@ -770,7 +770,6 @@ namespace Client.Services.WeChat4Db
                 if (syncGroups)
                 {
                     MonitoredGroupsCount = importedGroups.Count;
-                    AppServices.GroupAutoReply.SyncGroupsSnapshot(importedGroups);
                 }
 
                 if (importedCustomers.Count == 0 && importedGroups.Count == 0)
@@ -1616,7 +1615,6 @@ namespace Client.Services.WeChat4Db
                     ? gTask.Result.Count
                     : gTask.Result.Count(g => string.IsNullOrWhiteSpace(g.OwnerWxid) ||
                                               string.Equals(g.OwnerWxid, activeWxid, StringComparison.OrdinalIgnoreCase));
-                AppServices.GroupAutoReply.SyncGroupsSnapshot(gTask.Result);
                 AccountsUpdated?.Invoke();
                 if (IsFileWatcherRunning)
                 {

@@ -269,7 +269,7 @@ namespace Client.Services
             bool isStartupAuto = false,
             CancellationToken ct = default)
         {
-            string pref = AppServices.AutoReplyAgent.Config.VirtualAudioDeviceName;
+            string pref = AppServices.Settings.Current.VirtualAudioDeviceName;
             if (IsVirtualCablePairReady(pref))
             {
                 return (true, true, GetStatusSummary(pref));

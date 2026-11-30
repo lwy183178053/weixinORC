@@ -113,6 +113,8 @@ namespace Client.Services.WeChat4Db
         private readonly List<(string Path, SqliteConnection Conn, HashSet<string> Tables, Dictionary<long, string> Name2Id)> _msgDbs = [];
         private readonly List<(SqliteConnection Conn, HashSet<string> Tables)> _mediaDbs = [];
         private readonly List<(SqliteConnection Conn, List<string> Tables)> _headImageDbs = [];
+        private readonly object _headImageDbLock = new();
+        private readonly Dictionary<string, string?> _headImageUserColCache = new(StringComparer.OrdinalIgnoreCase);
         private SqliteConnection? _resourceConn;
         private readonly Dictionary<string, long> _resourceChatName2Id = new(StringComparer.OrdinalIgnoreCase);
         private bool _hasResourceDetailTable;
@@ -1383,45 +1385,54 @@ namespace Client.Services.WeChat4Db
         {
             if (string.IsNullOrWhiteSpace(username)) return null;
 
-            foreach (var (conn, tables) in _headImageDbs)
+            lock (_headImageDbLock)
             {
-                foreach (var table in tables)
+                for (int dbIdx = 0; dbIdx < _headImageDbs.Count; dbIdx++)
                 {
-                    try
+                    var (conn, tables) = _headImageDbs[dbIdx];
+                    foreach (var table in tables)
                     {
-                        var cols = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                        using (var infoCmd = conn.CreateCommand())
+                        try
                         {
-                            infoCmd.CommandText = $"PRAGMA table_info(\"{table.Replace("\"", "\"\"")}\")";
-                            using var ir = infoCmd.ExecuteReader();
-                            while (ir.Read())
+                            string cacheKey = $"{dbIdx}|{table}";
+                            if (!_headImageUserColCache.TryGetValue(cacheKey, out string? userCol))
                             {
-                                string colName = ir.GetString(1);
-                                cols[colName] = colName;
-                            }
-                        }
-
-                        string? userCol = new[] { "username", "user_name", "usrname", "wxid" }
-                            .FirstOrDefault(c => cols.ContainsKey(c));
-                        if (userCol is null) continue;
-
-                        using var cmd = conn.CreateCommand();
-                        cmd.CommandText = $"SELECT * FROM \"{table.Replace("\"", "\"\"")}\" WHERE \"{cols[userCol]}\" = @u LIMIT 1";
-                        cmd.Parameters.AddWithValue("@u", username);
-                        using var r = cmd.ExecuteReader();
-                        if (r.Read())
-                        {
-                            for (int i = 0; i < r.FieldCount; i++)
-                            {
-                                if (r.IsDBNull(i)) continue;
-                                if (r.GetValue(i) is byte[] bytes && bytes.Length is >= 32 and <= 2 * 1024 * 1024 && IsValidImageBytes(bytes))
+                                var cols = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                                using (var infoCmd = conn.CreateCommand())
                                 {
-                                    return bytes;
+                                    infoCmd.CommandText = $"PRAGMA table_info(\"{table.Replace("\"", "\"\"")}\")";
+                                    using var ir = infoCmd.ExecuteReader();
+                                    while (ir.Read())
+                                    {
+                                        string colName = ir.GetString(1);
+                                        cols[colName] = colName;
+                                    }
+                                }
+                                string? matched = new[] { "username", "user_name", "usrname", "wxid" }
+                                    .FirstOrDefault(c => cols.ContainsKey(c));
+                                userCol = matched is not null ? cols[matched] : null;
+                                _headImageUserColCache[cacheKey] = userCol;
+                            }
+                            if (string.IsNullOrEmpty(userCol)) continue;
+
+                            using var cmd = conn.CreateCommand();
+                            cmd.CommandText = $"SELECT * FROM \"{table.Replace("\"", "\"\"")}\" WHERE \"{userCol}\" = @u LIMIT 1";
+                            cmd.Parameters.AddWithValue("@u", username);
+                            using var r = cmd.ExecuteReader();
+                            if (r.Read())
+                            {
+                                for (int i = 0; i < r.FieldCount; i++)
+                                {
+                                    if (r.IsDBNull(i)) continue;
+                                    if (r.GetValue(i) is byte[] bytes && bytes.Length is >= 32 and <= 2 * 1024 * 1024 && IsValidImageBytes(bytes))
+                                    {
+                                        return bytes;
+                                    }
                                 }
                             }
                         }
+                        catch { }
                     }
-                    catch { }
                 }
             }
             return null;

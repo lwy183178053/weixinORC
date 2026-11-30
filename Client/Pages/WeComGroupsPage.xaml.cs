@@ -61,11 +61,9 @@ namespace Client.Pages
             AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated -= OnWeComAccountsUpdated;
             AppServices.WeComSync.ImportedSelectionChanged -= OnImportedSelectionChanged;
-            AppServices.GroupAutoReply.WeComGroupAutoReplyToggled -= OnWeComAutoReplyToggled;
             AppServices.Settings.ThemeChanged += OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated += OnWeComAccountsUpdated;
             AppServices.WeComSync.ImportedSelectionChanged += OnImportedSelectionChanged;
-            AppServices.GroupAutoReply.WeComGroupAutoReplyToggled += OnWeComAutoReplyToggled;
 
             if (_accounts.Count == 0)
             {
@@ -74,7 +72,6 @@ namespace Client.Pages
             else
             {
                 RebuildRows();
-                SyncSelectedGroupAutoReplyUi();
             }
         }
 
@@ -83,7 +80,6 @@ namespace Client.Pages
             AppServices.Settings.ThemeChanged -= OnThemeChanged;
             AppServices.WeComSync.AccountsUpdated -= OnWeComAccountsUpdated;
             AppServices.WeComSync.ImportedSelectionChanged -= OnImportedSelectionChanged;
-            AppServices.GroupAutoReply.WeComGroupAutoReplyToggled -= OnWeComAutoReplyToggled;
             _groupAvatarCts?.Cancel();
             _groupAvatarCts?.Dispose();
             _groupAvatarCts = null;
@@ -97,7 +93,6 @@ namespace Client.Pages
             DispatcherQueue.TryEnqueue(() =>
             {
                 foreach (var row in _rows) row.NotifyVisualsChanged();
-                SyncSelectedGroupAutoReplyUi();
             });
         }
 
@@ -192,7 +187,6 @@ namespace Client.Pages
                         IsActive = isSelected,
                         IsMultiSelectMode = _isMultiSelectMode,
                         IsChecked = _checkedItemKeys.Contains(itemKey),
-                        AutoReplyEnabled = AppServices.GroupAutoReply.IsWeComGroupEnabled(acc.AccountId, g.ConversationId),
                         AvatarImage = cachedGroupAvatar
                     };
                     if (isSelected) activeRow = row;
@@ -210,7 +204,7 @@ namespace Client.Pages
                 else
                 {
                     EmptySidebarTitleText.Text = "暂无已导入企微群聊";
-                    EmptySidebarText.Text = "点击上方「+」按企业勾选导入群聊，支持多企业切换与 AI 自动回复";
+                    EmptySidebarText.Text = "点击上方「+」按企业勾选导入群聊，支持多企业切换与实时收发";
                 }
             }
             EmptySidebarHint.Visibility = _rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -221,10 +215,6 @@ namespace Client.Pages
                 if (!importedKeys.Contains(selKey))
                 {
                     ClearSelectedGroup();
-                }
-                else
-                {
-                    SyncSelectedGroupAutoReplyUi();
                 }
             }
 
@@ -325,7 +315,6 @@ namespace Client.Pages
             UploadChatImageButton.IsEnabled = false;
             OpenInWeComButton.IsEnabled = false;
             SearchMessagesButton.IsEnabled = false;
-            AutoReplyToggleButton.IsEnabled = false;
             DeleteGroupButton.IsEnabled = false;
             GroupHeaderActionsBar.Visibility = Visibility.Collapsed;
             EmptyChatHint.Visibility = Visibility.Visible;
@@ -490,7 +479,6 @@ namespace Client.Pages
             UploadChatImageButton.IsEnabled = true;
             OpenInWeComButton.IsEnabled = true;
             SearchMessagesButton.IsEnabled = true;
-            AutoReplyToggleButton.IsEnabled = true;
             DeleteGroupButton.IsEnabled = true;
             GroupHeaderActionsBar.Visibility = Visibility.Visible;
 
@@ -513,78 +501,8 @@ namespace Client.Pages
                 AnnouncementCard.Visibility = Visibility.Collapsed;
             }
 
-            SyncSelectedGroupAutoReplyUi();
             RebuildMembersList();
             LoadGroupMessages(g);
-        }
-
-        private void SyncSelectedGroupAutoReplyUi()
-        {
-            foreach (var r in _rows)
-            {
-                if (!r.IsCorpHeader && r.Group is not null)
-                {
-                    r.AutoReplyEnabled = AppServices.GroupAutoReply.IsWeComGroupEnabled(
-                        r.Group.OwnerAccountId, r.Group.ConversationId);
-                }
-            }
-
-            if (_selectedGroup is null)
-            {
-                UpdateAutoReplyToggleVisual(false);
-                return;
-            }
-
-            bool enabled = AppServices.GroupAutoReply.IsWeComGroupEnabled(
-                _selectedGroup.OwnerAccountId, _selectedGroup.ConversationId);
-            UpdateAutoReplyToggleVisual(enabled);
-        }
-
-        private void UpdateAutoReplyToggleVisual(bool enabled)
-        {
-            if (AutoReplyToggleButton is null) return;
-            if (enabled)
-            {
-                AutoReplyToggleButton.Background = (Brush)Application.Current.Resources["SuccessBgBrush"];
-                AutoReplyToggleButton.BorderBrush = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                AutoReplyToggleDot.Fill = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                AutoReplyToggleText.Foreground = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                AutoReplyToggleText.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-                AutoReplyToggleText.Text = "AI回复 开";
-                ToolTipService.SetToolTip(AutoReplyToggleButton, "已开启本群 @我 AI 自动回复（点击关闭）");
-            }
-            else
-            {
-                AutoReplyToggleButton.Background = (Brush)Application.Current.Resources["ButtonBgBrush"];
-                AutoReplyToggleButton.BorderBrush = (Brush)Application.Current.Resources["ButtonBorderBrush"];
-                AutoReplyToggleDot.Fill = (Brush)Application.Current.Resources["TextMutedBrush"];
-                AutoReplyToggleText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
-                AutoReplyToggleText.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
-                AutoReplyToggleText.Text = "AI回复 关";
-                ToolTipService.SetToolTip(AutoReplyToggleButton, "点击开启：开启后，群内有人 @我 时将自动切换企业并由本地 Agent 回复");
-            }
-        }
-
-        private void OnWeComAutoReplyToggled(string key, bool enabled)
-        {
-            DispatcherQueue.TryEnqueue(SyncSelectedGroupAutoReplyUi);
-        }
-
-        private void AutoReplyToggleButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_selectedGroup is null) return;
-            bool cur = AppServices.GroupAutoReply.IsWeComGroupEnabled(
-                _selectedGroup.OwnerAccountId, _selectedGroup.ConversationId);
-            bool next = !cur;
-            AppServices.GroupAutoReply.SetWeComGroupAutoReply(
-                _selectedGroup.OwnerAccountId,
-                _selectedGroup.ConversationId,
-                _selectedGroup.DisplayName,
-                next);
-            SyncSelectedGroupAutoReplyUi();
-            WorkbenchPage.Current?.ShowToast(next
-                ? $"✓ 已开启企微群「{_selectedGroup.DisplayName}」AI 自动回复"
-                : $"已关闭企微群「{_selectedGroup.DisplayName}」AI 自动回复");
         }
 
         private async void DeleteGroupButton_Click(object sender, RoutedEventArgs e)

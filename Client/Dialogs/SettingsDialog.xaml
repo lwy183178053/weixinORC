@@ -28,7 +28,7 @@
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <!-- Left Navigation Sidebar (4 Sections: 通用 / 大模型 / 本地存储 / 运行日志) -->
+        <!-- Left Navigation Sidebar (3 Sections: 通用 / 本地存储 / 运行日志) -->
         <Border
             Grid.Column="0"
             Padding="12,18,12,16"
@@ -58,23 +58,6 @@
                     <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
                         <FontIcon x:Name="NavGeneralIcon" FontSize="14" Glyph="&#xE713;" />
                         <TextBlock x:Name="NavGeneralText" FontSize="13" Text="通用" />
-                    </StackPanel>
-                </Button>
-
-                <Button
-                    x:Name="NavAiButton"
-                    Height="36"
-                    Padding="10,0"
-                    HorizontalAlignment="Stretch"
-                    HorizontalContentAlignment="Left"
-                    Background="Transparent"
-                    BorderThickness="0"
-                    Click="NavCategory_Click"
-                    CornerRadius="8"
-                    Tag="ai">
-                    <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
-                        <FontIcon x:Name="NavAiIcon" FontSize="14" Glyph="&#xE99A;" />
-                        <TextBlock x:Name="NavAiText" FontSize="13" Text="大模型" />
                     </StackPanel>
                 </Button>
 
@@ -388,97 +371,7 @@
                     </StackPanel>
                 </ScrollViewer>
 
-                <!-- 2. DIRECT LOCAL LLM SETTINGS PANEL -->
-                <ScrollViewer x:Name="AiPanel" Visibility="Collapsed">
-                    <StackPanel Spacing="12">
-                        <Border
-                            Padding="16"
-                            Background="{StaticResource AppSurfaceBrush}"
-                            BorderBrush="{StaticResource BrandSoftBorderBrush}"
-                            BorderThickness="1"
-                            CornerRadius="10">
-                            <StackPanel Spacing="11">
-                                <Grid ColumnSpacing="14">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="启用本地直连大模型" />
-                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="客户端直接调用 OpenAI 兼容接口（密钥通过 Windows DPAPI 本地加密保存）" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                    <ToggleSwitch
-                                        x:Name="AiEnabledToggle"
-                                        Grid.Column="1"
-                                        MinWidth="0"
-                                        Padding="0"
-                                        HorizontalAlignment="Right"
-                                        VerticalAlignment="Center"
-                                        OffContent="已关闭"
-                                        OnContent="已启用" />
-                                </Grid>
-
-                                <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
-
-                                <Grid ColumnSpacing="10" RowSpacing="9">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="96" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                    </Grid.RowDefinitions>
-
-                                    <TextBlock Grid.Row="0" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="接口地址" />
-                                    <TextBox x:Name="AiBaseUrlBox" Grid.Row="0" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="例如 https://api.openai.com/v1 或兼容中转地址" Style="{StaticResource SoftTextBoxStyle}" />
-
-                                    <TextBlock Grid.Row="1" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="API Key" />
-                                    <PasswordBox x:Name="AiApiKeyBox" Grid.Row="1" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="输入 sk-... 密钥（仅本机 DPAPI 加密存储，不会明文写入日志）" Style="{StaticResource SoftPasswordBoxStyle}" />
-
-                                    <TextBlock Grid.Row="2" Grid.Column="0" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="模型名称" />
-                                    <TextBox x:Name="AiModelBox" Grid.Row="2" Grid.Column="1" FontFamily="Consolas" FontSize="11.5" PlaceholderText="例如 gpt-4o-mini / deepseek-chat / qwen-plus" Style="{StaticResource SoftTextBoxStyle}" />
-
-                                    <TextBlock Grid.Row="3" Grid.Column="0" Margin="0,6,0,0" VerticalAlignment="Top" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="系统提示词" />
-                                    <TextBox
-                                        x:Name="AiSystemPromptBox"
-                                        Grid.Row="3"
-                                        Grid.Column="1"
-                                        Height="74"
-                                        AcceptsReturn="True"
-                                        FontSize="12"
-                                        PlaceholderText="定义群自动回复的基础角色与回复口吻..."
-                                        Style="{StaticResource SoftTextBoxStyle}"
-                                        TextWrapping="Wrap" />
-                                </Grid>
-
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Button x:Name="SaveAiSettingsBtn" Height="34" Padding="14,0" Click="SaveAiSettingsBtn_Click" Content="仅保存配置" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
-                                    <Button x:Name="TestAiConnectionBtn" Height="34" Padding="16,0" Click="TestAiConnectionBtn_Click" Content="保存并测试连通" FontSize="12" Style="{StaticResource PrimaryVioletButtonStyle}" />
-                                </StackPanel>
-
-                                <Border
-                                    x:Name="AiTestBanner"
-                                    Padding="11,8"
-                                    Background="{StaticResource AppInputBgBrush}"
-                                    BorderBrush="{StaticResource AppBorderBrush}"
-                                    BorderThickness="1"
-                                    CornerRadius="7">
-                                    <TextBlock
-                                        x:Name="AiTestStatusText"
-                                        FontSize="12"
-                                        Foreground="{StaticResource TextSecondaryBrush}"
-                                        Text="填写接口地址、API Key 和模型后点击「保存并测试连通」即可直接使用群 @ AI 自动回复。"
-                                        TextWrapping="Wrap" />
-                                </Border>
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-                </ScrollViewer>
-
-                <!-- 3. LOCAL STORAGE PANEL -->
+                <!-- 2. LOCAL STORAGE PANEL -->
                 <ScrollViewer x:Name="StoragePanel" Visibility="Collapsed">
                     <StackPanel Spacing="14">
                         <Border
@@ -495,7 +388,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Spacing="2">
                                         <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="全本地单机存储（默认自动同步双端记录与头像）" />
-                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="所有客户档案、群聊记录、图片/语音缓存与大模型配置均安全保存在本机目录" TextWrapping="Wrap" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="所有客户档案、群聊记录、图片与语音缓存均安全保存在本机目录" TextWrapping="Wrap" />
                                     </StackPanel>
                                     <Button Grid.Column="1" Height="30" Padding="12,0" HorizontalAlignment="Right" VerticalAlignment="Center" Click="OpenDataDir_Click" Content="打开数据目录" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                 </Grid>
@@ -504,7 +397,6 @@
 
                                 <StackPanel Spacing="5">
                                     <TextBlock x:Name="LocalDbPathText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="数据库：--" TextWrapping="Wrap" />
-                                    <TextBlock x:Name="LocalAiCfgPathText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="AI 配置：--" TextWrapping="Wrap" />
                                     <TextBlock x:Name="LocalDbStatsText" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="已归档：--" />
                                 </StackPanel>
                             </StackPanel>
@@ -512,7 +404,7 @@
                     </StackPanel>
                 </ScrollViewer>
 
-                <!-- 4. UNIFIED LOGS PANEL (Single Central Log Stream for Entire App) -->
+                <!-- 3. UNIFIED LOGS PANEL (Single Central Log Stream for Entire App) -->
                 <Grid x:Name="LogsPanel" RowSpacing="10" Visibility="Collapsed">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -539,7 +431,6 @@
                         <ComboBox x:Name="LogModuleFilterCombo" Grid.Column="1" Width="114" Height="30" FontSize="11.5" SelectedIndex="0" SelectionChanged="LogFilter_Changed">
                             <ComboBoxItem Content="全部分类" Tag="all" />
                             <ComboBoxItem Content="接口通道" Tag="im" />
-                            <ComboBoxItem Content="自动回复" Tag="autoreply" />
                             <ComboBoxItem Content="双端同步" Tag="sync" />
                             <ComboBoxItem Content="好友通过" Tag="friend" />
                             <ComboBoxItem Content="操控与语音" Tag="automation" />

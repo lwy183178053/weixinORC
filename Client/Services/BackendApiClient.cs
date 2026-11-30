@@ -18,10 +18,8 @@ namespace Client.Services
     }
 
     /// <summary>
-    /// 100% local in-process workbench data &amp; direct LLM facade (replaces external Go HTTP backend).
-    /// All customer/group/message/media storage runs directly on LocalWorkbenchStore (SQLite + local media folder),
-    /// and all AI calls go directly from Client.exe to the user-configured OpenAI-compatible LLM via LocalDirectAiService.
-    /// Zero dependency on any external server process or port.
+    /// 100% local in-process workbench storage facade (SQLite + local media cache).
+    /// All AI / Agent decisioning runs on the remote IM backend; the client stays a pure dual-platform connector.
     /// </summary>
     public sealed class BackendApiClient : IDisposable
     {
@@ -33,12 +31,10 @@ namespace Client.Services
             maxEntries: 80, maxTotalBytes: 24L * 1024 * 1024, sizeSelector: b => b.Length, comparer: StringComparer.Ordinal);
 
         public LocalWorkbenchStore Store { get; }
-        public LocalDirectAiService DirectAi { get; }
 
         public BackendApiClient()
         {
             Store = new LocalWorkbenchStore();
-            DirectAi = new LocalDirectAiService(Store);
             RefreshLocalIdentity();
         }
 
@@ -242,22 +238,6 @@ namespace Client.Services
                 var dto = Store.UpdateGroupMessage(groupId, messageId, senderName.Trim(), direction, content.Trim(), imageUrl?.Trim() ?? string.Empty);
                 return dto is not null ? ApiResult<GroupMessageDto>.Ok(dto) : ApiResult<GroupMessageDto>.Fail("未找到群消息。", HttpStatusCode.NotFound);
             }, ct);
-
-        // ---- Direct Local AI Gateway (Group Auto-Reply & Voice Transcription) ----
-
-        public Task<ApiResult<AiChatResponse>> GenerateGroupAutoReplyAsync(
-            long groupId,
-            string senderName,
-            string triggerMessage,
-            string customPrompt,
-            int maxReplyChars,
-            IEnumerable<AutoReplyExamplePayload> examples,
-            IEnumerable<string>? images = null,
-            CancellationToken ct = default) =>
-            DirectAi.GenerateGroupAutoReplyAsync(groupId, senderName, triggerMessage, customPrompt, maxReplyChars, examples, images, ct);
-
-        public Task<ApiResult<AiTranscribeResponse>> TranscribeChatAudioAsync(string audioUrl, CancellationToken ct = default) =>
-            DirectAi.TranscribeAudioAsync(audioUrl, ct);
 
         // ---- WeChat Accounts & 4.x Direct Local Batch Sync ----
 

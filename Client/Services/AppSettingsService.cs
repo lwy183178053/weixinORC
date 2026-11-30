@@ -36,6 +36,12 @@ namespace Client.Services
         public bool AutoAcceptIncludeExpired { get; set; } = false;
         public int AutoAcceptTotalAcceptedCount { get; set; } = 0;
         public bool AutoBootstrapVirtualCableOnStartup { get; set; } = true;
+        public string VirtualAudioDeviceName { get; set; } = string.Empty;
+        public bool PreferNativeWeChatVoiceBubble { get; set; } = true;
+        public bool AutoSwitchDefaultMicOnVoiceSend { get; set; } = true;
+        public bool RpaSlowStableMode { get; set; } = false;
+        public bool RpaShowClickOverlay { get; set; } = true;
+        public bool RpaRestoreClipboardAfterSend { get; set; } = true;
     }
 
     public sealed class AppSettingsService
@@ -53,7 +59,7 @@ namespace Client.Services
 
         private static readonly HashSet<string> ValidWorkbenchSections = new(StringComparer.OrdinalIgnoreCase)
         {
-            "customers", "groups", "autoreply", "wecom_contacts", "wecom_groups", "bridge"
+            "customers", "groups", "wecom_contacts", "wecom_groups", "bridge"
         };
 
         private readonly object _saveLock = new();
@@ -132,7 +138,8 @@ namespace Client.Services
 
         public static string NormalizeWorkbenchSection(string? tag)
         {
-            if (string.Equals(tag, "ocr", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(tag, "ocr", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tag, "autoreply", StringComparison.OrdinalIgnoreCase))
             {
                 return "bridge";
             }

@@ -62,14 +62,11 @@ namespace Client.Pages
             AppServices.WeChat4Sync.SyncCompleted -= OnWeChatSyncCompleted;
             AppServices.WeChat4Sync.AccountsUpdated -= OnWeChatAccountsUpdated;
             AppServices.WeChat4Sync.SessionStatesUpdated -= OnWeChatSessionStatesUpdated;
-            AppServices.GroupAutoReply.GroupAutoReplyToggled -= OnExternalGroupAutoReplyToggled;
             AppServices.Settings.ThemeChanged += OnSettingsThemeChanged;
             AppServices.WeChat4Sync.SyncCompleted += OnWeChatSyncCompleted;
             AppServices.WeChat4Sync.AccountsUpdated += OnWeChatAccountsUpdated;
             AppServices.WeChat4Sync.SessionStatesUpdated += OnWeChatSessionStatesUpdated;
-            AppServices.GroupAutoReply.GroupAutoReplyToggled += OnExternalGroupAutoReplyToggled;
             ApplyLiveSessionStatesToGroups();
-            SyncAutoReplyStatesFromService();
             ChatPageSharedHelper.AttachScrollNearBottomWatcher(MessagesListView, ClearNewMessagesJumpHint);
         }
 
@@ -79,7 +76,6 @@ namespace Client.Pages
             AppServices.WeChat4Sync.SyncCompleted -= OnWeChatSyncCompleted;
             AppServices.WeChat4Sync.AccountsUpdated -= OnWeChatAccountsUpdated;
             AppServices.WeChat4Sync.SessionStatesUpdated -= OnWeChatSessionStatesUpdated;
-            AppServices.GroupAutoReply.GroupAutoReplyToggled -= OnExternalGroupAutoReplyToggled;
             _chatImageHydrationCts?.Cancel();
             _chatImageHydrationCts?.Dispose();
             _chatImageHydrationCts = null;
@@ -90,39 +86,6 @@ namespace Client.Pages
             _memberAvatarHydrationCts?.Dispose();
             _memberAvatarHydrationCts = null;
             StopLocalVoiceRecordingUi(cancelAudio: true);
-        }
-
-        private void SyncAutoReplyStatesFromService()
-        {
-            foreach (var g in _allGroups)
-            {
-                if (AppServices.GroupAutoReply.TryGetWeChatGroupAutoReplyState(g.Id, out bool enabled))
-                {
-                    g.AutoReplyEnabled = enabled;
-                }
-            }
-            if (_selectedGroup is not null && AppServices.GroupAutoReply.TryGetWeChatGroupAutoReplyState(_selectedGroup.Id, out bool selEnabled))
-            {
-                _selectedGroup.AutoReplyEnabled = selEnabled;
-            }
-            UpdateAutoReplyToggleVisual(_selectedGroup?.AutoReplyEnabled == true);
-        }
-
-        private void OnExternalGroupAutoReplyToggled(long groupId, bool enabled)
-        {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                var found = _allGroups.FirstOrDefault(g => g.Id == groupId);
-                if (found is not null)
-                {
-                    found.AutoReplyEnabled = enabled;
-                }
-                if (_selectedGroup?.Id == groupId)
-                {
-                    _selectedGroup.AutoReplyEnabled = enabled;
-                    UpdateAutoReplyToggleVisual(_selectedGroup.AutoReplyEnabled);
-                }
-            });
         }
 
         private void OnWeChatSessionStatesUpdated()
@@ -205,9 +168,7 @@ namespace Client.Pages
 
         private void OnSettingsThemeChanged(bool _)
         {
-            UpdateAutoReplyToggleVisual(_selectedGroup?.AutoReplyEnabled == true);
             ApplyLiveSessionStatesToGroups();
-            if (_selectedGroup is not null) UpdateGroupWelcomeSummaryUi(_selectedGroup);
             foreach (var g in _filteredGroups) g.NotifyRowVisualsChanged();
         }
 
@@ -232,7 +193,6 @@ namespace Client.Pages
                 }
                 else
                 {
-                    SyncAutoReplyStatesFromService();
                     StartGroupAvatarHydration(_allGroups);
                 }
             }
@@ -265,7 +225,6 @@ namespace Client.Pages
 
                 _allGroups = items;
                 ApplyLiveSessionStatesToGroups();
-                AppServices.GroupAutoReply.SyncGroupsSnapshot(_allGroups);
                 var validIds = _allGroups.Select(g => g.Id).ToHashSet();
                 _selectedGroupIds.RemoveWhere(id => !validIds.Contains(id));
                 ApplyFilter(selectId, forceReloadDetail: !preserveCurrentDetail);
@@ -538,12 +497,10 @@ namespace Client.Pages
             SendVoiceButton.IsEnabled = hasGroup;
             OpenGroupInWeChatButton.IsEnabled = hasGroup;
             SearchMessagesButton.IsEnabled = hasGroup;
-            AutoReplyToggleButton.IsEnabled = hasGroup;
             DeleteGroupButton.IsEnabled = hasGroup;
             GroupHeaderActionsBar.Visibility = hasGroup ? Visibility.Visible : Visibility.Collapsed;
             EmptyDetailHint.Visibility = hasGroup ? Visibility.Collapsed : Visibility.Visible;
             ProfileTabContainer.Visibility = hasGroup ? Visibility.Visible : Visibility.Collapsed;
-            UpdateAutoReplyToggleVisual(g?.AutoReplyEnabled == true);
 
             if (g is null)
             {
@@ -583,8 +540,6 @@ namespace Client.Pages
                 ViewAnnouncementCard.Visibility = Visibility.Collapsed;
             }
 
-            UpdateGroupWelcomeSummaryUi(g);
-
             if (string.IsNullOrWhiteSpace(g.Note))
             {
                 ViewGroupNoteText.Text = string.Empty;
@@ -594,268 +549,6 @@ namespace Client.Pages
             {
                 ViewGroupNoteText.Text = g.Note;
                 ViewGroupNoteCard.Visibility = Visibility.Visible;
-            }
-        }
-
-        private void UpdateAutoReplyToggleVisual(bool enabled)
-        {
-            if (AutoReplyToggleButton is null) return;
-            if (enabled)
-            {
-                AutoReplyToggleButton.Background = (Brush)Application.Current.Resources["SuccessBgBrush"];
-                AutoReplyToggleButton.BorderBrush = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                AutoReplyToggleDot.Fill = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                AutoReplyToggleText.Foreground = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                AutoReplyToggleText.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-                AutoReplyToggleText.Text = "AI回复 开";
-                ToolTipService.SetToolTip(AutoReplyToggleButton, "已开启本群 @我 AI 自动回复（点击关闭）");
-            }
-            else
-            {
-                AutoReplyToggleButton.Background = (Brush)Application.Current.Resources["ButtonBgBrush"];
-                AutoReplyToggleButton.BorderBrush = (Brush)Application.Current.Resources["ButtonBorderBrush"];
-                AutoReplyToggleDot.Fill = (Brush)Application.Current.Resources["TextMutedBrush"];
-                AutoReplyToggleText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
-                AutoReplyToggleText.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
-                AutoReplyToggleText.Text = "AI回复 关";
-                ToolTipService.SetToolTip(AutoReplyToggleButton, "点击开启：开启后，群内有人 @我 时将自动生成 AI 回复并发送");
-            }
-        }
-
-        private async void AutoReplyToggleButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_selectedGroup is null) return;
-            var target = _selectedGroup;
-            bool nextEnabled = !target.AutoReplyEnabled;
-            AutoReplyToggleButton.IsEnabled = false;
-            try
-            {
-                var res = await AppServices.Backend.SetGroupAutoReplyAsync(target.Id, nextEnabled);
-                if (!res.IsSuccess || res.Data is null)
-                {
-                    ShowDetailStatus($"切换自动回复开关失败：{res.ErrorMessage}", isError: true);
-                    return;
-                }
-
-                target.AutoReplyEnabled = res.Data.AutoReplyEnabled;
-                UpdateAutoReplyToggleVisual(target.AutoReplyEnabled);
-                AppServices.GroupAutoReply.NotifyGroupAutoReplyChanged(target);
-                WorkbenchPage.Current?.ShowToast(target.AutoReplyEnabled
-                    ? $"✓ 已开启微信群「{target.DisplayName}」AI 自动回复"
-                    : $"已关闭微信群「{target.DisplayName}」AI 自动回复");
-            }
-            catch (Exception ex)
-            {
-                AppServices.Logs.Error("REPLY", $"切换群「{target.DisplayName}」自动回复开关异常：{ex.Message}");
-            }
-            finally
-            {
-                AutoReplyToggleButton.IsEnabled = _selectedGroup is not null;
-            }
-        }
-
-        private void UpdateGroupWelcomeSummaryUi(GroupDto g)
-        {
-            string effectiveTpl = string.IsNullOrWhiteSpace(g.WelcomeTemplate)
-                ? GroupAutoReplyService.DefaultWelcomeTemplate
-                : g.WelcomeTemplate.Trim();
-
-            if (g.WelcomeEnabled)
-            {
-                ViewWelcomeStatusText.Text = "已开启";
-                ViewWelcomeStatusText.Foreground = (Brush)Application.Current.Resources["SuccessTextBrush"];
-                ViewWelcomeStatusPill.Background = (Brush)Application.Current.Resources["SuccessBgBrush"];
-                ViewWelcomePreviewText.Text = effectiveTpl;
-                ViewWelcomePreviewText.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
-            }
-            else
-            {
-                ViewWelcomeStatusText.Text = "未开启";
-                ViewWelcomeStatusText.Foreground = (Brush)Application.Current.Resources["TextMutedBrush"];
-                ViewWelcomeStatusPill.Background = (Brush)Application.Current.Resources["AppInputBgBrush"];
-                ViewWelcomePreviewText.Text = string.IsNullOrWhiteSpace(g.WelcomeTemplate)
-                    ? "未开启本群新人自动欢迎，点击「配置欢迎语」弹窗设置。"
-                    : $"未开启（已存模板：{g.WelcomeTemplate.Trim()}）";
-                ViewWelcomePreviewText.Foreground = (Brush)Application.Current.Resources["TextMutedBrush"];
-            }
-        }
-
-        private async void ConfigureGroupWelcomeButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_selectedGroup is null || !AppServices.TryBeginModalDialog()) return;
-            var target = _selectedGroup;
-
-            try
-            {
-                var enabledToggle = new ToggleSwitch
-                {
-                    Header = "开启本群新人进群自动欢迎",
-                    OnContent = "已开启（检测到新成员进群自动发送）",
-                    OffContent = "未开启",
-                    IsOn = target.WelcomeEnabled
-                };
-
-                var templateBox = new TextBox
-                {
-                    Header = "欢迎语固定模板内容",
-                    PlaceholderText = GroupAutoReplyService.DefaultWelcomeTemplate,
-                    Text = string.IsNullOrWhiteSpace(target.WelcomeTemplate)
-                        ? GroupAutoReplyService.DefaultWelcomeTemplate
-                        : target.WelcomeTemplate,
-                    AcceptsReturn = true,
-                    TextWrapping = TextWrapping.Wrap,
-                    MinHeight = 110,
-                    MaxHeight = 200,
-                    MaxLength = 1000
-                };
-
-                var previewText = new TextBlock
-                {
-                    FontSize = 12,
-                    Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"],
-                    TextWrapping = TextWrapping.Wrap,
-                    LineHeight = 18
-                };
-
-                void RefreshPreview()
-                {
-                    previewText.Text = GroupAutoReplyService.FormatWelcomeMessage(
-                        templateBox.Text,
-                        target.DisplayName,
-                        new[] { "王小姐" });
-                }
-                templateBox.TextChanged += (_, _) => RefreshPreview();
-                RefreshPreview();
-
-                var insertNickBtn = new Button
-                {
-                    Content = "+ 插入 {新人昵称}",
-                    Height = 26,
-                    Padding = new Thickness(9, 0, 9, 0),
-                    FontSize = 11.5,
-                    Style = (Style)Application.Current.Resources["SecondaryOutlineButtonStyle"]
-                };
-                insertNickBtn.Click += (_, _) =>
-                {
-                    int pos = Math.Clamp(templateBox.SelectionStart, 0, templateBox.Text.Length);
-                    templateBox.Text = templateBox.Text.Insert(pos, "{新人昵称}");
-                    templateBox.SelectionStart = pos + "{新人昵称}".Length;
-                    templateBox.Focus(FocusState.Programmatic);
-                };
-
-                var insertGroupBtn = new Button
-                {
-                    Content = "+ 插入 {群名}",
-                    Height = 26,
-                    Padding = new Thickness(9, 0, 9, 0),
-                    FontSize = 11.5,
-                    Style = (Style)Application.Current.Resources["SecondaryOutlineButtonStyle"]
-                };
-                insertGroupBtn.Click += (_, _) =>
-                {
-                    int pos = Math.Clamp(templateBox.SelectionStart, 0, templateBox.Text.Length);
-                    templateBox.Text = templateBox.Text.Insert(pos, "{群名}");
-                    templateBox.SelectionStart = pos + "{群名}".Length;
-                    templateBox.Focus(FocusState.Programmatic);
-                };
-
-                var resetDefaultBtn = new Button
-                {
-                    Content = "恢复默认模板",
-                    Height = 26,
-                    Padding = new Thickness(9, 0, 9, 0),
-                    FontSize = 11.5,
-                    Style = (Style)Application.Current.Resources["SecondaryOutlineButtonStyle"]
-                };
-                resetDefaultBtn.Click += (_, _) => templateBox.Text = GroupAutoReplyService.DefaultWelcomeTemplate;
-
-                var varBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-                varBar.Children.Add(insertNickBtn);
-                varBar.Children.Add(insertGroupBtn);
-                varBar.Children.Add(resetDefaultBtn);
-
-                var previewCard = new Border
-                {
-                    Padding = new Thickness(11, 9, 11, 9),
-                    Background = (Brush)Application.Current.Resources["AppCanvasBgBrush"],
-                    BorderBrush = (Brush)Application.Current.Resources["AppBorderBrush"],
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(8),
-                    Child = new StackPanel
-                    {
-                        Spacing = 4,
-                        Children =
-                        {
-                            new TextBlock
-                            {
-                                Text = "发送效果预览（示例：王小姐 刚加入本群）",
-                                FontSize = 11,
-                                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                                Foreground = (Brush)Application.Current.Resources["TextMutedBrush"]
-                            },
-                            previewText
-                        }
-                    }
-                };
-
-                var tipText = new TextBlock
-                {
-                    Text = "说明：仅对应用启动后新加入本群的成员生效；6 秒内连续进群的多位新人会自动合并为一条消息防刷屏，发送受「自动回复」全局总开关与草稿防撞车保护。",
-                    FontSize = 11.5,
-                    Foreground = (Brush)Application.Current.Resources["TextMutedBrush"],
-                    TextWrapping = TextWrapping.Wrap
-                };
-
-                var body = new StackPanel { Spacing = 10, MinWidth = 440 };
-                body.Children.Add(enabledToggle);
-                body.Children.Add(templateBox);
-                body.Children.Add(varBar);
-                body.Children.Add(previewCard);
-                body.Children.Add(tipText);
-
-                var dialog = new ContentDialog
-                {
-                    XamlRoot = XamlRoot,
-                    RequestedTheme = AppServices.Settings.CurrentElementTheme,
-                    Title = $"配置本群新人自动欢迎 · {target.DisplayName}",
-                    Content = body,
-                    PrimaryButtonText = "保存配置",
-                    CloseButtonText = "取消",
-                    DefaultButton = ContentDialogButton.Primary,
-                    PrimaryButtonStyle = (Style)Application.Current.Resources["PrimaryVioletButtonStyle"]
-                };
-
-                var result = await dialog.ShowAsync();
-                if (result != ContentDialogResult.Primary) return;
-
-                string savedTpl = templateBox.Text.Trim();
-                if (enabledToggle.IsOn && string.IsNullOrWhiteSpace(savedTpl))
-                {
-                    savedTpl = GroupAutoReplyService.DefaultWelcomeTemplate;
-                }
-
-                var res = await AppServices.Backend.SetGroupWelcomeAsync(target.Id, enabledToggle.IsOn, savedTpl);
-                if (!res.IsSuccess || res.Data is null)
-                {
-                    ShowDetailStatus($"保存自动欢迎配置失败：{res.ErrorMessage}", isError: true);
-                    return;
-                }
-
-                target.WelcomeEnabled = res.Data.WelcomeEnabled;
-                target.WelcomeTemplate = res.Data.WelcomeTemplate;
-                UpdateGroupWelcomeSummaryUi(target);
-                AppServices.GroupAutoReply.NotifyGroupWelcomeChanged(target);
-                ShowDetailStatus(target.WelcomeEnabled
-                    ? "✓ 已开启并保存本群新人自动欢迎配置。"
-                    : "✓ 已保存本群新人自动欢迎配置（当前关闭）。");
-            }
-            catch (Exception ex)
-            {
-                ShowDetailStatus($"配置本群新人自动欢迎异常：{ex.Message}", isError: true);
-            }
-            finally
-            {
-                AppServices.EndModalDialog();
             }
         }
 

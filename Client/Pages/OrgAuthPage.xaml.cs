@@ -74,7 +74,8 @@ namespace Client.Pages
                 ? ConnectorConfigService.MaskSecret(cfg.OrgLicense)
                 : "未配置（build_config.ini 缺失）";
             ServerUrlText.Text = string.IsNullOrWhiteSpace(cfg.ImHttpBaseUrl) ? "未配置" : cfg.ImHttpBaseUrl;
-            VersionText.Text = $"智美 AI 微信连接器 v{cfg.ConnectorVersion}";
+            ToolTipService.SetToolTip(ServerUrlText, ServerUrlText.Text);
+            VersionText.Text = $"连接器 v{cfg.ConnectorVersion}";
         }
 
         private void OnNetworkChanged(object? sender, EventArgs e)

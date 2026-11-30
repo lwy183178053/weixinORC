@@ -1,26 +1,16 @@
-package main
+package server
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+
+	"zhimei-mock-im-server/internal/model"
+	"zhimei-mock-im-server/internal/store"
 )
 
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
-}
-
-func decodeJSONBody(r *http.Request, dst any) error {
-	defer r.Body.Close()
-	dec := json.NewDecoder(r.Body)
-	return dec.Decode(dst)
-}
-
 // POST /api/v1/license/org/verify
-// Client startup gate: verifies compile-time organization license before entering the workbench.
 func (app *App) handleOrgVerify(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "method not allowed"})
@@ -37,7 +27,7 @@ func (app *App) handleOrgVerify(w http.ResponseWriter, r *http.Request) {
 
 	code, msg, org := app.store.VerifyOrg(req.OrgLicense)
 	if code != 0 || org == nil {
-		app.store.AddEvent("WARN", "ORG", "", fmt.Sprintf("客户端启动机构认证被拒（code=%d）：%s", code, msg), maskKey(req.OrgLicense))
+		app.store.AddEvent("WARN", "ORG", "", fmt.Sprintf("客户端启动机构认证被拒（code=%d）：%s", code, msg), store.MaskKey(req.OrgLicense))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success":     false,
 			"error_code":  code,
@@ -47,7 +37,7 @@ func (app *App) handleOrgVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	app.store.AddEvent("OK", "ORG", "", fmt.Sprintf("客户端启动机构认证通过：%s（%s）", org.OrgName, maskKey(org.OrgLicense)), req.ConnectorVersion)
+	app.store.AddEvent("OK", "ORG", "", fmt.Sprintf("客户端启动机构认证通过：%s（%s）", org.OrgName, store.MaskKey(org.OrgLicense)), req.ConnectorVersion)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":     true,
 		"error_code":  0,
@@ -60,7 +50,6 @@ func (app *App) handleOrgVerify(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/v1/license/status
-// Connector checks whether a personal license is valid and whether it is already bound.
 func (app *App) handleLicenseStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "method not allowed"})
@@ -69,16 +58,16 @@ func (app *App) handleLicenseStatus(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		OrgLicense      string `json:"org_license"`
 		PersonalLicense string `json:"personal_license"`
-		ConnectorKey    string `json:"connector_key"` // alias for compatibility
+		ConnectorKey    string `json:"connector_key"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error_code": 2305, "message": "无效的 JSON 请求体"})
 		return
 	}
-	personalKey := firstNonEmpty(req.PersonalLicense, req.ConnectorKey)
+	personalKey := store.FirstNonEmpty(req.PersonalLicense, req.ConnectorKey)
 	code, msg, org, lic := app.store.InspectLicense(req.OrgLicense, personalKey)
 	if code != 0 || lic == nil {
-		app.store.AddEvent("WARN", "LICENSE", "", fmt.Sprintf("查询个人 License 失败（code=%d）：%s", code, msg), maskKey(personalKey))
+		app.store.AddEvent("WARN", "LICENSE", "", fmt.Sprintf("查询个人 License 失败（code=%d）：%s", code, msg), store.MaskKey(personalKey))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success":    false,
 			"error_code": code,
@@ -111,7 +100,6 @@ func (app *App) handleLicenseStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/v1/license/bind
-// Connector binds an unused personal license permanently to one WeChat or WeCom account (or validates existing binding).
 func (app *App) handleLicenseBind(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "method not allowed"})
@@ -130,7 +118,7 @@ func (app *App) handleLicenseBind(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error_code": 2305, "message": "无效的 JSON 请求体"})
 		return
 	}
-	personalKey := firstNonEmpty(req.PersonalLicense, req.ConnectorKey)
+	personalKey := store.FirstNonEmpty(req.PersonalLicense, req.ConnectorKey)
 	code, msg, org, lic := app.store.BindLicense(
 		req.OrgLicense,
 		personalKey,
@@ -140,7 +128,7 @@ func (app *App) handleLicenseBind(w http.ResponseWriter, r *http.Request) {
 		req.AvatarURL,
 	)
 	if code != 0 || lic == nil {
-		app.store.AddEvent("ERR", "BIND", req.Platform, fmt.Sprintf("License 绑定/校验被拒绝（code=%d）：%s", code, msg), maskKey(personalKey))
+		app.store.AddEvent("ERR", "BIND", req.Platform, fmt.Sprintf("License 绑定/校验被拒绝（code=%d）：%s", code, msg), store.MaskKey(personalKey))
 		resp := map[string]any{
 			"success":    false,
 			"error_code": code,
@@ -182,9 +170,63 @@ func (app *App) handleLicenseBind(w http.ResponseWriter, r *http.Request) {
 
 func (app *App) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	snap := app.store.SnapshotOverview()
-	snap["server_http_base"] = app.requestBaseURL(r)
-	snap["server_ws_url"] = strings.Replace(app.requestBaseURL(r), "http", "ws", 1) + "/platform/ws"
+	base := app.requestBaseURL(r)
+	snap["server_http_base"] = base
+	snap["server_ws_url"] = strings.Replace(base, "http", "ws", 1) + "/platform/ws"
 	writeJSON(w, http.StatusOK, snap)
+}
+
+// GET /admin/api/summary — lightweight live poll payload (sessions, recent messages, counts, dir_version)
+func (app *App) handleAdminSummary(w http.ResponseWriter, r *http.Request) {
+	snap := app.store.SnapshotSummary()
+	base := app.requestBaseURL(r)
+	snap["server_http_base"] = base
+	snap["server_ws_url"] = strings.Replace(base, "http", "ws", 1) + "/platform/ws"
+	writeJSON(w, http.StatusOK, snap)
+}
+
+// GET /admin/api/directory?personal_license=...&kind=all|person|group&q=...&limit=80
+func (app *App) handleAdminDirectory(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	lic := strings.TrimSpace(q.Get("personal_license"))
+	kind := strings.TrimSpace(q.Get("kind"))
+	query := strings.TrimSpace(q.Get("q"))
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	items, total, contactsCount, groupsCount, dirVer := app.store.QueryDirectory(lic, kind, query, limit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":        true,
+		"items":          items,
+		"total":          total,
+		"contacts_count": contactsCount,
+		"groups_count":   groupsCount,
+		"dir_version":    dirVer,
+	})
+}
+
+// GET /admin/api/group-members?personal_license=...&external_id=...
+func (app *App) handleAdminGroupMembers(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	lic := strings.TrimSpace(q.Get("personal_license"))
+	extID := strings.TrimSpace(q.Get("external_id"))
+	members, total := app.store.GetGroupMembers(lic, extID)
+	if members == nil {
+		members = []map[string]any{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":      true,
+		"external_id":  extID,
+		"member_count": total,
+		"items":        members,
+	})
+}
+
+func (app *App) handleAdminRestoreDefaults(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	org, lics := app.store.RestoreDefaults()
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "org": org, "licenses": lics})
 }
 
 func (app *App) handleAdminCreateOrg(w http.ResponseWriter, r *http.Request) {
@@ -261,7 +303,7 @@ func (app *App) handleAdminCreateLicense(w http.ResponseWriter, r *http.Request)
 		count = 10
 	}
 
-	created := make([]*PersonalLicenseRecord, 0, count)
+	created := make([]*model.PersonalLicenseRecord, 0, count)
 	for i := 0; i < count; i++ {
 		lbl := strings.TrimSpace(req.Label)
 		customKey := strings.TrimSpace(req.PersonalLicense)
@@ -292,7 +334,7 @@ func (app *App) handleAdminLicenseAction(w http.ResponseWriter, r *http.Request)
 	}
 	var req struct {
 		PersonalLicense string `json:"personal_license"`
-		Action          string `json:"action"` // "disable" | "enable" | "reset_binding" | "delete"
+		Action          string `json:"action"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
@@ -320,18 +362,6 @@ func (app *App) handleAdminClearLogs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
 		return
 	}
-	app.store.mu.Lock()
-	app.store.messages = nil
-	app.store.events = nil
-	app.store.mu.Unlock()
-	app.store.AddEvent("INFO", "SYSTEM", "", "已清空消息与事件日志", "")
+	app.store.ClearLogs()
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
-}
-
-func maskKey(k string) string {
-	k = strings.TrimSpace(k)
-	if len(k) <= 8 {
-		return k
-	}
-	return k[:4] + "****" + k[len(k)-4:]
 }

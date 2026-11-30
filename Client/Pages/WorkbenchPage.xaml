@@ -143,7 +143,7 @@
                                 </StackPanel>
                             </Button>
 
-                            <!-- Section 2: 服务（自动回复 + 智美 IM 接口服务） -->
+                            <!-- Section 2: 服务（智美 IM 接口服务） -->
                             <Border Width="28" Height="1" Margin="0,4,0,2" Background="{StaticResource AppBorderBrush}" />
                             <TextBlock
                                 Margin="0,0,0,1"
@@ -152,18 +152,6 @@
                                 FontWeight="SemiBold"
                                 Foreground="{StaticResource TextMutedBrush}"
                                 Text="服 务" />
-
-                            <Button
-                                x:Name="RailAutoReplyButton"
-                                Click="RailNav_Click"
-                                Style="{StaticResource RailButtonStyle}"
-                                Tag="autoreply"
-                                ToolTipService.ToolTip="双端群 @ AI 自动回复配置与执行记录">
-                                <StackPanel HorizontalAlignment="Center" Spacing="2">
-                                    <FontIcon x:Name="RailAutoReplyIcon" FontSize="14.5" Glyph="&#xE97A;" />
-                                    <TextBlock x:Name="RailAutoReplyLabel" HorizontalAlignment="Center" FontSize="9.5" Text="自动回复" />
-                                </StackPanel>
-                            </Button>
 
                             <Button
                                 x:Name="RailBridgeButton"

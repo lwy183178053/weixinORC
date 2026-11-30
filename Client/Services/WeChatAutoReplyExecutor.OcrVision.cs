@@ -1060,7 +1060,10 @@ namespace Client.Services
             double scale,
             CancellationToken ct)
         {
-            var sendCapture = await CaptureBottomRightRoiAsync(hwnd, rawRect, "定位发送按钮", ct);
+            var visRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
+            double effectiveScale = Math.Max(scale, Math.Min(visRect.Width / 1040.0, visRect.Height / 720.0));
+
+            var sendCapture = await CaptureBottomRightRoiAsync(hwnd, visRect, "定位发送按钮", ct);
             if (sendCapture is not null)
             {
                 var (sendOcr, sendRect) = sendCapture.Value;
@@ -1075,21 +1078,24 @@ namespace Client.Services
                         matchedTag: "发送按钮");
                     var (sendX, sendY) = OcrRpaHelper.ImageCenterToScreen(sendRect, sendOcr, sendBtnLine.Bounds);
 
+                    // Measured WeChat 4.x composer geometry: top border sits at ~83.5%-84.3% height, toolbar/Send row
+                    // sits at ~95.9% height, so text input sweet spot is squarely at sendY - 48*effectiveScale (~89.2% height)
+                    // on BOTH compact and user-expanded composers!
                     int inputX = (int)Math.Round(Math.Clamp(
-                        rawRect.Left + rawRect.Width * 0.58,
-                        rawRect.Left + rawRect.Width * 0.42,
-                        sendX - 42 * scale));
-                    int inputY = (int)Math.Round(Math.Clamp(
-                        sendY - 82 * scale,
-                        rawRect.Top + rawRect.Height * 0.72,
-                        sendY - 36 * scale));
+                        visRect.Left + visRect.Width * 0.58,
+                        visRect.Left + visRect.Width * 0.46,
+                        sendX - 50 * effectiveScale));
+                    int minInputY = visRect.Top + (int)Math.Round(visRect.Height * 0.870);
+                    int maxInputY = Math.Max(minInputY, sendY - (int)Math.Round(30 * effectiveScale));
+                    int inputY = Math.Clamp(sendY - (int)Math.Round(48 * effectiveScale), minInputY, maxInputY);
 
                     return (inputX, inputY, sendX, sendY, true);
                 }
             }
 
-            int fbInputX = rawRect.Left + (int)Math.Round(rawRect.Width * 0.58);
-            int fbInputY = rawRect.Top + (int)Math.Round(rawRect.Height * 0.84);
+            // Fallback when「发送」is faint gray (empty input box): 89.2% height lands dead-center inside WeChat 4.x's white input box!
+            int fbInputX = visRect.Left + (int)Math.Round(visRect.Width * 0.58);
+            int fbInputY = visRect.Top + (int)Math.Round(visRect.Height * 0.892);
             return (fbInputX, fbInputY, 0, 0, false);
         }
 

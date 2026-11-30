@@ -600,11 +600,15 @@ namespace Client.Services
                     }
                 }
 
-                // Step B: Text (with optional real OCR-verified @mentions in group)
+                // Step B: Text (with optional real OCR-verified @mentions in group + input-box pixel verification & retry)
                 if (!string.IsNullOrWhiteSpace(cleanReply))
                 {
+                    var visRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
+                    double effScale = Math.Max(winScale, Math.Min(visRect.Width / 1040.0, visRect.Height / 720.0));
+                    _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
+
                     Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "点击微信消息输入框", skipReactivate: true);
-                    await Task.Delay(130 + slowPad, ct);
+                    await Task.Delay(220 + slowPad, ct);
                     if (CheckEscAborted(out escRes, sw)) return escRes;
 
                     if (isGroup && atDisplayNames is { Count: > 0 })
@@ -614,23 +618,50 @@ namespace Client.Services
                             string atName = (rawAt ?? string.Empty).Trim();
                             if (string.IsNullOrWhiteSpace(atName)) continue;
                             await OcrRpaHelper.TypeVerifiedAtMentionAsync(
-                                session.Hwnd, sessionRect, session.InputX, session.InputY,
+                                session.Hwnd, visRect, session.InputX, session.InputY,
                                 atName, slowPad, minLeftFraction: 0.28,
                                 stageLabel: "群内 @ 候选弹窗识别", logTag: "BRIDGE-WX", ct);
                         }
                     }
 
+                    // Snapshot input box pixels right before pasting (<5ms) so we can verify text actually rendered
+                    byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.42);
+
                     clipScope.MarkTouched();
                     if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
                     {
-                        await Task.Delay(45, ct);
+                        await Task.Delay(75, ct);
                         Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
                     }
                     else
                     {
                         Win32WindowHelper.SendUnicodeText(cleanReply);
                     }
-                    await Task.Delay(160 + slowPad, ct);
+                    await Task.Delay(280 + slowPad, ct);
+
+                    // Self-healing paste guard: if the input box pixels didn't change, re-focus squarely inside
+                    // WeChat 4.x's white text area (~89.5% height) and retry pasting once before pressing Send!
+                    byte[]? afterInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.42);
+                    if (beforeInputPixels is not null && afterInputPixels is not null &&
+                        OcrRpaHelper.CountDifferingPixels(beforeInputPixels, afterInputPixels) < 10)
+                    {
+                        AppServices.Logs.Warn("AUTO", "首次粘贴后检测到微信输入框画面无变化，重新聚焦输入框并重试粘贴...");
+                        _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
+                        int retryX = visRect.Left + (int)Math.Round(visRect.Width * 0.52);
+                        int retryY = visRect.Top + (int)Math.Round(visRect.Height * 0.895);
+                        Win32WindowHelper.LeftClickAt(retryX, retryY, session.Hwnd, "重试聚焦微信输入框", skipReactivate: true);
+                        await Task.Delay(260 + slowPad, ct);
+                        if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
+                        {
+                            await Task.Delay(80, ct);
+                            Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+                        }
+                        else
+                        {
+                            Win32WindowHelper.SendUnicodeText(cleanReply);
+                        }
+                        await Task.Delay(300 + slowPad, ct);
+                    }
 
                     if (autoSend)
                     {
@@ -643,7 +674,7 @@ namespace Client.Services
                         {
                             Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
                         }
-                        await Task.Delay(180 + slowPad, ct);
+                        await Task.Delay(200 + slowPad, ct);
                         deliveredNotes.Add("文本已发送");
                     }
                     else

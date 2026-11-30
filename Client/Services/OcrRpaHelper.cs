@@ -483,5 +483,46 @@ namespace Client.Services
                 await Task.Delay(120 + slowPad / 2, ct);
             }
         }
+
+        /// <summary>
+        /// Captures a tiny horizontal BGRA strip inside the right-pane chat input box (&lt;5ms)
+        /// so callers can verify whether pasted text actually rendered and retry focusing once if unchanged.
+        /// </summary>
+        internal static byte[]? TryCaptureInputStripBgra(
+            Win32WindowHelper.RECT winRect,
+            int inputY,
+            double scale,
+            double leftFraction = 0.28)
+        {
+            try
+            {
+                int left = winRect.Left + (int)Math.Round(winRect.Width * leftFraction);
+                int width = Math.Clamp((int)Math.Round(winRect.Width * 0.50), 120, Math.Max(120, winRect.Right - left - 16));
+                int halfH = Math.Clamp((int)Math.Round(24 * scale), 18, 44);
+                int top = Math.Clamp(inputY - halfH, winRect.Top + 40, winRect.Bottom - halfH * 2 - 4);
+                int height = Math.Max(24, halfH * 2);
+                return Win32WindowHelper.CaptureScreenRectBgra(left, top, width, height);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static int CountDifferingPixels(byte[] a, byte[] b)
+        {
+            int len = Math.Min(a.Length, b.Length);
+            int diffCount = 0;
+            for (int i = 0; i + 2 < len; i += 4)
+            {
+                int delta = Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]);
+                if (delta > 36)
+                {
+                    diffCount++;
+                    if (diffCount >= 32) return diffCount;
+                }
+            }
+            return diffCount;
+        }
     }
 }

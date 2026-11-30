@@ -403,7 +403,7 @@ namespace Client.Services
                     }
 
                     // Snapshot input box pixels right before pasting (<5ms) so we can verify text actually entered
-                    byte[]? beforeInputPixels = TryCaptureWeComInputStrip(rawRect, inputY, scale);
+                    byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
 
                     clipScope.MarkTouched();
                     if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
@@ -419,9 +419,9 @@ namespace Client.Services
                     await Task.Delay(320 + slowPad, ct);
 
                     // Verify text actually appeared inside the input box; if unchanged, re-focus input box and retry paste once!
-                    byte[]? afterInputPixels = TryCaptureWeComInputStrip(rawRect, inputY, scale);
+                    byte[]? afterInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
                     if (beforeInputPixels is not null && afterInputPixels is not null &&
-                        CountDifferingPixels(beforeInputPixels, afterInputPixels) < 12)
+                        OcrRpaHelper.CountDifferingPixels(beforeInputPixels, afterInputPixels) < 12)
                     {
                         AppServices.Logs.Warn("WECOM-RPA", "首次粘贴后检测到企微输入框画面无变化，重新聚焦输入框并重试粘贴...");
                         int retryX = rawRect.Left + (int)Math.Round(rawRect.Width * 0.42);
@@ -1024,40 +1024,6 @@ namespace Client.Services
                 ? string.Join(" / ", candidates.Take(2).Select(c => c.Text))
                 : "(未识别到标题)";
             return (false, fallback);
-        }
-
-        private static byte[]? TryCaptureWeComInputStrip(Win32WindowHelper.RECT rawRect, int inputY, double scale)
-        {
-            try
-            {
-                int left = rawRect.Left + (int)Math.Round(rawRect.Width * 0.28);
-                int width = Math.Clamp((int)Math.Round(rawRect.Width * 0.50), 120, Math.Max(120, rawRect.Right - left - 16));
-                int halfH = Math.Clamp((int)Math.Round(24 * scale), 18, 44);
-                int top = Math.Clamp(inputY - halfH, rawRect.Top + 40, rawRect.Bottom - halfH * 2 - 4);
-                int height = Math.Max(24, halfH * 2);
-                using var bmp = Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height);
-                return AvatarImageService.CopyBgraPixels(bmp);
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static int CountDifferingPixels(byte[] a, byte[] b)
-        {
-            int len = Math.Min(a.Length, b.Length);
-            int diffCount = 0;
-            for (int i = 0; i + 2 < len; i += 4)
-            {
-                int delta = Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]);
-                if (delta > 36)
-                {
-                    diffCount++;
-                    if (diffCount >= 32) return diffCount;
-                }
-            }
-            return diffCount;
         }
 
         private static bool LooksLikeWeComSecurityVerifyScreen(OcrRecognitionResult ocr)

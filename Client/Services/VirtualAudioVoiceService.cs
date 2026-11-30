@@ -54,14 +54,16 @@ namespace Client.Services
         private const string FallbackDriverZipUrl = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip";
         private static readonly HttpClient DriverHttp = new() { Timeout = TimeSpan.FromSeconds(45) };
 
+        // Only identify true virtual loopback sound cards (VB-CABLE / Voicemeeter / Virtual Audio Cable)
+        // used to inject audio into WeChat; NEVER block or misclassify normal/remote devices such as UU Remote.
         private static readonly string[] VirtualPlaybackKeywords =
         [
-            "cable input", "vb-audio", "voicemeeter", "virtual audio", "virtual cable", "line 1 (virtual"
+            "cable input", "vb-audio", "voicemeeter", "virtual audio cable", "virtual cable", "line 1 (virtual"
         ];
 
         private static readonly string[] VirtualCaptureKeywords =
         [
-            "cable output", "vb-audio", "voicemeeter", "virtual audio", "virtual cable", "line 1 (virtual", "uu远程", "虚拟音频"
+            "cable output", "vb-audio", "voicemeeter", "virtual audio cable", "virtual cable", "line 1 (virtual"
         ];
 
         private readonly SemaphoreSlim _streamGate = new(1, 1);
@@ -388,6 +390,10 @@ namespace Client.Services
                 }
 
                 // Step 4: IMMEDIATELY restore user's original default speaker & microphone so system audio is NEVER stolen!
+                // Do a second restore pass after 800ms in case Windows PnP finishes switching defaults asynchronously.
+                if (savedRender.Count > 0) RestoreDefaultEndpoints(savedRender);
+                if (savedCapture.Count > 0) RestoreDefaultEndpoints(savedCapture);
+                await Task.Delay(800, ct);
                 if (savedRender.Count > 0) RestoreDefaultEndpoints(savedRender);
                 if (savedCapture.Count > 0) RestoreDefaultEndpoints(savedCapture);
 
@@ -417,15 +423,17 @@ namespace Client.Services
         public sealed class TemporaryDefaultMicScope : IDisposable
         {
             private readonly Dictionary<int, string> _originalByRole;
+            private readonly string _originalName;
             private readonly string _switchedName;
             private bool _disposed;
 
             public bool Switched { get; }
             public string Detail { get; }
 
-            internal TemporaryDefaultMicScope(bool switched, string switchedName, Dictionary<int, string> originalByRole, string detail)
+            internal TemporaryDefaultMicScope(bool switched, string originalName, string switchedName, Dictionary<int, string> originalByRole, string detail)
             {
                 Switched = switched;
+                _originalName = originalName;
                 _switchedName = switchedName;
                 _originalByRole = originalByRole;
                 Detail = detail;
@@ -438,24 +446,25 @@ namespace Client.Services
                 if (Switched && _originalByRole.Count > 0)
                 {
                     bool restored = RestoreDefaultEndpoints(_originalByRole);
+                    string targetLabel = string.IsNullOrWhiteSpace(_originalName) ? "原默认设备" : $"「{_originalName}」";
                     AppServices.Logs.Info("VOICE", restored
-                        ? $"已自动将默认麦克风从「{_switchedName}」切回原默认设备。"
-                        : $"尝试恢复原默认麦克风失败（当前可能仍为「{_switchedName}」）。");
+                        ? $"已自动将默认麦克风从「{_switchedName}」切回 {targetLabel}。"
+                        : $"尝试恢复原默认麦克风 {targetLabel} 失败（当前可能仍为「{_switchedName}」）。");
                 }
             }
         }
 
         /// <summary>
         /// Temporarily switches the Windows default recording (microphone) device to the virtual cable capture endpoint
-        /// (e.g. CABLE Output) before clicking WeChat 4.x's voice record button. Disposing the returned scope
-        /// ALWAYS restores the user's original microphone across all 3 Windows audio roles!
+        /// (e.g. CABLE Output) ONLY while injecting audio into WeChat 4.x's voice recorder. Disposing the returned scope
+        /// ALWAYS restores the user's original default microphone across all 3 Windows audio roles!
         /// </summary>
         public TemporaryDefaultMicScope BeginTemporaryDefaultCaptureScope(string? preferredPlaybackName = null)
         {
             var cap = ResolveVirtualCaptureEndpoint(preferredPlaybackName);
             if (cap is null)
             {
-                return new TemporaryDefaultMicScope(false, string.Empty, [], "未找到虚拟麦克风端点（CABLE Output），跳过默认麦切换。");
+                return new TemporaryDefaultMicScope(false, string.Empty, string.Empty, [], "未找到虚拟麦克风端点（CABLE Output），跳过默认麦切换。");
             }
 
             var origByRole = SnapshotDefaultEndpoints(isCapture: true);
@@ -463,17 +472,25 @@ namespace Client.Services
                                   origByRole.Values.All(id => string.Equals(id, cap.Id, StringComparison.OrdinalIgnoreCase));
             if (alreadyDefault)
             {
-                return new TemporaryDefaultMicScope(false, cap.Name, [], $"系统默认麦克风已是「{cap.Name}」。");
+                return new TemporaryDefaultMicScope(false, cap.Name, cap.Name, [], $"系统默认麦克风已是「{cap.Name}」。");
+            }
+
+            string origName = string.Empty;
+            if (origByRole.TryGetValue(0, out string? origConsoleId) || origByRole.Values.FirstOrDefault() is string anyOrigId && (origConsoleId = anyOrigId) is not null)
+            {
+                var captures = ListCoreAudioEndpoints(isCapture: true);
+                origName = captures.FirstOrDefault(c => string.Equals(c.Id, origConsoleId, StringComparison.OrdinalIgnoreCase))?.Name ?? string.Empty;
             }
 
             bool ok = SetDefaultEndpointAllRoles(cap.Id);
             if (!ok)
             {
-                return new TemporaryDefaultMicScope(false, cap.Name, [], $"切换默认麦克风至「{cap.Name}」失败。");
+                return new TemporaryDefaultMicScope(false, origName, cap.Name, [], $"切换默认麦克风至「{cap.Name}」失败。");
             }
 
-            AppServices.Logs.Info("VOICE", $"已临时将系统默认麦克风切至「{cap.Name}」（发完后自动切回原设备）。");
-            return new TemporaryDefaultMicScope(true, cap.Name, origByRole, $"已临时切至「{cap.Name}」");
+            string fromLabel = string.IsNullOrWhiteSpace(origName) ? "原默认麦克风" : $"「{origName}」";
+            AppServices.Logs.Info("VOICE", $"已临时将系统默认麦克风从 {fromLabel} 切至「{cap.Name}」（微信语音发出后自动切回）。");
+            return new TemporaryDefaultMicScope(true, origName, cap.Name, origByRole, $"已临时切至「{cap.Name}」");
         }
 
         /// <summary>
@@ -687,7 +704,7 @@ namespace Client.Services
                     return (false, "当前正在录音中。");
                 }
 
-                uint devId = FindBestPhysicalMicDeviceId();
+                uint devId = ResolveDefaultMicDeviceId();
                 var fmt = new WAVEFORMATEX
                 {
                     wFormatTag = 1,
@@ -948,21 +965,11 @@ namespace Client.Services
             bufHandles.Clear();
         }
 
-        private static uint FindBestPhysicalMicDeviceId()
-        {
-            uint count = waveInGetNumDevs();
-            uint capsSize = (uint)Marshal.SizeOf<WAVEINCAPSW>();
-            for (uint i = 0; i < count; i++)
-            {
-                if (waveInGetDevCapsW(i, out var caps, capsSize) == 0)
-                {
-                    string name = (caps.szPname ?? string.Empty).Trim('\0', ' ');
-                    bool isVirtual = VirtualCaptureKeywords.Any(k => name.Contains(k, StringComparison.OrdinalIgnoreCase));
-                    if (!isVirtual) return i;
-                }
-            }
-            return unchecked((uint)-1); // WAVE_MAPPER
-        }
+        /// <summary>
+        /// Always uses the current Windows default recording device (WAVE_MAPPER) without excluding
+        /// any user or remote microphone (such as UU Remote).
+        /// </summary>
+        private static uint ResolveDefaultMicDeviceId() => unchecked((uint)-1); // WAVE_MAPPER
 
         // =========================================================================
         // Internal Helpers: WinMM Blocking Playback, MediaTranscoder, WAV Parser
@@ -1453,19 +1460,6 @@ namespace Client.Services
             public uint dwSupport;
         }
 
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct WAVEINCAPSW
-        {
-            public ushort wMid;
-            public ushort wPid;
-            public uint vDriverVersion;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-            public string szPname;
-            public uint dwFormats;
-            public ushort wChannels;
-            public ushort wReserved1;
-        }
-
         [StructLayout(LayoutKind.Sequential)]
         private struct WAVEFORMATEX
         {
@@ -1500,8 +1494,6 @@ namespace Client.Services
         [DllImport("winmm.dll")] private static extern uint waveOutReset(nint hwo);
         [DllImport("winmm.dll")] private static extern uint waveOutClose(nint hwo);
 
-        [DllImport("winmm.dll")] private static extern uint waveInGetNumDevs();
-        [DllImport("winmm.dll", CharSet = CharSet.Unicode)] private static extern uint waveInGetDevCapsW(uint uDeviceID, out WAVEINCAPSW pwic, uint cbwic);
         [DllImport("winmm.dll")] private static extern uint waveInOpen(out nint phwi, uint uDeviceID, ref WAVEFORMATEX pwfx, nint dwCallback, nint dwInstance, uint fdwOpen);
         [DllImport("winmm.dll")] private static extern uint waveInPrepareHeader(nint hwi, nint pwh, uint cbwh);
         [DllImport("winmm.dll")] private static extern uint waveInAddBuffer(nint hwi, nint pwh, uint cbwh);

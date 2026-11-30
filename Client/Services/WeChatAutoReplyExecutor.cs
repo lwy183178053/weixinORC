@@ -388,10 +388,6 @@ namespace Client.Services
             string cleanKey = (searchKey ?? string.Empty).Trim();
             string cleanTarget = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
             string cleanReply = (text ?? string.Empty).Trim();
-            if (isGroup && !string.IsNullOrWhiteSpace(cleanReply) && atDisplayNames is { Count: > 0 })
-            {
-                cleanReply = OcrTextMatcher.PrependAtMentionText(cleanReply, atDisplayNames);
-            }
 
             var validFiles = (filePaths ?? [])
                 .Where(fp => !string.IsNullOrWhiteSpace(fp) && File.Exists(fp))
@@ -604,8 +600,7 @@ namespace Client.Services
                     }
                 }
 
-                // Step B: Text (any group @mention names have already been prepended into cleanReply as plain text
-                // so the full message pastes atomically in one Ctrl+V with zero @-popup interference)
+                // Step B: Text (with pixel-verified native @mentions in group + automatic plain-text fallback + paste guard)
                 if (!string.IsNullOrWhiteSpace(cleanReply))
                 {
                     var visRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
@@ -616,19 +611,48 @@ namespace Client.Services
                     await Task.Delay(220 + slowPad, ct);
                     if (CheckEscAborted(out escRes, sw)) return escRes;
 
+                    var fallbackPlainAtNames = new List<string>();
+                    bool hasNativeAtInInput = false;
+                    if (isGroup && atDisplayNames is { Count: > 0 })
+                    {
+                        foreach (string rawAt in atDisplayNames)
+                        {
+                            string atName = (rawAt ?? string.Empty).Trim();
+                            if (string.IsNullOrWhiteSpace(atName)) continue;
+                            if (CheckEscAborted(out escRes, sw)) return escRes;
+
+                            bool inserted = await OcrRpaHelper.TryInsertNativeAtMentionAsync(
+                                session.Hwnd, visRect, effScale, session.InputY,
+                                atName, slowPad, hasNativeAtInInput,
+                                stageLabel: "群内 @ 候选弹窗识别", logTag: "BRIDGE-WX", ct);
+                            if (inserted)
+                            {
+                                hasNativeAtInInput = true;
+                            }
+                            else
+                            {
+                                fallbackPlainAtNames.Add(atName);
+                            }
+                        }
+                    }
+
+                    string textToPaste = fallbackPlainAtNames.Count > 0
+                        ? OcrTextMatcher.PrependAtMentionText(cleanReply, fallbackPlainAtNames)
+                        : cleanReply;
+
                     // Snapshot input box pixels right before pasting (<5ms) starting from the left edge of the right-pane
-                    // composer (~30% width) so even short replies like "@文羽 好的" trigger pixel-diff cleanly
+                    // composer (~30% width) so even short replies like "好的" trigger pixel-diff cleanly
                     byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.30);
 
                     clipScope.MarkTouched();
-                    if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
+                    if (Win32WindowHelper.SetClipboardUnicodeText(textToPaste))
                     {
                         await Task.Delay(75, ct);
                         Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
                     }
                     else
                     {
-                        Win32WindowHelper.SendUnicodeText(cleanReply);
+                        Win32WindowHelper.SendUnicodeText(textToPaste);
                     }
                     await Task.Delay(280 + slowPad, ct);
 
@@ -644,14 +668,14 @@ namespace Client.Services
                         int retryY = visRect.Top + (int)Math.Round(visRect.Height * 0.895);
                         Win32WindowHelper.LeftClickAt(retryX, retryY, session.Hwnd, "重试聚焦微信输入框", skipReactivate: true);
                         await Task.Delay(260 + slowPad, ct);
-                        if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
+                        if (Win32WindowHelper.SetClipboardUnicodeText(textToPaste))
                         {
                             await Task.Delay(80, ct);
                             Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
                         }
                         else
                         {
-                            Win32WindowHelper.SendUnicodeText(cleanReply);
+                            Win32WindowHelper.SendUnicodeText(textToPaste);
                         }
                         await Task.Delay(300 + slowPad, ct);
                     }

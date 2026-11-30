@@ -1,0 +1,317 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using Client.Models;
+
+namespace Client.Services
+{
+    /// <summary>
+    /// Pure, dependency-free OCR text normalization, strict/fuzzy chat title matching,
+    /// same-row OCR box merging, and UI marker helpers shared across Personal WeChat,
+    /// Enterprise WeCom, and outbound routing services.
+    /// </summary>
+    internal static partial class OcrTextMatcher
+    {
+        /// <summary>
+        /// Returns true when <paramref name="raw"/> is an internal WeChat protocol ID
+        /// (wxid_*, *@chatroom, *@im.chatroom, *@stranger) that cannot be searched directly in WeChat's UI.
+        /// </summary>
+        internal static bool IsUnsearchableRawWeChatId(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return true;
+            string t = raw.Trim();
+            return t.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase) ||
+                   t.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase) ||
+                   t.EndsWith("@im.chatroom", StringComparison.OrdinalIgnoreCase) ||
+                   t.EndsWith("@stranger", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool HasTrailingMemberCount(string? raw) =>
+            !string.IsNullOrWhiteSpace(raw) && TrailingMemberCountRegex().IsMatch(raw.Trim());
+
+        internal static bool HasTrailingEllipsis(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string stripped = TrailingMemberCountRegex().Replace(raw.Trim(), string.Empty).Trim();
+            return stripped.EndsWith("...", StringComparison.Ordinal) ||
+                   stripped.EndsWith("…", StringComparison.Ordinal) ||
+                   stripped.EndsWith("..", StringComparison.Ordinal);
+        }
+
+        internal static bool HasWeComBadge(string? raw) =>
+            !string.IsNullOrWhiteSpace(raw) && TrailingWeComBadgeRegex().IsMatch(raw.Trim());
+
+        internal static bool IsSessionTimestamp(string? raw) =>
+            !string.IsNullOrWhiteSpace(raw) && SessionTimestampRegex().IsMatch(raw.Trim());
+
+        internal static bool LooksLikeGroupHeader(string? header, string? expectedTitle) =>
+            !string.IsNullOrWhiteSpace(header) &&
+            TrailingMemberCountRegex().IsMatch(header.Trim()) &&
+            !TrailingMemberCountRegex().IsMatch((expectedTitle ?? string.Empty).Trim());
+
+        internal static bool LooksLikeSessionPreviewLine(string rawText, string targetName)
+        {
+            string t = (rawText ?? string.Empty).Trim();
+            string target = (targetName ?? string.Empty).Trim();
+            if ((t.Contains('：') || t.Contains(':')) && !target.Contains('：') && !target.Contains(':')) return true;
+            if ((t.Contains("[语音]", StringComparison.Ordinal) ||
+                 t.Contains("[图片]", StringComparison.Ordinal) ||
+                 t.Contains("[文件]", StringComparison.Ordinal) ||
+                 t.Contains("[视频]", StringComparison.Ordinal) ||
+                 t.Contains("[动画表情]", StringComparison.Ordinal) ||
+                 t.Contains("我是\"", StringComparison.Ordinal) ||
+                 t.Contains("我是“", StringComparison.Ordinal)) &&
+                !target.Contains('[') && !target.Contains("我是", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (t.StartsWith('@') && !target.StartsWith('@')) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Extracts the remark prefix before parentheses when dropdowns render "备注 (昵称)" or "备注（昵称）".
+        /// </summary>
+        internal static string ExtractRemarkPrefix(string raw)
+        {
+            string clean = (raw ?? string.Empty).Trim();
+            int parenIdx = clean.IndexOfAny(['(', '（']);
+            return parenIdx > 0 ? clean[..parenIdx].Trim() : clean;
+        }
+
+        internal static string NormalizeCorpName(string? raw) =>
+            new string((raw ?? string.Empty).Trim()
+                .Where(c => !char.IsWhiteSpace(c) && c != '✓' && c != '✔')
+                .ToArray())
+            .ToLowerInvariant();
+
+        /// <summary>
+        /// Strips trailing member counts "(6)", WeCom external badges "@某某公司 / 外部 / 企业微信",
+        /// and whitespace/middle-dot characters for canonical title comparison.
+        /// </summary>
+        internal static string NormalizeChatTitle(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            string s = TrailingMemberCountRegex().Replace(raw.Trim(), string.Empty);
+            s = TrailingWeComBadgeRegex().Replace(s, string.Empty);
+            s = TrailingMemberCountRegex().Replace(s.Trim(), string.Empty);
+            var chars = s.Where(c => !char.IsWhiteSpace(c) && c != '\u2005' && c != '·').ToArray();
+            return new string(chars).ToLowerInvariant();
+        }
+
+        /// <summary>
+        /// Normalizes a chat title and strips emojis/punctuation so OCR-dropped emojis (e.g. "🌹热爱生活💻" -> "热爱生活")
+        /// compare identically while preserving every Chinese/Latin/digit character in exact sequence.
+        /// Falls back to <see cref="NormalizeChatTitle"/> if a title consists purely of symbols/emojis.
+        /// </summary>
+        internal static string ExtractTitleCore(string? raw)
+        {
+            string norm = NormalizeChatTitle(raw);
+            if (string.IsNullOrEmpty(norm)) return string.Empty;
+            var sb = new StringBuilder(norm.Length);
+            foreach (var rune in norm.EnumerateRunes())
+            {
+                if (Rune.IsLetterOrDigit(rune))
+                {
+                    sb.Append(rune.ToString());
+                }
+            }
+            return sb.Length > 0 ? sb.ToString() : norm;
+        }
+
+        /// <summary>
+        /// High-precision chat title matcher for WeChat &amp; WeCom header bars, search dropdowns, and session lists:
+        /// - Exact normalized/core match -> 1.00 (handles "测试用群" vs "测试用群 (6)", "🌹热爱生活💻" vs "热爱生活")
+        /// - Truncated long-title prefix ("超长群名称..." vs "超长群名称2026") -> 0.85..0.95
+        /// - Rejects arbitrary substring hits inside chat sentences ("我是测试用群的Apple" vs "测试用群" -> 0.0)
+        /// - Rejects distinct short names missing/adding whole characters ("测试群" vs "测试用群" -> &lt;= 0.45)
+        /// - Tolerates 1 trailing ASCII/icon artifact after pure-CJK names ("文羽o" vs "文羽" -> 0.85)
+        /// - Tolerates minor single-character OCR misreads on equal-length 4+ char titles ("测试用洋" vs "测试用群" -> 0.75).
+        /// </summary>
+        internal static double ComputeStrictChatTitleSimilarity(string targetRaw, string candidateRaw)
+        {
+            string t = ExtractTitleCore(targetRaw);
+            string c = ExtractTitleCore(candidateRaw);
+            if (string.IsNullOrEmpty(t) || string.IsNullOrEmpty(c)) return 0;
+            if (t == c) return 1.0;
+
+            bool candTruncated = HasTrailingEllipsis(candidateRaw);
+            if (candTruncated && c.Length >= 3 && t.StartsWith(c, StringComparison.Ordinal))
+            {
+                return 0.86 + 0.10 * ((double)c.Length / Math.Max(1, t.Length));
+            }
+
+            // Long unnamed / multi-member group titles that WeChat truncates without OCR catching the ellipsis
+            if (t.Length >= 8 && c.Length >= 5 && t.StartsWith(c, StringComparison.Ordinal))
+            {
+                return 0.82 + 0.12 * ((double)c.Length / t.Length);
+            }
+
+            int minLen = Math.Min(t.Length, c.Length);
+            int maxLen = Math.Max(t.Length, c.Length);
+            double lenRatio = (double)minLen / maxLen;
+
+            // Reject chat sentences or wildly different lengths (e.g. "我是测试用群的apple" len 12 vs "测试用群" len 4)
+            if (lenRatio < 0.65) return 0;
+
+            int dist = ComputeLevenshteinDistance(t, c);
+
+            // Short titles (<= 5 chars, e.g. "测试用群" vs "测试群", "Apple" vs "App", "a" vs "ab"):
+            // NEVER let a missing/extra Chinese character pass as a match; allow:
+            // - 1 trailing stray ASCII/icon char after a pure-CJK name (e.g. "文羽o" from adjacent mute/badge icon -> 0.85)
+            // - at most 1 substitution OCR typo on 4..5 char equal-length names (e.g. "测试用洋" vs "测试用群" -> 0.75)
+            if (maxLen <= 5)
+            {
+                if (c.Length == t.Length + 1 &&
+                    c.StartsWith(t, StringComparison.Ordinal) &&
+                    t.Length >= 2 &&
+                    t.All(ch => ch > 127) &&
+                    c[^1] <= 127)
+                {
+                    return 0.85;
+                }
+                if (t.Length != c.Length)
+                {
+                    return Math.Min(0.45, 1.0 - (double)dist / maxLen);
+                }
+                if (maxLen >= 4 && dist == 1)
+                {
+                    return 0.75;
+                }
+                return 0;
+            }
+
+            double editSim = 1.0 - (double)dist / maxLen;
+            if (editSim >= 0.72)
+            {
+                return editSim;
+            }
+
+            return editSim * lenRatio;
+        }
+
+        /// <summary>
+        /// Relaxed substring + character-F1 similarity for secondary UI pickers where labels may be abbreviated
+        /// or appended with metadata (e.g. WeCom enterprise switcher menu, group @mention candidate popups).
+        /// Never use this for final chat header verification — use <see cref="ComputeStrictChatTitleSimilarity"/>.
+        /// </summary>
+        internal static double ComputeFuzzyTokenSimilarity(string targetNorm, string candidateNorm)
+        {
+            if (string.IsNullOrEmpty(targetNorm) || string.IsNullOrEmpty(candidateNorm)) return 0;
+            if (targetNorm == candidateNorm) return 1.0;
+            if (candidateNorm.Contains(targetNorm, StringComparison.Ordinal))
+            {
+                return 0.88 + 0.11 * ((double)targetNorm.Length / candidateNorm.Length);
+            }
+            if (targetNorm.Contains(candidateNorm, StringComparison.Ordinal) && candidateNorm.Length >= 2)
+            {
+                return 0.75 + 0.15 * ((double)candidateNorm.Length / targetNorm.Length);
+            }
+
+            var tSet = new HashSet<char>(targetNorm);
+            var cSet = new HashSet<char>(candidateNorm);
+            int inter = tSet.Count(cSet.Contains);
+            if (inter == 0) return 0;
+            double recall = (double)inter / tSet.Count;
+            double precision = (double)inter / cSet.Count;
+            return 2.0 * recall * precision / (recall + precision);
+        }
+
+        internal static int ComputeLevenshteinDistance(string a, string b)
+        {
+            int n = a.Length;
+            int m = b.Length;
+            if (n == 0) return m;
+            if (m == 0) return n;
+
+            var prev = new int[m + 1];
+            var curr = new int[m + 1];
+            for (int j = 0; j <= m; j++) prev[j] = j;
+
+            for (int i = 1; i <= n; i++)
+            {
+                curr[0] = i;
+                char ac = a[i - 1];
+                for (int j = 1; j <= m; j++)
+                {
+                    int cost = ac == b[j - 1] ? 0 : 1;
+                    int del = prev[j] + 1;
+                    int ins = curr[j - 1] + 1;
+                    int sub = prev[j - 1] + cost;
+                    curr[j] = Math.Min(Math.Min(del, ins), sub);
+                }
+                (prev, curr) = (curr, prev);
+            }
+            return prev[m];
+        }
+
+        /// <summary>
+        /// Merges horizontally adjacent OCR boxes that belong to the same visual text row
+        /// (e.g. "测试用群" + "(6)" or "张三" + "@微信") so header verification evaluates the full title.
+        /// Input boxes should already be ordered by Y then X.
+        /// </summary>
+        internal static List<(string Text, PixelRect Bounds)> MergeSameRowFragments(
+            IReadOnlyList<OcrLineResult> orderedBoxes,
+            double maxHorizontalGap = 32.0)
+        {
+            var merged = new List<(string Text, PixelRect Bounds)>(orderedBoxes.Count);
+            foreach (var box in orderedBoxes)
+            {
+                double boxCy = box.Bounds.Y + box.Bounds.Height * 0.5;
+                int mergeIdx = -1;
+                for (int i = 0; i < merged.Count; i++)
+                {
+                    var cur = merged[i];
+                    double curCy = cur.Bounds.Y + cur.Bounds.Height * 0.5;
+                    double gap = box.Bounds.X - (cur.Bounds.X + cur.Bounds.Width);
+                    if (Math.Abs(boxCy - curCy) <= Math.Max(10.0, cur.Bounds.Height * 0.6) &&
+                        gap >= -8 && gap <= maxHorizontalGap)
+                    {
+                        mergeIdx = i;
+                        break;
+                    }
+                }
+
+                if (mergeIdx >= 0)
+                {
+                    var prev = merged[mergeIdx];
+                    double nx = Math.Min(prev.Bounds.X, box.Bounds.X);
+                    double ny = Math.Min(prev.Bounds.Y, box.Bounds.Y);
+                    double nr = Math.Max(prev.Bounds.X + prev.Bounds.Width, box.Bounds.X + box.Bounds.Width);
+                    double nb = Math.Max(prev.Bounds.Y + prev.Bounds.Height, box.Bounds.Y + box.Bounds.Height);
+                    merged[mergeIdx] = (
+                        $"{prev.Text} {box.Text.Trim()}".Trim(),
+                        new PixelRect(nx, ny, nr - nx, nb - ny));
+                }
+                else
+                {
+                    merged.Add((box.Text.Trim(), box.Bounds));
+                }
+            }
+            return merged;
+        }
+
+        /// <summary>
+        /// Finds the bottom-right「发送」/「Send」button line in a composer-corner OCR capture.
+        /// </summary>
+        internal static OcrLineResult? LocateSendButtonInRoi(OcrRecognitionResult bottomRightOcr)
+        {
+            return bottomRightOcr.Lines
+                .Where(l =>
+                    l.Text.Trim().Equals("发送", StringComparison.Ordinal) ||
+                    l.Text.Trim().Equals("Send", StringComparison.OrdinalIgnoreCase) ||
+                    l.Text.Trim().Contains("发送", StringComparison.Ordinal))
+                .OrderByDescending(l => l.Bounds.Y)
+                .ThenByDescending(l => l.Bounds.X)
+                .FirstOrDefault();
+        }
+
+        [GeneratedRegex(@"\s*[（(\[]\s*\d+\s*[)）\]]?\s*$")]
+        private static partial Regex TrailingMemberCountRegex();
+
+        [GeneratedRegex(@"(\s*@[^\s()（）]{1,24}|\s*(企业微信|外部群?|企微))+$")]
+        private static partial Regex TrailingWeComBadgeRegex();
+
+        [GeneratedRegex(@"^(\d{1,2}[:/]\d{2}|昨天|星期.|刚刚)$")]
+        private static partial Regex SessionTimestampRegex();
+    }
+}

@@ -435,10 +435,7 @@ namespace Client.Services
             UpdateStatus("自动同意好友：正在执行 OCR 检测...");
 
             var cfg = AppServices.Settings.Current;
-            bool prevOverlay = ClickVisualOverlay.IsEnabled;
-            bool prevOcrOverlay = OcrVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay && cfg.AutoAcceptShowClickOverlay;
-            OcrVisualOverlay.IsEnabled = cfg.RpaShowOcrOverlay;
+            using var overlayScope = OcrRpaHelper.RpaOverlayScope.FromSettings(cfg, clickOverlayFactor: cfg.AutoAcceptShowClickOverlay);
             string? savedClipboard = Win32WindowHelper.TryGetClipboardUnicodeText();
             bool touchedClipboard = false;
 
@@ -780,8 +777,6 @@ namespace Client.Services
             }
             finally
             {
-                ClickVisualOverlay.IsEnabled = prevOverlay;
-                OcrVisualOverlay.IsEnabled = prevOcrOverlay;
                 if (touchedClipboard && savedClipboard is not null)
                 {
                     try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
@@ -1620,7 +1615,7 @@ namespace Client.Services
             return (true, string.Join(" · ", actions), touchedClipboard);
         }
 
-        private static async Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureCropAndOcrAsync(
+        private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureCropAndOcrAsync(
             nint hwnd,
             Win32WindowHelper.RECT rawRect,
             double fracX,
@@ -1628,52 +1623,16 @@ namespace Client.Services
             double fracW,
             double fracH,
             string stageLabel,
-            CancellationToken ct)
-        {
-            ClickVisualOverlay.HideImmediately();
-            await Task.Delay(40, ct);
-
-            if (Win32WindowHelper.GetWindowRect(hwnd, out var curRect) && curRect.Width >= 300 && curRect.Height >= 250)
-            {
-                rawRect = curRect;
-            }
-
-            int left = rawRect.Left + (int)Math.Floor(rawRect.Width * fracX);
-            int top = rawRect.Top + (int)Math.Floor(rawRect.Height * fracY);
-            int width = Math.Max(64, (int)Math.Ceiling(rawRect.Width * fracW));
-            int height = Math.Max(48, (int)Math.Ceiling(rawRect.Height * fracH));
-            if (left + width > rawRect.Right) width = Math.Max(64, rawRect.Right - left);
-            if (top + height > rawRect.Bottom) height = Math.Max(48, rawRect.Bottom - top);
-
-            var cropRect = new Win32WindowHelper.RECT
-            {
-                Left = left,
-                Top = top,
-                Right = left + width,
-                Bottom = top + height
-            };
-
-            using var bmp = await Task.Run(
-                () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height),
-                ct);
-            var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
-            OcrVisualOverlay.ShowOcrResult(cropRect, ocr, stageLabel);
-            return (ocr, cropRect);
-        }
+            CancellationToken ct) =>
+            OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, fracX, fracY, fracW, fracH, stageLabel, ct, settleDelayMs: 40);
 
         private static (int ScreenX, int ScreenY) ImageToScreen(
-            Win32WindowHelper.RECT cropRect, OcrRecognitionResult ocr, double imgX, double imgY)
-        {
-            double sxRatio = ocr.ImageWidth > 0 ? (double)cropRect.Width / ocr.ImageWidth : 1.0;
-            double syRatio = ocr.ImageHeight > 0 ? (double)cropRect.Height / ocr.ImageHeight : 1.0;
-            return (
-                cropRect.Left + (int)Math.Round(imgX * sxRatio),
-                cropRect.Top + (int)Math.Round(imgY * syRatio));
-        }
+            Win32WindowHelper.RECT cropRect, OcrRecognitionResult ocr, double imgX, double imgY) =>
+            OcrRpaHelper.ImageToScreen(cropRect, ocr, imgX, imgY);
 
         private static (int ScreenX, int ScreenY) ImageCenterToScreen(
             Win32WindowHelper.RECT cropRect, OcrRecognitionResult ocr, PixelRect bounds) =>
-            ImageToScreen(cropRect, ocr, bounds.X + bounds.Width * 0.5, bounds.Y + bounds.Height * 0.5);
+            OcrRpaHelper.ImageCenterToScreen(cropRect, ocr, bounds);
 
         private static List<string> ParseKeywords(string? raw)
         {

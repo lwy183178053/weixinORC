@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text.RegularExpressions;
 using Client.Models;
 
 namespace Client.Services
@@ -9,10 +8,10 @@ namespace Client.Services
     /// Calibrated to actual WXWork UI geometry:
     /// - Left rail (~56px): 消息 tab + bottom-left「我的企业」multi-enterprise switcher popup
     /// - Top-left search box (Ctrl+F with OCR click fallback) + dropdown (cropped past left rail to avoid nav labels)
-    /// - Private &amp; group chats, OCR-verified group @mentions, image/video/file delivery via CF_HDROP paste,
-    ///   top-bar title verification, and post-send message.db WAL delivery confirmation.
+    /// - Private &amp; group chats, shared strict title verification (same-row merging + group/private polarity + full-window escalation),
+    ///   OCR-verified group @mentions, image/video/file delivery via CF_HDROP paste, and post-send message.db WAL confirmation.
     /// </summary>
-    public sealed partial class WeComAutoReplyExecutor
+    public sealed class WeComAutoReplyExecutor
     {
         // Hard bottom-of-dropdown stop markers: never treat「应用提醒 / 机器人 / 功能」as stop markers
         // because WeCom contacts/apps like「我的客服」appear directly under「应用提醒」!
@@ -222,29 +221,19 @@ namespace Client.Services
             var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
             if (!deskStatus.IsInteractive) return (false, deskStatus.Message);
 
-            int slowPad = AppServices.Settings.Current.RpaSlowStableMode ? 220 : 0;
+            var cfg = AppServices.Settings.Current;
+            int slowPad = cfg.RpaSlowStableMode ? 220 : 0;
             var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeComWindowReadyAsync(slowPad, ct);
             if (!readyOk) return (false, readyErr);
 
-            bool prevOverlay = ClickVisualOverlay.IsEnabled;
-            bool prevOcrOverlay = OcrVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = AppServices.Settings.Current.RpaShowClickOverlay;
-            OcrVisualOverlay.IsEnabled = AppServices.Settings.Current.RpaShowOcrOverlay;
-            try
-            {
-                var (ok, msg, _, _, _) = await SwitchEnterpriseInWindowAsync(hwnd, rawRect, scale, cleanCorp, slowPad, ct);
-                return (ok, msg);
-            }
-            finally
-            {
-                ClickVisualOverlay.IsEnabled = prevOverlay;
-                OcrVisualOverlay.IsEnabled = prevOcrOverlay;
-            }
+            using var overlayScope = OcrRpaHelper.RpaOverlayScope.FromSettings(cfg);
+            var (ok, msg, _, _, _) = await SwitchEnterpriseInWindowAsync(hwnd, rawRect, scale, cleanCorp, slowPad, ct);
+            return (ok, msg);
         }
 
         /// <summary>
         /// Brings WXWork to foreground, switches enterprise if needed, locates and opens the target
-        /// contact or group conversation (parity with personal WeChat's OpenChatInWeChatAsync).
+        /// contact or group conversation (parity with personal WeChat's OpenChatSessionInWeChatAsync).
         /// </summary>
         public async Task<(bool Success, string Message)> OpenConversationAsync(
             string searchKey,
@@ -263,12 +252,8 @@ namespace Client.Services
 
             var cfg = AppServices.Settings.Current;
             int slowPad = cfg.RpaSlowStableMode ? 220 : 0;
-            bool prevOverlay = ClickVisualOverlay.IsEnabled;
-            bool prevOcrOverlay = OcrVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay;
-            OcrVisualOverlay.IsEnabled = cfg.RpaShowOcrOverlay;
-            string? savedClipboard = cfg.RpaRestoreClipboardAfterSend ? Win32WindowHelper.TryGetClipboardUnicodeText() : null;
-            bool touchedClipboard = false;
+            using var overlayScope = OcrRpaHelper.RpaOverlayScope.FromSettings(cfg);
+            using var clipScope = new OcrRpaHelper.ClipboardBackupScope(cfg.RpaRestoreClipboardAfterSend);
 
             try
             {
@@ -277,7 +262,7 @@ namespace Client.Services
 
                 var (ok, err, usedClip, _, _, _) = await NavigateToConversationAsync(
                     hwnd, rawRect, scale, cleanKey, cleanTitle, isGroup, targetCorpName, slowPad, ct);
-                touchedClipboard = usedClip;
+                if (usedClip) clipScope.MarkTouched();
 
                 return ok
                     ? (true, $"已在企业微信打开「{cleanTitle}」。")
@@ -291,15 +276,6 @@ namespace Client.Services
             {
                 AppServices.Logs.Error("WECOM-RPA", $"打开企微会话异常：{ex.Message}");
                 return (false, $"打开企微会话异常：{ex.Message}");
-            }
-            finally
-            {
-                ClickVisualOverlay.IsEnabled = prevOverlay;
-                OcrVisualOverlay.IsEnabled = prevOcrOverlay;
-                if (touchedClipboard && cfg.RpaRestoreClipboardAfterSend && savedClipboard is not null)
-                {
-                    try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
-                }
             }
         }
 
@@ -344,14 +320,8 @@ namespace Client.Services
 
             var cfg = AppServices.Settings.Current;
             int slowPad = cfg.RpaSlowStableMode ? 240 : 0;
-            bool prevOverlay = ClickVisualOverlay.IsEnabled;
-            bool prevOcrOverlay = OcrVisualOverlay.IsEnabled;
-            ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay;
-            OcrVisualOverlay.IsEnabled = cfg.RpaShowOcrOverlay;
-            string? savedClipboard = cfg.RpaRestoreClipboardAfterSend
-                ? Win32WindowHelper.TryGetClipboardUnicodeText()
-                : null;
-            bool touchedClipboard = false;
+            using var overlayScope = OcrRpaHelper.RpaOverlayScope.FromSettings(cfg);
+            using var clipScope = new OcrRpaHelper.ClipboardBackupScope(cfg.RpaRestoreClipboardAfterSend);
 
             try
             {
@@ -367,7 +337,7 @@ namespace Client.Services
                 hwnd = liveHwnd;
                 rawRect = liveRect;
                 scale = liveScale;
-                if (navClip) touchedClipboard = true;
+                if (navClip) clipScope.MarkTouched();
                 if (!navOk)
                 {
                     return (false, false, navErr);
@@ -395,7 +365,7 @@ namespace Client.Services
                 {
                     foreach (string fp in allFiles)
                     {
-                        touchedClipboard = true;
+                        clipScope.MarkTouched();
                         if (!Win32WindowHelper.SetClipboardFileDropList(fp))
                         {
                             return (false, false, $"将文件写入剪贴板失败：{fp}");
@@ -426,14 +396,16 @@ namespace Client.Services
                         {
                             string atName = (rawAt ?? string.Empty).Trim();
                             if (string.IsNullOrWhiteSpace(atName)) continue;
-                            await TypeVerifiedWeComAtMentionAsync(hwnd, rawRect, inputX, inputY, atName, slowPad, ct);
+                            await OcrRpaHelper.TypeVerifiedAtMentionAsync(
+                                hwnd, rawRect, inputX, inputY, atName, slowPad,
+                                minLeftFraction: 0.25, stageLabel: "企微群 @ 候选弹窗识别", logTag: "WECOM-RPA", ct);
                         }
                     }
 
                     // Snapshot input box pixels right before pasting (<5ms) so we can verify text actually entered
                     byte[]? beforeInputPixels = TryCaptureWeComInputStrip(rawRect, inputY, scale);
 
-                    touchedClipboard = true;
+                    clipScope.MarkTouched();
                     if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
                     {
                         await Task.Delay(80, ct);
@@ -514,15 +486,6 @@ namespace Client.Services
                 AppServices.Logs.Error("WECOM-RPA", $"企微发送异常：{ex.Message}");
                 return (false, false, $"企业微信发送异常：{ex.Message}");
             }
-            finally
-            {
-                ClickVisualOverlay.IsEnabled = prevOverlay;
-                OcrVisualOverlay.IsEnabled = prevOcrOverlay;
-                if (touchedClipboard && cfg.RpaRestoreClipboardAfterSend && savedClipboard is not null)
-                {
-                    try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
-                }
-            }
         }
 
         // =========================================================================
@@ -548,7 +511,7 @@ namespace Client.Services
             // Step 1: Fast Top-Bar check FIRST — if WXWork is ALREADY open on the target chat (even in multi-corp mode!),
             // skip enterprise switching & searching completely!
             bool clickedMsgTab = false;
-            var topCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.15, "企微顶部快检", ct);
+            var topCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.16, "企微顶部快检", ct);
             if (topCap is not null)
             {
                 if (LooksLikeWeComSecurityVerifyScreen(topCap.Value.Ocr))
@@ -556,7 +519,7 @@ namespace Client.Services
                     return (false, "检测到企业微信安全验证界面，请先在手机端完成扫码验证后再试。", false, hwnd, rawRect, scale);
                 }
 
-                var (alreadyIn, header) = VerifyWeComTitle(topCap.Value.Ocr, cleanTitle);
+                var (alreadyIn, header) = VerifyWeComTitle(topCap.Value.Ocr, cleanTitle, isGroup);
                 if (alreadyIn)
                 {
                     AppServices.Logs.Info("WECOM-RPA", $"企微免搜索直达：当前会话已是「{header}」。");
@@ -602,8 +565,8 @@ namespace Client.Services
                 else
                 {
                     // Re-check if switching enterprise landed directly on the target chat
-                    var afterSwitchTop = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.15, "切企后顶部快检", ct);
-                    if (afterSwitchTop is not null && VerifyWeComTitle(afterSwitchTop.Value.Ocr, cleanTitle).Ok)
+                    var afterSwitchTop = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.16, "切企后顶部快检", ct);
+                    if (afterSwitchTop is not null && VerifyWeComTitle(afterSwitchTop.Value.Ocr, cleanTitle, isGroup).Ok)
                     {
                         return (true, string.Empty, false, hwnd, rawRect, scale);
                     }
@@ -686,7 +649,7 @@ namespace Client.Services
                                      l.Text.Contains("加入企业", StringComparison.Ordinal));
             double maxY = footerLine is not null ? footerLine.Bounds.Y - 6 : ocr.ImageHeight * 0.94;
 
-            string normTarget = NormalizeCorpName(targetCorpName);
+            string normTarget = OcrTextMatcher.NormalizeCorpName(targetCorpName);
             OcrLineResult? best = null;
             double bestScore = 0;
 
@@ -699,7 +662,7 @@ namespace Client.Services
                 // Skip unread badge digits (e.g., "12", "15", "2")
                 if (txt.All(char.IsDigit)) continue;
 
-                double score = ComputeSimilarity(normTarget, NormalizeCorpName(txt));
+                double score = OcrTextMatcher.ComputeFuzzyTokenSimilarity(normTarget, OcrTextMatcher.NormalizeCorpName(txt));
                 if (score > bestScore)
                 {
                     bestScore = score;
@@ -714,10 +677,7 @@ namespace Client.Services
                 return (false, $"企业列表中未找到「{targetCorpName}」。", hwnd, rawRect, scale);
             }
 
-            var (cx, cyScreen) = ImageToScreen(
-                cropRect, ocr,
-                best.Bounds.X + best.Bounds.Width * 0.5,
-                best.Bounds.Y + best.Bounds.Height * 0.5);
+            var (cx, cyScreen) = OcrRpaHelper.ImageCenterToScreen(cropRect, ocr, best.Bounds);
             Win32WindowHelper.LeftClickAt(cx, cyScreen, hwnd, $"切换企业「{best.Text.Trim()}」", skipReactivate: true);
             await Task.Delay(1050 + slowPad, ct);
 
@@ -746,10 +706,7 @@ namespace Client.Services
                     .FirstOrDefault(l => l.Text.Trim().Equals("消息", StringComparison.Ordinal));
                 if (msgLine is not null)
                 {
-                    var (mx, my) = ImageToScreen(
-                        railCap.Value.CropRect, railCap.Value.Ocr,
-                        msgLine.Bounds.X + msgLine.Bounds.Width * 0.5,
-                        msgLine.Bounds.Y + msgLine.Bounds.Height * 0.5);
+                    var (mx, my) = OcrRpaHelper.ImageCenterToScreen(railCap.Value.CropRect, railCap.Value.Ocr, msgLine.Bounds);
                     Win32WindowHelper.LeftClickAt(mx, my, hwnd, "点击企微「消息」页签", skipReactivate: true);
                     await Task.Delay(180 + slowPad / 2, ct);
                     return;
@@ -843,35 +800,58 @@ namespace Client.Services
 
                 if (matchedLine is not null && matchedOcr is not null)
                 {
-                    var (cx, cy) = ImageToScreen(
-                        matchedRect, matchedOcr,
-                        matchedLine.Bounds.X + matchedLine.Bounds.Width * 0.5,
-                        matchedLine.Bounds.Y + matchedLine.Bounds.Height * 0.5);
+                    var (cx, cy) = OcrRpaHelper.ImageCenterToScreen(matchedRect, matchedOcr, matchedLine.Bounds);
                     Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"点击企微目标「{cleanTitle}」", skipReactivate: true);
                     await Task.Delay(320 + slowPad, ct);
 
-                    var verify = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.15, "企微核验标题", ct);
-                    if (verify is not null)
+                    var (verified, detected) = await VerifyWeComHeaderWithEscalationAsync(hwnd, rawRect, cleanTitle, isGroup, "企微核验标题", ct);
+                    if (verified)
                     {
-                        var (okTitle, detected) = VerifyWeComTitle(verify.Value.Ocr, cleanTitle);
-                        if (okTitle)
-                        {
-                            AppServices.Logs.Success("WECOM-RPA", $"企微已切换到目标会话「{detected}」。");
-                            return (true, touchedClipboard);
-                        }
+                        AppServices.Logs.Success("WECOM-RPA", $"企微已切换到目标会话「{detected}」。");
+                        return (true, touchedClipboard);
                     }
 
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
                     await Task.Delay(300 + slowPad, ct);
-                    var verify2 = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.15, "企微二次核验", ct);
-                    if (verify2 is not null && VerifyWeComTitle(verify2.Value.Ocr, cleanTitle).Ok)
+                    var (verified2, detected2) = await VerifyWeComHeaderWithEscalationAsync(hwnd, rawRect, cleanTitle, isGroup, "企微二次核验", ct);
+                    if (verified2)
                     {
+                        AppServices.Logs.Success("WECOM-RPA", $"企微已切换到目标会话「{detected2}」。");
                         return (true, touchedClipboard);
                     }
                 }
             }
 
             return (false, touchedClipboard);
+        }
+
+        private static async Task<(bool Ok, string Detected)> VerifyWeComHeaderWithEscalationAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            string expectedTitle,
+            bool isGroup,
+            string stageLabel,
+            CancellationToken ct)
+        {
+            var verify = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.16, stageLabel, ct);
+            if (verify is not null)
+            {
+                var (ok, header) = VerifyWeComTitle(verify.Value.Ocr, expectedTitle, isGroup);
+                if (ok) return (true, header);
+
+                // Auto-escalate once to whole-window global OCR if the cropped strip couldn't read any header
+                // (e.g., user dragged WeCom's left sidebar narrower/wider than default)
+                if (header.Contains("未识别", StringComparison.Ordinal))
+                {
+                    var fullCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.0, 0.0, 1.0, 1.0, "企微整窗全局核验", ct);
+                    if (fullCap is not null)
+                    {
+                        return VerifyWeComTitle(fullCap.Value.Ocr, expectedTitle, isGroup, isFullWindow: true);
+                    }
+                }
+                return (false, header);
+            }
+            return (false, "(未识别到标题)");
         }
 
         private static async Task TryClickWeComSearchBoxAsync(
@@ -886,10 +866,7 @@ namespace Client.Services
                 var line = cap.Value.Ocr.Lines.FirstOrDefault(l => l.Text.Contains("搜索", StringComparison.Ordinal));
                 if (line is not null)
                 {
-                    var (sx, sy) = ImageToScreen(
-                        cap.Value.CropRect, cap.Value.Ocr,
-                        line.Bounds.X + line.Bounds.Width * 0.5,
-                        line.Bounds.Y + line.Bounds.Height * 0.5);
+                    var (sx, sy) = OcrRpaHelper.ImageCenterToScreen(cap.Value.CropRect, cap.Value.Ocr, line.Bounds);
                     Win32WindowHelper.LeftClickAt(sx, sy, hwnd, "点击企微搜索框", skipReactivate: true);
                     return;
                 }
@@ -901,7 +878,7 @@ namespace Client.Services
             Win32WindowHelper.LeftClickAt(fallbackX, fallbackY, hwnd, "点击企微搜索框(坐标)", skipReactivate: true);
         }
 
-        private static async Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureCropAndOcrAsync(
+        private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureCropAndOcrAsync(
             nint hwnd,
             Win32WindowHelper.RECT rawRect,
             double fx,
@@ -909,27 +886,8 @@ namespace Client.Services
             double fw,
             double fh,
             string label,
-            CancellationToken ct)
-        {
-            ClickVisualOverlay.HideImmediately();
-            await Task.Delay(35, ct);
-            if (Win32WindowHelper.GetWindowRect(hwnd, out var cur) && cur.Width >= 320 && cur.Height >= 250)
-            {
-                rawRect = cur;
-            }
-            int left = rawRect.Left + (int)Math.Floor(rawRect.Width * fx);
-            int top = rawRect.Top + (int)Math.Floor(rawRect.Height * fy);
-            int width = Math.Max(64, (int)Math.Ceiling(rawRect.Width * fw));
-            int height = Math.Max(48, (int)Math.Ceiling(rawRect.Height * fh));
-            if (left + width > rawRect.Right) width = Math.Max(64, rawRect.Right - left);
-            if (top + height > rawRect.Bottom) height = Math.Max(48, rawRect.Bottom - top);
-
-            var rect = new Win32WindowHelper.RECT { Left = left, Top = top, Right = left + width, Bottom = top + height };
-            using var bmp = await Task.Run(() => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height), ct);
-            var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
-            OcrVisualOverlay.ShowOcrResult(rect, ocr, label);
-            return (ocr, rect);
-        }
+            CancellationToken ct) =>
+            OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, fx, fy, fw, fh, label, ct, settleDelayMs: 35);
 
         private static OcrLineResult? LocateTargetInWeComDropdown(
             OcrRecognitionResult ocr,
@@ -967,9 +925,6 @@ namespace Client.Services
                 : null;
             double prefBottom = nextSectionAfterPref is not null ? nextSectionAfterPref.Bounds.Y - 4 : maxAllowedY;
 
-            string normTitle = NormalizeTitle(expectedTitle);
-            string normKey = NormalizeTitle(searchKey);
-
             OcrLineResult? bestLine = null;
             double bestWeightedScore = 0;
 
@@ -985,10 +940,17 @@ namespace Client.Services
                 if (DropdownSectionLabels.Any(s => t.Equals(s, StringComparison.Ordinal))) continue;
                 if (DropdownStopHeaders.Any(h => t.Contains(h, StringComparison.Ordinal))) continue;
                 if (t.StartsWith("包含:", StringComparison.Ordinal) || t.StartsWith("包含：", StringComparison.Ordinal)) continue;
+                if (!isGroup && OcrTextMatcher.LooksLikeGroupHeader(t, expectedTitle)) continue;
 
-                string norm = NormalizeTitle(t);
-                double baseScore = Math.Max(ComputeSimilarity(normTitle, norm), ComputeSimilarity(normKey, norm));
-                if (baseScore < 0.52) continue;
+                string remarkPrefix = OcrTextMatcher.ExtractRemarkPrefix(t);
+                double sTitle = Math.Max(
+                    OcrTextMatcher.ComputeStrictChatTitleSimilarity(expectedTitle, t),
+                    OcrTextMatcher.ComputeStrictChatTitleSimilarity(expectedTitle, remarkPrefix));
+                double sKey = Math.Max(
+                    OcrTextMatcher.ComputeStrictChatTitleSimilarity(searchKey, t),
+                    OcrTextMatcher.ComputeStrictChatTitleSimilarity(searchKey, remarkPrefix));
+                double baseScore = Math.Max(sTitle, sKey);
+                if (baseScore < 0.70) continue;
 
                 bool inPreferred = prefHeader is not null && cy >= prefTop && cy <= prefBottom;
                 // Prefer results inside the dropdown popup (upper half) and preferred section
@@ -1003,25 +965,42 @@ namespace Client.Services
             return bestLine;
         }
 
-        private static (bool Ok, string Header) VerifyWeComTitle(OcrRecognitionResult topOcr, string expectedTitle)
+        private static (bool Ok, string Header) VerifyWeComTitle(
+            OcrRecognitionResult topOcr,
+            string expectedTitle,
+            bool isGroup,
+            bool isFullWindow = false)
         {
+            double minX = isFullWindow ? topOcr.ImageWidth * 0.24 : 0;
             double maxX = topOcr.ImageWidth * 0.88;
-            double maxY = topOcr.ImageHeight * 0.74;
-            double bestScore = 0;
-            string bestHeader = string.Empty;
-            var candidates = topOcr.Lines
-                .Where(l => l.Bounds.X <= maxX && (l.Bounds.Y + l.Bounds.Height * 0.5) <= maxY)
+            double maxY = isFullWindow ? topOcr.ImageHeight * 0.14 : topOcr.ImageHeight * 0.74;
+
+            var rawCandidates = topOcr.Lines
+                .Where(l =>
+                    l.Bounds.X >= minX &&
+                    l.Bounds.X <= maxX &&
+                    (l.Bounds.Y + l.Bounds.Height * 0.5) <= maxY &&
+                    !string.IsNullOrWhiteSpace(l.Text))
                 .OrderBy(l => l.Bounds.Y)
                 .ThenBy(l => l.Bounds.X)
                 .ToList();
 
-            foreach (var line in candidates)
+            var candidates = OcrTextMatcher.MergeSameRowFragments(rawCandidates);
+
+            double bestScore = 0;
+            string bestHeader = string.Empty;
+            foreach (var cand in candidates)
             {
-                double s = WeChatAutoReplyExecutor.ComputeStrictChatTitleSimilarity(expectedTitle, line.Text);
+                if (!isGroup && OcrTextMatcher.LooksLikeGroupHeader(cand.Text, expectedTitle))
+                {
+                    continue;
+                }
+
+                double s = OcrTextMatcher.ComputeStrictChatTitleSimilarity(expectedTitle, cand.Text);
                 if (s > bestScore)
                 {
                     bestScore = s;
-                    bestHeader = line.Text.Trim();
+                    bestHeader = cand.Text;
                 }
             }
 
@@ -1031,7 +1010,7 @@ namespace Client.Services
             }
 
             string fallback = candidates.Count > 0
-                ? string.Join(" / ", candidates.Take(2).Select(l => l.Text.Trim()))
+                ? string.Join(" / ", candidates.Take(2).Select(c => c.Text))
                 : "(未识别到标题)";
             return (false, fallback);
         }
@@ -1092,20 +1071,11 @@ namespace Client.Services
             if (cap is not null)
             {
                 var (ocr, cropRect) = cap.Value;
-                var sendLine = ocr.Lines
-                    .Where(l => l.Text.Trim().Equals("发送", StringComparison.Ordinal) ||
-                                l.Text.Trim().Equals("Send", StringComparison.OrdinalIgnoreCase) ||
-                                l.Text.Trim().Contains("发送", StringComparison.Ordinal))
-                    .OrderByDescending(l => l.Bounds.Y)
-                    .ThenByDescending(l => l.Bounds.X)
-                    .FirstOrDefault();
+                var sendLine = OcrTextMatcher.LocateSendButtonInRoi(ocr);
 
                 if (sendLine is not null)
                 {
-                    var (sx, sy) = ImageToScreen(
-                        cropRect, ocr,
-                        sendLine.Bounds.X + sendLine.Bounds.Width * 0.5,
-                        sendLine.Bounds.Y + sendLine.Bounds.Height * 0.5);
+                    var (sx, sy) = OcrRpaHelper.ImageCenterToScreen(cropRect, ocr, sendLine.Bounds);
 
                     // Target squarely inside WXWork 5.x's white text input box (below the icon toolbar, above the Send row)
                     int ix = (int)Math.Round(Math.Clamp(
@@ -1125,146 +1095,5 @@ namespace Client.Services
                 rawRect.Top + (int)Math.Round(rawRect.Height * 0.88),
                 0, 0, false);
         }
-
-        private static (int ScreenX, int ScreenY) ImageToScreen(
-            Win32WindowHelper.RECT cropRect,
-            OcrRecognitionResult ocr,
-            double imgX,
-            double imgY)
-        {
-            double sxRatio = ocr.ImageWidth > 0 ? (double)cropRect.Width / ocr.ImageWidth : 1.0;
-            double syRatio = ocr.ImageHeight > 0 ? (double)cropRect.Height / ocr.ImageHeight : 1.0;
-            return (
-                cropRect.Left + (int)Math.Round(imgX * sxRatio),
-                cropRect.Top + (int)Math.Round(imgY * syRatio));
-        }
-
-        private async Task TypeVerifiedWeComAtMentionAsync(
-            nint hwnd,
-            Win32WindowHelper.RECT rawRect,
-            int inputX,
-            int inputY,
-            string rawAtName,
-            int slowPad,
-            CancellationToken ct)
-        {
-            string targetLabel = rawAtName.Equals("notify@all", StringComparison.OrdinalIgnoreCase)
-                ? "所有人"
-                : rawAtName.Trim();
-            if (string.IsNullOrWhiteSpace(targetLabel)) return;
-
-            Win32WindowHelper.SendUnicodeText("@");
-            await Task.Delay(180 + slowPad / 2, ct);
-            Win32WindowHelper.SendUnicodeText(targetLabel);
-            await Task.Delay(260 + slowPad / 2, ct);
-
-            int roiLeft = Math.Max(rawRect.Left + (int)Math.Round(rawRect.Width * 0.25), inputX - 180);
-            int roiTop = Math.Max(rawRect.Top + 56, inputY - 310);
-            int roiRight = Math.Min(rawRect.Right - 16, roiLeft + 440);
-            int roiBottom = Math.Min(rawRect.Bottom - 20, inputY + 14);
-
-            bool clickedPopup = false;
-            if (roiRight - roiLeft >= 80 && roiBottom - roiTop >= 60)
-            {
-                var popupRect = new Win32WindowHelper.RECT
-                {
-                    Left = roiLeft,
-                    Top = roiTop,
-                    Right = roiRight,
-                    Bottom = roiBottom
-                };
-                try
-                {
-                    using var bmp = await Task.Run(
-                        () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(popupRect.Left, popupRect.Top, popupRect.Width, popupRect.Height),
-                        ct);
-                    var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
-                    OcrVisualOverlay.ShowOcrResult(popupRect, ocr, "企微群 @ 候选弹窗识别");
-                    if (ocr.Lines.Count > 0)
-                    {
-                        string targetNorm = NormalizeTitle(targetLabel);
-                        OcrLineResult? best = null;
-                        double bestScore = 0;
-                        double cutoffY = ocr.ImageHeight * 0.84;
-
-                        foreach (var line in ocr.Lines)
-                        {
-                            double cyImg = line.Bounds.Y + line.Bounds.Height * 0.5;
-                            if (cyImg >= cutoffY) continue;
-                            string t = line.Text.Trim();
-                            if (string.IsNullOrWhiteSpace(t) || t.StartsWith('@')) continue;
-
-                            double score = ComputeSimilarity(targetNorm, NormalizeTitle(t));
-                            if (score > bestScore)
-                            {
-                                bestScore = score;
-                                best = line;
-                            }
-                        }
-
-                        if (best is not null && bestScore >= 0.55)
-                        {
-                            var (cx, cy) = ImageToScreen(
-                                popupRect, ocr,
-                                best.Bounds.X + best.Bounds.Width * 0.5,
-                                best.Bounds.Y + best.Bounds.Height * 0.5);
-                            Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"点击企微@候选「{best.Text.Trim()}」", skipReactivate: true);
-                            clickedPopup = true;
-                            AppServices.Logs.Success("WECOM-RPA",
-                                $"企微群 @ 弹窗 OCR 命中「{best.Text.Trim()}」（目标=「{targetLabel}」，匹配分={bestScore:F2}）。");
-                            await Task.Delay(140 + slowPad / 2, ct);
-                        }
-                    }
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex)
-                {
-                    AppServices.Logs.Warn("WECOM-RPA", $"企微 @ 弹窗 OCR 异常，回退回车：{ex.Message}");
-                }
-            }
-
-            if (!clickedPopup)
-            {
-                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                AppServices.Logs.Info("WECOM-RPA", $"企微群 @「{targetLabel}」已回车确认。");
-                await Task.Delay(120 + slowPad / 2, ct);
-            }
-        }
-
-        private static string NormalizeCorpName(string raw) =>
-            new string((raw ?? string.Empty).Trim().Where(c => !char.IsWhiteSpace(c) && c != '✓' && c != '✔').ToArray()).ToLowerInvariant();
-
-        private static string NormalizeTitle(string raw)
-        {
-            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
-            string s = TrailingCountRegex().Replace(raw.Trim(), string.Empty);
-            s = TrailingWeComTagRegex().Replace(s, string.Empty);
-            s = TrailingCountRegex().Replace(s.Trim(), string.Empty);
-            return new string(s.Where(c => !char.IsWhiteSpace(c) && c != '\u2005' && c != '·').ToArray()).ToLowerInvariant();
-        }
-
-        private static double ComputeSimilarity(string targetNorm, string candidateNorm)
-        {
-            if (string.IsNullOrEmpty(targetNorm) || string.IsNullOrEmpty(candidateNorm)) return 0;
-            if (targetNorm == candidateNorm) return 1.0;
-            if (candidateNorm.Contains(targetNorm, StringComparison.Ordinal))
-                return 0.88 + 0.11 * ((double)targetNorm.Length / candidateNorm.Length);
-            if (targetNorm.Contains(candidateNorm, StringComparison.Ordinal) && candidateNorm.Length >= 2)
-                return 0.75 + 0.15 * ((double)candidateNorm.Length / targetNorm.Length);
-
-            var tSet = new HashSet<char>(targetNorm);
-            var cSet = new HashSet<char>(candidateNorm);
-            int inter = tSet.Count(cSet.Contains);
-            if (inter == 0) return 0;
-            double recall = (double)inter / tSet.Count;
-            double precision = (double)inter / cSet.Count;
-            return 2.0 * recall * precision / (recall + precision);
-        }
-
-        [GeneratedRegex(@"\s*[（(]\s*\d+\s*[)）]\s*$")]
-        private static partial Regex TrailingCountRegex();
-
-        [GeneratedRegex(@"(\s*@[^\s()（）]{1,24}|\s*外部)+$")]
-        private static partial Regex TrailingWeComTagRegex();
     }
 }

@@ -457,15 +457,7 @@ namespace Client.Services
             }
             else
             {
-                static bool IsRawUnsearchableId(string? val)
-                {
-                    if (string.IsNullOrWhiteSpace(val)) return true;
-                    string t = val.Trim();
-                    return t.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase) ||
-                           t.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase) ||
-                           t.EndsWith("@im.chatroom", StringComparison.OrdinalIgnoreCase) ||
-                           t.EndsWith("@stranger", StringComparison.OrdinalIgnoreCase);
-                }
+                static bool IsRawUnsearchableId(string? val) => OcrTextMatcher.IsUnsearchableRawWeChatId(val);
 
                 static (string Name, string Alias) ResolveContactFromReaderAndCache(WeChat4Reader? r, string targetId)
                 {

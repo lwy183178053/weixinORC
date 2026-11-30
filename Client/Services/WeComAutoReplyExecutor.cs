@@ -1006,13 +1006,18 @@ namespace Client.Services
         private static (bool Ok, string Header) VerifyWeComTitle(OcrRecognitionResult topOcr, string expectedTitle)
         {
             double maxX = topOcr.ImageWidth * 0.88;
-            string targetNorm = NormalizeTitle(expectedTitle);
+            double maxY = topOcr.ImageHeight * 0.74;
             double bestScore = 0;
             string bestHeader = string.Empty;
+            var candidates = topOcr.Lines
+                .Where(l => l.Bounds.X <= maxX && (l.Bounds.Y + l.Bounds.Height * 0.5) <= maxY)
+                .OrderBy(l => l.Bounds.Y)
+                .ThenBy(l => l.Bounds.X)
+                .ToList();
 
-            foreach (var line in topOcr.Lines.Where(l => l.Bounds.X <= maxX))
+            foreach (var line in candidates)
             {
-                double s = ComputeSimilarity(targetNorm, NormalizeTitle(line.Text));
+                double s = WeChatAutoReplyExecutor.ComputeStrictChatTitleSimilarity(expectedTitle, line.Text);
                 if (s > bestScore)
                 {
                     bestScore = s;
@@ -1020,7 +1025,15 @@ namespace Client.Services
                 }
             }
 
-            return (bestScore >= 0.58, bestHeader);
+            if (bestScore >= 0.72)
+            {
+                return (true, bestHeader);
+            }
+
+            string fallback = candidates.Count > 0
+                ? string.Join(" / ", candidates.Take(2).Select(l => l.Text.Trim()))
+                : "(未识别到标题)";
+            return (false, fallback);
         }
 
         private static byte[]? TryCaptureWeComInputStrip(Win32WindowHelper.RECT rawRect, int inputY, double scale)

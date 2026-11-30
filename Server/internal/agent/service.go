@@ -107,27 +107,8 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 	if !cfg.Enabled {
 		return
 	}
-	if strings.EqualFold(sess.Platform, "wechat") && !cfg.ReplyWeChat {
-		return
-	}
-	if strings.EqualFold(sess.Platform, "wechat_work") && !cfg.ReplyWeCom {
-		return
-	}
 
-	isGroup := strings.EqualFold(msg.TargetType, "group")
-	if isGroup && !cfg.ReplyGroupChat {
-		return
-	}
-	if !isGroup && !cfg.ReplyDirectChat {
-		return
-	}
-
-	if isGroup && cfg.GroupRequireMention && !matchesGroupMention(msg, sess, cfg.ExtraTriggerNames) {
-		return
-	}
-
-	// Sensitive keyword blocklist check
-	if hit := findBlockedKeyword(msg.Content, cfg.BlockedKeywords); hit != "" {
+	recordSkip := func(sourceMode, detail string) {
 		s.store.AddAgentLog(model.AgentExecutionRecord{
 			ID:              "ag_" + store.RandomHex(4),
 			Time:            time.Now().Format("15:04:05"),
@@ -137,11 +118,40 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 			ExternalID:      msg.ExternalID,
 			ContactName:     store.FirstNonEmpty(msg.ContactName, msg.ExternalID),
 			TriggerMessage:  msg.Content,
-			SourceMode:      "敏感词拦截",
+			SourceMode:      sourceMode,
 			MediaSummary:    "-",
 			Status:          "skipped",
-			Detail:          fmt.Sprintf("命中黑名单关键词「%s」，已转人工处理", hit),
+			Detail:          detail,
 		})
+	}
+
+	if strings.EqualFold(sess.Platform, "wechat") && !cfg.ReplyWeChat {
+		recordSkip("规则跳过", "未在「Agent 配置 → 触发与话术」中勾选「个人微信」")
+		return
+	}
+	if strings.EqualFold(sess.Platform, "wechat_work") && !cfg.ReplyWeCom {
+		recordSkip("规则跳过", "未在「Agent 配置 → 触发与话术」中勾选「企业微信」")
+		return
+	}
+
+	isGroup := strings.EqualFold(msg.TargetType, "group")
+	if isGroup && !cfg.ReplyGroupChat {
+		recordSkip("规则跳过", "未在「Agent 配置 → 触发与话术」中勾选「群聊」")
+		return
+	}
+	if !isGroup && !cfg.ReplyDirectChat {
+		recordSkip("规则跳过", "未在「Agent 配置 → 触发与话术」中勾选「私聊」")
+		return
+	}
+
+	if isGroup && cfg.GroupRequireMention && !matchesGroupMention(msg, sess, cfg.ExtraTriggerNames) {
+		recordSkip("群聊未@", fmt.Sprintf("群聊开启了「仅 @ 触发」，未检测到 @%s 或触发别名", store.FirstNonEmpty(sess.DisplayName, sess.UserID)))
+		return
+	}
+
+	// Sensitive keyword blocklist check
+	if hit := findBlockedKeyword(msg.Content, cfg.BlockedKeywords); hit != "" {
+		recordSkip("敏感词拦截", fmt.Sprintf("命中黑名单关键词「%s」，已转人工处理", hit))
 		return
 	}
 
@@ -158,7 +168,12 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 			}
 		}
 		if prev, ok := s.lastReplyAt[cdKey]; ok && now.Sub(prev) < time.Duration(cfg.CooldownSeconds)*time.Second {
+			remain := cfg.CooldownSeconds - int(now.Sub(prev).Seconds())
+			if remain < 1 {
+				remain = 1
+			}
 			s.mu.Unlock()
+			recordSkip("冷却跳过", fmt.Sprintf("同一对话冷却中（间隔 %d 秒，剩余约 %d 秒）", cfg.CooldownSeconds, remain))
 			return
 		}
 		s.lastReplyAt[cdKey] = now

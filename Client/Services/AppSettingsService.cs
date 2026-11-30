@@ -41,6 +41,7 @@ namespace Client.Services
         public bool AutoSwitchDefaultMicOnVoiceSend { get; set; } = true;
         public bool RpaSlowStableMode { get; set; } = false;
         public bool RpaShowClickOverlay { get; set; } = true;
+        public bool RpaShowOcrOverlay { get; set; } = true;
         public bool RpaRestoreClipboardAfterSend { get; set; } = true;
     }
 

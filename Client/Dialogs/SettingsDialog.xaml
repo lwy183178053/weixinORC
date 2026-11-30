@@ -289,6 +289,80 @@
                             </Grid>
                         </Border>
 
+                        <!-- Desktop Visual OCR HUD & Click Overlay -->
+                        <Border
+                            Padding="16"
+                            Background="{StaticResource AppSurfaceBrush}"
+                            BorderBrush="{StaticResource AppBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10">
+                            <StackPanel Spacing="12">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
+                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="桌面 OCR 识别框与点击可视化" />
+                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="自动操控微信/企微时，在桌面实时悬浮展示 OCR 扫描区域、识别文字、置信度与点击位置（截屏前自动隐藏，不干扰识别）" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <Button
+                                        Grid.Column="1"
+                                        Height="30"
+                                        Padding="12,0"
+                                        VerticalAlignment="Center"
+                                        Click="PreviewOcrOverlay_Click"
+                                        Content="效果预览"
+                                        FontSize="12"
+                                        Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                </Grid>
+
+                                <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="1">
+                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="显示桌面 OCR 识别框与文字标签" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="绘制每次截屏识别范围、每个文字框、识别文本与命中高亮" />
+                                    </StackPanel>
+                                    <ToggleSwitch
+                                        x:Name="ShowOcrOverlayToggle"
+                                        Grid.Column="1"
+                                        MinWidth="0"
+                                        Padding="0"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center"
+                                        OffContent="关闭"
+                                        OnContent="开启"
+                                        Toggled="VisualOverlayToggle_Toggled" />
+                                </Grid>
+
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="1">
+                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="显示自动点击准星与坐标标签" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="在每次自动点击坐标处显示脉冲准星、操作说明与屏幕坐标" />
+                                    </StackPanel>
+                                    <ToggleSwitch
+                                        x:Name="ShowClickOverlayToggle"
+                                        Grid.Column="1"
+                                        MinWidth="0"
+                                        Padding="0"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center"
+                                        OffContent="关闭"
+                                        OnContent="开启"
+                                        Toggled="VisualOverlayToggle_Toggled" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
                         <!-- Built-in Virtual Sound Card (WeChat 4.x Native Voice) -->
                         <Border
                             Padding="16"

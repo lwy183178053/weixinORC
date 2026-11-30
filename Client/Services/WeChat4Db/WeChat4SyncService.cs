@@ -39,6 +39,9 @@ namespace Client.Services.WeChat4Db
         private int _resyncPendingAfterCurrent;
         private readonly HashSet<string> _uploadedSelfAvatarWxids = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, WeChatSessionState> _liveSessionStates = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, CachedWeChatGroupTarget> _groupTargetCache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, CachedWeChatContactTarget> _contactTargetCache = new(StringComparer.OrdinalIgnoreCase);
+        private string _targetCacheOwnerWxid = string.Empty;
         private List<WeChatAccountDto> _knownAccounts = [];
 
         public WeChat4Reader? ActiveReader => _activeReader;
@@ -95,6 +98,101 @@ namespace Client.Services.WeChat4Db
         public string GetSessionDraft(string? ownerWxid, string? sessionKey) =>
             GetSessionState(ownerWxid, sessionKey)?.Draft ?? string.Empty;
 
+        public bool TryGetCachedGroupTarget(string? username, out CachedWeChatGroupTarget? target)
+        {
+            target = null;
+            if (string.IsNullOrWhiteSpace(username)) return false;
+            return _groupTargetCache.TryGetValue(username.Trim(), out target);
+        }
+
+        public bool TryGetCachedContactTarget(string? username, out CachedWeChatContactTarget? target)
+        {
+            target = null;
+            if (string.IsNullOrWhiteSpace(username)) return false;
+            return _contactTargetCache.TryGetValue(username.Trim(), out target);
+        }
+
+        private void PublishDirectoryTargetCache(WeChat4Reader reader)
+        {
+            string owner = reader.SelfWxid ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(owner) &&
+                !string.IsNullOrWhiteSpace(_targetCacheOwnerWxid) &&
+                !string.Equals(owner, _targetCacheOwnerWxid, StringComparison.OrdinalIgnoreCase))
+            {
+                _groupTargetCache.Clear();
+                _contactTargetCache.Clear();
+            }
+            if (!string.IsNullOrWhiteSpace(owner))
+            {
+                _targetCacheOwnerWxid = owner;
+            }
+
+            static bool IsRawWeChatId(string? s)
+            {
+                if (string.IsNullOrWhiteSpace(s)) return true;
+                string t = s.Trim();
+                return t.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase) ||
+                       t.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase) ||
+                       t.EndsWith("@im.chatroom", StringComparison.OrdinalIgnoreCase) ||
+                       t.EndsWith("@stranger", StringComparison.OrdinalIgnoreCase);
+            }
+
+            foreach (var g in reader.Groups)
+            {
+                if (string.IsNullOrWhiteSpace(g.Username)) continue;
+                var memberMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var m in g.Members)
+                {
+                    if (!string.IsNullOrWhiteSpace(m.Username) && !string.IsNullOrWhiteSpace(m.DisplayName))
+                    {
+                        memberMap[m.Username] = m.DisplayName;
+                        // Also seed contact cache from group members so newly-added friends from a group resolve immediately
+                        if (!IsRawWeChatId(m.DisplayName) || !IsRawWeChatId(m.Alias))
+                        {
+                            string mName = !IsRawWeChatId(m.DisplayName) ? m.DisplayName.Trim() : string.Empty;
+                            string mAlias = !IsRawWeChatId(m.Alias) ? m.Alias.Trim() : string.Empty;
+                            _contactTargetCache.AddOrUpdate(
+                                m.Username,
+                                _ => new CachedWeChatContactTarget(m.Username, mName, mAlias),
+                                (_, prev) => new CachedWeChatContactTarget(
+                                    m.Username,
+                                    !string.IsNullOrWhiteSpace(prev.DisplayName) ? prev.DisplayName : mName,
+                                    !string.IsNullOrWhiteSpace(prev.Alias) ? prev.Alias : mAlias));
+                        }
+                    }
+                }
+                string gName = !string.IsNullOrWhiteSpace(g.GroupName) && !IsRawWeChatId(g.GroupName)
+                    ? g.GroupName.Trim()
+                    : string.Empty;
+                if (!string.IsNullOrWhiteSpace(gName))
+                {
+                    _groupTargetCache[g.Username] = new CachedWeChatGroupTarget(g.Username, gName, memberMap);
+                }
+                else if (_groupTargetCache.TryGetValue(g.Username, out var existing) && memberMap.Count > 0)
+                {
+                    _groupTargetCache[g.Username] = existing with { MemberDisplayNames = memberMap };
+                }
+            }
+
+            // Cache ALL contacts (friends + group members + newly added contacts), never storing raw wxid_ as name/alias
+            foreach (var f in reader.AllContacts)
+            {
+                if (string.IsNullOrWhiteSpace(f.Username) || f.IsGroup) continue;
+                string name = !IsRawWeChatId(f.DisplayName) ? f.DisplayName.Trim() : string.Empty;
+                string alias = !IsRawWeChatId(f.Alias) ? f.Alias.Trim() : string.Empty;
+                if (!string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(alias))
+                {
+                    _contactTargetCache.AddOrUpdate(
+                        f.Username,
+                        _ => new CachedWeChatContactTarget(f.Username, name, alias),
+                        (_, prev) => new CachedWeChatContactTarget(
+                            f.Username,
+                            !string.IsNullOrWhiteSpace(name) ? name : prev.DisplayName,
+                            !string.IsNullOrWhiteSpace(alias) ? alias : prev.Alias));
+                }
+            }
+        }
+
         private void PublishLiveSessionStates(WeChat4Reader reader)
         {
             string owner = reader.SelfWxid ?? string.Empty;
@@ -136,10 +234,25 @@ namespace Client.Services.WeChat4Db
             bool refreshIfChanged = true,
             CancellationToken ct = default)
         {
+            // Fast lock-free read when baseline doesn't require re-decryption and cached contact.db already exists
+            if (!refreshIfChanged)
+            {
+                string? existingDir = _activeDecryptedDir;
+                if (!string.IsNullOrWhiteSpace(existingDir))
+                {
+                    string existingContactDb = Path.Combine(existingDir, "contact", "contact.db");
+                    if (File.Exists(existingContactDb))
+                    {
+                        string? fastFp = await Task.Run(() => ReadFriendTicketFingerprintFromContactDb(existingContactDb), ct);
+                        if (!string.IsNullOrEmpty(fastFp)) return fastFp;
+                    }
+                }
+            }
+
             bool acquired = false;
             try
             {
-                acquired = await _syncGate.WaitAsync(TimeSpan.FromSeconds(2), ct);
+                acquired = await _syncGate.WaitAsync(TimeSpan.FromSeconds(6), ct);
                 if (!acquired) return null;
 
                 var account = ResolveTargetAccount(AppServices.Settings.Current.WeChatSyncAccountDir);
@@ -186,8 +299,46 @@ namespace Client.Services.WeChat4Db
                 using var conn = new SqliteConnection(csb.ToString());
                 conn.Open();
 
-                var parts = new List<string>(3);
+                var parts = new List<string>(5);
                 foreach (string table in new[] { "ticket_info", "stranger_ticket_info" })
+                {
+                    using var chk = conn.CreateCommand();
+                    chk.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=$t LIMIT 1";
+                    chk.Parameters.AddWithValue("$t", table);
+                    if (chk.ExecuteScalar() is null) continue;
+
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = $"SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(LENGTH(ticket)), 0) FROM \"{table}\"";
+                    using var r = cmd.ExecuteReader();
+                    long cnt = 0, maxRow = 0, totalLen = 0;
+                    if (r.Read())
+                    {
+                        cnt = r.IsDBNull(0) ? 0 : r.GetInt64(0);
+                        maxRow = r.IsDBNull(1) ? 0 : r.GetInt64(1);
+                        totalLen = r.IsDBNull(2) ? 0 : r.GetInt64(2);
+                    }
+
+                    // Hash latest 8 rows so re-sent requests updating recent tickets are caught too
+                    long tailHash = 17;
+                    using var cmdTail = conn.CreateCommand();
+                    cmdTail.CommandText = $"SELECT id, ticket FROM \"{table}\" ORDER BY rowid DESC LIMIT 8";
+                    using var rt = cmdTail.ExecuteReader();
+                    while (rt.Read())
+                    {
+                        long idVal = rt.IsDBNull(0) ? 0 : rt.GetInt64(0);
+                        string tk = rt.IsDBNull(1) ? string.Empty : rt.GetString(1);
+                        unchecked
+                        {
+                            tailHash = tailHash * 31 + idVal;
+                            tailHash = tailHash * 31 + StringComparer.Ordinal.GetHashCode(tk);
+                        }
+                    }
+
+                    parts.Add($"{table}:{cnt}:{maxRow}:{totalLen}:{tailHash}");
+                }
+
+                // Also track stranger & encrypt_name2id tables (WeChat 4.x inserts stranger records on incoming requests)
+                foreach (string table in new[] { "stranger", "encrypt_name2id" })
                 {
                     using var chk = conn.CreateCommand();
                     chk.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=$t LIMIT 1";
@@ -204,21 +355,24 @@ namespace Client.Services.WeChat4Db
                         maxRow = r.IsDBNull(1) ? 0 : r.GetInt64(1);
                     }
 
-                    // Also hash the latest 5 rows so re-sent requests updating an existing ticket are caught too
-                    long tailHash = 17;
-                    using var cmdTail = conn.CreateCommand();
-                    cmdTail.CommandText = $"SELECT id, ticket FROM \"{table}\" ORDER BY rowid DESC LIMIT 5";
-                    using var rt = cmdTail.ExecuteReader();
-                    while (rt.Read())
+                    long tailHash = 19;
+                    try
                     {
-                        long idVal = rt.IsDBNull(0) ? 0 : rt.GetInt64(0);
-                        string tk = rt.IsDBNull(1) ? string.Empty : rt.GetString(1);
-                        unchecked
+                        using var cmdTail = conn.CreateCommand();
+                        cmdTail.CommandText = $"SELECT rowid, username FROM \"{table}\" ORDER BY rowid DESC LIMIT 8";
+                        using var rt = cmdTail.ExecuteReader();
+                        while (rt.Read())
                         {
-                            tailHash = tailHash * 31 + idVal;
-                            tailHash = tailHash * 31 + StringComparer.Ordinal.GetHashCode(tk);
+                            long rid = rt.IsDBNull(0) ? 0 : rt.GetInt64(0);
+                            string uname = rt.IsDBNull(1) ? string.Empty : rt.GetString(1);
+                            unchecked
+                            {
+                                tailHash = tailHash * 31 + rid;
+                                tailHash = tailHash * 31 + StringComparer.Ordinal.GetHashCode(uname);
+                            }
                         }
                     }
+                    catch { }
 
                     parts.Add($"{table}:{cnt}:{maxRow}:{tailHash}");
                 }
@@ -1955,6 +2109,7 @@ namespace Client.Services.WeChat4Db
             _activeDecryptedDir = newDir;
             _activeAccount = account;
 
+            PublishDirectoryTargetCache(newReader);
             PublishLiveSessionStates(newReader);
 
             AppServices.Settings.Current.WeChatSyncAccountDir = account.AccountPath;
@@ -1984,6 +2139,16 @@ namespace Client.Services.WeChat4Db
             _syncGate.Dispose();
         }
     }
+
+    public sealed record CachedWeChatGroupTarget(
+        string Username,
+        string GroupName,
+        IReadOnlyDictionary<string, string> MemberDisplayNames);
+
+    public sealed record CachedWeChatContactTarget(
+        string Username,
+        string DisplayName,
+        string Alias);
 
     internal static class WeChatSyncDtoHelpers
     {

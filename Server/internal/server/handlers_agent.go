@@ -50,11 +50,17 @@ func (app *App) handleAdminAgentTestLLM(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
 		return
 	}
-	var cfg model.AgentConfig
-	if err := decodeJSONBody(r, &cfg); err == nil && strings.TrimSpace(cfg.LlmBaseURL) != "" {
-		cfg = app.store.SaveAgentConfig(cfg)
-	} else {
-		cfg = app.store.GetAgentConfig()
+	var wrapper struct {
+		Config *model.AgentConfig `json:"config,omitempty"`
+		model.AgentConfig
+	}
+	cfg := app.store.GetAgentConfig()
+	if err := decodeJSONBody(r, &wrapper); err == nil {
+		if wrapper.Config != nil && strings.TrimSpace(wrapper.Config.LlmBaseURL) != "" {
+			cfg = app.store.SaveAgentConfig(*wrapper.Config)
+		} else if strings.TrimSpace(wrapper.LlmBaseURL) != "" {
+			cfg = app.store.SaveAgentConfig(wrapper.AgentConfig)
+		}
 	}
 	ok, elapsed, msg := app.agent.TestLLMConnection(r.Context(), cfg)
 	writeJSON(w, http.StatusOK, map[string]any{

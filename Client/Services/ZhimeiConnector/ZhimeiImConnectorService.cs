@@ -80,6 +80,7 @@ namespace Client.Services.ZhimeiConnector
 
         // Personal WeChat delta watcher baseline (prevents historical messages from flooding AI)
         private readonly Dictionary<string, long> _wxSessionWatermark = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, int> _wxSessionLagRetries = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _wxReportedExtIds = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (string Name, HashSet<string> Members)> _wxGroupSnapshots = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, string> _wxSyncedContactSnapshots = new(StringComparer.OrdinalIgnoreCase);
@@ -197,6 +198,7 @@ namespace Client.Services.ZhimeiConnector
                 BoundPlatform = Platform;
                 _wxBaselineReady = false;
                 _wxSessionWatermark.Clear();
+                _wxSessionLagRetries.Clear();
                 _wxGroupSnapshots.Clear();
                 _wxSyncedContactSnapshots.Clear();
                 _runCts = new CancellationTokenSource();
@@ -1941,15 +1943,22 @@ namespace Client.Services.ZhimeiConnector
                 long ts = kv.Value.LastTimestamp;
                 if (ts <= 0) continue;
                 bool hadPrev = _wxSessionWatermark.TryGetValue(sessionKey, out long prevTs);
-                if (hadPrev && ts <= prevTs) continue;
-                _wxSessionWatermark[sessionKey] = ts;
+                bool hasLagRetry = _wxSessionLagRetries.TryGetValue(sessionKey, out int lagRetryCount) && lagRetryCount > 0;
+                if (hadPrev && ts <= prevTs && !hasLagRetry) continue;
 
-                long effectiveFloorTs = hadPrev ? prevTs : _wxConnectBaselineUnix;
+                // Keep a 5-second lookback window deduplicated by _wxReportedExtIds so same-second messages
+                // and slight session.db/message.db WAL flush skew are never missed!
+                long effectiveFloorTs = hadPrev
+                    ? Math.Max(_wxConnectBaselineUnix, prevTs - 5)
+                    : _wxConnectBaselineUnix;
                 bool isGroup = WeChat4Reader.IsGroupUsername(sessionKey);
                 var recent = reader.ReadMessages(sessionKey, maxCount: 20, skipSystem: true, ct: ct);
+
+                long maxObservedCreateTime = 0;
                 foreach (var m in recent)
                 {
-                    if (m.CreateTime <= effectiveFloorTs) continue;
+                    if (m.CreateTime > maxObservedCreateTime) maxObservedCreateTime = m.CreateTime;
+                    if (m.CreateTime < effectiveFloorTs) continue;
                     if (m.IsSystemEvent || m.Kind is "system" or "friend_request") continue;
                     if (!_wxReportedExtIds.Add(m.ExternalId)) continue;
                     if (_wxReportedExtIds.Count > 15000) _wxReportedExtIds.Clear();
@@ -1961,6 +1970,22 @@ namespace Client.Services.ZhimeiConnector
                     }
 
                     await ReportWeChatMessageUpstreamAsync(ws, reader, sessionKey, isGroup, m, ct);
+                }
+
+                // Only advance watermark once message_N.db-wal catches up to session.db's timestamp
+                // (re-check up to 2 extra ticks = 6s if message_N.db-wal hasn't flushed yet, then accept ts)
+                if (maxObservedCreateTime >= ts || lagRetryCount >= 2)
+                {
+                    _wxSessionWatermark[sessionKey] = Math.Max(ts, maxObservedCreateTime);
+                    _wxSessionLagRetries.Remove(sessionKey);
+                }
+                else
+                {
+                    if (maxObservedCreateTime > prevTs)
+                    {
+                        _wxSessionWatermark[sessionKey] = maxObservedCreateTime;
+                    }
+                    _wxSessionLagRetries[sessionKey] = lagRetryCount + 1;
                 }
             }
 

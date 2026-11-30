@@ -115,7 +115,9 @@ namespace Client.Services
 
             int slowPad = config.RpaSlowStableMode ? 260 : 0;
             bool prevOverlayEnabled = ClickVisualOverlay.IsEnabled;
+            bool prevOcrOverlayEnabled = OcrVisualOverlay.IsEnabled;
             ClickVisualOverlay.IsEnabled = config.RpaShowClickOverlay;
+            OcrVisualOverlay.IsEnabled = config.RpaShowOcrOverlay;
             string? savedSearchClipboard = config.RpaRestoreClipboardAfterSend
                 ? Win32WindowHelper.TryGetClipboardUnicodeText()
                 : null;
@@ -401,6 +403,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlayEnabled;
+                OcrVisualOverlay.IsEnabled = prevOcrOverlayEnabled;
                 if (touchedClipboard && config.RpaRestoreClipboardAfterSend && savedSearchClipboard is not null)
                 {
                     try
@@ -482,7 +485,9 @@ namespace Client.Services
 
             int slowPad = config.RpaSlowStableMode ? 250 : 0;
             bool prevOverlayEnabled = ClickVisualOverlay.IsEnabled;
+            bool prevOcrOverlayEnabled = OcrVisualOverlay.IsEnabled;
             ClickVisualOverlay.IsEnabled = config.RpaShowClickOverlay;
+            OcrVisualOverlay.IsEnabled = config.RpaShowOcrOverlay;
             string? savedClipboardText = config.RpaRestoreClipboardAfterSend
                 ? Win32WindowHelper.TryGetClipboardUnicodeText()
                 : null;
@@ -827,6 +832,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlayEnabled;
+                OcrVisualOverlay.IsEnabled = prevOcrOverlayEnabled;
                 if (touchedClipboard && config.RpaRestoreClipboardAfterSend && savedClipboardText is not null)
                 {
                     try
@@ -1241,7 +1247,9 @@ namespace Client.Services
 
             int slowPad = cfg.RpaSlowStableMode ? 240 : 0;
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
+            bool prevOcrOverlay = OcrVisualOverlay.IsEnabled;
             ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay;
+            OcrVisualOverlay.IsEnabled = cfg.RpaShowOcrOverlay;
             string? savedClipboard = cfg.RpaRestoreClipboardAfterSend
                 ? Win32WindowHelper.TryGetClipboardUnicodeText()
                 : null;
@@ -1260,9 +1268,9 @@ namespace Client.Services
                     hwnd, rawRect, scale, topOcr, topRect, slowPad, ct);
                 var (alreadyOpen, detectedHeader) = VerifyOpenedChatTitle(topOcr, cleanTitle);
                 bool searchIdle = HasIdleSearchPlaceholder(topOcr);
-                if (alreadyOpen && searchIdle)
+                if (alreadyOpen && !LooksLikeGroupHeader(detectedHeader, cleanTitle) && searchIdle)
                 {
-                    return (true, $"微信已处于「{detectedHeader}」聊天窗口。");
+                    return (true, $"微信已处于「{detectedHeader}」私聊窗口。");
                 }
 
                 if (!searchIdle)
@@ -1283,11 +1291,25 @@ namespace Client.Services
 
                 var (searchX, searchY, searchBottomY) = LocateSearchBarInTopBar(topOcr, topRect, rawRect, scale);
 
-                // Try precise alias first, then fall back to display title if different
-                var keysToTry = new List<string>(2) { cleanKey };
-                if (!cleanTitle.Equals(cleanKey, StringComparison.OrdinalIgnoreCase))
+                // Never search raw wxid_ / @chatroom IDs in WeChat search box; prefer display title & valid custom alias
+                static bool IsUnsearchableRawId(string s) =>
+                    string.IsNullOrWhiteSpace(s) ||
+                    s.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase) ||
+                    s.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase) ||
+                    s.EndsWith("@im.chatroom", StringComparison.OrdinalIgnoreCase) ||
+                    s.EndsWith("@stranger", StringComparison.OrdinalIgnoreCase);
+
+                var keysToTry = new List<string>(2);
+                if (!IsUnsearchableRawId(cleanKey)) keysToTry.Add(cleanKey);
+                if (!IsUnsearchableRawId(cleanTitle) &&
+                    !keysToTry.Any(k => k.Equals(cleanTitle, StringComparison.OrdinalIgnoreCase)))
                 {
                     keysToTry.Add(cleanTitle);
+                }
+
+                if (keysToTry.Count == 0)
+                {
+                    return (false, $"目标联系人缺少可搜索的昵称或微信号（{cleanTitle}），已拒绝用原始 ID 搜索防误发。");
                 }
 
                 foreach (string query in keysToTry)
@@ -1315,27 +1337,57 @@ namespace Client.Services
                     double cy = matched.Bounds.Y + matched.Bounds.Height * 0.5;
                     var (clickX, clickY) = ImageToScreen(dropRect, dropOcr, cx, cy);
                     Win32WindowHelper.LeftClickAt(clickX, clickY, hwnd, $"点击联系人「{cleanTitle}」", skipReactivate: true);
-                    await Task.Delay(280 + slowPad, ct);
+                    await Task.Delay(320 + slowPad, ct);
 
+                    // STRICT title verification: NEVER trust HasIdleSearchPlaceholder alone (which previously sent DMs into an open group chat!)
                     var verify = await CaptureTopBarRoiAsync(hwnd, rawRect, "核验打开好友窗口", ct);
                     if (verify is not null)
                     {
                         var (okTitle, header) = VerifyOpenedChatTitle(verify.Value.Ocr, cleanTitle);
-                        if (okTitle || HasIdleSearchPlaceholder(verify.Value.Ocr))
+                        if (okTitle && !LooksLikeGroupHeader(header, cleanTitle))
                         {
-                            AppServices.Logs.Success("AUTO", $"已在微信中打开「{cleanTitle}」（搜索键=「{query}」，窗口标题=「{header}」）。");
-                            return (true, $"已在微信中打开「{(okTitle ? header : cleanTitle)}」。");
+                            OcrVisualOverlay.AnnotateLastResult($"✓ 标题核验通过：{header}", OcrVisualTone.Success);
+                            AppServices.Logs.Success("AUTO", $"已在微信中打开私聊「{cleanTitle}」（搜索键=「{query}」，窗口标题=「{header}」）。");
+                            return (true, $"已在微信中打开「{header}」。");
+                        }
+                        OcrVisualOverlay.AnnotateLastResult($"⚠ 期望「{cleanTitle}」，实际「{header}」", OcrVisualTone.Warning);
+                        AppServices.Logs.Warn("AUTO", $"点击搜索结果后窗口标题核验未通过：期望私聊「{cleanTitle}」，实际顶部=「{header}」，尝试 Enter 兜底并复核...");
+                    }
+
+                    // Enter fallback ONLY if dropdown is still open, followed by MANDATORY title re-verification!
+                    if (verify is null || !HasIdleSearchPlaceholder(verify.Value.Ocr))
+                    {
+                        Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                        await Task.Delay(320 + slowPad, ct);
+                        var verifyAfterEnter = await CaptureTopBarRoiAsync(hwnd, rawRect, "Enter后核验好友标题", ct);
+                        if (verifyAfterEnter is not null)
+                        {
+                            var (okTitle2, header2) = VerifyOpenedChatTitle(verifyAfterEnter.Value.Ocr, cleanTitle);
+                            if (okTitle2 && !LooksLikeGroupHeader(header2, cleanTitle))
+                            {
+                                AppServices.Logs.Success("AUTO", $"已通过 Enter 打开私聊「{cleanTitle}」（窗口标题=「{header2}」）。");
+                                return (true, $"已在微信中打开「{header2}」。");
+                            }
+                            AppServices.Logs.Warn("AUTO", $"Enter 兜底后标题仍不匹配：期望私聊「{cleanTitle}」，实际=「{header2}」，绝不误发。");
                         }
                     }
 
-                    // One Enter fallback if dropdown remained selected
-                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                    await Task.Delay(260 + slowPad, ct);
-                    return (true, $"已尝试在微信中切换至「{cleanTitle}」。");
+                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
+                    await Task.Delay(180 + slowPad, ct);
                 }
 
+                // Fallback: newly-added / active private friends are right at the top of the left recent chat list!
                 Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                return (false, $"未在微信联系人搜索结果中找到「{cleanTitle}」（请确认该好友在当前登录的微信账号通讯录中）。");
+                await Task.Delay(180 + slowPad, ct);
+                var (listOk, listHeader) = await TryLocateGroupInSessionListAsync(
+                    hwnd, rawRect, cleanTitle, verifyTitle: true, slowPad, ct);
+                if (listOk && !LooksLikeGroupHeader(listHeader, cleanTitle))
+                {
+                    AppServices.Logs.Success("AUTO", $"已通过左侧最近会话列表打开私聊「{cleanTitle}」（窗口标题=「{listHeader}」）。");
+                    return (true, $"已在微信中打开「{listHeader}」。");
+                }
+
+                return (false, $"未能核验打开「{cleanTitle}」私聊窗口（已阻止向当前其他会话/群聊误发）。");
             }
             catch (OperationCanceledException)
             {
@@ -1348,6 +1400,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlay;
+                OcrVisualOverlay.IsEnabled = prevOcrOverlay;
                 if (touchedClipboard && cfg.RpaRestoreClipboardAfterSend && savedClipboard is not null)
                 {
                     try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
@@ -1377,6 +1430,12 @@ namespace Client.Services
                 var match = LocateContactInSearchDropdown(ocr, cropRect, searchKey, expectedTitle, searchBottomScreenY);
                 if (match is not null && match.ConfirmedDropdownVisible)
                 {
+                    OcrVisualOverlay.ShowOcrResult(
+                        cropRect, ocr, "定位联系人下拉框",
+                        verdictText: $"✓ 命中联系人：{match.Text}",
+                        tone: OcrVisualTone.Success,
+                        matchedBounds: match.Bounds,
+                        matchedTag: "联系人");
                     return (ocr, cropRect, match);
                 }
             }
@@ -1403,31 +1462,20 @@ namespace Client.Services
             {
                 string t = l.Text.Trim();
                 return t == "联系人" || (t.StartsWith("联系人", StringComparison.Ordinal) && t.Length <= 5);
-            });
+            }) ?? dropdownLines.FirstOrDefault(l => l.Text.Trim() == "最常使用");
 
-            string[] stopHeaders = ["群聊", "聊天记录", "搜索网络结果", "公众号", "服务号", "视频号", "功能", "文章", "搜一搜", "小程序", "朋友圈"];
+            string[] stopHeaders = ["群聊", "聊天记录", "搜索网络结果", "公众号", "服务号", "视频号", "功能", "文章", "搜一搜", "小程序", "朋友圈", "找人"];
             var otherHeaders = dropdownLines
                 .Where(l => stopHeaders.Any(h => l.Text.Trim().StartsWith(h, StringComparison.Ordinal)))
                 .OrderBy(l => l.Bounds.Y)
                 .ToList();
 
-            bool dropdownVisible = contactHeader is not null || otherHeaders.Count > 0;
-            if (!dropdownVisible) return null;
+            // Require an actual「联系人」or「最常使用」section header so we NEVER false-match "搜索网络结果" or echoed query lines!
+            if (contactHeader is null) return null;
 
-            double bandTop;
-            double bandBottom;
-            if (contactHeader is not null)
-            {
-                bandTop = contactHeader.Bounds.Y + contactHeader.Bounds.Height * 0.6;
-                var nextHeader = otherHeaders.FirstOrDefault(h => h.Bounds.Y > contactHeader.Bounds.Y + 6);
-                bandBottom = nextHeader is not null ? nextHeader.Bounds.Y - 4 : leftOcr.ImageHeight * 0.90;
-            }
-            else
-            {
-                bandTop = searchBottomLocalY + 4;
-                var firstBad = otherHeaders.FirstOrDefault();
-                bandBottom = firstBad is not null ? firstBad.Bounds.Y - 4 : leftOcr.ImageHeight * 0.65;
-            }
+            double bandTop = contactHeader.Bounds.Y + contactHeader.Bounds.Height * 0.6;
+            var nextHeader = otherHeaders.FirstOrDefault(h => h.Bounds.Y > contactHeader.Bounds.Y + 6);
+            double bandBottom = nextHeader is not null ? nextHeader.Bounds.Y - 4 : leftOcr.ImageHeight * 0.90;
 
             string titleNorm = NormalizeGroupTitle(expectedTitle);
             string keyNorm = NormalizeGroupTitle(searchKey);
@@ -1441,6 +1489,7 @@ namespace Client.Services
                 string txt = line.Text.Trim();
                 if (string.IsNullOrWhiteSpace(txt) || txt == "联系人" || txt == "最常使用") continue;
                 if (stopHeaders.Any(h => txt.StartsWith(h, StringComparison.Ordinal))) continue;
+                if (txt.StartsWith("搜索", StringComparison.Ordinal) || txt.StartsWith("Q ", StringComparison.Ordinal)) continue;
 
                 string norm = NormalizeGroupTitle(txt.Replace("微信号:", "").Replace("微信号：", "").Replace("昵称:", "").Replace("昵称：", ""));
                 double s1 = ComputeGroupNameSimilarity(titleNorm, norm);
@@ -1448,12 +1497,17 @@ namespace Client.Services
                 double best = Math.Max(s1, s2);
                 if (best >= 0.52)
                 {
-                    scored.Add(new MatchedDropdownLine(txt, line.Bounds, best, ConfirmedDropdownVisible: true, InsideGroupSection: contactHeader is not null));
+                    scored.Add(new MatchedDropdownLine(txt, line.Bounds, best, ConfirmedDropdownVisible: true, InsideGroupSection: true));
                 }
             }
 
             return scored.OrderByDescending(x => x.Score).ThenBy(x => x.Bounds.Y).FirstOrDefault();
         }
+
+        private static bool LooksLikeGroupHeader(string header, string expectedTitle) =>
+            !string.IsNullOrWhiteSpace(header) &&
+            TrailingMemberCountRegex().IsMatch(header.Trim()) &&
+            !TrailingMemberCountRegex().IsMatch((expectedTitle ?? string.Empty).Trim());
 
         private static async Task<(bool Ok, nint Hwnd, Win32WindowHelper.RECT Rect, double Scale, string Error)> EnsureWeChatWindowReadyAsync(
             int slowPad,
@@ -1522,6 +1576,12 @@ namespace Client.Services
                 var sendBtnLine = LocateSendButtonInRoi(sendOcr);
                 if (sendBtnLine is not null)
                 {
+                    OcrVisualOverlay.ShowOcrResult(
+                        sendRect, sendOcr, "定位发送按钮",
+                        verdictText: $"✓ 命中：{sendBtnLine.Text.Trim()}",
+                        tone: OcrVisualTone.Success,
+                        matchedBounds: sendBtnLine.Bounds,
+                        matchedTag: "发送按钮");
                     var (sendX, sendY) = ImageToScreen(
                         sendRect, sendOcr,
                         sendBtnLine.Bounds.X + sendBtnLine.Bounds.Width * 0.5,
@@ -1590,6 +1650,12 @@ namespace Client.Services
                 var match = LocateGroupInSearchDropdown(ocr, cropRect, cleanGroup, searchBottomScreenY);
                 if (match is not null && match.ConfirmedDropdownVisible)
                 {
+                    OcrVisualOverlay.ShowOcrResult(
+                        cropRect, ocr, "定位群聊下拉框",
+                        verdictText: $"✓ 命中群聊：{match.Text}",
+                        tone: OcrVisualTone.Success,
+                        matchedBounds: match.Bounds,
+                        matchedTag: "目标群");
                     return (ocr, cropRect, match);
                 }
             }
@@ -1773,6 +1839,7 @@ namespace Client.Services
                 () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height),
                 ct);
             var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
+            OcrVisualOverlay.ShowOcrResult(cropRect, ocr, stageLabel);
             return (ocr, cropRect);
         }
 
@@ -1901,6 +1968,8 @@ namespace Client.Services
                 if (NonGroupDropdownHeaders.Any(h => txt.StartsWith(h, StringComparison.Ordinal))) continue;
                 if (txt.StartsWith("包含:", StringComparison.Ordinal) || txt.StartsWith("包含：", StringComparison.Ordinal)) continue;
                 if (txt.StartsWith("包含企业微信", StringComparison.Ordinal)) continue;
+                if (txt.StartsWith("搜索", StringComparison.Ordinal) || txt.StartsWith("Q ", StringComparison.Ordinal)) continue;
+                if (txt.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase) || txt.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase)) continue;
 
                 double score = ComputeGroupNameSimilarity(targetNorm, NormalizeGroupTitle(txt));
                 if (score >= 0.52)
@@ -2067,6 +2136,12 @@ namespace Client.Services
 
                     if (bestLine is not null && bestScore >= 0.56)
                     {
+                        OcrVisualOverlay.ShowOcrResult(
+                            cropRect, ocr, "左侧会话列表兜底定位",
+                            verdictText: $"✓ 命中：{bestLine.Text.Trim()}",
+                            tone: OcrVisualTone.Success,
+                            matchedBounds: bestLine.Bounds,
+                            matchedTag: "会话命中");
                         var (cx, cy) = ImageToScreen(
                             cropRect, ocr,
                             bestLine.Bounds.X + bestLine.Bounds.Width * 0.5,
@@ -2170,6 +2245,12 @@ namespace Client.Services
 
                         if (best is not null && bestScore >= 0.55)
                         {
+                            OcrVisualOverlay.ShowOcrResult(
+                                popupRect, ocr, "群内 @ 候选弹窗识别",
+                                verdictText: $"✓ 命中 @{best.Text.Trim()}",
+                                tone: OcrVisualTone.Success,
+                                matchedBounds: best.Bounds,
+                                matchedTag: "@成员");
                             var (cx, cy) = ImageToScreen(
                                 popupRect, ocr,
                                 best.Bounds.X + best.Bounds.Width * 0.5,

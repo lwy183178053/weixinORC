@@ -1,19 +1,23 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using SkiaSharp;
 
 namespace Client.Services
 {
     /// <summary>
-    /// Lightweight click-through Win32 layered overlay that flashes a crisp pulsing target reticle
-    /// at every automated screen click coordinate (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE).
-    /// Completely transparent to WindowFromPoint &amp; SendInput, never steals focus, and works across multi-monitor setups.
+    /// Lightweight click-through Win32 layered overlay powered by SkiaSharp that flashes a pulsing
+    /// target reticle + frosted action label pill (operation name &amp; screen coordinates) at every
+    /// automated screen click (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE).
+    /// Completely transparent to WindowFromPoint &amp; SendInput, never steals focus, works across
+    /// multi-monitor setups, and supports synchronous zero-occlusion hiding before OCR captures.
     /// </summary>
     internal static class ClickVisualOverlay
     {
-        private const int OverlaySize = 128;
-        private const int HalfSize = OverlaySize / 2;
-        private const int AnimationMs = 850;
-        private const int FrameIntervalMs = 28;
+        private const int ReticleHalf = 64;
+        private const int CanvasWidth = 340;
+        private const int CanvasHeight = 128;
+        private const int AnimationMs = 1150;
+        private const int FrameIntervalMs = 26;
 
         private const uint WS_POPUP = 0x80000000;
         private const uint WS_EX_LAYERED = 0x00080000;
@@ -31,31 +35,48 @@ namespace Client.Services
         private const uint PM_REMOVE = 0x0001;
         private const string WindowClassName = "WeixinOrcClickOverlayClass";
 
-        private sealed record FlashRequest(int ScreenX, int ScreenY, bool IsWarning, long TimestampMs, bool ClearOnly = false);
+        private sealed record FlashRequest(
+            int ScreenX,
+            int ScreenY,
+            bool IsWarning,
+            string? Label,
+            long TimestampMs,
+            bool ClearOnly = false,
+            ManualResetEventSlim? HideAck = null);
 
         private static readonly ConcurrentQueue<FlashRequest> Queue = new();
         private static readonly AutoResetEvent WakeSignal = new(false);
         private static readonly object StartLock = new();
         private static bool _started;
+        private static volatile bool _isCurrentlyVisible;
 
         internal static bool IsEnabled { get; set; } = true;
+        internal static bool IsVisible => _isCurrentlyVisible;
 
-        internal static void FlashAt(int screenX, int screenY, bool isWarning = false)
+        internal static void FlashAt(int screenX, int screenY, bool isWarning = false, string? label = null)
         {
             if (!IsEnabled) return;
             EnsureThreadStarted();
-            Queue.Enqueue(new FlashRequest(screenX, screenY, isWarning, Environment.TickCount64));
+            Queue.Enqueue(new FlashRequest(screenX, screenY, isWarning, label, Environment.TickCount64));
             WakeSignal.Set();
         }
 
         /// <summary>
-        /// Immediately hides the overlay before screen capture so the reticle never obscures OCR text.
+        /// Immediately hides BOTH ClickVisualOverlay and OcrVisualOverlay before screen capture so no
+        /// visual indicator ever obscures OCR text.
         /// </summary>
         internal static void HideImmediately()
         {
-            if (!_started) return;
-            Queue.Enqueue(new FlashRequest(0, 0, false, Environment.TickCount64, ClearOnly: true));
+            OcrVisualOverlay.HideAllOverlaysForCapture();
+        }
+
+        internal static ManualResetEventSlim? RequestSynchronousHide()
+        {
+            if (!_started || !_isCurrentlyVisible) return null;
+            var ack = new ManualResetEventSlim(false);
+            Queue.Enqueue(new FlashRequest(0, 0, false, null, Environment.TickCount64, ClearOnly: true, HideAck: ack));
             WakeSignal.Set();
+            return ack;
         }
 
         private static void EnsureThreadStarted()
@@ -80,20 +101,41 @@ namespace Client.Services
             nint hwnd = CreateOverlayWindow();
             if (hwnd == nint.Zero) return;
 
-            byte[] pixels = new byte[OverlaySize * OverlaySize * 4];
+            byte[] pixels = new byte[CanvasWidth * CanvasHeight * 4];
+            var imgInfo = new SKImageInfo(CanvasWidth, CanvasHeight, SKColorType.Bgra8888, SKAlphaType.Premul);
+            using var bitmap = new SKBitmap(imgInfo);
+            using var canvas = new SKCanvas(bitmap);
+            using var fontLabel = new SKFont(SKTypeface.FromFamilyName("Microsoft YaHei UI", SKFontStyle.Bold), 11.5f) { Subpixel = true, Edging = SKFontEdging.Antialias };
+            using var fontCoord = new SKFont(SKTypeface.FromFamilyName("Consolas", SKFontStyle.Normal), 10.5f) { Subpixel = true, Edging = SKFontEdging.Antialias };
+
             FlashRequest? active = null;
 
             while (true)
             {
                 while (Queue.TryDequeue(out var next))
                 {
-                    active = next.ClearOnly ? null : next;
+                    if (next.ClearOnly)
+                    {
+                        active = null;
+                        _ = ShowWindow(hwnd, SW_HIDE);
+                        _isCurrentlyVisible = false;
+                        next.HideAck?.Set();
+                    }
+                    else
+                    {
+                        active = next;
+                    }
                 }
 
                 if (active is null)
                 {
-                    _ = ShowWindow(hwnd, SW_HIDE);
-                    WakeSignal.WaitOne(500);
+                    if (_isCurrentlyVisible)
+                    {
+                        _ = ShowWindow(hwnd, SW_HIDE);
+                        _isCurrentlyVisible = false;
+                    }
+                    PumpMessages();
+                    WakeSignal.WaitOne(450);
                     continue;
                 }
 
@@ -102,17 +144,114 @@ namespace Client.Services
                 {
                     active = null;
                     _ = ShowWindow(hwnd, SW_HIDE);
+                    _isCurrentlyVisible = false;
                     continue;
                 }
 
                 double progress = Math.Clamp(elapsed / (double)AnimationMs, 0.0, 1.0);
-                RenderReticleFrame(pixels, progress, active.IsWarning);
-                PresentLayeredBitmap(hwnd, active.ScreenX - HalfSize, active.ScreenY - HalfSize, pixels);
-                _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                RenderFrame(canvas, bitmap, pixels, progress, active, fontLabel, fontCoord);
+                PresentLayeredBitmap(hwnd, active.ScreenX - ReticleHalf, active.ScreenY - ReticleHalf, pixels);
+                if (!_isCurrentlyVisible)
+                {
+                    _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    _isCurrentlyVisible = true;
+                }
 
                 PumpMessages();
                 WakeSignal.WaitOne(FrameIntervalMs);
             }
+        }
+
+        private static void RenderFrame(
+            SKCanvas canvas,
+            SKBitmap bitmap,
+            byte[] bgra,
+            double t,
+            FlashRequest req,
+            SKFont fontLabel,
+            SKFont fontCoord)
+        {
+            canvas.Clear(SKColors.Transparent);
+
+            SKColor accent = req.IsWarning
+                ? new SKColor(239, 68, 68)   // Coral red (blocked / warning)
+                : new SKColor(16, 185, 129); // Emerald (clean hit)
+
+            double fade = t < 0.45 ? 1.0 : Math.Pow(1.0 - (t - 0.45) / 0.55, 1.35);
+            byte alpha(double a) => (byte)Math.Clamp((int)Math.Round(a * fade * 255.0), 0, 255);
+
+            float cx = ReticleHalf;
+            float cy = ReticleHalf;
+            float rippleR = 13f + (float)(Math.Min(1.0, t * 1.35) * 34.0);
+
+            // 1. Soft radial fill + expanding outer ripple ring
+            using (var fillPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = accent.WithAlpha(alpha(0.14)) })
+            using (var ripplePaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 2.4f, Color = accent.WithAlpha(alpha(0.88 * (1.0 - Math.Min(1.0, t * 1.15)))) })
+            {
+                canvas.DrawCircle(cx, cy, rippleR, fillPaint);
+                canvas.DrawCircle(cx, cy, rippleR, ripplePaint);
+            }
+
+            // 2. Steady inner target circle + precision crosshair ticks
+            using (var ringPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 2.0f, Color = accent.WithAlpha(alpha(0.95)) })
+            using (var tickPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.6f, StrokeCap = SKStrokeCap.Round, Color = accent.WithAlpha(alpha(0.92)) })
+            using (var dotPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = accent.WithAlpha(alpha(1.0)) })
+            using (var whiteRing = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.2f, Color = new SKColor(255, 255, 255, alpha(0.9)) })
+            {
+                canvas.DrawCircle(cx, cy, 12f, ringPaint);
+                canvas.DrawLine(cx, cy - 21f, cx, cy - 6f, tickPaint);
+                canvas.DrawLine(cx, cy + 6f, cx, cy + 21f, tickPaint);
+                canvas.DrawLine(cx - 21f, cy, cx - 6f, cy, tickPaint);
+                canvas.DrawLine(cx + 6f, cy, cx + 21f, cy, tickPaint);
+                canvas.DrawCircle(cx, cy, 3.6f, dotPaint);
+                canvas.DrawCircle(cx, cy, 3.6f, whiteRing);
+            }
+
+            // 3. Sleek frosted dark callout pill right beside the reticle showing action label & coordinates
+            string cleanLabel = string.IsNullOrWhiteSpace(req.Label) ? (req.IsWarning ? "受阻点击" : "自动点击") : req.Label.Trim();
+            if (cleanLabel.Length > 15) cleanLabel = cleanLabel[..15] + "…";
+            string mainTxt = (req.IsWarning ? "⚠ " : "▸ ") + cleanLabel;
+            string coordTxt = $"({req.ScreenX}, {req.ScreenY})";
+
+            float w1 = fontLabel.MeasureText(mainTxt);
+            float w2 = fontCoord.MeasureText(coordTxt);
+            float pillW = Math.Min(CanvasWidth - (cx + 28f) - 4f, 12f + w1 + 7f + w2 + 10f);
+            float pillH = 24f;
+            float pillX = cx + 26f;
+            float pillY = cy - pillH * 0.5f;
+
+            if (pillW > 54f)
+            {
+                var pillRect = new SKRect(pillX, pillY, pillX + pillW, pillY + pillH);
+                var shadowRect = new SKRect(pillX, pillY + 1.5f, pillX + pillW, pillY + pillH + 2.5f);
+
+                // Connector leader line from reticle to pill
+                using (var linePaint = new SKPaint { IsAntialias = true, StrokeWidth = 1.4f, Color = accent.WithAlpha(alpha(0.75)) })
+                {
+                    canvas.DrawLine(cx + 13f, cy, pillX, cy, linePaint);
+                }
+                using (var shadow = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, alpha(0.32)) })
+                using (var bg = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = new SKColor(15, 23, 42, alpha(0.92)) })
+                using (var rim = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.2f, Color = accent.WithAlpha(alpha(0.88)) })
+                {
+                    canvas.DrawRoundRect(shadowRect, 6f, 6f, shadow);
+                    canvas.DrawRoundRect(pillRect, 6f, 6f, bg);
+                    canvas.DrawRoundRect(pillRect, 6f, 6f, rim);
+                }
+
+                canvas.Save();
+                canvas.ClipRect(new SKRect(pillX + 4f, pillY, pillX + pillW - 4f, pillY + pillH));
+                using (var txtPaint = new SKPaint { IsAntialias = true, Color = new SKColor(248, 250, 252, alpha(1.0)) })
+                using (var coordPaint = new SKPaint { IsAntialias = true, Color = req.IsWarning ? new SKColor(252, 165, 165, alpha(0.95)) : new SKColor(110, 231, 183, alpha(0.95)) })
+                {
+                    float ty = pillY + 16f;
+                    canvas.DrawText(mainTxt, pillX + 9f, ty, SKTextAlign.Left, fontLabel, txtPaint);
+                    canvas.DrawText(coordTxt, pillX + 9f + w1 + 6f, ty - 0.3f, SKTextAlign.Left, fontCoord, coordPaint);
+                }
+                canvas.Restore();
+            }
+
+            Marshal.Copy(bitmap.GetPixels(), bgra, 0, bgra.Length);
         }
 
         private static void PumpMessages()
@@ -121,81 +260,6 @@ namespace Client.Services
             {
                 _ = TranslateMessage(ref msg);
                 _ = DispatchMessage(ref msg);
-            }
-        }
-
-        private static void RenderReticleFrame(byte[] bgra, double t, bool isWarning)
-        {
-            Array.Clear(bgra, 0, bgra.Length);
-
-            // Vibrant crimson red when blocked/warning, bright emerald-teal for normal clicks
-            byte colR = isWarning ? (byte)239 : (byte)16;
-            byte colG = isWarning ? (byte)68 : (byte)185;
-            byte colB = isWarning ? (byte)68 : (byte)129;
-
-            double fade = t < 0.2 ? 1.0 : Math.Pow(1.0 - (t - 0.2) / 0.8, 1.35);
-            double ringR = 14.0 + t * 38.0; // expanding ripple radius
-            double innerR = 12.0;           // crisp steady target ring
-            double cx = HalfSize - 0.5;
-            double cy = HalfSize - 0.5;
-
-            for (int y = 0; y < OverlaySize; y++)
-            {
-                double dy = y - cy;
-                int rowOff = y * OverlaySize * 4;
-                for (int x = 0; x < OverlaySize; x++)
-                {
-                    double dx = x - cx;
-                    double dist = Math.Sqrt(dx * dx + dy * dy);
-                    double alpha = 0;
-
-                    // 1. Expanding outer ripple ring
-                    double dRing = Math.Abs(dist - ringR);
-                    if (dRing < 3.0)
-                    {
-                        double a = (1.0 - dRing / 3.0) * 0.92 * fade;
-                        if (a > alpha) alpha = a;
-                    }
-
-                    // 2. Soft translucent fill inside expanding ring
-                    if (dist < ringR && dist > 6.0)
-                    {
-                        double a = 0.14 * fade;
-                        if (a > alpha) alpha = a;
-                    }
-
-                    // 3. Steady inner target circle
-                    double dInner = Math.Abs(dist - innerR);
-                    if (dInner < 2.0)
-                    {
-                        double a = (1.0 - dInner / 2.0) * 0.95 * fade;
-                        if (a > alpha) alpha = a;
-                    }
-
-                    // 4. Precision crosshair ticks (length 22px, gap 5px around center)
-                    if ((Math.Abs(dx) < 1.2 && Math.Abs(dy) >= 5.0 && Math.Abs(dy) <= 22.0) ||
-                        (Math.Abs(dy) < 1.2 && Math.Abs(dx) >= 5.0 && Math.Abs(dx) <= 22.0))
-                    {
-                        double a = 0.92 * fade;
-                        if (a > alpha) alpha = a;
-                    }
-
-                    // 5. Crisp center dot (3.5px radius)
-                    if (dist <= 3.8)
-                    {
-                        double a = Math.Min(1.0, (3.8 - dist) * 0.9) * fade;
-                        if (a > alpha) alpha = a;
-                    }
-
-                    if (alpha <= 0.005) continue;
-                    byte aByte = (byte)Math.Clamp((int)Math.Round(alpha * 255.0), 0, 255);
-                    // Premultiplied BGRA required by UpdateLayeredWindow (AC_SRC_ALPHA)
-                    int idx = rowOff + x * 4;
-                    bgra[idx] = (byte)((colB * aByte) / 255);
-                    bgra[idx + 1] = (byte)((colG * aByte) / 255);
-                    bgra[idx + 2] = (byte)((colR * aByte) / 255);
-                    bgra[idx + 3] = aByte;
-                }
             }
         }
 
@@ -214,8 +278,8 @@ namespace Client.Services
                     bmiHeader = new BITMAPINFOHEADER
                     {
                         biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
-                        biWidth = OverlaySize,
-                        biHeight = -OverlaySize,
+                        biWidth = CanvasWidth,
+                        biHeight = -CanvasHeight,
                         biPlanes = 1,
                         biBitCount = 32,
                         biCompression = BI_RGB
@@ -227,7 +291,7 @@ namespace Client.Services
                 oldBmp = SelectObject(memDc, hBmp);
 
                 var ptDst = new POINT { X = x, Y = y };
-                var sz = new SIZE { cx = OverlaySize, cy = OverlaySize };
+                var sz = new SIZE { cx = CanvasWidth, cy = CanvasHeight };
                 var ptSrc = new POINT { X = 0, Y = 0 };
                 var blend = new BLENDFUNCTION
                 {
@@ -266,7 +330,7 @@ namespace Client.Services
                 WindowClassName,
                 string.Empty,
                 WS_POPUP,
-                0, 0, OverlaySize, OverlaySize,
+                0, 0, CanvasWidth, CanvasHeight,
                 nint.Zero, nint.Zero, hInst, nint.Zero);
         }
 

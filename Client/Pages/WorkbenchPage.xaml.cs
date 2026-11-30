@@ -42,6 +42,8 @@ namespace Client.Pages
             UpdateThemeToggleVisual(AppServices.Settings.IsDarkMode);
             AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
             AppServices.WeComSync.StartWatching();
+            ClickVisualOverlay.IsEnabled = AppServices.Settings.Current.RpaShowClickOverlay;
+            OcrVisualOverlay.IsEnabled = AppServices.Settings.Current.RpaShowOcrOverlay;
             AppServices.FriendAutoAccept.StartIfConfigured();
             AppServices.ZhimeiConnector.StartIfConfigured();
             if (AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup &&

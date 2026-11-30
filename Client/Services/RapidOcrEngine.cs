@@ -11,6 +11,7 @@ namespace Client.Services
     public sealed class RapidOcrEngine : IOcrEngine, IDisposable
     {
         private readonly object _initLock = new();
+        private readonly object _inferLock = new();
         private RapidOcr? _ocr;
         private readonly string _detPath;
         private readonly string _clsPath;
@@ -102,69 +103,129 @@ namespace Client.Services
             var ocr = EnsureInitialized();
             ct.ThrowIfCancellationRequested();
 
-            // Desktop screenshots are upright; skip 180° orientation flip for faster & cleaner text recognition.
-            var options = RapidOcrOptions.Default with
+            int origW = skBitmap.Width;
+            int origH = skBitmap.Height;
+
+            // Smart upscaling for small/thin desktop UI crops (e.g. WeChat top bar, buttons, small dropdowns)
+            // so 12-14px CJK UI fonts gain crisp stroke separation before PP-OCRv5 detection;
+            // all detected boxes are scaled cleanly back to exact original bitmap coordinates.
+            double upscale = 1.0;
+            int minSide = Math.Min(origW, origH);
+            int maxSide = Math.Max(origW, origH);
+            if (minSide > 0 && maxSide <= 1350)
             {
-                DoAngle = false,
-                Padding = 24,
-                ImgResize = 1440,
-                TextScore = 0.45f
-            };
-
-            OcrResult raw = ocr.Detect(skBitmap, options);
-            sw.Stop();
-
-            var blocks = raw.TextBlocks ?? [];
-            var parsed = new List<(string Text, float Score, PixelRect Bounds)>(blocks.Length);
-
-            foreach (var block in blocks)
-            {
-                string text = (block.Text ?? string.Empty).Trim();
-                if (string.IsNullOrEmpty(text))
+                if (origH < 170 && maxSide * 2 <= 2200)
                 {
-                    continue;
+                    upscale = 2.0;
                 }
-
-                var pts = block.BoxPoints;
-                if (pts is null || pts.Length == 0)
+                else if (minSide < 420 && maxSide * 1.5 <= 2100)
                 {
-                    continue;
+                    upscale = 1.5;
                 }
-
-                double minX = pts.Min(p => p.X);
-                double minY = pts.Min(p => p.Y);
-                double maxX = pts.Max(p => p.X);
-                double maxY = pts.Max(p => p.Y);
-                float score = block.CharScores is { Length: > 0 } scores ? scores.Average() : 0f;
-
-                parsed.Add((text, score, new PixelRect(minX, minY, Math.Max(1, maxX - minX), Math.Max(1, maxY - minY))));
             }
 
-            // Sort in natural reading order: top-to-bottom rows, left-to-right within each row.
-            var ordered = SortReadingOrder(parsed);
-            var lines = new List<OcrLineResult>(ordered.Count);
-            for (int i = 0; i < ordered.Count; i++)
+            SKBitmap? scaledBitmap = null;
+            SKBitmap inputBitmap = skBitmap;
+            try
             {
-                lines.Add(new OcrLineResult
+                if (upscale > 1.01)
                 {
-                    Index = i + 1,
-                    Text = ordered[i].Text,
-                    Confidence = ordered[i].Score,
-                    Bounds = ordered[i].Bounds
-                });
-            }
+                    int targetW = Math.Max(1, (int)Math.Round(origW * upscale));
+                    int targetH = Math.Max(1, (int)Math.Round(origH * upscale));
+                    var scaledInfo = new SKImageInfo(targetW, targetH, skBitmap.ColorType, skBitmap.AlphaType);
+                    scaledBitmap = skBitmap.Resize(scaledInfo, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None));
+                    if (scaledBitmap is not null)
+                    {
+                        inputBitmap = scaledBitmap;
+                    }
+                    else
+                    {
+                        upscale = 1.0;
+                    }
+                }
 
-            return new OcrRecognitionResult
+                // Desktop UI screenshots are upright; tuned for sharp Chinese/English buttons & faint gray labels.
+                var options = RapidOcrOptions.Default with
+                {
+                    DoAngle = false,
+                    Padding = 28,
+                    ImgResize = Math.Max(1440, Math.Min(1920, Math.Max(inputBitmap.Width, inputBitmap.Height) + 64)),
+                    BoxScoreThresh = 0.45f,
+                    BoxThresh = 0.28f,
+                    UnClipRatio = 1.75f,
+                    TextScore = 0.40f
+                };
+
+                OcrResult raw;
+                lock (_inferLock)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    raw = ocr.Detect(inputBitmap, options);
+                }
+                sw.Stop();
+
+                double invScale = 1.0 / upscale;
+                var blocks = raw.TextBlocks ?? [];
+                var parsed = new List<(string Text, float Score, PixelRect Bounds)>(blocks.Length);
+
+                foreach (var block in blocks)
+                {
+                    string text = (block.Text ?? string.Empty).Trim();
+                    if (string.IsNullOrEmpty(text))
+                    {
+                        continue;
+                    }
+
+                    var pts = block.BoxPoints;
+                    if (pts is null || pts.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    double minX = pts.Min(p => p.X) * invScale;
+                    double minY = pts.Min(p => p.Y) * invScale;
+                    double maxX = pts.Max(p => p.X) * invScale;
+                    double maxY = pts.Max(p => p.Y) * invScale;
+                    minX = Math.Clamp(minX, 0, origW);
+                    minY = Math.Clamp(minY, 0, origH);
+                    maxX = Math.Clamp(maxX, minX + 1, origW);
+                    maxY = Math.Clamp(maxY, minY + 1, origH);
+
+                    float score = block.CharScores is { Length: > 0 } scores ? scores.Average() : 0f;
+
+                    parsed.Add((text, score, new PixelRect(minX, minY, Math.Max(1, maxX - minX), Math.Max(1, maxY - minY))));
+                }
+
+                // Sort in natural reading order: top-to-bottom rows, left-to-right within each row.
+                var ordered = SortReadingOrder(parsed);
+                var lines = new List<OcrLineResult>(ordered.Count);
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    lines.Add(new OcrLineResult
+                    {
+                        Index = i + 1,
+                        Text = ordered[i].Text,
+                        Confidence = ordered[i].Score,
+                        Bounds = ordered[i].Bounds
+                    });
+                }
+
+                return new OcrRecognitionResult
+                {
+                    EngineId = Id,
+                    EngineName = DisplayName,
+                    LanguageTag = "zh-CN / en",
+                    ImageWidth = origW,
+                    ImageHeight = origH,
+                    ElapsedMilliseconds = sw.ElapsedMilliseconds,
+                    Lines = lines,
+                    FullText = string.Join(Environment.NewLine, lines.Select(l => l.Text))
+                };
+            }
+            finally
             {
-                EngineId = Id,
-                EngineName = DisplayName,
-                LanguageTag = "zh-CN / en",
-                ImageWidth = skBitmap.Width,
-                ImageHeight = skBitmap.Height,
-                ElapsedMilliseconds = sw.ElapsedMilliseconds,
-                Lines = lines,
-                FullText = string.Join(Environment.NewLine, lines.Select(l => l.Text))
-            };
+                scaledBitmap?.Dispose();
+            }
         }
 
         private static List<(string Text, float Score, PixelRect Bounds)> SortReadingOrder(

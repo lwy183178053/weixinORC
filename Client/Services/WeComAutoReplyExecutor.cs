@@ -227,7 +227,9 @@ namespace Client.Services
             if (!readyOk) return (false, readyErr);
 
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
+            bool prevOcrOverlay = OcrVisualOverlay.IsEnabled;
             ClickVisualOverlay.IsEnabled = AppServices.Settings.Current.RpaShowClickOverlay;
+            OcrVisualOverlay.IsEnabled = AppServices.Settings.Current.RpaShowOcrOverlay;
             try
             {
                 var (ok, msg, _, _, _) = await SwitchEnterpriseInWindowAsync(hwnd, rawRect, scale, cleanCorp, slowPad, ct);
@@ -236,6 +238,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlay;
+                OcrVisualOverlay.IsEnabled = prevOcrOverlay;
             }
         }
 
@@ -261,7 +264,9 @@ namespace Client.Services
             var cfg = AppServices.Settings.Current;
             int slowPad = cfg.RpaSlowStableMode ? 220 : 0;
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
+            bool prevOcrOverlay = OcrVisualOverlay.IsEnabled;
             ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay;
+            OcrVisualOverlay.IsEnabled = cfg.RpaShowOcrOverlay;
             string? savedClipboard = cfg.RpaRestoreClipboardAfterSend ? Win32WindowHelper.TryGetClipboardUnicodeText() : null;
             bool touchedClipboard = false;
 
@@ -290,6 +295,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlay;
+                OcrVisualOverlay.IsEnabled = prevOcrOverlay;
                 if (touchedClipboard && cfg.RpaRestoreClipboardAfterSend && savedClipboard is not null)
                 {
                     try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
@@ -339,7 +345,9 @@ namespace Client.Services
             var cfg = AppServices.Settings.Current;
             int slowPad = cfg.RpaSlowStableMode ? 240 : 0;
             bool prevOverlay = ClickVisualOverlay.IsEnabled;
+            bool prevOcrOverlay = OcrVisualOverlay.IsEnabled;
             ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay;
+            OcrVisualOverlay.IsEnabled = cfg.RpaShowOcrOverlay;
             string? savedClipboard = cfg.RpaRestoreClipboardAfterSend
                 ? Win32WindowHelper.TryGetClipboardUnicodeText()
                 : null;
@@ -509,6 +517,7 @@ namespace Client.Services
             finally
             {
                 ClickVisualOverlay.IsEnabled = prevOverlay;
+                OcrVisualOverlay.IsEnabled = prevOcrOverlay;
                 if (touchedClipboard && cfg.RpaRestoreClipboardAfterSend && savedClipboard is not null)
                 {
                     try { _ = Win32WindowHelper.SetClipboardUnicodeText(savedClipboard); } catch { }
@@ -918,6 +927,7 @@ namespace Client.Services
             var rect = new Win32WindowHelper.RECT { Left = left, Top = top, Right = left + width, Bottom = top + height };
             using var bmp = await Task.Run(() => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height), ct);
             var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
+            OcrVisualOverlay.ShowOcrResult(rect, ocr, label);
             return (ocr, rect);
         }
 
@@ -1156,6 +1166,7 @@ namespace Client.Services
                         () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(popupRect.Left, popupRect.Top, popupRect.Width, popupRect.Height),
                         ct);
                     var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
+                    OcrVisualOverlay.ShowOcrResult(popupRect, ocr, "企微群 @ 候选弹窗识别");
                     if (ocr.Lines.Count > 0)
                     {
                         string targetNorm = NormalizeTitle(targetLabel);

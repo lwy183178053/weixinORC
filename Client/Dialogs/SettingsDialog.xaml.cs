@@ -72,6 +72,8 @@ namespace Client.Dialogs
             {
                 LocalOperatorNameBox.Text = AppServices.Settings.Current.LocalOperatorName;
                 AutoAcceptFriendToggle.IsOn = AppServices.Settings.Current.AutoAcceptFriendEnabled;
+                ShowOcrOverlayToggle.IsOn = AppServices.Settings.Current.RpaShowOcrOverlay;
+                ShowClickOverlayToggle.IsOn = AppServices.Settings.Current.RpaShowClickOverlay;
             }
             finally
             {
@@ -131,6 +133,34 @@ namespace Client.Dialogs
             if (_isLoadingGeneralUi) return;
             bool enabled = AutoAcceptFriendToggle.IsOn;
             AppServices.FriendAutoAccept.ConfigureEnabled(enabled);
+        }
+
+        private void VisualOverlayToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingGeneralUi) return;
+            var cfg = AppServices.Settings.Current;
+            cfg.RpaShowOcrOverlay = ShowOcrOverlayToggle.IsOn;
+            cfg.RpaShowClickOverlay = ShowClickOverlayToggle.IsOn;
+            cfg.AutoAcceptShowClickOverlay = ShowClickOverlayToggle.IsOn;
+            AppServices.Settings.Save();
+
+            OcrVisualOverlay.IsEnabled = cfg.RpaShowOcrOverlay;
+            ClickVisualOverlay.IsEnabled = cfg.RpaShowClickOverlay;
+            if (!cfg.RpaShowOcrOverlay) OcrVisualOverlay.HideImmediately();
+        }
+
+        private void PreviewOcrOverlay_Click(object sender, RoutedEventArgs e)
+        {
+            Win32WindowHelper.RECT anchor = new() { Left = 260, Top = 180, Right = 980, Bottom = 660 };
+            if (MainWindow.Instance is not null)
+            {
+                nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance);
+                if (hwnd != nint.Zero && Win32WindowHelper.GetWindowRect(hwnd, out var rect) && rect.Width > 300)
+                {
+                    anchor = rect;
+                }
+            }
+            OcrVisualOverlay.ShowPreviewDemo(anchor);
         }
 
         // ==================== Built-in Virtual Sound Card (Settings -> General) ====================

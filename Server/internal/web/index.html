@@ -586,13 +586,22 @@
           <div id="ag-pane-rules" style="display:none;">
             <div class="card">
               <div class="card-hd"><div class="card-title">触发策略</div></div>
-              <div class="row-inline" style="gap:16px;margin-bottom:14px;">
-                <label class="check"><input type="checkbox" id="ag-reply-wechat" /> 个人微信</label>
-                <label class="check"><input type="checkbox" id="ag-reply-wecom" /> 企业微信</label>
-                <label class="check"><input type="checkbox" id="ag-reply-direct" /> 私聊</label>
-                <label class="check"><input type="checkbox" id="ag-reply-group" /> 群聊</label>
-                <label class="check"><input type="checkbox" id="ag-group-mention" /> 群聊仅 @ 触发</label>
-                <label class="check"><input type="checkbox" id="ag-voice-also-text" /> 语音附带文字</label>
+              <div class="row-inline" style="gap:18px;margin-bottom:14px;flex-wrap:wrap;">
+                <div class="row-inline" style="gap:10px;padding-right:14px;border-right:1px solid var(--border-light);">
+                  <span style="font-size:12px;color:var(--muted);font-weight:500;">适用平台</span>
+                  <label class="check"><input type="checkbox" id="ag-reply-wechat" /> 个人微信</label>
+                  <label class="check"><input type="checkbox" id="ag-reply-wecom" /> 企业微信</label>
+                </div>
+                <div class="row-inline" style="gap:10px;padding-right:14px;border-right:1px solid var(--border-light);">
+                  <span style="font-size:12px;color:var(--muted);font-weight:500;">适用场景</span>
+                  <label class="check"><input type="checkbox" id="ag-reply-direct" /> 私聊</label>
+                  <label class="check"><input type="checkbox" id="ag-reply-group" /> 群聊</label>
+                </div>
+                <div class="row-inline" style="gap:10px;">
+                  <span style="font-size:12px;color:var(--muted);font-weight:500;">附加规则</span>
+                  <label class="check"><input type="checkbox" id="ag-group-mention" /> 群聊仅 @ 触发</label>
+                  <label class="check"><input type="checkbox" id="ag-voice-also-text" /> 语音附带文字</label>
+                </div>
               </div>
               <div class="grid-4" style="grid-template-columns:1.2fr 1.2fr 0.7fr 0.7fr;">
                 <div class="field"><label>回复模式</label>
@@ -2050,6 +2059,7 @@ function renderLogsView() {
           </div>
           <div style="font-size:12px;color:var(--muted);">问：${esc(r.trigger_message)}</div>
           ${r.reply_text ? `<div style="font-size:12.5px;margin-top:3px;">答：${esc(r.reply_text)}</div>` : ''}
+          ${r.detail && (r.status === 'skipped' || r.status === 'failed') ? `<div style="font-size:12px;margin-top:3px;color:${r.status === 'failed' ? 'var(--red)' : 'var(--amber)'};">原因：${esc(r.detail)}</div>` : ''}
           ${r.image_url ? `<a href="${esc(r.image_url)}" target="_blank"><img src="${esc(r.image_url)}" style="max-height:110px;border-radius:7px;margin-top:6px;" /></a>` : ''}
           ${r.audio_url ? `<audio controls src="${esc(r.audio_url)}" style="height:30px;margin-top:6px;"></audio>` : ''}
         </div>`;

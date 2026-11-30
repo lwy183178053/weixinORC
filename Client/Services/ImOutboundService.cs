@@ -363,9 +363,64 @@ namespace Client.Services
                 var grp = !string.IsNullOrWhiteSpace(req.TargetId)
                     ? reader?.Groups.FirstOrDefault(g => string.Equals(g.Username, req.TargetId, StringComparison.OrdinalIgnoreCase))
                     : null;
+                CachedWeChatGroupTarget? cachedGrp = null;
+                if (grp is null && !string.IsNullOrWhiteSpace(req.TargetId))
+                {
+                    AppServices.WeChat4Sync.TryGetCachedGroupTarget(req.TargetId, out cachedGrp);
+                }
 
-                if (string.IsNullOrWhiteSpace(displayName)) displayName = grp?.GroupName ?? req.TargetId;
+                // If ActiveReader was momentarily null during incremental DB refresh and cache missed, wait for refresh to finish
+                if (grp is null && cachedGrp is null && reader is null && !string.IsNullOrWhiteSpace(req.TargetId))
+                {
+                    await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false, ct: ct);
+                    reader = AppServices.WeChat4Sync.ActiveReader;
+                    grp = reader?.Groups.FirstOrDefault(g => string.Equals(g.Username, req.TargetId, StringComparison.OrdinalIgnoreCase));
+                    if (grp is null)
+                    {
+                        AppServices.WeChat4Sync.TryGetCachedGroupTarget(req.TargetId, out cachedGrp);
+                    }
+                }
+
+                string? resolvedGroupName =
+                    !string.IsNullOrWhiteSpace(grp?.GroupName) ? grp.GroupName :
+                    !string.IsNullOrWhiteSpace(cachedGrp?.GroupName) ? cachedGrp.GroupName :
+                    reader?.FindContact(req.TargetId)?.DisplayName;
+
+                if (string.IsNullOrWhiteSpace(displayName))
+                {
+                    displayName = !string.IsNullOrWhiteSpace(resolvedGroupName) ? resolvedGroupName : req.TargetId;
+                }
                 if (string.IsNullOrWhiteSpace(searchKey)) searchKey = displayName;
+
+                // Never blindly type a raw @chatroom ID into WeChat's search box; force one fresh lookup first
+                if (WeChat4Reader.IsGroupUsername(searchKey))
+                {
+                    await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true, ct: ct);
+                    reader = AppServices.WeChat4Sync.ActiveReader;
+                    grp = reader?.Groups.FirstOrDefault(g => string.Equals(g.Username, req.TargetId, StringComparison.OrdinalIgnoreCase));
+                    AppServices.WeChat4Sync.TryGetCachedGroupTarget(req.TargetId, out cachedGrp);
+                    resolvedGroupName =
+                        !string.IsNullOrWhiteSpace(grp?.GroupName) ? grp.GroupName :
+                        !string.IsNullOrWhiteSpace(cachedGrp?.GroupName) ? cachedGrp.GroupName :
+                        reader?.FindContact(req.TargetId)?.DisplayName;
+                    if (!string.IsNullOrWhiteSpace(resolvedGroupName) && !WeChat4Reader.IsGroupUsername(resolvedGroupName))
+                    {
+                        displayName = resolvedGroupName;
+                        searchKey = resolvedGroupName;
+                    }
+                    else
+                    {
+                        totalSw.Stop();
+                        return new ImOutboundResult
+                        {
+                            Success = false,
+                            ResolvedDisplayName = req.TargetId,
+                            ResolvedVerifyId = verifyKey,
+                            Message = $"未能解析群名称（{req.TargetId}），已中止使用原始群 ID 搜索。",
+                            ElapsedMs = totalSw.ElapsedMilliseconds
+                        };
+                    }
+                }
 
                 foreach (string rawAt in req.AtTargets)
                 {
@@ -377,24 +432,114 @@ namespace Client.Services
                     }
                     else
                     {
-                        string mapped = grp?.Members
+                        string? mapped = grp?.Members
                             .FirstOrDefault(m => string.Equals(m.Username, a, StringComparison.OrdinalIgnoreCase))
-                            ?.DisplayName ?? a;
-                        resolvedAtNames.Add(mapped);
+                            ?.DisplayName;
+                        if (string.IsNullOrWhiteSpace(mapped) &&
+                            cachedGrp is not null &&
+                            cachedGrp.MemberDisplayNames.TryGetValue(a, out var cachedMemberName))
+                        {
+                            mapped = cachedMemberName;
+                        }
+                        if (string.IsNullOrWhiteSpace(mapped))
+                        {
+                            mapped = reader?.FindContact(a)?.DisplayName;
+                        }
+                        if (string.IsNullOrWhiteSpace(mapped) &&
+                            AppServices.WeChat4Sync.TryGetCachedContactTarget(a, out var cachedAtContact) &&
+                            cachedAtContact is not null)
+                        {
+                            mapped = cachedAtContact.DisplayName;
+                        }
+                        resolvedAtNames.Add(!string.IsNullOrWhiteSpace(mapped) ? mapped : a);
                     }
                 }
             }
             else
             {
-                var friend = !string.IsNullOrWhiteSpace(req.TargetId)
-                    ? (reader?.FindContact(req.TargetId) ??
-                       reader?.Friends.FirstOrDefault(f => string.Equals(f.Username, req.TargetId, StringComparison.OrdinalIgnoreCase)))
-                    : null;
-
-                if (string.IsNullOrWhiteSpace(displayName)) displayName = friend?.DisplayName ?? req.TargetId;
-                if (string.IsNullOrWhiteSpace(searchKey))
+                static bool IsRawUnsearchableId(string? val)
                 {
-                    searchKey = !string.IsNullOrWhiteSpace(friend?.Alias) ? friend.Alias : displayName;
+                    if (string.IsNullOrWhiteSpace(val)) return true;
+                    string t = val.Trim();
+                    return t.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase) ||
+                           t.EndsWith("@chatroom", StringComparison.OrdinalIgnoreCase) ||
+                           t.EndsWith("@im.chatroom", StringComparison.OrdinalIgnoreCase) ||
+                           t.EndsWith("@stranger", StringComparison.OrdinalIgnoreCase);
+                }
+
+                static (string Name, string Alias) ResolveContactFromReaderAndCache(WeChat4Reader? r, string targetId)
+                {
+                    string name = string.Empty;
+                    string alias = string.Empty;
+                    if (string.IsNullOrWhiteSpace(targetId)) return (name, alias);
+
+                    var friend = r?.FindContact(targetId) ??
+                                 r?.Friends.FirstOrDefault(f => string.Equals(f.Username, targetId, StringComparison.OrdinalIgnoreCase));
+                    if (friend is not null)
+                    {
+                        if (!IsRawUnsearchableId(friend.DisplayName)) name = friend.DisplayName.Trim();
+                        if (!IsRawUnsearchableId(friend.Alias)) alias = friend.Alias.Trim();
+                    }
+
+                    if (string.IsNullOrWhiteSpace(name) && r is not null)
+                    {
+                        // Also check group member profiles (handles newly-added friends from a shared group before IsFriend refreshes)
+                        foreach (var g in r.Groups)
+                        {
+                            var gm = g.Members.FirstOrDefault(m => string.Equals(m.Username, targetId, StringComparison.OrdinalIgnoreCase));
+                            if (gm is not null)
+                            {
+                                if (string.IsNullOrWhiteSpace(name) && !IsRawUnsearchableId(gm.DisplayName)) name = gm.DisplayName.Trim();
+                                if (string.IsNullOrWhiteSpace(alias) && !IsRawUnsearchableId(gm.Alias)) alias = gm.Alias.Trim();
+                                if (!string.IsNullOrWhiteSpace(name)) break;
+                            }
+                        }
+                    }
+
+                    if ((string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(alias)) &&
+                        AppServices.WeChat4Sync.TryGetCachedContactTarget(targetId, out var cached) &&
+                        cached is not null)
+                    {
+                        if (string.IsNullOrWhiteSpace(name) && !IsRawUnsearchableId(cached.DisplayName)) name = cached.DisplayName.Trim();
+                        if (string.IsNullOrWhiteSpace(alias) && !IsRawUnsearchableId(cached.Alias)) alias = cached.Alias.Trim();
+                    }
+
+                    return (name, alias);
+                }
+
+                var (resolvedName, resolvedAlias) = ResolveContactFromReaderAndCache(reader, req.TargetId);
+
+                if (string.IsNullOrWhiteSpace(resolvedName) && !string.IsNullOrWhiteSpace(req.TargetId))
+                {
+                    // Wait for in-progress refresh OR force one reload to pick up brand-new friends from contact.db-wal
+                    await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: reader is not null, ct: ct);
+                    reader = AppServices.WeChat4Sync.ActiveReader;
+                    (resolvedName, resolvedAlias) = ResolveContactFromReaderAndCache(reader, req.TargetId);
+                }
+
+                if (string.IsNullOrWhiteSpace(displayName) || IsRawUnsearchableId(displayName))
+                {
+                    displayName = !string.IsNullOrWhiteSpace(resolvedName) ? resolvedName : req.TargetId;
+                }
+                if (string.IsNullOrWhiteSpace(searchKey) || IsRawUnsearchableId(searchKey))
+                {
+                    // Prefer searchable display name / non-wxid alias; never search raw wxid_
+                    searchKey = !string.IsNullOrWhiteSpace(resolvedAlias) && !IsRawUnsearchableId(resolvedAlias)
+                        ? resolvedAlias
+                        : displayName;
+                }
+
+                if (IsRawUnsearchableId(searchKey) && IsRawUnsearchableId(displayName))
+                {
+                    totalSw.Stop();
+                    return new ImOutboundResult
+                    {
+                        Success = false,
+                        ResolvedDisplayName = req.TargetId,
+                        ResolvedVerifyId = verifyKey,
+                        Message = $"未能解析好友昵称或微信号（{req.TargetId} 无法直接在微信搜索框命中），已中止发送防止误发。",
+                        ElapsedMs = totalSw.ElapsedMilliseconds
+                    };
                 }
             }
 

@@ -1079,8 +1079,8 @@ namespace Client.Services
                 hitTarget = expPid != 0 && hitPid == expPid;
             }
 
-            // Show click-through visual target reticle right at the click point!
-            ClickVisualOverlay.FlashAt(screenX, screenY, isWarning: !hitTarget || !active);
+            // Show click-through visual target reticle + action label pill right at the click point!
+            ClickVisualOverlay.FlashAt(screenX, screenY, isWarning: !hitTarget || !active, label: debugLabel);
 
             Thread.Sleep(65);
 
@@ -1514,6 +1514,9 @@ namespace Client.Services
                 throw new InvalidOperationException("截屏区域尺寸无效。");
             }
 
+            // Guarantee our own desktop OCR / click overlays are synchronously hidden & DWM-flushed before BitBlt
+            OcrVisualOverlay.HideAllOverlaysForCapture();
+
             return CaptureDibToSoftwareBitmap(width, height, (screenDc, memDc, bitsPtr, pixels) =>
             {
                 _ = BitBlt(memDc, 0, 0, width, height, screenDc, left, top, SRCCOPY | CAPTUREBLT);
@@ -1528,6 +1531,7 @@ namespace Client.Services
         internal static byte[]? CaptureScreenRectBgra(int left, int top, int width, int height)
         {
             if (width <= 0 || height <= 0) return null;
+            OcrVisualOverlay.HideAllOverlaysForCapture();
             nint screenDc = GetDC(nint.Zero);
             if (screenDc == nint.Zero) return null;
 
@@ -1627,6 +1631,150 @@ namespace Client.Services
                     width,
                     height,
                     BitmapAlphaMode.Premultiplied);
+            }
+            finally
+            {
+                if (oldObj != nint.Zero && memDc != nint.Zero) _ = SelectObject(memDc, oldObj);
+                if (dib != nint.Zero) _ = DeleteObject(dib);
+                if (memDc != nint.Zero) _ = DeleteDC(memDc);
+                _ = ReleaseDC(nint.Zero, screenDc);
+            }
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool PrintWindow(nint hwnd, nint hdcBlt, uint nFlags);
+
+        private const uint PW_RENDERFULLCONTENT = 0x00000002;
+
+        /// <summary>
+        /// Non-intrusively checks whether WeChat's left-rail「通讯录」(Contacts) icon currently shows
+        /// a red notification badge, using PrintWindow without activating or stealing focus from any window.
+        /// Strictly inspects only the top-right badge zone of the 2nd rail icon (Contacts) so neither the
+        /// Chat unread badge (1st icon) nor Moments red dot (4th icon) can cause false positives.
+        /// </summary>
+        internal static bool HasWeChatContactsRedBadgeNonIntrusive(nint hwnd)
+        {
+            if (hwnd == nint.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+            {
+                return false;
+            }
+            if (!GetWindowRect(hwnd, out var rect) || rect.Width < 360 || rect.Height < 300)
+            {
+                return false;
+            }
+
+            uint dpi = GetDpiForWindow(hwnd);
+            double scale = dpi >= 96 ? dpi / 96.0 : 1.0;
+            int width = rect.Width;
+            int height = rect.Height;
+
+            nint screenDc = GetDC(nint.Zero);
+            if (screenDc == nint.Zero) return false;
+
+            nint memDc = nint.Zero;
+            nint dib = nint.Zero;
+            nint oldObj = nint.Zero;
+            try
+            {
+                memDc = CreateCompatibleDC(screenDc);
+                if (memDc == nint.Zero) return false;
+
+                var bmi = new BITMAPINFO
+                {
+                    bmiHeader = new BITMAPINFOHEADER
+                    {
+                        biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                        biWidth = width,
+                        biHeight = -height,
+                        biPlanes = 1,
+                        biBitCount = 32,
+                        biCompression = BI_RGB
+                    }
+                };
+
+                dib = CreateDIBSection(memDc, ref bmi, DIB_RGB_COLORS, out nint bitsPtr, nint.Zero, 0);
+                if (dib == nint.Zero || bitsPtr == nint.Zero) return false;
+
+                oldObj = SelectObject(memDc, dib);
+                if (!PrintWindow(hwnd, memDc, PW_RENDERFULLCONTENT))
+                {
+                    return false;
+                }
+
+                // Copy only the top-left rail strip needed for icon detection & Contacts badge inspection
+                int railW = Math.Clamp((int)Math.Ceiling(140 * scale), 120, Math.Min(240, width));
+                int railH = Math.Min(height, Math.Max(260, (int)Math.Ceiling(420 * scale)));
+                byte[] strip = new byte[railW * railH * 4];
+                int fullStride = width * 4;
+                int stripStride = railW * 4;
+                for (int y = 0; y < railH; y++)
+                {
+                    Marshal.Copy(bitsPtr + y * fullStride, strip, y * stripStride, stripStride);
+                }
+
+                // Verify PrintWindow produced real content (not an all-black surface)
+                int nonBlack = 0;
+                for (int i = 0; i < strip.Length; i += 64)
+                {
+                    if (strip[i] + strip[i + 1] + strip[i + 2] > 18) nonBlack++;
+                }
+                if (nonBlack < 20) return false;
+
+                // Ensure alpha=255 for SoftwareBitmap rail icon detection
+                for (int i = 3; i < strip.Length; i += 4) strip[i] = 255;
+
+                int contactsX = (int)Math.Round(28 * scale);
+                int contactsY = (int)Math.Round(154 * scale);
+                using (var bmp = SoftwareBitmap.CreateCopyFromBuffer(
+                    strip.AsBuffer(),
+                    BitmapPixelFormat.Bgra8,
+                    railW,
+                    railH,
+                    BitmapAlphaMode.Premultiplied))
+                {
+                    var icons = DetectWeChatLeftRailIcons(bmp, scale);
+                    if (icons.Count >= 3)
+                    {
+                        var contacts = icons[2];
+                        int minY = (int)Math.Round(124 * scale);
+                        int maxY = (int)Math.Round(192 * scale);
+                        if (contacts.CenterY >= minY && contacts.CenterY <= maxY)
+                        {
+                            contactsX = contacts.CenterX;
+                            contactsY = contacts.CenterY;
+                        }
+                    }
+                }
+
+                // Inspect strictly the top-right badge quadrant of the Contacts icon (never overlaps Chat above or Moments below)
+                int x0 = Math.Clamp(contactsX, 0, railW - 1);
+                int x1 = Math.Clamp(contactsX + (int)Math.Ceiling(24 * scale), x0 + 1, Math.Min(railW, (int)Math.Ceiling(64 * scale)));
+                int y0 = Math.Clamp(contactsY - (int)Math.Ceiling(20 * scale), 0, railH - 1);
+                int y1 = Math.Clamp(contactsY + (int)Math.Ceiling(5 * scale), y0 + 1, railH);
+
+                int redPixels = 0;
+                for (int y = y0; y < y1; y++)
+                {
+                    int rowOff = y * stripStride;
+                    for (int x = x0; x < x1; x++)
+                    {
+                        int idx = rowOff + x * 4;
+                        byte b = strip[idx];
+                        byte g = strip[idx + 1];
+                        byte r = strip[idx + 2];
+                        if (r >= 210 && g <= 95 && b <= 95 && (r - Math.Max(g, b)) >= 115)
+                        {
+                            redPixels++;
+                        }
+                    }
+                }
+
+                int minRedPixels = Math.Max(14, (int)Math.Round(16 * scale * scale));
+                return redPixels >= minRedPixels;
+            }
+            catch
+            {
+                return false;
             }
             finally
             {

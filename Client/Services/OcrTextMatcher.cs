@@ -190,6 +190,40 @@ namespace Client.Services
         }
 
         /// <summary>
+        /// High-precision similarity matcher for WeChat IDs / ASCII aliases (e.g. "lwy3180615598" vs OCR
+        /// "Iwy3180615598", "1wy3180615598", "Ilwy3180615598", "hwy3180615598"):
+        /// normalizes common sans-serif OCR confusables (<c>l/I/1</c> and <c>O/0</c>) before Levenshtein scoring.
+        /// </summary>
+        internal static double ComputeWeChatIdSimilarity(string targetId, string candidateRaw)
+        {
+            static string NormId(string raw)
+            {
+                var sb = new StringBuilder(raw.Length);
+                foreach (char ch in raw)
+                {
+                    if (!char.IsLetterOrDigit(ch) && ch != '_' && ch != '-') continue;
+                    char lower = char.ToLowerInvariant(ch);
+                    if (lower is 'l' or 'i' or '1') sb.Append('1');
+                    else if (lower is 'o' or '0') sb.Append('0');
+                    else sb.Append(lower);
+                }
+                return sb.ToString();
+            }
+
+            string t = NormId((targetId ?? string.Empty).Trim());
+            string c = NormId((candidateRaw ?? string.Empty).Trim());
+            if (t.Length < 4 || c.Length < 4) return 0;
+            if (t == c) return 1.0;
+
+            int minLen = Math.Min(t.Length, c.Length);
+            int maxLen = Math.Max(t.Length, c.Length);
+            if ((double)minLen / maxLen < 0.72) return 0;
+
+            int dist = ComputeLevenshteinDistance(t, c);
+            return Math.Max(0, 1.0 - (double)dist / maxLen);
+        }
+
+        /// <summary>
         /// Relaxed substring + character-F1 similarity for secondary UI pickers where labels may be abbreviated
         /// or appended with metadata (e.g. WeCom enterprise switcher menu, group @mention candidate popups).
         /// Never use this for final chat header verification — use <see cref="ComputeStrictChatTitleSimilarity"/>.

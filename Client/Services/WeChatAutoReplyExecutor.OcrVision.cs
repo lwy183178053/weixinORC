@@ -11,20 +11,26 @@ namespace Client.Services
 
         private static readonly string[] NonGroupDropdownHeaders =
         [
-            "搜索网络结果", "聊天记录", "联系人", "企业微信联系人", "公众号", "服务号", "视频号",
-            "功能", "文章", "搜一搜", "小程序", "最常使用", "朋友圈"
+            "搜索网络结果", "网络查找微信号", "聊天记录", "联系人", "企业微信联系人", "公众号", "服务号", "视频号",
+            "最近使用过的小程序", "查看全部", "更多", "功能", "文章", "搜一搜", "小程序", "最常使用", "朋友圈"
         ];
 
         private static readonly string[] ContactDropdownStopHeaders =
         [
-            "群聊", "聊天记录", "搜索网络结果", "公众号", "服务号", "视频号",
-            "功能", "文章", "搜一搜", "小程序", "朋友圈", "找人"
+            "群聊", "企业微信群", "外部群", "聊天记录", "搜索网络结果", "网络查找微信号",
+            "最近使用过的小程序", "查看全部", "更多", "公众号", "服务号", "视频号", "功能", "文章", "搜一搜", "小程序", "朋友圈", "找人"
         ];
 
         private static readonly string[] DropdownPresenceMarkers =
         [
             "群聊", "企业微信群", "企业联系人群聊", "外部群", "企业微信",
-            "搜索网络结果", "聊天记录", "联系人", "最常使用", "搜一搜", "功能"
+            "搜索网络结果", "网络查找微信号", "查看全部", "最近使用过的小程序",
+            "聊天记录", "联系人", "最常使用", "搜一搜", "功能", "微信号"
+        ];
+
+        private static readonly string[] ContainsStopMarkers =
+        [
+            "搜索网络结果", "网络查找微信号", "查看全部", "最近使用过的小程序", "聊天记录"
         ];
 
         private sealed record MatchedDropdownLine(
@@ -116,8 +122,18 @@ namespace Client.Services
         }
 
         private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureLeftDropdownRoiAsync(
-            nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>
-            OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, 0.0, 0.05, 0.54, 0.84, stageLabel, ct, settleDelayMs: 40);
+            nint hwnd, Win32WindowHelper.RECT rawRect, int detectedDividerX, string stageLabel, CancellationToken ct)
+        {
+            var visRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
+            // Strictly bound the dropdown crop to the LEFT pane (up to pixel-detected DividerX + 6px) so chat bubble
+            // sender names in the right pane can NEVER leak into dropdown search results!
+            double fracW = detectedDividerX > 0 && visRect.Width >= 300
+                ? Math.Clamp((detectedDividerX + 6.0) / visRect.Width, 0.28, 0.46)
+                : 0.44;
+            return OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                hwnd, visRect, 0.0, 0.05, fracW, 0.84, stageLabel, ct,
+                settleDelayMs: 40, preferVisibleBounds: true);
+        }
 
         private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureBottomRightRoiAsync(
             nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>
@@ -217,7 +233,8 @@ namespace Client.Services
 
             if (verifyTop is not null)
             {
-                (titleOk, detectedHeader, matchedBounds) = VerifyOpenedChatTitle(verifyTop, targetName, isGroup);
+                (titleOk, detectedHeader, matchedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                    verifyTop, targetName, isGroup, requireGroupHint: false, ct);
                 idleAfter = HasIdleSearchPlaceholder(verifyTop);
             }
 
@@ -229,7 +246,8 @@ namespace Client.Services
                 if (retryTop is not null)
                 {
                     verifyTop = retryTop;
-                    (titleOk, detectedHeader, matchedBounds) = VerifyOpenedChatTitle(verifyTop, targetName, isGroup);
+                    (titleOk, detectedHeader, matchedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                        verifyTop, targetName, isGroup, requireGroupHint: false, ct);
                     idleAfter = HasIdleSearchPlaceholder(verifyTop);
                 }
 
@@ -240,7 +258,8 @@ namespace Client.Services
                     if (fullVerify is not null)
                     {
                         verifyTop = fullVerify;
-                        (titleOk, detectedHeader, matchedBounds) = VerifyOpenedChatTitle(verifyTop, targetName, isGroup);
+                        (titleOk, detectedHeader, matchedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                            verifyTop, targetName, isGroup, requireGroupHint: false, ct);
                         idleAfter = HasIdleSearchPlaceholder(verifyTop);
                     }
                 }
@@ -447,6 +466,7 @@ namespace Client.Services
             string expectedTitle,
             bool isGroup,
             int searchBottomScreenY,
+            int detectedDividerX,
             int slowPad,
             CancellationToken ct)
         {
@@ -463,13 +483,14 @@ namespace Client.Services
                 string stageLabel = isGroup
                     ? $"确认搜索下拉框({poll + 1}/{pollDelaysMs.Length})"
                     : $"定位联系人下拉框({poll + 1}/{pollDelaysMs.Length})";
-                var cap = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, stageLabel, ct);
+                var cap = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, detectedDividerX, stageLabel, ct);
                 if (cap is null) continue;
 
                 var (ocr, cropRect) = cap.Value;
+                double? maxAllowedX = detectedDividerX > 0 ? Math.Min(ocr.ImageWidth * 0.94, detectedDividerX - 2.0) : null;
                 var match = isGroup
-                    ? LocateGroupInSearchDropdown(ocr, cropRect, expectedTitle, searchBottomScreenY)
-                    : LocateContactInSearchDropdown(ocr, cropRect, searchKey, expectedTitle, searchBottomScreenY);
+                    ? LocateGroupInSearchDropdown(ocr, cropRect, expectedTitle, searchBottomScreenY, overrideMaxX: maxAllowedX)
+                    : LocateContactInSearchDropdown(ocr, cropRect, searchKey, expectedTitle, searchBottomScreenY, overrideMaxX: maxAllowedX);
 
                 if (match is not null && match.ConfirmedDropdownVisible)
                 {
@@ -501,7 +522,10 @@ namespace Client.Services
                 var full = await CaptureFullWeChatWindowRoiAsync(hwnd, rawRect, fullLabel, ct);
                 if (full is not null)
                 {
-                    double fullMaxX = Math.Max(full.DividerX + 90, full.Ocr.ImageWidth * 0.56);
+                    // Never allow right-pane chat bubbles into dropdown search hits!
+                    double fullMaxX = full.DividerX > 0
+                        ? Math.Min(full.DividerX - 2.0, full.Ocr.ImageWidth * 0.48)
+                        : full.Ocr.ImageWidth * 0.45;
                     var fullMatch = isGroup
                         ? LocateGroupInSearchDropdown(full.Ocr, full.CropRect, expectedTitle, searchBottomScreenY, overrideMaxX: fullMaxX)
                         : LocateContactInSearchDropdown(full.Ocr, full.CropRect, searchKey, expectedTitle, searchBottomScreenY, overrideMaxX: fullMaxX);
@@ -533,8 +557,24 @@ namespace Client.Services
 
             bool hasAnyDropdownHeader = leftOcr.Lines.Any(l =>
                 l.Bounds.Y > leftOcr.ImageHeight * 0.10 &&
-                DropdownPresenceMarkers.Any(m => l.Text.Trim().StartsWith(m, StringComparison.Ordinal)));
+                MatchesDropdownPresenceMarker(l.Text));
             return !hasAnyDropdownHeader;
+        }
+
+        private static bool MatchesDropdownPresenceMarker(string raw)
+        {
+            string t = (raw ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(t)) return false;
+            return DropdownPresenceMarkers.Any(m => t.StartsWith(m, StringComparison.Ordinal)) ||
+                   ContainsStopMarkers.Any(m => t.Contains(m, StringComparison.Ordinal));
+        }
+
+        private static bool MatchesStopHeader(string raw, string[] prefixStopHeaders)
+        {
+            string t = (raw ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(t)) return false;
+            return prefixStopHeaders.Any(h => t.StartsWith(h, StringComparison.Ordinal)) ||
+                   ContainsStopMarkers.Any(m => t.Contains(m, StringComparison.Ordinal));
         }
 
         private static bool IsSearchDropdownStillOpen(
@@ -545,13 +585,13 @@ namespace Client.Services
             double syRatio = leftOcr.ImageHeight > 0 ? (double)cropRect.Height / leftOcr.ImageHeight : 1.0;
             double minLocalY = Math.Max(0, (searchBottomScreenY - cropRect.Top) / syRatio - 4);
             double minX = leftOcr.ImageWidth * 0.06;
-            double maxX = leftOcr.ImageWidth * 0.86;
+            double maxX = leftOcr.ImageWidth * 0.92;
 
             return leftOcr.Lines.Any(l =>
                 l.Bounds.X >= minX &&
                 l.Bounds.X <= maxX &&
                 l.Bounds.Y >= minLocalY &&
-                DropdownPresenceMarkers.Any(m => l.Text.Trim().StartsWith(m, StringComparison.Ordinal)));
+                MatchesDropdownPresenceMarker(l.Text));
         }
 
         private static MatchedDropdownLine? LocateGroupInSearchDropdown(
@@ -564,7 +604,7 @@ namespace Client.Services
             double syRatio = leftOcr.ImageHeight > 0 ? (double)cropRect.Height / leftOcr.ImageHeight : 1.0;
             double searchBottomLocalY = Math.Max(0, (searchBottomScreenY - cropRect.Top) / syRatio);
             double minX = leftOcr.ImageWidth * 0.06;
-            double maxX = overrideMaxX ?? (leftOcr.ImageWidth * 0.86);
+            double maxX = overrideMaxX ?? (leftOcr.ImageWidth * 0.92);
 
             var dropdownLines = leftOcr.Lines
                 .Where(l => l.Bounds.X >= minX && l.Bounds.X <= maxX && l.Bounds.Y >= searchBottomLocalY - 2)
@@ -582,26 +622,40 @@ namespace Client.Services
             var recentHeader = dropdownLines.FirstOrDefault(l => l.Text.Trim() == "最常使用");
 
             var otherHeaders = dropdownLines
-                .Where(l => NonGroupDropdownHeaders.Any(h => l.Text.Trim().StartsWith(h, StringComparison.Ordinal)))
+                .Where(l => MatchesStopHeader(l.Text, NonGroupDropdownHeaders))
                 .OrderBy(l => l.Bounds.Y)
                 .ToList();
 
-            // STRICT section scoping: prefer「群聊」section; ONLY if「群聊」isn't shown, allow「最常使用」
-            // (NEVER scan inside「联系人」/「聊天记录」/「搜索网络结果」!).
+            // STRICT section scoping: prefer「群聊」section, else「最常使用」;
+            // if WeChat's faint-gray top「群聊」label wasn't read by OCR yet the dropdown itself is unmistakably visible
+            // (e.g.「搜索网络结果」「查看全部」「最近使用过的小程序」below), scan ONLY the top band before the first stop header!
             OcrLineResult? activeSectionHeader = groupHeader ?? recentHeader;
-            if (activeSectionHeader is null) return null;
+            bool dropdownConfirmedByMarkers = dropdownLines.Any(l => MatchesDropdownPresenceMarker(l.Text));
+            if (activeSectionHeader is null && !dropdownConfirmedByMarkers) return null;
 
             bool insideGroupSection = groupHeader is not null;
-            double bandTop = activeSectionHeader.Bounds.Y + activeSectionHeader.Bounds.Height * 0.6;
-            var nextHeader = otherHeaders.FirstOrDefault(h => h.Bounds.Y > activeSectionHeader.Bounds.Y + 6);
+            double bandTop = activeSectionHeader is not null
+                ? activeSectionHeader.Bounds.Y + activeSectionHeader.Bounds.Height * 0.6
+                : searchBottomLocalY + 2;
+            double nextSearchAnchorY = activeSectionHeader is not null
+                ? activeSectionHeader.Bounds.Y + 6
+                : searchBottomLocalY + 2;
+
+            var nextHeader = otherHeaders.FirstOrDefault(h => h.Bounds.Y > nextSearchAnchorY);
             if (!insideGroupSection && groupHeader is null)
             {
                 nextHeader = dropdownLines.FirstOrDefault(h =>
-                    h.Bounds.Y > activeSectionHeader.Bounds.Y + 6 &&
-                    (NonGroupDropdownHeaders.Any(nh => h.Text.Trim().StartsWith(nh, StringComparison.Ordinal)) ||
+                    h.Bounds.Y > nextSearchAnchorY &&
+                    (MatchesStopHeader(h.Text, NonGroupDropdownHeaders) ||
                      GroupDropdownHeaders.Any(gh => h.Text.Trim().StartsWith(gh, StringComparison.Ordinal))));
             }
             double bandBottom = nextHeader is not null ? nextHeader.Bounds.Y - 4 : leftOcr.ImageHeight * 0.92;
+
+            // Collect Y coordinates of private-contact subtitles ("微信号:...") so we never click a contact card in group search
+            var privateSubtitleYs = dropdownLines
+                .Where(l => l.Text.Trim().StartsWith("微信号", StringComparison.Ordinal))
+                .Select(l => l.Bounds.Y)
+                .ToList();
 
             var scored = new List<MatchedDropdownLine>();
             foreach (var line in dropdownLines)
@@ -611,12 +665,13 @@ namespace Client.Services
 
                 string txt = line.Text.Trim();
                 if (string.IsNullOrWhiteSpace(txt) || GroupDropdownHeaders.Contains(txt, StringComparer.Ordinal)) continue;
-                if (NonGroupDropdownHeaders.Any(h => txt.StartsWith(h, StringComparison.Ordinal))) continue;
-                if (txt.StartsWith("包含:", StringComparison.Ordinal) || txt.StartsWith("包含：", StringComparison.Ordinal)) continue;
-                if (txt.StartsWith("包含企业微信", StringComparison.Ordinal)) continue;
-                if (txt.StartsWith("微信号:", StringComparison.Ordinal) || txt.StartsWith("微信号：", StringComparison.Ordinal)) continue;
+                if (MatchesStopHeader(txt, NonGroupDropdownHeaders)) continue;
+                if (txt.StartsWith("包含", StringComparison.Ordinal)) continue;
+                if (txt.StartsWith("微信号", StringComparison.Ordinal)) continue;
                 if (txt.StartsWith("搜索", StringComparison.Ordinal) || txt.StartsWith("Q ", StringComparison.Ordinal)) continue;
                 if (OcrTextMatcher.IsUnsearchableRawWeChatId(txt)) continue;
+                // Skip rows whose immediate subtitle right below is "微信号:..." (private contact card under 最常使用 / fallback)
+                if (!insideGroupSection && privateSubtitleYs.Any(sy => sy > line.Bounds.Y + 8 && sy - line.Bounds.Y <= 48)) continue;
 
                 double score = OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetGroupName, txt);
                 if (score >= 0.70)
@@ -649,7 +704,7 @@ namespace Client.Services
             double syRatio = leftOcr.ImageHeight > 0 ? (double)cropRect.Height / leftOcr.ImageHeight : 1.0;
             double searchBottomLocalY = Math.Max(0, (searchBottomScreenY - cropRect.Top) / syRatio);
             double minX = leftOcr.ImageWidth * 0.06;
-            double maxX = overrideMaxX ?? (leftOcr.ImageWidth * 0.86);
+            double maxX = overrideMaxX ?? (leftOcr.ImageWidth * 0.92);
 
             var dropdownLines = leftOcr.Lines
                 .Where(l => l.Bounds.X >= minX && l.Bounds.X <= maxX && l.Bounds.Y >= searchBottomLocalY - 2)
@@ -663,16 +718,38 @@ namespace Client.Services
             }) ?? dropdownLines.FirstOrDefault(l => l.Text.Trim() == "最常使用");
 
             var otherHeaders = dropdownLines
-                .Where(l => ContactDropdownStopHeaders.Any(h => l.Text.Trim().StartsWith(h, StringComparison.Ordinal)))
+                .Where(l => MatchesStopHeader(l.Text, ContactDropdownStopHeaders))
                 .OrderBy(l => l.Bounds.Y)
                 .ToList();
 
-            // Require an actual「联系人」or「最常使用」section header so we NEVER false-match "搜索网络结果" or echoed query lines!
-            if (contactHeader is null) return null;
+            bool dropdownConfirmedByMarkers = dropdownLines.Any(l => MatchesDropdownPresenceMarker(l.Text));
+            if (contactHeader is null && !dropdownConfirmedByMarkers) return null;
 
-            double bandTop = contactHeader.Bounds.Y + contactHeader.Bounds.Height * 0.6;
-            var nextHeader = otherHeaders.FirstOrDefault(h => h.Bounds.Y > contactHeader.Bounds.Y + 6);
+            double bandTop = contactHeader is not null
+                ? contactHeader.Bounds.Y + contactHeader.Bounds.Height * 0.6
+                : searchBottomLocalY + 2;
+            double anchorY = contactHeader is not null
+                ? contactHeader.Bounds.Y + 6
+                : searchBottomLocalY + 2;
+
+            var nextHeader = otherHeaders.FirstOrDefault(h => h.Bounds.Y > anchorY);
             double bandBottom = nextHeader is not null ? nextHeader.Bounds.Y - 4 : leftOcr.ImageHeight * 0.90;
+
+            // Even if faint-gray「群聊」header was misread by OCR, group cards ALWAYS carry a "包含..." subtitle
+            // (e.g. "包含:文羽(微信号:...)"). Collect their Y positions so group cards are NEVER mistaken for contacts!
+            var groupContainsYs = dropdownLines
+                .Where(l => l.Bounds.Y >= bandTop && l.Text.Trim().StartsWith("包含", StringComparison.Ordinal))
+                .Select(l => l.Bounds.Y)
+                .ToList();
+            if (groupContainsYs.Count > 0)
+            {
+                // Group section always starts above its first "包含..." subtitle (~52px above subtitle)
+                double inferredGroupSectionTop = groupContainsYs[0] - 52;
+                if (inferredGroupSectionTop > bandTop + 16)
+                {
+                    bandBottom = Math.Min(bandBottom, inferredGroupSectionTop);
+                }
+            }
 
             var scored = new List<MatchedDropdownLine>();
             foreach (var line in dropdownLines)
@@ -682,15 +759,18 @@ namespace Client.Services
 
                 string txt = line.Text.Trim();
                 if (string.IsNullOrWhiteSpace(txt) || txt == "联系人" || txt == "最常使用") continue;
-                if (ContactDropdownStopHeaders.Any(h => txt.StartsWith(h, StringComparison.Ordinal))) continue;
+                if (MatchesStopHeader(txt, ContactDropdownStopHeaders)) continue;
                 if (txt.StartsWith("搜索", StringComparison.Ordinal) || txt.StartsWith("Q ", StringComparison.Ordinal)) continue;
-                if (txt.StartsWith("包含:", StringComparison.Ordinal) || txt.StartsWith("包含：", StringComparison.Ordinal)) continue;
+                if (txt.StartsWith("包含", StringComparison.Ordinal)) continue;
                 if (OcrTextMatcher.IsUnsearchableRawWeChatId(txt)) continue;
                 if (OcrTextMatcher.LooksLikeGroupHeader(txt, expectedTitle)) continue;
+                if (groupContainsYs.Any(gy => gy > line.Bounds.Y + 6 && gy - line.Bounds.Y <= 52)) continue;
 
+                bool isWeChatIdSubtitle = txt.StartsWith("微信号", StringComparison.Ordinal);
                 string cleanCand = txt
                     .Replace("微信号:", "", StringComparison.Ordinal)
                     .Replace("微信号：", "", StringComparison.Ordinal)
+                    .Replace("微信号", "", StringComparison.Ordinal)
                     .Replace("昵称:", "", StringComparison.Ordinal)
                     .Replace("昵称：", "", StringComparison.Ordinal)
                     .Trim();
@@ -703,10 +783,16 @@ namespace Client.Services
                 double s2 = Math.Max(
                     OcrTextMatcher.ComputeStrictChatTitleSimilarity(searchKey, cleanCand),
                     OcrTextMatcher.ComputeStrictChatTitleSimilarity(searchKey, remarkPrefix));
-                double best = Math.Max(s1, s2);
-                if (best >= 0.70)
+                double sId = isWeChatIdSubtitle
+                    ? OcrTextMatcher.ComputeWeChatIdSimilarity(searchKey, cleanCand)
+                    : 0;
+
+                double best = Math.Max(Math.Max(s1, s2), sId);
+                if (best >= 0.70 || sId >= 0.78)
                 {
-                    scored.Add(new MatchedDropdownLine(txt, line.Bounds, best, ConfirmedDropdownVisible: true, InsideGroupSection: true));
+                    // Prefer the primary contact name row slightly over its subtitle when both match equally
+                    double rankScore = isWeChatIdSubtitle ? best - 0.01 : best;
+                    scored.Add(new MatchedDropdownLine(txt, line.Bounds, rankScore, ConfirmedDropdownVisible: true, InsideGroupSection: true));
                 }
             }
 
@@ -723,6 +809,106 @@ namespace Client.Services
             bool isGroup,
             bool requireGroupHint = false) =>
             VerifyOpenedChatTitle(cap.Ocr, targetName, isGroup, cap.DividerX, cap.HeaderBottomY, requireGroupHint);
+
+        /// <summary>
+        /// Verifies the right-pane chat header using <see cref="VerifyOpenedChatTitle"/>; if the broad strip reads a
+        /// suspiciously short or partially matching title (e.g. 2-char CJK「文羽」collapsed to single-char「文」on
+        /// wide monitors), runs an automatic ~20ms zoomed sub-crop OCR of ONLY the right-pane header strip
+        /// (<c>[DividerX+2 .. +74% right pane] × [0.16*HeaderBottomY .. HeaderBottomY-1]</c>) before deciding.
+        /// Never relaxes matching strictness — still requires full strict title + group/private polarity match.
+        /// </summary>
+        private static async Task<(bool Ok, string DetectedHeader, PixelRect? MatchedBounds)> VerifyOpenedChatTitleWithPrecisionZoomAsync(
+            TopBarCaptureResult cap,
+            string targetName,
+            bool isGroup,
+            bool requireGroupHint,
+            CancellationToken ct)
+        {
+            var initial = VerifyOpenedChatTitle(cap, targetName, isGroup, requireGroupHint);
+            if (initial.Ok || cap.DividerX <= 0 || cap.HeaderBottomY <= 24)
+            {
+                return initial;
+            }
+
+            string detectedCore = OcrTextMatcher.ExtractTitleCore(initial.DetectedHeader);
+            string targetCore = OcrTextMatcher.ExtractTitleCore(targetName);
+            bool worthZoom = initial.DetectedHeader.Contains("未识别", StringComparison.Ordinal) ||
+                             detectedCore.Length <= 3 ||
+                             (!string.IsNullOrEmpty(detectedCore) && detectedCore.Any(ch => targetCore.Contains(ch)));
+            if (!worthZoom)
+            {
+                return initial;
+            }
+
+            try
+            {
+                int rightPaneW = cap.CropRect.Width - cap.DividerX;
+                if (rightPaneW < 140) return initial;
+
+                int localX = cap.DividerX + 2;
+                int localY = Math.Max(0, (int)Math.Round(cap.HeaderBottomY * 0.16));
+                int subW = Math.Clamp((int)Math.Round(rightPaneW * 0.74), 120, Math.Max(120, cap.CropRect.Width - localX - 4));
+                int subH = Math.Clamp(cap.HeaderBottomY - localY - 1, 24, 120);
+                if (subW < 80 || subH < 20) return initial;
+
+                int screenLeft = cap.CropRect.Left + localX;
+                int screenTop = cap.CropRect.Top + localY;
+
+                using var subBmp = await Task.Run(
+                    () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(screenLeft, screenTop, subW, subH),
+                    ct);
+                var subOcr = await AppServices.Ocr.RapidEngine.RecognizeTightTitleAsync(subBmp, ct);
+                if (subOcr.Lines.Count == 0) return initial;
+
+                // Map tight-crop boxes back into cap's image coordinate system and evaluate with the exact same strict verifier
+                double sxScale = cap.CropRect.Width > 0 ? (double)cap.Ocr.ImageWidth / cap.CropRect.Width : 1.0;
+                double syScale = cap.CropRect.Height > 0 ? (double)cap.Ocr.ImageHeight / cap.CropRect.Height : 1.0;
+                var projectedLines = subOcr.Lines
+                    .Select(l => new OcrLineResult
+                    {
+                        Index = l.Index,
+                        Text = l.Text,
+                        Confidence = l.Confidence,
+                        Bounds = new PixelRect(
+                            (localX + l.Bounds.X) * sxScale,
+                            (localY + l.Bounds.Y) * syScale,
+                            l.Bounds.Width * sxScale,
+                            l.Bounds.Height * syScale)
+                    })
+                    .ToList();
+
+                var projectedOcr = new OcrRecognitionResult
+                {
+                    EngineId = subOcr.EngineId,
+                    EngineName = subOcr.EngineName,
+                    LanguageTag = subOcr.LanguageTag,
+                    ImageWidth = cap.Ocr.ImageWidth,
+                    ImageHeight = cap.Ocr.ImageHeight,
+                    ElapsedMilliseconds = subOcr.ElapsedMilliseconds,
+                    Lines = projectedLines,
+                    FullText = subOcr.FullText
+                };
+
+                var zoomed = VerifyOpenedChatTitle(projectedOcr, targetName, isGroup, cap.DividerX, cap.HeaderBottomY, requireGroupHint);
+                if (zoomed.Ok)
+                {
+                    AppServices.Logs.Info("OCR",
+                        $"右侧标题栏局部放大精扫命中「{zoomed.DetectedHeader}」（主视图原识别=「{initial.DetectedHeader}」，耗时 {subOcr.ElapsedMilliseconds} ms）");
+                    return zoomed;
+                }
+
+                // If still mismatch, prefer the clearer non-empty zoomed header for diagnostics
+                if (!zoomed.DetectedHeader.Contains("未识别", StringComparison.Ordinal) &&
+                    zoomed.DetectedHeader.Length > initial.DetectedHeader.Length)
+                {
+                    return zoomed;
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { }
+
+            return initial;
+        }
 
         /// <summary>
         /// Strictly verifies that WeChat's RIGHT-PANE header bar title matches the exact expected target chat
@@ -962,7 +1148,8 @@ namespace Client.Services
                         var verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "会话列表兜底核验标题", ct);
                         if (verifyTop is not null)
                         {
-                            var (okTitle, header, hdrBounds) = VerifyOpenedChatTitle(verifyTop, targetGroupName, isGroup);
+                            var (okTitle, header, hdrBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                                verifyTop, targetGroupName, isGroup, requireGroupHint: false, ct);
                             if (okTitle || !verifyTitle)
                             {
                                 ShowTopBarVerdict(

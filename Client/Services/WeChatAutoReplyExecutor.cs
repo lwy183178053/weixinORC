@@ -114,8 +114,8 @@ namespace Client.Services
                 }
 
                 var topBar = topCapture;
-                var (alreadyInGroup, detectedHeader, matchedTitleBounds) = VerifyOpenedChatTitle(
-                    topBar, cleanGroup, isGroup: true, requireGroupHint: true);
+                var (alreadyInGroup, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                    topBar, cleanGroup, isGroup: true, requireGroupHint: true, ct);
                 bool searchBarIdle = HasIdleSearchPlaceholder(topBar);
 
                 if (alreadyInGroup && !searchBarIdle)
@@ -127,8 +127,8 @@ namespace Client.Services
                     if (afterEsc is not null)
                     {
                         topBar = afterEsc;
-                        (alreadyInGroup, detectedHeader, matchedTitleBounds) = VerifyOpenedChatTitle(
-                            topBar, cleanGroup, isGroup: true, requireGroupHint: true);
+                        (alreadyInGroup, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                            topBar, cleanGroup, isGroup: true, requireGroupHint: true, ct);
                         searchBarIdle = HasIdleSearchPlaceholder(topBar);
                     }
                 }
@@ -199,7 +199,7 @@ namespace Client.Services
                     await InputSearchKeywordAsync(cleanGroup, ct);
 
                     var (dropdownOcr, dropdownRect, matchedGroup) = await WaitForTargetInDropdownAsync(
-                        hwnd, rawRect, cleanGroup, cleanGroup, isGroup: true, searchBottomScreenY, slowPad, ct);
+                        hwnd, rawRect, cleanGroup, cleanGroup, isGroup: true, searchBottomScreenY, topBar.DividerX, slowPad, ct);
 
                     if (Win32WindowHelper.IsEscapePressed())
                     {
@@ -244,7 +244,7 @@ namespace Client.Services
                     // If dropdown looks stuck open (search bar didn't return to idle placeholder), confirm via Left ROI & try Enter once
                     if (!idleAfter)
                     {
-                        var dropCheck = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, $"检测下拉框状态(第{round}轮)", ct);
+                        var dropCheck = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, $"检测下拉框状态(第{round}轮)", ct);
                         bool stillOpen = dropCheck is not null &&
                                          IsSearchDropdownStillOpen(dropCheck.Value.Ocr, dropCheck.Value.CropRect, searchBottomScreenY);
                         if (stillOpen)
@@ -257,7 +257,8 @@ namespace Client.Services
                             verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, $"回车后核对标题(第{round}轮)", ct);
                             if (verifyTop is not null)
                             {
-                                (titleOk, detectedHeader, verifiedBounds) = VerifyOpenedChatTitle(verifyTop, cleanGroup, isGroup: true);
+                                (titleOk, detectedHeader, verifiedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                                    verifyTop, cleanGroup, isGroup: true, requireGroupHint: false, ct);
                                 idleAfter = HasIdleSearchPlaceholder(verifyTop);
                                 lastHeaderSeen = detectedHeader;
                             }
@@ -449,7 +450,7 @@ namespace Client.Services
                         {
                             var topCheck = await CaptureTopBarRoiAsync(preparedSession.Hwnd, curRect, "发送前复核群标题", ct);
                             bool stillTarget = topCheck is not null &&
-                                               VerifyOpenedChatTitle(topCheck, cleanTarget, isGroup: true).Ok &&
+                                               (await VerifyOpenedChatTitleWithPrecisionZoomAsync(topCheck, cleanTarget, isGroup: true, requireGroupHint: false, ct)).Ok &&
                                                HasIdleSearchPlaceholder(topCheck);
 
                             if (stillTarget)
@@ -571,8 +572,8 @@ namespace Client.Services
                     return Fail($"发送前最终标题复核失败：无法截取微信顶部标题栏（目标=「{cleanTarget}」），已中止发送防误发。", sw);
                 }
 
-                var (finalTitleOk, finalDetectedHeader, finalTitleBounds) = VerifyOpenedChatTitle(
-                    finalHeaderCheck, cleanTarget, isGroup);
+                var (finalTitleOk, finalDetectedHeader, finalTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                    finalHeaderCheck, cleanTarget, isGroup, requireGroupHint: false, ct);
 
                 if (!finalTitleOk && !finalHeaderCheck.IsFullWindow)
                 {
@@ -580,8 +581,8 @@ namespace Client.Services
                     if (fullGate is not null)
                     {
                         finalHeaderCheck = fullGate;
-                        (finalTitleOk, finalDetectedHeader, finalTitleBounds) = VerifyOpenedChatTitle(
-                            finalHeaderCheck, cleanTarget, isGroup);
+                        (finalTitleOk, finalDetectedHeader, finalTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                            finalHeaderCheck, cleanTarget, isGroup, requireGroupHint: false, ct);
                     }
                 }
 
@@ -865,8 +866,8 @@ namespace Client.Services
                 if (topCapture is null) return (false, "截取微信顶部栏失败，请确认微信窗口未最小化。");
 
                 var topBar = topCapture;
-                var (alreadyOpen, detectedHeader, matchedTitleBounds) = VerifyOpenedChatTitle(
-                    topBar, cleanTitle, isGroup: false);
+                var (alreadyOpen, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                    topBar, cleanTitle, isGroup: false, requireGroupHint: false, ct);
                 bool searchIdle = HasIdleSearchPlaceholder(topBar);
                 if (alreadyOpen && searchIdle)
                 {
@@ -914,7 +915,7 @@ namespace Client.Services
                     await InputSearchKeywordAsync(query, ct);
 
                     var (dropOcr, dropRect, matched) = await WaitForTargetInDropdownAsync(
-                        hwnd, rawRect, query, cleanTitle, isGroup: false, searchBottomY, slowPad, ct);
+                        hwnd, rawRect, query, cleanTitle, isGroup: false, searchBottomY, topBar.DividerX, slowPad, ct);
 
                     if (dropOcr is null || matched is null)
                     {
@@ -967,8 +968,8 @@ namespace Client.Services
                         var verifyAfterEnter = await CaptureTopBarRoiAsync(hwnd, rawRect, "Enter后核验好友标题", ct);
                         if (verifyAfterEnter is not null)
                         {
-                            var (okTitle2, header2, hdrBounds2) = VerifyOpenedChatTitle(
-                                verifyAfterEnter, cleanTitle, isGroup: false);
+                            var (okTitle2, header2, hdrBounds2) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                                verifyAfterEnter, cleanTitle, isGroup: false, requireGroupHint: false, ct);
                             if (!string.IsNullOrWhiteSpace(header2)) lastHeaderSeen = header2;
                             if (okTitle2)
                             {

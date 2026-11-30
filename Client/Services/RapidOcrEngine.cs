@@ -93,11 +93,28 @@ namespace Client.Services
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 using var skBitmap = ConvertToSkBitmap(bitmap);
-                return RecognizeSkBitmap(skBitmap, cancellationToken);
+                return RecognizeSkBitmap(skBitmap, tightSingleLineMode: false, cancellationToken);
             }, cancellationToken);
         }
 
-        private OcrRecognitionResult RecognizeSkBitmap(SKBitmap skBitmap, CancellationToken ct)
+        /// <summary>
+        /// High-precision zoomed OCR specifically tuned for short 1-row desktop title strips (e.g. 2-char CJK
+        /// WeChat header names like「文羽」): scales the strip cleanly to ~110px height with tight DBNet unclipping
+        /// so 2-character boxes never inflate into 1:1 squares.
+        /// </summary>
+        public Task<OcrRecognitionResult> RecognizeTightTitleAsync(
+            SoftwareBitmap bitmap,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                using var skBitmap = ConvertToSkBitmap(bitmap);
+                return RecognizeSkBitmap(skBitmap, tightSingleLineMode: true, cancellationToken);
+            }, cancellationToken);
+        }
+
+        private OcrRecognitionResult RecognizeSkBitmap(SKBitmap skBitmap, bool tightSingleLineMode, CancellationToken ct)
         {
             var sw = Stopwatch.StartNew();
             var ocr = EnsureInitialized();
@@ -106,19 +123,27 @@ namespace Client.Services
             int origW = skBitmap.Width;
             int origH = skBitmap.Height;
 
-            // Smart upscaling for small/thin desktop UI crops (e.g. WeChat top bar, buttons, small dropdowns)
+            // Smart upscaling for small/thin desktop UI crops (e.g. WeChat top bar, divider-bounded dropdowns, buttons)
             // so 12-14px CJK UI fonts gain crisp stroke separation before PP-OCRv5 detection;
             // all detected boxes are scaled cleanly back to exact original bitmap coordinates.
             double upscale = 1.0;
             int minSide = Math.Min(origW, origH);
             int maxSide = Math.Max(origW, origH);
-            if (minSide > 0 && maxSide <= 1350)
+            if (tightSingleLineMode && origH > 0)
+            {
+                upscale = Math.Clamp(110.0 / origH, 1.5, 3.0);
+                if (maxSide * upscale > 2000)
+                {
+                    upscale = Math.Max(1.0, 2000.0 / Math.Max(1, maxSide));
+                }
+            }
+            else if (minSide > 0 && maxSide <= 1350)
             {
                 if (origH < 170 && maxSide * 2 <= 2200)
                 {
                     upscale = 2.0;
                 }
-                else if (minSide < 420 && maxSide * 1.5 <= 2100)
+                else if (minSide < 460 && maxSide * 1.5 <= 2100)
                 {
                     upscale = 1.5;
                 }
@@ -144,17 +169,29 @@ namespace Client.Services
                     }
                 }
 
-                // Desktop UI screenshots are upright; tuned for sharp Chinese/English buttons & faint gray labels.
-                var options = RapidOcrOptions.Default with
-                {
-                    DoAngle = false,
-                    Padding = 28,
-                    ImgResize = Math.Max(1440, Math.Min(1920, Math.Max(inputBitmap.Width, inputBitmap.Height) + 64)),
-                    BoxScoreThresh = 0.45f,
-                    BoxThresh = 0.28f,
-                    UnClipRatio = 1.60f,
-                    TextScore = 0.40f
-                };
+                // Desktop UI screenshots are upright; UnClipRatio = 1.45f keeps short 2-char CJK words (e.g.「文羽」)
+                // at their true horizontal aspect ratio so PP-OCRv5 rec never collapses them into a single character.
+                var options = tightSingleLineMode
+                    ? RapidOcrOptions.Default with
+                    {
+                        DoAngle = false,
+                        Padding = 32,
+                        ImgResize = Math.Max(960, Math.Min(1920, Math.Max(inputBitmap.Width, inputBitmap.Height) + 64)),
+                        BoxScoreThresh = 0.40f,
+                        BoxThresh = 0.25f,
+                        UnClipRatio = 1.45f,
+                        TextScore = 0.35f
+                    }
+                    : RapidOcrOptions.Default with
+                    {
+                        DoAngle = false,
+                        Padding = 28,
+                        ImgResize = Math.Max(1440, Math.Min(1920, Math.Max(inputBitmap.Width, inputBitmap.Height) + 64)),
+                        BoxScoreThresh = 0.45f,
+                        BoxThresh = 0.28f,
+                        UnClipRatio = 1.45f,
+                        TextScore = 0.40f
+                    };
 
                 OcrResult raw;
                 lock (_inferLock)

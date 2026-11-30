@@ -207,67 +207,6 @@ namespace Client.Services
             return (topBar, searchX, searchY, searchBottomY);
         }
 
-        /// <summary>
-        /// Verifies the opened chat header after clicking a search result:
-        /// 1. Fast generous top-zone capture (~60ms)
-        /// 2. One brief settle retry if WeChat is still transitioning
-        /// 3. Automatic escalation to whole-WeChat-window global OCR if the top strip failed to read any title text
-        /// </summary>
-        private static async Task<(TopBarCaptureResult? Capture, bool TitleOk, bool IdleAfter, string DetectedHeader, PixelRect? MatchedBounds)> VerifyChatTitleWithSettleAndEscalationAsync(
-            nint hwnd,
-            Win32WindowHelper.RECT rawRect,
-            string targetName,
-            bool isGroup,
-            string firstStageLabel,
-            string retryStageLabel,
-            string fullStageLabel,
-            int settleDelayMs,
-            bool requireIdleBeforeSkipSettle,
-            CancellationToken ct)
-        {
-            var verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, firstStageLabel, ct);
-            bool titleOk = false;
-            bool idleAfter = false;
-            string detectedHeader = string.Empty;
-            PixelRect? matchedBounds = null;
-
-            if (verifyTop is not null)
-            {
-                (titleOk, detectedHeader, matchedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                    verifyTop, targetName, isGroup, requireGroupHint: false, ct);
-                idleAfter = HasIdleSearchPlaceholder(verifyTop);
-            }
-
-            bool satisfied = requireIdleBeforeSkipSettle ? (titleOk && idleAfter) : titleOk;
-            if (!satisfied)
-            {
-                await Task.Delay(settleDelayMs, ct);
-                var retryTop = await CaptureTopBarRoiAsync(hwnd, rawRect, retryStageLabel, ct);
-                if (retryTop is not null)
-                {
-                    verifyTop = retryTop;
-                    (titleOk, detectedHeader, matchedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                        verifyTop, targetName, isGroup, requireGroupHint: false, ct);
-                    idleAfter = HasIdleSearchPlaceholder(verifyTop);
-                }
-
-                // Escalate once to full-window global OCR if top strip failed to read any title text at all
-                if (!titleOk && (verifyTop is null || detectedHeader.Contains("未识别", StringComparison.Ordinal)))
-                {
-                    var fullVerify = await CaptureFullWeChatWindowRoiAsync(hwnd, rawRect, fullStageLabel, ct);
-                    if (fullVerify is not null)
-                    {
-                        verifyTop = fullVerify;
-                        (titleOk, detectedHeader, matchedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                            verifyTop, targetName, isGroup, requireGroupHint: false, ct);
-                        idleAfter = HasIdleSearchPlaceholder(verifyTop);
-                    }
-                }
-            }
-
-            return (verifyTop, titleOk, idleAfter, detectedHeader, matchedBounds);
-        }
-
         private static bool IsLikelyOnNonChatTab(OcrRecognitionResult ocr)
         {
             foreach (var line in ocr.Lines)
@@ -678,7 +617,13 @@ namespace Client.Services
 
             var mergedRows = OcrTextMatcher.MergeSameRowFragments(bandBoxes);
 
+            // Real dropdown row titles always start to the RIGHT of the ~40px avatar thumbnail (skip avatar-mosaic noise like "AAA"/"PAM")
+            double avatarRightMinX = activeSectionHeader is not null
+                ? Math.Max(minX, activeSectionHeader.Bounds.X + 20)
+                : Math.Max(minX, maxX * 0.24);
+
             var scored = new List<MatchedDropdownLine>();
+            var validRows = new List<(string Text, PixelRect Bounds)>();
             foreach (var row in mergedRows)
             {
                 string txt = row.Text.Trim();
@@ -691,6 +636,13 @@ namespace Client.Services
                 // Skip rows whose immediate subtitle right below is "微信号:..." (private contact card under 最常使用 / fallback)
                 if (!insideGroupSection && privateSubtitleYs.Any(sy => sy > row.Bounds.Y + 8 && sy - row.Bounds.Y <= 48)) continue;
 
+                // Track valid title-column rows in top-to-bottom order for direct #1-result fallback
+                if (row.Bounds.X >= avatarRightMinX &&
+                    !(txt.Length == 1 && !char.IsLetterOrDigit(txt[0])))
+                {
+                    validRows.Add((txt, row.Bounds));
+                }
+
                 double score = OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetGroupName, txt);
                 if (score >= 0.70)
                 {
@@ -698,17 +650,26 @@ namespace Client.Services
                 }
             }
 
-            if (scored.Count == 0)
+            if (scored.Count > 0)
             {
-                string preview = string.Join(" | ", dropdownLines.Take(10).Select(l => $"{l.Text}@{l.Bounds.Y:F0}"));
-                AppServices.Logs.Warn("OCR", $"下拉框「群聊」区未匹配到「{targetGroupName}」，识别内容：{preview}");
-                return null;
+                return scored
+                    .OrderByDescending(x => x.Score)
+                    .ThenBy(x => x.Bounds.Y)
+                    .First();
             }
 
-            return scored
-                .OrderByDescending(x => x.Score)
-                .ThenBy(x => x.Bounds.Y)
-                .First();
+            // Trust WeChat's own top search ranking inside the「群聊」/「最常使用」section:
+            // if a valid group row appeared in the section (e.g. name has emojis/icons/abbreviations), click the #1 result!
+            if (validRows.Count > 0 && (insideGroupSection || recentHeader is not null))
+            {
+                var first = validRows.OrderBy(r => r.Bounds.Y).First();
+                AppServices.Logs.Info("OCR", $"下拉框按微信默认排序选取首条群聊结果：「{first.Text}」（目标=「{targetGroupName}」）");
+                return new MatchedDropdownLine(first.Text, first.Bounds, 0.75, ConfirmedDropdownVisible: true, InsideGroupSection: insideGroupSection);
+            }
+
+            string preview = string.Join(" | ", dropdownLines.Take(10).Select(l => $"{l.Text}@{l.Bounds.Y:F0}"));
+            AppServices.Logs.Warn("OCR", $"下拉框「群聊」区未找到结果「{targetGroupName}」，识别内容：{preview}");
+            return null;
         }
 
         private static MatchedDropdownLine? LocateContactInSearchDropdown(
@@ -788,8 +749,12 @@ namespace Client.Services
 
             var mergedRows = OcrTextMatcher.MergeSameRowFragments(bandBoxes);
             string altKey = (secondaryKey ?? string.Empty).Trim();
+            double avatarRightMinX = contactHeader is not null
+                ? Math.Max(minX, contactHeader.Bounds.X + 20)
+                : Math.Max(minX, maxX * 0.24);
 
             var scored = new List<MatchedDropdownLine>();
+            var validContactRows = new List<(string Text, PixelRect Bounds, bool IsSubtitle)>();
             foreach (var row in mergedRows)
             {
                 string txt = row.Text.Trim();
@@ -802,6 +767,13 @@ namespace Client.Services
                 if (groupContainsYs.Any(gy => gy > row.Bounds.Y + 6 && gy - row.Bounds.Y <= 52)) continue;
 
                 bool isWeChatIdSubtitle = txt.StartsWith("微信号", StringComparison.Ordinal);
+
+                if (row.Bounds.X >= avatarRightMinX &&
+                    !(txt.Length == 1 && !char.IsLetterOrDigit(txt[0])))
+                {
+                    validContactRows.Add((txt, row.Bounds, isWeChatIdSubtitle));
+                }
+
                 string cleanCand = txt
                     .Replace("微信号:", "", StringComparison.Ordinal)
                     .Replace("微信号：", "", StringComparison.Ordinal)
@@ -837,7 +809,24 @@ namespace Client.Services
                 }
             }
 
-            return scored.OrderByDescending(x => x.Score).ThenBy(x => x.Bounds.Y).FirstOrDefault();
+            if (scored.Count > 0)
+            {
+                return scored.OrderByDescending(x => x.Score).ThenBy(x => x.Bounds.Y).First();
+            }
+
+            // Trust WeChat's #1 contact search result under「联系人」/「最常使用」(e.g. user searched unique WeChat ID
+            // and contact recently changed display name or OCR read a short CJK name imperfectly):
+            if (validContactRows.Count > 0 && contactHeader is not null)
+            {
+                var first = validContactRows
+                    .OrderBy(r => r.IsSubtitle ? 1 : 0)
+                    .ThenBy(r => r.Bounds.Y)
+                    .First();
+                AppServices.Logs.Info("OCR", $"下拉框按微信默认排序选取首条联系人结果：「{first.Text}」（搜索键=「{searchKey}」）");
+                return new MatchedDropdownLine(first.Text, first.Bounds, 0.75, ConfirmedDropdownVisible: true, InsideGroupSection: true);
+            }
+
+            return null;
         }
 
         // =========================================================================

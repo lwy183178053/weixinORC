@@ -331,6 +331,8 @@ namespace Client.Services
             WakeSignal.Set();
         }
 
+        internal static void WarmUp() => EnsureThreadStarted();
+
         private static void EnsureThreadStarted()
         {
             if (_started) return;

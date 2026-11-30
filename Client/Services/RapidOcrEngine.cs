@@ -85,6 +85,47 @@ namespace Client.Services
             }
         }
 
+        /// <summary>
+        /// Pre-loads the 3 PP-OCRv5 ONNX models and runs one tiny blank inference on a background thread
+        /// right after app startup so the very first real WeChat/WeCom OCR scan runs at full warm speed (~50ms)
+        /// instead of stalling 1~2s on cold model/operator initialization.
+        /// </summary>
+        public Task WarmUpAsync(CancellationToken ct = default)
+        {
+            if (!IsAvailable) return Task.CompletedTask;
+            return Task.Run(() =>
+            {
+                try
+                {
+                    if (ct.IsCancellationRequested) return;
+                    var sw = Stopwatch.StartNew();
+                    var ocr = EnsureInitialized();
+                    using var dummy = new SKBitmap(new SKImageInfo(96, 36, SKColorType.Bgra8888, SKAlphaType.Premul));
+                    dummy.Erase(SKColors.White);
+                    var opts = RapidOcrOptions.Default with
+                    {
+                        DoAngle = false,
+                        Padding = 16,
+                        ImgResize = 128,
+                        BoxScoreThresh = 0.5f,
+                        BoxThresh = 0.3f,
+                        UnClipRatio = 1.45f,
+                        TextScore = 0.4f
+                    };
+                    lock (_inferLock)
+                    {
+                        if (!ct.IsCancellationRequested)
+                        {
+                            _ = ocr.Detect(dummy, opts);
+                        }
+                    }
+                    sw.Stop();
+                    AppServices.Logs.Info("OCR", $"本地识别引擎已完成后台预热（{sw.ElapsedMilliseconds} ms）。");
+                }
+                catch { }
+            }, ct);
+        }
+
         public Task<OcrRecognitionResult> RecognizeAsync(
             SoftwareBitmap bitmap,
             CancellationToken cancellationToken = default)

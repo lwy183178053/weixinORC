@@ -79,6 +79,8 @@ namespace Client.Services
             return ack;
         }
 
+        internal static void WarmUp() => EnsureThreadStarted();
+
         private static void EnsureThreadStarted()
         {
             if (_started) return;

@@ -355,50 +355,27 @@ namespace Client.Services
         // =========================================================================
 
         /// <summary>
-        /// Chooses whether to search a personal WeChat contact by Chinese display name or unique WeChat ID first:
-        /// - If the display name is unique in the synced contact book (&gt;= 2 core chars), prefer searching by display name
-        ///   first (cleaner Chinese OCR, avoids 10+ "包含:xxx(微信号:...)" group rows &amp; l/I/1 confusables) with alias fallback.
-        /// - If duplicate display names exist (homonym risk) or the name is 1-char/pure-emoji, prefer unique WeChat ID first.
+        /// Chooses personal WeChat search order per user workflow:
+        /// - Prefer unique custom WeChat ID (alias) FIRST so WeChat's own search returns the exact contact as #1;
+        /// - Keep display name as fallback (or primary when the contact has no custom WeChat ID / only raw wxid_).
         /// </summary>
         private static (string Primary, string? Fallback) ChooseOptimalPrivateSearchOrder(
             WeChat4Reader? reader,
             string displayName,
             string alias)
         {
+            _ = reader;
             string cleanName = (displayName ?? string.Empty).Trim();
             string cleanAlias = (alias ?? string.Empty).Trim();
             bool nameSearchable = !OcrTextMatcher.IsUnsearchableRawWeChatId(cleanName);
             bool aliasSearchable = !OcrTextMatcher.IsUnsearchableRawWeChatId(cleanAlias) &&
                                    !string.Equals(cleanAlias, cleanName, StringComparison.OrdinalIgnoreCase);
 
-            if (!nameSearchable && aliasSearchable) return (cleanAlias, null);
-            if (!aliasSearchable) return (cleanName, null);
-
-            string targetCore = OcrTextMatcher.ExtractTitleCore(cleanName);
-            bool hasDuplicateName = false;
-            if (reader is not null && !string.IsNullOrEmpty(targetCore))
+            if (aliasSearchable)
             {
-                int sameCoreCount = 0;
-                foreach (var f in reader.Friends)
-                {
-                    if (string.Equals(OcrTextMatcher.ExtractTitleCore(f.DisplayName), targetCore, StringComparison.Ordinal))
-                    {
-                        sameCoreCount++;
-                        if (sameCoreCount > 1)
-                        {
-                            hasDuplicateName = true;
-                            break;
-                        }
-                    }
-                }
+                return (cleanAlias, nameSearchable ? cleanName : null);
             }
-
-            if (!hasDuplicateName && targetCore.Length >= 2)
-            {
-                return (cleanName, cleanAlias);
-            }
-
-            return (cleanAlias, cleanName);
+            return (cleanName, null);
         }
 
         private async Task<ImOutboundResult> DispatchWeChatLockedAsync(

@@ -418,7 +418,7 @@ namespace Client.Services
                 .FirstOrDefault();
         }
 
-        [GeneratedRegex(@"\s*[（(\[]\s*\d+\s*[)）\]]?\s*$")]
+        [GeneratedRegex(@"\s*[（(\[]\s*\d+\s*[)）\]]?(?:\s*(?:[^\p{L}\p{N}\s]{1,2}|[A-Za-z]))?\s*$")]
         private static partial Regex TrailingMemberCountRegex();
 
         [GeneratedRegex(@"(\s*@[^\s()（）]{1,24}|\s*(企业微信|外部群?|企微))+$")]

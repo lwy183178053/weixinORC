@@ -584,6 +584,15 @@ namespace Client.Services
         {
             if (!IsWindow(hWnd)) return false;
 
+            // Fast path: if the window is ALREADY visible, un-minimized, and foreground,
+            // return immediately! Never call AttachThreadInput or SetWindowPos(TOPMOST) on an
+            // already-active Qt6 WeChat window (attaching a windowless background thread to Qt6's
+            // active UI/IME/popup queue can freeze WeChat's mouse & keyboard input).
+            if (IsWindowVisible(hWnd) && !IsIconic(hWnd) && GetForegroundWindow() == hWnd)
+            {
+                return true;
+            }
+
             if (IsIconic(hWnd))
             {
                 _ = ShowWindow(hWnd, SW_RESTORE);
@@ -594,14 +603,25 @@ namespace Client.Services
                 _ = ShowWindow(hWnd, SW_RESTORE);
             }
 
-            nint fg = GetForegroundWindow();
-            uint curThread = GetCurrentThreadId();
-            uint fgThread = fg != nint.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
             uint targetThread = GetWindowThreadProcessId(hWnd, out uint targetPid);
             if (targetPid != 0)
             {
                 _ = AllowSetForegroundWindow(targetPid);
             }
+
+            // First try clean, non-invasive Win32 activation WITHOUT AttachThreadInput
+            _ = BringWindowToTop(hWnd);
+            _ = SetForegroundWindow(hWnd);
+            if (GetForegroundWindow() == hWnd)
+            {
+                return IsWindowVisible(hWnd) && !IsIconic(hWnd);
+            }
+
+            // Only fall back to brief AttachThreadInput if Windows foreground lock refused activation,
+            // NEVER double-attaching the same thread and NEVER calling SetWindowPos while attached!
+            nint fg = GetForegroundWindow();
+            uint curThread = GetCurrentThreadId();
+            uint fgThread = fg != nint.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
 
             bool attachedFg = false;
             bool attachedTarget = false;
@@ -611,41 +631,46 @@ namespace Client.Services
                 {
                     attachedFg = AttachThreadInput(curThread, fgThread, true);
                 }
-                if (targetThread != 0 && targetThread != curThread)
+                if (targetThread != 0 && targetThread != curThread && targetThread != fgThread)
                 {
                     attachedTarget = AttachThreadInput(curThread, targetThread, true);
                 }
 
                 _ = BringWindowToTop(hWnd);
                 _ = SetForegroundWindow(hWnd);
-
-                // If Windows foreground lock kept another window (such as our own Client) above WeChat,
-                // perform a brief TOPMOST -> NOTOPMOST Z-order bump so clicks & screenshots hit WeChat reliably.
-                if (GetForegroundWindow() != hWnd)
-                {
-                    _ = SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                    _ = SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                    _ = BringWindowToTop(hWnd);
-                    _ = SetForegroundWindow(hWnd);
-                }
-
-                return IsWindowVisible(hWnd) && !IsIconic(hWnd);
             }
             finally
             {
                 if (attachedTarget) _ = AttachThreadInput(curThread, targetThread, false);
                 if (attachedFg) _ = AttachThreadInput(curThread, fgThread, false);
             }
+
+            // If foreground lock STILL held another window above target, perform Z-order bump ONLY AFTER detaching!
+            if (GetForegroundWindow() != hWnd)
+            {
+                _ = SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                _ = SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                _ = BringWindowToTop(hWnd);
+                _ = SetForegroundWindow(hWnd);
+            }
+
+            return IsWindowVisible(hWnd) && !IsIconic(hWnd);
         }
 
         /// <summary>
         /// Ensures the target window is genuinely the ACTIVE foreground window (not merely on top visually).
-        /// If Windows foreground lock prevented SetForegroundWindow from activating Qt/WeChat,
+        /// Fast-returns immediately when already foreground so active Qt6 popups/IME are never disrupted;
+        /// if Windows foreground lock prevented SetForegroundWindow from activating Qt/WeChat,
         /// performs one real mouse click on a safe neutral titlebar spot to activate it cleanly.
         /// </summary>
         internal static bool EnsureWindowTrulyActive(nint hWnd)
         {
             if (!IsWindow(hWnd)) return false;
+            if (IsWindowVisible(hWnd) && !IsIconic(hWnd) && GetForegroundWindow() == hWnd)
+            {
+                return true;
+            }
+
             _ = ForceBringToForeground(hWnd);
             if (GetForegroundWindow() == hWnd) return true;
 
@@ -1374,32 +1399,38 @@ namespace Client.Services
         internal static void SendKeyCombo(ushort modifierVk, ushort keyVk)
         {
             // Send separated key events with realistic millisecond gaps so Qt / Chromium / WXWork 5.x
-            // message loops reliably observe modifier state before the target key arrives (never drop Ctrl+V / Ctrl+F).
+            // message loops reliably observe modifier state before the target key arrives (never drop Ctrl+V / Ctrl+F),
+            // and ALWAYS guarantee releasing the modifier key in finally so Ctrl can never stick down!
             var modDown = new INPUT[1];
             modDown[0].type = INPUT_KEYBOARD;
             modDown[0].u.ki.wVk = modifierVk;
             _ = SendInput(1, modDown, Marshal.SizeOf<INPUT>());
-            Thread.Sleep(35);
+            try
+            {
+                Thread.Sleep(35);
 
-            var keyDown = new INPUT[1];
-            keyDown[0].type = INPUT_KEYBOARD;
-            keyDown[0].u.ki.wVk = keyVk;
-            _ = SendInput(1, keyDown, Marshal.SizeOf<INPUT>());
-            Thread.Sleep(45);
+                var keyDown = new INPUT[1];
+                keyDown[0].type = INPUT_KEYBOARD;
+                keyDown[0].u.ki.wVk = keyVk;
+                _ = SendInput(1, keyDown, Marshal.SizeOf<INPUT>());
+                Thread.Sleep(45);
 
-            var keyUp = new INPUT[1];
-            keyUp[0].type = INPUT_KEYBOARD;
-            keyUp[0].u.ki.wVk = keyVk;
-            keyUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
-            _ = SendInput(1, keyUp, Marshal.SizeOf<INPUT>());
-            Thread.Sleep(35);
-
-            var modUp = new INPUT[1];
-            modUp[0].type = INPUT_KEYBOARD;
-            modUp[0].u.ki.wVk = modifierVk;
-            modUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
-            _ = SendInput(1, modUp, Marshal.SizeOf<INPUT>());
-            Thread.Sleep(20);
+                var keyUp = new INPUT[1];
+                keyUp[0].type = INPUT_KEYBOARD;
+                keyUp[0].u.ki.wVk = keyVk;
+                keyUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
+                _ = SendInput(1, keyUp, Marshal.SizeOf<INPUT>());
+                Thread.Sleep(35);
+            }
+            finally
+            {
+                var modUp = new INPUT[1];
+                modUp[0].type = INPUT_KEYBOARD;
+                modUp[0].u.ki.wVk = modifierVk;
+                modUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
+                _ = SendInput(1, modUp, Marshal.SizeOf<INPUT>());
+                Thread.Sleep(20);
+            }
         }
 
         internal static void SendUnicodeText(string text)

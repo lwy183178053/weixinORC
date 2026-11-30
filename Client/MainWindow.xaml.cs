@@ -481,6 +481,20 @@ namespace Client
                     AppServices.Logs.Info(
                         "SYS",
                         $"进入工作台：目标 {DefaultLogicalWidth}x{DefaultLogicalHeight} (DPI {dpi})，实际客户区 {clientSize.Width}x{clientSize.Height}，窗口外框 {outerSize.Width}x{outerSize.Height}。");
+
+                    // Pre-warm RapidOCR ONNX models & overlay STA threads quietly in background after UI settles
+                    // so the very first WeChat/WeCom OCR task runs at full warm speed with zero cold-start jitter.
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await Task.Delay(800);
+                            OcrVisualOverlay.WarmUp();
+                            ClickVisualOverlay.WarmUp();
+                            await AppServices.Ocr.RapidEngine.WarmUpAsync();
+                        }
+                        catch { }
+                    });
                 }
 
                 if (cloaked)

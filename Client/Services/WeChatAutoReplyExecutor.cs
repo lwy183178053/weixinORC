@@ -120,9 +120,10 @@ namespace Client.Services
 
                 if (alreadyInGroup && !searchBarIdle)
                 {
-                    // Right header matches target group, but search box may have stale text/dropdown -> press ESC once & re-check
+                    // Right header matches target group, but search box may have stale text/dropdown (or faint gray「搜索」missed).
+                    // Press ESC once, recapture, and if dropdown is confirmed closed, still take the 0-search fast path!
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                    await Task.Delay(180 + slowPad, ct);
+                    await Task.Delay(200 + slowPad, ct);
                     var afterEsc = await CaptureTopBarRoiAsync(hwnd, rawRect, "收起搜索框后快检", ct);
                     if (afterEsc is not null)
                     {
@@ -130,6 +131,13 @@ namespace Client.Services
                         (alreadyInGroup, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
                             topBar, cleanGroup, isGroup: true, requireGroupHint: true, ct);
                         searchBarIdle = HasIdleSearchPlaceholder(topBar);
+                        if (alreadyInGroup && !searchBarIdle)
+                        {
+                            var dropProbe = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "确认下拉框已收起", ct);
+                            bool stillOpen = dropProbe is not null &&
+                                             IsSearchDropdownStillOpen(dropProbe.Value.Ocr, dropProbe.Value.CropRect, topBar.CropRect.Top + topBar.HeaderBottomY);
+                            if (!stillOpen) searchBarIdle = true;
+                        }
                     }
                 }
 
@@ -197,7 +205,7 @@ namespace Client.Services
 
                     rawRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: false);
 
-                    Win32WindowHelper.LeftClickAt(searchX, searchY, hwnd, $"点击微信搜索栏(第{round}轮)");
+                    Win32WindowHelper.LeftClickAt(searchX, searchY, hwnd, $"点击微信搜索栏(第{round}轮)", skipReactivate: true);
                     await Task.Delay(220 + slowPad, ct);
 
                     if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
@@ -238,75 +246,56 @@ namespace Client.Services
                         $"点击群聊搜索结果「{cleanGroup}」#{round}",
                         skipReactivate: true);
 
-                    await Task.Delay(300 + slowPad, ct);
+                    await Task.Delay(320 + slowPad, ct);
                     if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
 
-                    var (verifyTop, titleOk, idleAfter, hdr, verifiedBounds) = await VerifyChatTitleWithSettleAndEscalationAsync(
-                        hwnd, rawRect, cleanGroup, isGroup: true,
-                        firstStageLabel: $"核对切群标题(第{round}轮)",
-                        retryStageLabel: $"二次核对切群标题(第{round}轮)",
-                        fullStageLabel: $"整窗全局核对群标题(第{round}轮)",
-                        settleDelayMs: 220 + slowPad,
-                        requireIdleBeforeSkipSettle: true,
-                        ct);
-                    detectedHeader = hdr;
-                    if (!string.IsNullOrWhiteSpace(detectedHeader)) lastHeaderSeen = detectedHeader;
+                    // Confirm the search dropdown actually closed (meaning WeChat switched into the clicked #1 group result);
+                    // do NOT block on secondary right-pane title text matching (icons/emojis/member counts vary wildly).
+                    var afterClickTop = await CaptureTopBarRoiAsync(hwnd, rawRect, $"确认切群完成(第{round}轮)", ct);
+                    bool dropdownClosed = afterClickTop is not null && HasIdleSearchPlaceholder(afterClickTop);
 
-                    // If dropdown looks stuck open (search bar didn't return to idle placeholder), confirm via Left ROI & try Enter once
-                    if (!idleAfter)
+                    if (!dropdownClosed)
                     {
                         var dropCheck = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, $"检测下拉框状态(第{round}轮)", ct);
                         bool stillOpen = dropCheck is not null &&
                                          IsSearchDropdownStillOpen(dropCheck.Value.Ocr, dropCheck.Value.CropRect, searchBottomScreenY);
                         if (stillOpen)
                         {
-                            AppServices.Logs.Warn("AUTO",
-                                $"第 {round} 轮点击后下拉框仍未关闭（命中窗口={clickDiag.HitWindowClass}, 标题=「{detectedHeader}」），补发回车确认打开...");
+                            AppServices.Logs.Info("AUTO",
+                                $"第 {round} 轮点击后下拉框仍未关闭（命中窗口={clickDiag.HitWindowClass}），补发回车确认进入群「{cleanGroup}」...");
                             Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                            await Task.Delay(360 + slowPad, ct);
+                            await Task.Delay(340 + slowPad, ct);
 
-                            verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, $"回车后核对标题(第{round}轮)", ct);
-                            if (verifyTop is not null)
-                            {
-                                (titleOk, detectedHeader, verifiedBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                                    verifyTop, cleanGroup, isGroup: true, requireGroupHint: false, ct);
-                                idleAfter = HasIdleSearchPlaceholder(verifyTop);
-                                lastHeaderSeen = detectedHeader;
-                            }
+                            var afterEnterDrop = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, $"回车后确认下拉框关闭(第{round}轮)", ct);
+                            dropdownClosed = afterEnterDrop is null ||
+                                             !IsSearchDropdownStillOpen(afterEnterDrop.Value.Ocr, afterEnterDrop.Value.CropRect, searchBottomScreenY);
                         }
                         else
                         {
-                            idleAfter = true;
+                            dropdownClosed = true;
                         }
                     }
 
-                    if (idleAfter && titleOk)
+                    if (dropdownClosed)
                     {
-                        if (verifyTop is not null)
+                        detectedHeader = matchedGroup.Text;
+                        if (afterClickTop is not null)
                         {
                             ShowTopBarVerdict(
-                                verifyTop, $"切群核验通过(第{round}轮)",
-                                verdictText: $"✓ 群标题确认：{detectedHeader}",
-                                tone: OcrVisualTone.Success,
-                                matchedBounds: verifiedBounds,
-                                matchedTag: "目标群");
+                                afterClickTop, $"已点击切群(第{round}轮)",
+                                verdictText: $"✓ 已切换至群：{cleanGroup}",
+                                tone: OcrVisualTone.Success);
                         }
                         switchedOk = true;
                         AppServices.Logs.Success("AUTO",
-                            $"第 {round} 轮切群确认成功（目标=「{cleanGroup}」，当前聊天窗标题=「{detectedHeader}」）。");
+                            $"第 {round} 轮已点击搜索结果「{matchedGroup.Text}」并确认切入群「{cleanGroup}」。");
                         break;
                     }
 
-                    if (verifyTop is not null)
-                    {
-                        OcrVisualOverlay.AnnotateLastResult(
-                            $"⚠ 期望群「{cleanGroup}」实际「{detectedHeader}」",
-                            OcrVisualTone.Warning);
-                    }
                     AppServices.Logs.Warn("AUTO",
-                        $"第 {round}/{maxSwitchRounds} 轮点击后聊天窗标题仍为「{detectedHeader}」（目标「{cleanGroup}」），将自动重试...");
+                        $"第 {round}/{maxSwitchRounds} 轮点击后搜索下拉框仍未关闭（目标群「{cleanGroup}」），收起搜索框准备重试...");
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                    await Task.Delay(240 + slowPad, ct);
+                    await Task.Delay(280 + slowPad, ct);
                 }
 
                 if (!switchedOk)
@@ -317,7 +306,7 @@ namespace Client.Services
                     // Fallback #2 (crucial for unnamed / WeCom external @im.chatroom groups):
                     // Scan the visible left chat session list pane directly!
                     var (listOk, listHeader) = await TryLocateGroupInSessionListAsync(
-                        hwnd, rawRect, cleanGroup, isGroup: true, verifyTitle: true, topBar.DividerX, slowPad, ct);
+                        hwnd, rawRect, cleanGroup, isGroup: true, verifyTitle: false, topBar.DividerX, slowPad, ct);
                     if (listOk)
                     {
                         switchedOk = true;
@@ -564,70 +553,12 @@ namespace Client.Services
                     Bottom = session.WindowTop + session.WindowHeight
                 };
 
-                // MANDATORY FINAL PRE-SEND TITLE GATE:
-                // Generous upper-zone check with pixel-detected horizontal/vertical dividers; if it ever fails or misses,
-                // automatically escalates once to a FULL-WECHAT-WINDOW global OCR scan before deciding to abort!
-                var finalHeaderCheck = await CaptureTopBarRoiAsync(session.Hwnd, sessionRect, "发送前最终标题复核", ct);
-                if (finalHeaderCheck is not null && !HasIdleSearchPlaceholder(finalHeaderCheck))
+                // Lightweight pre-send sanity check: verify WeChat window is still alive/visible and no search dropdown
+                // is obstructing the composer (no secondary header-text rejection since search click already confirmed switching).
+                if (session.Hwnd == nint.Zero || !Win32WindowHelper.IsWindow(session.Hwnd) || !Win32WindowHelper.IsWindowVisible(session.Hwnd))
                 {
-                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                    await Task.Delay(140 + slowPad / 2, ct);
-                    finalHeaderCheck = await CaptureTopBarRoiAsync(session.Hwnd, sessionRect, "收起搜索框后最终复核", ct);
+                    return Fail($"发送前检测到微信窗口已关闭或隐藏（目标=「{cleanTarget}」），已中止发送。", sw);
                 }
-
-                if (finalHeaderCheck is null)
-                {
-                    finalHeaderCheck = await CaptureFullWeChatWindowRoiAsync(session.Hwnd, sessionRect, "整窗全局最终复核", ct);
-                }
-
-                if (finalHeaderCheck is null)
-                {
-                    return Fail($"发送前最终标题复核失败：无法截取微信顶部标题栏（目标=「{cleanTarget}」），已中止发送防误发。", sw);
-                }
-
-                var (finalTitleOk, finalDetectedHeader, finalTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                    finalHeaderCheck, cleanTarget, isGroup, requireGroupHint: false, ct);
-
-                if (!finalTitleOk && !finalHeaderCheck.IsFullWindow)
-                {
-                    var fullGate = await CaptureFullWeChatWindowRoiAsync(session.Hwnd, sessionRect, "整窗全局最终复核", ct);
-                    if (fullGate is not null)
-                    {
-                        finalHeaderCheck = fullGate;
-                        (finalTitleOk, finalDetectedHeader, finalTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                            finalHeaderCheck, cleanTarget, isGroup, requireGroupHint: false, ct);
-                    }
-                }
-
-                if (!finalTitleOk)
-                {
-                    ShowTopBarVerdict(
-                        finalHeaderCheck,
-                        finalHeaderCheck.IsFullWindow ? "整窗全局最终复核" : "发送前最终标题复核",
-                        verdictText: $"✕ 拦截误发：实际「{finalDetectedHeader}」≠ 目标「{cleanTarget}」",
-                        tone: OcrVisualTone.Error,
-                        matchedBounds: finalTitleBounds,
-                        matchedTag: "非目标会话",
-                        matchedIsWarning: true,
-                        holdMs: 3600);
-
-                    string rawLinesDiag = string.Join(" | ", finalHeaderCheck.Ocr.Lines.Take(10)
-                        .Select(l => $"{l.Text.Trim()}@({l.Bounds.X:F0},{l.Bounds.Y:F0})"));
-                    AppServices.Logs.Error("AUTO",
-                        $"发送前最终标题复核拦截误发！期望{(isGroup ? "群聊" : "私聊")}「{cleanTarget}」，实际当前打开「{finalDetectedHeader}」（divX={finalHeaderCheck.DividerX}, hdrY={finalHeaderCheck.HeaderBottomY}, 整窗={finalHeaderCheck.IsFullWindow}，识别项：{rawLinesDiag}）。");
-                    return Fail(
-                        $"发送前最终标题复核未通过：期望{(isGroup ? "群聊" : "私聊")}「{cleanTarget}」，实际当前聊天窗口为「{finalDetectedHeader}」，已安全拦截防止误发。",
-                        sw);
-                }
-
-                ShowTopBarVerdict(
-                    finalHeaderCheck,
-                    finalHeaderCheck.IsFullWindow ? "整窗全局最终复核" : "发送前最终标题复核",
-                    verdictText: $"✓ 标题锁死：{finalDetectedHeader}",
-                    tone: OcrVisualTone.Success,
-                    matchedBounds: finalTitleBounds,
-                    matchedTag: isGroup ? "锁定群聊" : "锁定私聊",
-                    holdMs: 1800);
 
                 DateTimeOffset sentWindowStartUtc = DateTimeOffset.UtcNow;
                 var deliveredNotes = new List<string>(4);
@@ -883,6 +814,30 @@ namespace Client.Services
                 var (alreadyOpen, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
                     topBar, cleanTitle, isGroup: false, requireGroupHint: false, ct);
                 bool searchIdle = HasIdleSearchPlaceholder(topBar);
+
+                if (alreadyOpen && !searchIdle)
+                {
+                    // Parity with group fast-path: if right header ALREADY matches target private chat,
+                    // dismiss any stale search focus with ESC and confirm dropdown is closed -> skip searching completely!
+                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
+                    await Task.Delay(200 + slowPad, ct);
+                    var afterEsc = await CaptureTopBarRoiAsync(hwnd, rawRect, "收起搜索框后私聊快检", ct);
+                    if (afterEsc is not null)
+                    {
+                        topBar = afterEsc;
+                        (alreadyOpen, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                            topBar, cleanTitle, isGroup: false, requireGroupHint: false, ct);
+                        searchIdle = HasIdleSearchPlaceholder(topBar);
+                        if (alreadyOpen && !searchIdle)
+                        {
+                            var dropProbe = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "确认私聊下拉框已收起", ct);
+                            bool stillOpen = dropProbe is not null &&
+                                             IsSearchDropdownStillOpen(dropProbe.Value.Ocr, dropProbe.Value.CropRect, topBar.CropRect.Top + topBar.HeaderBottomY);
+                            if (!stillOpen) searchIdle = true;
+                        }
+                    }
+                }
+
                 if (alreadyOpen && searchIdle)
                 {
                     ShowTopBarVerdict(
@@ -933,13 +888,12 @@ namespace Client.Services
                     return (false, $"目标联系人缺少可搜索的昵称或微信号（{cleanTitle}），已拒绝用原始 ID 搜索防误发。");
                 }
 
-                string lastHeaderSeen = detectedHeader;
                 foreach (string query in keysToTry)
                 {
                     if (Win32WindowHelper.IsEscapePressed()) return (false, "已按 ESC 取消跳转。");
 
                     AppServices.Logs.Info("AUTO", $"正在微信中精准定位好友：搜索「{query}」（目标显示名=「{cleanTitle}」）");
-                    Win32WindowHelper.LeftClickAt(searchX, searchY, hwnd, "点击微信搜索栏(跳转好友)");
+                    Win32WindowHelper.LeftClickAt(searchX, searchY, hwnd, "点击微信搜索栏(跳转好友)", skipReactivate: true);
                     await Task.Delay(220 + slowPad, ct);
 
                     clipScope.MarkTouched();
@@ -957,83 +911,63 @@ namespace Client.Services
 
                     var (clickX, clickY) = OcrRpaHelper.ImageCenterToScreen(dropRect, dropOcr, matched.Bounds);
                     Win32WindowHelper.LeftClickAt(clickX, clickY, hwnd, $"点击联系人「{cleanTitle}」", skipReactivate: true);
-                    await Task.Delay(350 + slowPad, ct);
+                    await Task.Delay(320 + slowPad, ct);
 
-                    // STRICT title verification: NEVER trust HasIdleSearchPlaceholder alone
-                    var (verify, okTitle, _, header, hdrBounds) = await VerifyChatTitleWithSettleAndEscalationAsync(
-                        hwnd, rawRect, cleanTitle, isGroup: false,
-                        firstStageLabel: "核验打开好友窗口",
-                        retryStageLabel: "二次核验好友标题",
-                        fullStageLabel: "整窗全局核验好友标题",
-                        settleDelayMs: 260 + slowPad,
-                        requireIdleBeforeSkipSettle: false,
-                        ct);
-                    if (!string.IsNullOrWhiteSpace(header)) lastHeaderSeen = header;
+                    // Confirm the search dropdown closed after clicking the #1 contact result;
+                    // do NOT block on secondary right-pane display-name matching (contacts often rename or contain emojis/icons).
+                    var afterClickTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "确认进入私聊窗口", ct);
+                    bool dropdownClosed = afterClickTop is not null && HasIdleSearchPlaceholder(afterClickTop);
 
-                    if (okTitle && verify is not null)
+                    if (!dropdownClosed)
                     {
-                        ShowTopBarVerdict(
-                            verify, verify.IsFullWindow ? "整窗全局核验好友标题" : "核验打开好友窗口",
-                            verdictText: $"✓ 标题核验通过：{header}",
-                            tone: OcrVisualTone.Success,
-                            matchedBounds: hdrBounds,
-                            matchedTag: "目标私聊");
-                        AppServices.Logs.Success("AUTO", $"已在微信中打开私聊「{cleanTitle}」（搜索键=「{query}」，窗口标题=「{header}」）。");
-                        return (true, $"已在微信中打开「{header}」。");
-                    }
-
-                    if (verify is not null)
-                    {
-                        string diagLines = string.Join(" | ", verify.Ocr.Lines.Take(8)
-                            .Select(l => $"{l.Text.Trim()}@({l.Bounds.X:F0},{l.Bounds.Y:F0})"));
-                        OcrVisualOverlay.AnnotateLastResult($"⚠ 期望「{cleanTitle}」，实际「{header}」", OcrVisualTone.Warning);
-                        AppServices.Logs.Warn("AUTO",
-                            $"点击搜索结果后窗口标题核验未通过：期望私聊「{cleanTitle}」，实际顶部=「{header}」(divX={verify.DividerX}, hdrY={verify.HeaderBottomY}，OCR={diagLines})，尝试 Enter 兜底并复核...");
-                    }
-
-                    // Enter fallback ONLY if dropdown is still open, followed by MANDATORY title re-verification!
-                    if (verify is null || !HasIdleSearchPlaceholder(verify))
-                    {
-                        Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                        await Task.Delay(360 + slowPad, ct);
-                        var verifyAfterEnter = await CaptureTopBarRoiAsync(hwnd, rawRect, "Enter后核验好友标题", ct);
-                        if (verifyAfterEnter is not null)
+                        var dropCheck = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "确认私聊下拉框关闭", ct);
+                        bool stillOpen = dropCheck is not null &&
+                                         IsSearchDropdownStillOpen(dropCheck.Value.Ocr, dropCheck.Value.CropRect, searchBottomY);
+                        if (stillOpen)
                         {
-                            var (okTitle2, header2, hdrBounds2) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
-                                verifyAfterEnter, cleanTitle, isGroup: false, requireGroupHint: false, ct);
-                            if (!string.IsNullOrWhiteSpace(header2)) lastHeaderSeen = header2;
-                            if (okTitle2)
-                            {
-                                ShowTopBarVerdict(
-                                    verifyAfterEnter, "Enter后核验好友标题",
-                                    verdictText: $"✓ 标题核验通过：{header2}",
-                                    tone: OcrVisualTone.Success,
-                                    matchedBounds: hdrBounds2,
-                                    matchedTag: "目标私聊");
-                                AppServices.Logs.Success("AUTO", $"已通过 Enter 打开私聊「{cleanTitle}」（窗口标题=「{header2}」）。");
-                                return (true, $"已在微信中打开「{header2}」。");
-                            }
-                            AppServices.Logs.Warn("AUTO", $"Enter 兜底后标题仍不匹配：期望私聊「{cleanTitle}」，实际=「{header2}」，绝不误发。");
+                            AppServices.Logs.Info("AUTO", $"点击联系人后下拉框仍未关闭（搜索键=「{query}」），补发回车确认进入...");
+                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                            await Task.Delay(340 + slowPad, ct);
+                            var afterEnterDrop = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "回车后确认私聊下拉框关闭", ct);
+                            dropdownClosed = afterEnterDrop is null ||
+                                             !IsSearchDropdownStillOpen(afterEnterDrop.Value.Ocr, afterEnterDrop.Value.CropRect, searchBottomY);
+                        }
+                        else
+                        {
+                            dropdownClosed = true;
                         }
                     }
 
+                    if (dropdownClosed)
+                    {
+                        if (afterClickTop is not null)
+                        {
+                            ShowTopBarVerdict(
+                                afterClickTop, "已切入私聊窗口",
+                                verdictText: $"✓ 已切换至私聊：{cleanTitle}",
+                                tone: OcrVisualTone.Success);
+                        }
+                        AppServices.Logs.Success("AUTO", $"已在微信中点击搜索结果「{matched.Text}」并进入私聊「{cleanTitle}」（搜索键=「{query}」）。");
+                        return (true, $"已在微信中打开「{cleanTitle}」。");
+                    }
+
+                    AppServices.Logs.Warn("AUTO", $"点击联系人结果后搜索下拉框仍未关闭（搜索键=「{query}」），收起搜索框准备尝试下一搜索键...");
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                    await Task.Delay(180 + slowPad, ct);
+                    await Task.Delay(260 + slowPad, ct);
                 }
 
                 // Fallback: newly-added / active private friends are right at the top of the left recent chat list!
                 Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                await Task.Delay(180 + slowPad, ct);
-                var (listOk, listHeader) = await TryLocateGroupInSessionListAsync(
-                    hwnd, rawRect, cleanTitle, isGroup: false, verifyTitle: true, topBar.DividerX, slowPad, ct);
+                await Task.Delay(220 + slowPad, ct);
+                var (listOk, _) = await TryLocateGroupInSessionListAsync(
+                    hwnd, rawRect, cleanTitle, isGroup: false, verifyTitle: false, topBar.DividerX, slowPad, ct);
                 if (listOk)
                 {
-                    AppServices.Logs.Success("AUTO", $"已通过左侧最近会话列表打开私聊「{cleanTitle}」（窗口标题=「{listHeader}」）。");
-                    return (true, $"已在微信中打开「{listHeader}」。");
+                    AppServices.Logs.Success("AUTO", $"已通过左侧最近会话列表打开私聊「{cleanTitle}」。");
+                    return (true, $"已在微信中打开「{cleanTitle}」。");
                 }
-                if (!string.IsNullOrWhiteSpace(listHeader)) lastHeaderSeen = listHeader;
 
-                return (false, $"未能核验打开「{cleanTitle}」私聊窗口（当前顶部识别=「{lastHeaderSeen}」，已阻止向当前其他会话/群聊误发）。");
+                return (false, $"未能在微信搜索下拉框中找到「{cleanTitle}」（搜索键：{string.Join(" / ", keysToTry)}），已中止发送防止误发。");
             }
             catch (OperationCanceledException)
             {

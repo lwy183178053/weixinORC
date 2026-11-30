@@ -76,7 +76,6 @@ namespace Client.Pages
         {
             var cfg = AppServices.ZhimeiConnector.Config;
             OrgNameText.Text = string.IsNullOrWhiteSpace(cfg.OrgName) ? "未配置机构" : cfg.OrgName;
-            VersionText.Text = $"v{cfg.ConnectorVersion}";
 
             string maskedKey = cfg.HasValidOrgLicense
                 ? ConnectorConfigService.MaskSecret(cfg.OrgLicense)

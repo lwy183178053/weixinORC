@@ -279,13 +279,90 @@ namespace Client.Services
         }
 
         /// <summary>
+        /// Builds clean fallback search keywords for WeChat's search box when an original chat/group title
+        /// contains emojis, multiple/special Unicode spaces (\u3000, \u2005, \u00A0), or bracketed annotations
+        /// (e.g. "🌹热爱生活💻" -> ["热爱生活"], "大数据25　刘德康" -> ["大数据25 刘德康", "大数据25"],
+        /// "（无导师版）田师傅小徒弟" -> ["田师傅小徒弟"]).
+        /// Always paired with strict full-title verification so loosened search input can NEVER open the wrong chat.
+        /// </summary>
+        internal static List<string> BuildSearchFallbackKeywords(string? rawTitle)
+        {
+            var results = new List<string>(2);
+            string orig = (rawTitle ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(orig)) return results;
+
+            // 1. Strip emojis & control/zero-width chars, normalize all weird/multiple spaces to a single ASCII space
+            var cleanedSb = new StringBuilder(orig.Length);
+            bool prevSpace = false;
+            foreach (var rune in orig.EnumerateRunes())
+            {
+                if (Rune.IsWhiteSpace(rune) || rune.Value is 0x2005 or 0x200B or 0xFEFF or 0x00A0 or 0x3000)
+                {
+                    if (!prevSpace && cleanedSb.Length > 0)
+                    {
+                        cleanedSb.Append(' ');
+                        prevSpace = true;
+                    }
+                    continue;
+                }
+                if (Rune.IsLetterOrDigit(rune) ||
+                    rune.Value is '(' or ')' or '（' or '）' or '-' or '_' or '·' or '.')
+                {
+                    cleanedSb.Append(rune.ToString());
+                    prevSpace = false;
+                }
+            }
+            string cleaned = cleanedSb.ToString().Trim();
+            if (cleaned.Length >= 2 &&
+                !string.Equals(cleaned, orig, StringComparison.OrdinalIgnoreCase) &&
+                !IsUnsearchableRawWeChatId(cleaned))
+            {
+                results.Add(cleaned);
+            }
+
+            // 2. Extract the longest clean alphanumeric/CJK segment outside spaces/brackets
+            //    (handles WeChat FTS quirks on "大数据25  刘德康" or "（无导师版）田师傅小徒弟")
+            var segments = new List<string>();
+            var segSb = new StringBuilder();
+            foreach (var rune in orig.EnumerateRunes())
+            {
+                if (Rune.IsLetterOrDigit(rune))
+                {
+                    segSb.Append(rune.ToString());
+                }
+                else if (segSb.Length > 0)
+                {
+                    segments.Add(segSb.ToString());
+                    segSb.Clear();
+                }
+            }
+            if (segSb.Length > 0) segments.Add(segSb.ToString());
+
+            string? bestSeg = segments
+                .Where(s => s.Length >= 2 && !IsUnsearchableRawWeChatId(s))
+                .OrderByDescending(s => s.Length)
+                .FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(bestSeg) &&
+                !string.Equals(bestSeg, orig, StringComparison.OrdinalIgnoreCase) &&
+                !results.Any(r => string.Equals(r, bestSeg, StringComparison.OrdinalIgnoreCase)))
+            {
+                results.Add(bestSeg);
+            }
+
+            return results;
+        }
+
+        /// <summary>
         /// Merges horizontally adjacent OCR boxes that belong to the same visual text row
-        /// (e.g. "测试用群" + "(6)" or "张三" + "@微信") so header verification evaluates the full title.
+        /// (e.g. "测试用群" + "(6)", "大数据25" + "刘德康", "张三" + "@微信") so both header verification
+        /// and dropdown/session-list matching evaluate the complete spaced title.
+        /// Gap tolerance scales automatically with box font height (supports 100%~200% DPI and multi-space names).
         /// Input boxes should already be ordered by Y then X.
         /// </summary>
         internal static List<(string Text, PixelRect Bounds)> MergeSameRowFragments(
             IReadOnlyList<OcrLineResult> orderedBoxes,
-            double maxHorizontalGap = 32.0)
+            double maxHorizontalGap = 32.0,
+            double fontHeightGapMultiplier = 1.8)
         {
             var merged = new List<(string Text, PixelRect Bounds)>(orderedBoxes.Count);
             foreach (var box in orderedBoxes)
@@ -297,8 +374,10 @@ namespace Client.Services
                     var cur = merged[i];
                     double curCy = cur.Bounds.Y + cur.Bounds.Height * 0.5;
                     double gap = box.Bounds.X - (cur.Bounds.X + cur.Bounds.Width);
-                    if (Math.Abs(boxCy - curCy) <= Math.Max(10.0, cur.Bounds.Height * 0.6) &&
-                        gap >= -8 && gap <= maxHorizontalGap)
+                    double refH = Math.Max(cur.Bounds.Height, box.Bounds.Height);
+                    double dynamicMaxGap = Math.Max(maxHorizontalGap, refH * fontHeightGapMultiplier);
+                    if (Math.Abs(boxCy - curCy) <= Math.Max(10.0, refH * 0.6) &&
+                        gap >= -8 && gap <= dynamicMaxGap)
                     {
                         mergeIdx = i;
                         break;

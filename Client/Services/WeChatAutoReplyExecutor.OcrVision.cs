@@ -468,7 +468,8 @@ namespace Client.Services
             int searchBottomScreenY,
             int detectedDividerX,
             int slowPad,
-            CancellationToken ct)
+            CancellationToken ct,
+            string? secondaryKey = null)
         {
             int[] pollDelaysMs = [260, 340, 440, 560, 720];
             bool retriedFocusWithCtrlF = false;
@@ -490,7 +491,7 @@ namespace Client.Services
                 double? maxAllowedX = detectedDividerX > 0 ? Math.Min(ocr.ImageWidth * 0.94, detectedDividerX - 2.0) : null;
                 var match = isGroup
                     ? LocateGroupInSearchDropdown(ocr, cropRect, expectedTitle, searchBottomScreenY, overrideMaxX: maxAllowedX)
-                    : LocateContactInSearchDropdown(ocr, cropRect, searchKey, expectedTitle, searchBottomScreenY, overrideMaxX: maxAllowedX);
+                    : LocateContactInSearchDropdown(ocr, cropRect, searchKey, expectedTitle, searchBottomScreenY, overrideMaxX: maxAllowedX, secondaryKey: secondaryKey);
 
                 if (match is not null && match.ConfirmedDropdownVisible)
                 {
@@ -528,7 +529,7 @@ namespace Client.Services
                         : full.Ocr.ImageWidth * 0.45;
                     var fullMatch = isGroup
                         ? LocateGroupInSearchDropdown(full.Ocr, full.CropRect, expectedTitle, searchBottomScreenY, overrideMaxX: fullMaxX)
-                        : LocateContactInSearchDropdown(full.Ocr, full.CropRect, searchKey, expectedTitle, searchBottomScreenY, overrideMaxX: fullMaxX);
+                        : LocateContactInSearchDropdown(full.Ocr, full.CropRect, searchKey, expectedTitle, searchBottomScreenY, overrideMaxX: fullMaxX, secondaryKey: secondaryKey);
 
                     if (fullMatch is not null && fullMatch.ConfirmedDropdownVisible)
                     {
@@ -657,13 +658,30 @@ namespace Client.Services
                 .Select(l => l.Bounds.Y)
                 .ToList();
 
-            var scored = new List<MatchedDropdownLine>();
-            foreach (var line in dropdownLines)
-            {
-                double cy = line.Bounds.Y + line.Bounds.Height * 0.5;
-                if (cy < bandTop || cy > bandBottom) continue;
+            // Merge horizontally adjacent OCR fragments on the same row inside the valid band so spaced group names
+            // (e.g. "大数据25" + "刘德康" or "销售部" + "一组") are evaluated as one complete title!
+            var bandBoxes = dropdownLines
+                .Where(l =>
+                {
+                    double cy = l.Bounds.Y + l.Bounds.Height * 0.5;
+                    if (cy < bandTop || cy > bandBottom) return false;
+                    string txt = l.Text.Trim();
+                    if (string.IsNullOrWhiteSpace(txt) || GroupDropdownHeaders.Contains(txt, StringComparer.Ordinal)) return false;
+                    if (MatchesStopHeader(txt, NonGroupDropdownHeaders)) return false;
+                    // Exclude right-edge row info icon "(i)" misread as single char "I"/"国"
+                    if (l.Bounds.X > maxX * 0.80 && txt.Length <= 1) return false;
+                    return true;
+                })
+                .OrderBy(l => l.Bounds.Y)
+                .ThenBy(l => l.Bounds.X)
+                .ToList();
 
-                string txt = line.Text.Trim();
+            var mergedRows = OcrTextMatcher.MergeSameRowFragments(bandBoxes);
+
+            var scored = new List<MatchedDropdownLine>();
+            foreach (var row in mergedRows)
+            {
+                string txt = row.Text.Trim();
                 if (string.IsNullOrWhiteSpace(txt) || GroupDropdownHeaders.Contains(txt, StringComparer.Ordinal)) continue;
                 if (MatchesStopHeader(txt, NonGroupDropdownHeaders)) continue;
                 if (txt.StartsWith("包含", StringComparison.Ordinal)) continue;
@@ -671,12 +689,12 @@ namespace Client.Services
                 if (txt.StartsWith("搜索", StringComparison.Ordinal) || txt.StartsWith("Q ", StringComparison.Ordinal)) continue;
                 if (OcrTextMatcher.IsUnsearchableRawWeChatId(txt)) continue;
                 // Skip rows whose immediate subtitle right below is "微信号:..." (private contact card under 最常使用 / fallback)
-                if (!insideGroupSection && privateSubtitleYs.Any(sy => sy > line.Bounds.Y + 8 && sy - line.Bounds.Y <= 48)) continue;
+                if (!insideGroupSection && privateSubtitleYs.Any(sy => sy > row.Bounds.Y + 8 && sy - row.Bounds.Y <= 48)) continue;
 
                 double score = OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetGroupName, txt);
                 if (score >= 0.70)
                 {
-                    scored.Add(new MatchedDropdownLine(txt, line.Bounds, score, ConfirmedDropdownVisible: true, InsideGroupSection: insideGroupSection));
+                    scored.Add(new MatchedDropdownLine(txt, row.Bounds, score, ConfirmedDropdownVisible: true, InsideGroupSection: insideGroupSection));
                 }
             }
 
@@ -699,7 +717,8 @@ namespace Client.Services
             string searchKey,
             string expectedTitle,
             int searchBottomScreenY,
-            double? overrideMaxX = null)
+            double? overrideMaxX = null,
+            string? secondaryKey = null)
         {
             double syRatio = leftOcr.ImageHeight > 0 ? (double)cropRect.Height / leftOcr.ImageHeight : 1.0;
             double searchBottomLocalY = Math.Max(0, (searchBottomScreenY - cropRect.Top) / syRatio);
@@ -743,7 +762,6 @@ namespace Client.Services
                 .ToList();
             if (groupContainsYs.Count > 0)
             {
-                // Group section always starts above its first "包含..." subtitle (~52px above subtitle)
                 double inferredGroupSectionTop = groupContainsYs[0] - 52;
                 if (inferredGroupSectionTop > bandTop + 16)
                 {
@@ -751,20 +769,37 @@ namespace Client.Services
                 }
             }
 
-            var scored = new List<MatchedDropdownLine>();
-            foreach (var line in dropdownLines)
-            {
-                double cy = line.Bounds.Y + line.Bounds.Height * 0.5;
-                if (cy < bandTop || cy > bandBottom) continue;
+            // Merge horizontally adjacent OCR fragments on the same row so spaced contact names
+            // (e.g. "大数据25" + "刘德康") evaluate as one complete name!
+            var bandBoxes = dropdownLines
+                .Where(l =>
+                {
+                    double cy = l.Bounds.Y + l.Bounds.Height * 0.5;
+                    if (cy < bandTop || cy > bandBottom) return false;
+                    string txt = l.Text.Trim();
+                    if (string.IsNullOrWhiteSpace(txt) || txt == "联系人" || txt == "最常使用") return false;
+                    if (MatchesStopHeader(txt, ContactDropdownStopHeaders)) return false;
+                    if (l.Bounds.X > maxX * 0.80 && txt.Length <= 1) return false;
+                    return true;
+                })
+                .OrderBy(l => l.Bounds.Y)
+                .ThenBy(l => l.Bounds.X)
+                .ToList();
 
-                string txt = line.Text.Trim();
+            var mergedRows = OcrTextMatcher.MergeSameRowFragments(bandBoxes);
+            string altKey = (secondaryKey ?? string.Empty).Trim();
+
+            var scored = new List<MatchedDropdownLine>();
+            foreach (var row in mergedRows)
+            {
+                string txt = row.Text.Trim();
                 if (string.IsNullOrWhiteSpace(txt) || txt == "联系人" || txt == "最常使用") continue;
                 if (MatchesStopHeader(txt, ContactDropdownStopHeaders)) continue;
                 if (txt.StartsWith("搜索", StringComparison.Ordinal) || txt.StartsWith("Q ", StringComparison.Ordinal)) continue;
                 if (txt.StartsWith("包含", StringComparison.Ordinal)) continue;
                 if (OcrTextMatcher.IsUnsearchableRawWeChatId(txt)) continue;
                 if (OcrTextMatcher.LooksLikeGroupHeader(txt, expectedTitle)) continue;
-                if (groupContainsYs.Any(gy => gy > line.Bounds.Y + 6 && gy - line.Bounds.Y <= 52)) continue;
+                if (groupContainsYs.Any(gy => gy > row.Bounds.Y + 6 && gy - row.Bounds.Y <= 52)) continue;
 
                 bool isWeChatIdSubtitle = txt.StartsWith("微信号", StringComparison.Ordinal);
                 string cleanCand = txt
@@ -783,16 +818,22 @@ namespace Client.Services
                 double s2 = Math.Max(
                     OcrTextMatcher.ComputeStrictChatTitleSimilarity(searchKey, cleanCand),
                     OcrTextMatcher.ComputeStrictChatTitleSimilarity(searchKey, remarkPrefix));
-                double sId = isWeChatIdSubtitle
-                    ? OcrTextMatcher.ComputeWeChatIdSimilarity(searchKey, cleanCand)
-                    : 0;
+                double sId = 0;
+                if (isWeChatIdSubtitle)
+                {
+                    sId = OcrTextMatcher.ComputeWeChatIdSimilarity(searchKey, cleanCand);
+                    if (!string.IsNullOrEmpty(altKey))
+                    {
+                        sId = Math.Max(sId, OcrTextMatcher.ComputeWeChatIdSimilarity(altKey, cleanCand));
+                    }
+                }
 
                 double best = Math.Max(Math.Max(s1, s2), sId);
                 if (best >= 0.70 || sId >= 0.78)
                 {
                     // Prefer the primary contact name row slightly over its subtitle when both match equally
                     double rankScore = isWeChatIdSubtitle ? best - 0.01 : best;
-                    scored.Add(new MatchedDropdownLine(txt, line.Bounds, rankScore, ConfirmedDropdownVisible: true, InsideGroupSection: true));
+                    scored.Add(new MatchedDropdownLine(txt, row.Bounds, rankScore, ConfirmedDropdownVisible: true, InsideGroupSection: true));
                 }
             }
 
@@ -1109,39 +1150,46 @@ namespace Client.Services
                     var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
                     if (ocr.Lines.Count == 0) continue;
 
-                    OcrLineResult? bestLine = null;
-                    double bestScore = 0;
-                    foreach (var line in ocr.Lines)
-                    {
-                        string rawText = line.Text.Trim();
-                        if (string.IsNullOrWhiteSpace(rawText)) continue;
-                        // Skip right-aligned timestamps ("17:22", "11/20", "昨天")
-                        if (line.Bounds.X > ocr.ImageWidth * 0.66 && OcrTextMatcher.IsSessionTimestamp(rawText))
+                    // Filter out right-aligned timestamps and obvious preview lines FIRST, then merge same-row fragments
+                    // so spaced titles like "大数据25" + "刘德康" evaluate as one complete row!
+                    var sessionBoxes = ocr.Lines
+                        .Where(line =>
                         {
-                            continue;
-                        }
-                        // Skip obvious last-message preview lines unless the target itself contains those tokens
-                        if (OcrTextMatcher.LooksLikeSessionPreviewLine(rawText, targetGroupName)) continue;
+                            string rawText = line.Text.Trim();
+                            if (string.IsNullOrWhiteSpace(rawText)) return false;
+                            if (line.Bounds.X > ocr.ImageWidth * 0.66 && OcrTextMatcher.IsSessionTimestamp(rawText)) return false;
+                            if (OcrTextMatcher.LooksLikeSessionPreviewLine(rawText, targetGroupName)) return false;
+                            return true;
+                        })
+                        .OrderBy(l => l.Bounds.Y)
+                        .ThenBy(l => l.Bounds.X)
+                        .ToList();
 
-                        double score = OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetGroupName, rawText);
+                    var mergedSessions = OcrTextMatcher.MergeSameRowFragments(sessionBoxes);
+
+                    (string Text, PixelRect Bounds)? bestRow = null;
+                    double bestScore = 0;
+                    foreach (var row in mergedSessions)
+                    {
+                        double score = OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetGroupName, row.Text);
                         if (score > bestScore)
                         {
                             bestScore = score;
-                            bestLine = line;
+                            bestRow = row;
                         }
                     }
 
-                    if (bestLine is not null && bestScore >= 0.74)
+                    if (bestRow is { } hit && bestScore >= 0.74)
                     {
                         OcrVisualOverlay.ShowOcrResult(
                             cropRect, ocr, "左侧会话列表兜底定位",
-                            verdictText: $"✓ 命中：{bestLine.Text.Trim()}",
+                            verdictText: $"✓ 命中：{hit.Text}",
                             tone: OcrVisualTone.Success,
-                            matchedBounds: bestLine.Bounds,
+                            matchedBounds: hit.Bounds,
                             matchedTag: "会话命中");
-                        var (cx, cy) = OcrRpaHelper.ImageCenterToScreen(cropRect, ocr, bestLine.Bounds);
+                        var (cx, cy) = OcrRpaHelper.ImageCenterToScreen(cropRect, ocr, hit.Bounds);
                         AppServices.Logs.Info("AUTO",
-                            $"左侧会话列表兜底命中「{bestLine.Text.Trim()}」(匹配分={bestScore:F2}) -> 点击 ({cx},{cy})");
+                            $"左侧会话列表兜底命中「{hit.Text}」(匹配分={bestScore:F2}) -> 点击 ({cx},{cy})");
                         Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"点击会话列表{(isGroup ? "群" : "私聊")}「{targetGroupName}」", skipReactivate: true);
                         await Task.Delay(320 + slowPad, ct);
 

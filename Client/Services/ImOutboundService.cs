@@ -318,7 +318,16 @@ namespace Client.Services
                     return await _weComExecutor.OpenConversationAsync(searchKey, expectedDisplayName, isGroup, targetCorpName, ct);
                 }
                 Interlocked.Increment(ref _weChatUiMutationEpoch);
-                return await _weChatExecutor.OpenChatSessionInWeChatAsync(searchKey, expectedDisplayName, isGroup, ct);
+                string primaryKey = searchKey;
+                string? fallbackKey = null;
+                if (!isGroup && !string.IsNullOrWhiteSpace(expectedDisplayName))
+                {
+                    var (pKey, fbKey) = ChooseOptimalPrivateSearchOrder(
+                        AppServices.WeChat4Sync.ActiveReader, expectedDisplayName, searchKey);
+                    primaryKey = pKey;
+                    fallbackKey = fbKey;
+                }
+                return await _weChatExecutor.OpenChatSessionInWeChatAsync(primaryKey, expectedDisplayName, isGroup, fallbackKey, ct);
             }
             finally
             {
@@ -345,6 +354,53 @@ namespace Client.Services
         // Canonical WeChat 4.x Target Resolution + Dispatch
         // =========================================================================
 
+        /// <summary>
+        /// Chooses whether to search a personal WeChat contact by Chinese display name or unique WeChat ID first:
+        /// - If the display name is unique in the synced contact book (&gt;= 2 core chars), prefer searching by display name
+        ///   first (cleaner Chinese OCR, avoids 10+ "包含:xxx(微信号:...)" group rows &amp; l/I/1 confusables) with alias fallback.
+        /// - If duplicate display names exist (homonym risk) or the name is 1-char/pure-emoji, prefer unique WeChat ID first.
+        /// </summary>
+        private static (string Primary, string? Fallback) ChooseOptimalPrivateSearchOrder(
+            WeChat4Reader? reader,
+            string displayName,
+            string alias)
+        {
+            string cleanName = (displayName ?? string.Empty).Trim();
+            string cleanAlias = (alias ?? string.Empty).Trim();
+            bool nameSearchable = !OcrTextMatcher.IsUnsearchableRawWeChatId(cleanName);
+            bool aliasSearchable = !OcrTextMatcher.IsUnsearchableRawWeChatId(cleanAlias) &&
+                                   !string.Equals(cleanAlias, cleanName, StringComparison.OrdinalIgnoreCase);
+
+            if (!nameSearchable && aliasSearchable) return (cleanAlias, null);
+            if (!aliasSearchable) return (cleanName, null);
+
+            string targetCore = OcrTextMatcher.ExtractTitleCore(cleanName);
+            bool hasDuplicateName = false;
+            if (reader is not null && !string.IsNullOrEmpty(targetCore))
+            {
+                int sameCoreCount = 0;
+                foreach (var f in reader.Friends)
+                {
+                    if (string.Equals(OcrTextMatcher.ExtractTitleCore(f.DisplayName), targetCore, StringComparison.Ordinal))
+                    {
+                        sameCoreCount++;
+                        if (sameCoreCount > 1)
+                        {
+                            hasDuplicateName = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!hasDuplicateName && targetCore.Length >= 2)
+            {
+                return (cleanName, cleanAlias);
+            }
+
+            return (cleanAlias, cleanName);
+        }
+
         private async Task<ImOutboundResult> DispatchWeChatLockedAsync(
             ImOutboundRequest req,
             Stopwatch totalSw,
@@ -355,6 +411,7 @@ namespace Client.Services
 
             string displayName = req.DisplayName.Trim();
             string searchKey = req.SearchKey.Trim();
+            string? reqFallbackKey = null;
             string verifyKey = req.TargetId.Trim();
             var resolvedAtNames = new List<string>();
 
@@ -509,16 +566,28 @@ namespace Client.Services
                     (resolvedName, resolvedAlias) = ResolveContactFromReaderAndCache(reader, req.TargetId);
                 }
 
+                string? fallbackAliasKey = null;
                 if (string.IsNullOrWhiteSpace(displayName) || IsRawUnsearchableId(displayName))
                 {
                     displayName = !string.IsNullOrWhiteSpace(resolvedName) ? resolvedName : req.TargetId;
                 }
-                if (string.IsNullOrWhiteSpace(searchKey) || IsRawUnsearchableId(searchKey))
+
+                string candidateAlias = !string.IsNullOrWhiteSpace(resolvedAlias) && !IsRawUnsearchableId(resolvedAlias)
+                    ? resolvedAlias
+                    : (!string.IsNullOrWhiteSpace(searchKey) && !IsRawUnsearchableId(searchKey) &&
+                       !string.Equals(searchKey, displayName, StringComparison.OrdinalIgnoreCase)
+                        ? searchKey
+                        : string.Empty);
+
+                var (optPrimary, optFallback) = ChooseOptimalPrivateSearchOrder(reader, displayName, candidateAlias);
+                if (!string.IsNullOrWhiteSpace(optPrimary) && !IsRawUnsearchableId(optPrimary))
                 {
-                    // Prefer searchable display name / non-wxid alias; never search raw wxid_
-                    searchKey = !string.IsNullOrWhiteSpace(resolvedAlias) && !IsRawUnsearchableId(resolvedAlias)
-                        ? resolvedAlias
-                        : displayName;
+                    searchKey = optPrimary;
+                    fallbackAliasKey = optFallback;
+                }
+                else if (string.IsNullOrWhiteSpace(searchKey) || IsRawUnsearchableId(searchKey))
+                {
+                    searchKey = !string.IsNullOrWhiteSpace(candidateAlias) ? candidateAlias : displayName;
                 }
 
                 if (IsRawUnsearchableId(searchKey) && IsRawUnsearchableId(displayName))
@@ -533,6 +602,8 @@ namespace Client.Services
                         ElapsedMs = totalSw.ElapsedMilliseconds
                     };
                 }
+
+                reqFallbackKey = fallbackAliasKey;
             }
 
             // Only reuse a speculative PreparedGroupSession if NO other WeChat RPA action mutated the window in between!
@@ -553,6 +624,7 @@ namespace Client.Services
                 preparedSession: validPrepared,
                 autoSend: req.AutoSend,
                 verifyWal: req.VerifyWal,
+                fallbackSearchKey: reqFallbackKey,
                 ct: ct);
 
             long nextEpoch = Interlocked.Increment(ref _weChatUiMutationEpoch);

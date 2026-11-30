@@ -173,7 +173,10 @@ namespace Client.Services
                     hwnd, rawRect, scale, topBar, slowPad, ct);
 
                 // Step 3: Search group -> confirm floating dropdown rendered -> click with up to 3 retry rounds
+                // Round 1 uses exact group name; if group name has weird spaces/emojis/brackets, later rounds try
+                // clean normalized/segment keywords (strict full-title verification still guards every match!).
                 const int maxSwitchRounds = 3;
+                var groupFallbackQueries = OcrTextMatcher.BuildSearchFallbackKeywords(cleanGroup);
                 string lastHeaderSeen = detectedHeader;
                 bool switchedOk = false;
 
@@ -188,6 +191,10 @@ namespace Client.Services
                 {
                     if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
 
+                    string roundQuery = round == 1
+                        ? cleanGroup
+                        : (round - 2 < groupFallbackQueries.Count ? groupFallbackQueries[round - 2] : cleanGroup);
+
                     rawRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: false);
 
                     Win32WindowHelper.LeftClickAt(searchX, searchY, hwnd, $"点击微信搜索栏(第{round}轮)");
@@ -196,10 +203,14 @@ namespace Client.Services
                     if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
 
                     clipScope.MarkTouched();
-                    await InputSearchKeywordAsync(cleanGroup, ct);
+                    if (!string.Equals(roundQuery, cleanGroup, StringComparison.Ordinal))
+                    {
+                        AppServices.Logs.Info("AUTO", $"第 {round} 轮使用去空格/符号关键词「{roundQuery}」检索群聊「{cleanGroup}」...");
+                    }
+                    await InputSearchKeywordAsync(roundQuery, ct);
 
                     var (dropdownOcr, dropdownRect, matchedGroup) = await WaitForTargetInDropdownAsync(
-                        hwnd, rawRect, cleanGroup, cleanGroup, isGroup: true, searchBottomScreenY, topBar.DividerX, slowPad, ct);
+                        hwnd, rawRect, roundQuery, cleanGroup, isGroup: true, searchBottomScreenY, topBar.DividerX, slowPad, ct);
 
                     if (Win32WindowHelper.IsEscapePressed())
                     {
@@ -380,6 +391,7 @@ namespace Client.Services
             PreparedGroupSession? preparedSession = null,
             bool autoSend = true,
             bool verifyWal = true,
+            string? fallbackSearchKey = null,
             CancellationToken ct = default)
         {
             var sw = Stopwatch.StartNew();
@@ -515,7 +527,8 @@ namespace Client.Services
                 }
                 else
                 {
-                    var (openOk, openMsg) = await OpenChatSessionInWeChatAsync(cleanKey, cleanTarget, isGroup: false, ct);
+                    var (openOk, openMsg) = await OpenChatSessionInWeChatAsync(
+                        cleanKey, cleanTarget, isGroup: false, fallbackSearchKey: fallbackSearchKey, ct: ct);
                     if (!openOk) return Fail(openMsg, sw);
 
                     var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeChatWindowReadyAsync(slowPad, ct);
@@ -832,6 +845,7 @@ namespace Client.Services
             string searchKey,
             string expectedDisplayName,
             bool isGroup,
+            string? fallbackSearchKey = null,
             CancellationToken ct = default)
         {
             var cfg = AppServices.Settings.Current;
@@ -888,14 +902,31 @@ namespace Client.Services
                 (topBar, searchX, searchY, searchBottomY) = await EnsureCleanTopBarAndSearchBoxAsync(
                     hwnd, rawRect, scale, topBar, slowPad, ct);
 
-                // Never search raw wxid_ / @chatroom IDs in WeChat search box; prefer display title & valid custom alias
-                var keysToTry = new List<string>(2);
-                if (!OcrTextMatcher.IsUnsearchableRawWeChatId(cleanKey)) keysToTry.Add(cleanKey);
-                if (!OcrTextMatcher.IsUnsearchableRawWeChatId(cleanTitle) &&
-                    !keysToTry.Any(k => k.Equals(cleanTitle, StringComparison.OrdinalIgnoreCase)))
+                // Never search raw wxid_ / @chatroom IDs in WeChat search box; try primary key (unique name or homonym alias),
+                // secondary key (alias or name), and at most one clean space/emoji-normalized fallback keyword!
+                var keysToTry = new List<string>(4);
+                void AddUniqueKey(string? k)
                 {
-                    keysToTry.Add(cleanTitle);
+                    string v = (k ?? string.Empty).Trim();
+                    if (!OcrTextMatcher.IsUnsearchableRawWeChatId(v) &&
+                        !keysToTry.Any(x => x.Equals(v, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        keysToTry.Add(v);
+                    }
                 }
+                AddUniqueKey(cleanKey);
+                AddUniqueKey(fallbackSearchKey);
+                AddUniqueKey(cleanTitle);
+                foreach (string fb in OcrTextMatcher.BuildSearchFallbackKeywords(cleanTitle))
+                {
+                    if (keysToTry.Count >= 4) break;
+                    AddUniqueKey(fb);
+                }
+
+                string secondaryMatchKey = !string.IsNullOrWhiteSpace(fallbackSearchKey) &&
+                                           !OcrTextMatcher.IsUnsearchableRawWeChatId(fallbackSearchKey)
+                    ? fallbackSearchKey.Trim()
+                    : cleanKey;
 
                 if (keysToTry.Count == 0)
                 {
@@ -915,7 +946,7 @@ namespace Client.Services
                     await InputSearchKeywordAsync(query, ct);
 
                     var (dropOcr, dropRect, matched) = await WaitForTargetInDropdownAsync(
-                        hwnd, rawRect, query, cleanTitle, isGroup: false, searchBottomY, topBar.DividerX, slowPad, ct);
+                        hwnd, rawRect, query, cleanTitle, isGroup: false, searchBottomY, topBar.DividerX, slowPad, ct, secondaryKey: secondaryMatchKey);
 
                     if (dropOcr is null || matched is null)
                     {

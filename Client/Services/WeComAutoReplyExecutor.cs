@@ -925,21 +925,32 @@ namespace Client.Services
                 : null;
             double prefBottom = nextSectionAfterPref is not null ? nextSectionAfterPref.Bounds.Y - 4 : maxAllowedY;
 
+            var bandBoxes = lines
+                .Where(l =>
+                {
+                    double cy = l.Bounds.Y + l.Bounds.Height * 0.5;
+                    if (cy > maxAllowedY) return false;
+                    string t = l.Text.Trim();
+                    if (string.IsNullOrWhiteSpace(t)) return false;
+                    if (DropdownSectionLabels.Any(s => t.Equals(s, StringComparison.Ordinal))) return false;
+                    if (DropdownStopHeaders.Any(h => t.Contains(h, StringComparison.Ordinal))) return false;
+                    if (t.StartsWith("包含", StringComparison.Ordinal)) return false;
+                    return true;
+                })
+                .OrderBy(l => l.Bounds.Y)
+                .ThenBy(l => l.Bounds.X)
+                .ToList();
+
+            var mergedRows = OcrTextMatcher.MergeSameRowFragments(bandBoxes);
+
             OcrLineResult? bestLine = null;
             double bestWeightedScore = 0;
 
-            foreach (var line in lines)
+            foreach (var row in mergedRows)
             {
-                double cy = line.Bounds.Y + line.Bounds.Height * 0.5;
-                if (cy > maxAllowedY) continue;
-
-                string t = line.Text.Trim();
+                double cy = row.Bounds.Y + row.Bounds.Height * 0.5;
+                string t = row.Text.Trim();
                 if (string.IsNullOrWhiteSpace(t)) continue;
-
-                // Skip pure section header labels (exact matches only) and subtitle hints
-                if (DropdownSectionLabels.Any(s => t.Equals(s, StringComparison.Ordinal))) continue;
-                if (DropdownStopHeaders.Any(h => t.Contains(h, StringComparison.Ordinal))) continue;
-                if (t.StartsWith("包含:", StringComparison.Ordinal) || t.StartsWith("包含：", StringComparison.Ordinal)) continue;
                 if (!isGroup && OcrTextMatcher.LooksLikeGroupHeader(t, expectedTitle)) continue;
 
                 string remarkPrefix = OcrTextMatcher.ExtractRemarkPrefix(t);
@@ -958,7 +969,7 @@ namespace Client.Services
                 if (weighted > bestWeightedScore)
                 {
                     bestWeightedScore = weighted;
-                    bestLine = line;
+                    bestLine = new OcrLineResult { Text = t, Bounds = row.Bounds };
                 }
             }
 

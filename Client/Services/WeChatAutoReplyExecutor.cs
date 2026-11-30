@@ -501,26 +501,6 @@ namespace Client.Services
                 return Fail(deskStatus.Message, sw);
             }
 
-            // Draft collision guard: never overwrite an employee's unsent draft
-            if (!string.IsNullOrWhiteSpace(verifySessionKey))
-            {
-                string liveDraft = AppServices.WeChat4Sync.GetSessionDraft(null, verifySessionKey);
-                if (!string.IsNullOrWhiteSpace(liveDraft))
-                {
-                    sw.Stop();
-                    string msg = $"检测到微信会话「{cleanTarget}」输入框存在未发送草稿，为防覆盖/误发已安全跳过。";
-                    AppServices.Logs.Warn("AUTO", msg);
-                    return new AutoReplyAutomationResult
-                    {
-                        Success = false,
-                        WasSent = false,
-                        WasSkippedByDraft = true,
-                        Message = msg,
-                        ElapsedMs = sw.ElapsedMilliseconds
-                    };
-                }
-            }
-
             int slowPad = config.RpaSlowStableMode ? 250 : 0;
             bool prevOverlayEnabled = ClickVisualOverlay.IsEnabled;
             bool prevOcrOverlayEnabled = OcrVisualOverlay.IsEnabled;

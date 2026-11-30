@@ -95,6 +95,8 @@ namespace Client.Services
             public ushort wParamH;
         }
 
+        internal const int SW_HIDE = 0;
+        internal const int SW_SHOWNORMAL = 1;
         internal const int SW_SHOW = 5;
         internal const int SW_MINIMIZE = 6;
         internal const int SW_RESTORE = 9;
@@ -125,11 +127,14 @@ namespace Client.Services
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_NOZORDER = 0x0004;
         private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_FRAMECHANGED = 0x0020;
         private const uint SWP_SHOWWINDOW = 0x0040;
         private static readonly nint HWND_TOPMOST = new(-1);
         private static readonly nint HWND_NOTOPMOST = new(-2);
         private const int WHEEL_DELTA = 120;
         private const uint WM_CLOSE = 0x0010;
+        private const uint WM_SYSCOMMAND = 0x0112;
+        private const nuint SC_RESTORE = 0xF120;
         private const uint WM_MOUSEMOVE = 0x0200;
         private const uint WM_LBUTTONDOWN = 0x0201;
         private const uint WM_LBUTTONUP = 0x0202;
@@ -704,6 +709,86 @@ namespace Client.Services
             if (IsWindow(hWnd))
             {
                 _ = PostMessage(hWnd, WM_CLOSE, 0, 0);
+            }
+        }
+
+        /// <summary>
+        /// Wakes an already-running window in-place from system tray (SW_HIDE), taskbar minimize (IsIconic),
+        /// compact small window, or off-screen edge-docking WITHOUT ever spawning a new process.
+        /// </summary>
+        internal static bool WakeExistingWindow(nint hWnd, int standardLogicalW, int standardLogicalH)
+        {
+            if (hWnd == nint.Zero || !IsWindow(hWnd)) return false;
+
+            bool wasHidden = !IsWindowVisible(hWnd);
+            bool wasMin = IsIconic(hWnd);
+
+            if (wasHidden)
+            {
+                _ = ShowWindow(hWnd, SW_SHOW);
+                _ = ShowWindow(hWnd, SW_SHOWNORMAL);
+                _ = ShowWindow(hWnd, SW_RESTORE);
+                _ = PostMessage(hWnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+                _ = SetWindowPos(hWnd, nint.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                Thread.Sleep(150);
+            }
+            else if (wasMin)
+            {
+                _ = ShowWindow(hWnd, SW_RESTORE);
+                _ = PostMessage(hWnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+                Thread.Sleep(140);
+            }
+
+            if (IsWindowCollapsedOrOffScreen(hWnd))
+            {
+                _ = EnsureFixedOcrWindowLayout(hWnd, standardLogicalW, standardLogicalH);
+                Thread.Sleep(150);
+            }
+
+            _ = ForceBringToForeground(hWnd);
+            return IsWindowVisible(hWnd) && !IsIconic(hWnd);
+        }
+
+        /// <summary>
+        /// Fast safety check for tray-restored WeCom windows: detects an unpainted solid-black helper frame
+        /// so we can immediately re-hide it instead of leaving a black rectangle on the user's desktop.
+        /// </summary>
+        internal static bool LooksLikeUnpaintedBlackWindow(nint hWnd)
+        {
+            try
+            {
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return false;
+                if (!GetVisibleWindowRect(hWnd, out var rect) || rect.Width < 200 || rect.Height < 160) return false;
+
+                int insetX = Math.Min(40, rect.Width / 6);
+                int insetY = Math.Min(40, rect.Height / 6);
+                int sampleW = Math.Max(40, rect.Width - insetX * 2);
+                int sampleH = Math.Max(40, rect.Height - insetY * 2);
+                byte[]? bgra = CaptureScreenRectBgra(rect.Left + insetX, rect.Top + insetY, sampleW, sampleH);
+                if (bgra is null || bgra.Length < sampleW * sampleH * 4) return false;
+
+                int total = 0;
+                int nonBlack = 0;
+                int stepX = Math.Max(1, sampleW / 12);
+                int stepY = Math.Max(1, sampleH / 8);
+                for (int y = 0; y < sampleH; y += stepY)
+                {
+                    int rowOff = y * sampleW * 4;
+                    for (int x = 0; x < sampleW; x += stepX)
+                    {
+                        int off = rowOff + x * 4;
+                        total++;
+                        if (bgra[off] + bgra[off + 1] + bgra[off + 2] > 18)
+                        {
+                            nonBlack++;
+                        }
+                    }
+                }
+                return total >= 16 && nonBlack * 50 < total; // < 2% non-black pixels => solid black frame
+            }
+            catch
+            {
+                return false;
             }
         }
 

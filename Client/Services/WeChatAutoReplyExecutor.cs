@@ -85,7 +85,9 @@ namespace Client.Services
         private sealed record TopBarCaptureResult(
             OcrRecognitionResult Ocr,
             Win32WindowHelper.RECT CropRect,
-            int DividerX);
+            int DividerX,
+            int HeaderBottomY,
+            bool IsFullWindow = false);
 
         /// <summary>
         /// Phase 1 (can run in parallel with LLM generation!):
@@ -144,8 +146,9 @@ namespace Client.Services
 
                 if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
 
-                // Step 2: Fast strict header-bar ROI OCR (~40ms, zero message bubbles / chat list rows!) -> check if ALREADY in target group
-                var topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "顶部标题栏快检", ct);
+                // Step 2: Generous upper-zone ROI OCR (~60ms, 17.5% height with pixel-detected horizontal/vertical
+                // partition dividers so titles are NEVER clipped and message bubbles/chat list are logically excluded!)
+                var topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "顶部宽裕快检", ct);
                 if (topCapture is null)
                 {
                     return PrepareFail(cleanGroup, "截取微信顶部栏画面失败，请确认微信窗口未被最小化。", sw);
@@ -153,7 +156,7 @@ namespace Client.Services
 
                 var topBar = topCapture;
                 var (alreadyInGroup, detectedHeader, matchedTitleBounds) = VerifyOpenedChatTitle(
-                    topBar.Ocr, cleanGroup, isGroup: true, detectedDividerX: topBar.DividerX, requireGroupHint: true);
+                    topBar, cleanGroup, isGroup: true, requireGroupHint: true);
                 bool searchBarIdle = HasIdleSearchPlaceholder(topBar.Ocr, topBar.DividerX);
 
                 if (alreadyInGroup && !searchBarIdle)
@@ -166,15 +169,15 @@ namespace Client.Services
                     {
                         topBar = afterEsc;
                         (alreadyInGroup, detectedHeader, matchedTitleBounds) = VerifyOpenedChatTitle(
-                            topBar.Ocr, cleanGroup, isGroup: true, detectedDividerX: topBar.DividerX, requireGroupHint: true);
+                            topBar, cleanGroup, isGroup: true, requireGroupHint: true);
                         searchBarIdle = HasIdleSearchPlaceholder(topBar.Ocr, topBar.DividerX);
                     }
                 }
 
                 if (alreadyInGroup && searchBarIdle)
                 {
-                    OcrVisualOverlay.ShowOcrResult(
-                        topBar.CropRect, topBar.Ocr, "顶部标题栏快检",
+                    ShowTopBarVerdict(
+                        topBar, "顶部宽裕快检",
                         verdictText: $"✓ 已在目标群：{detectedHeader}",
                         tone: OcrVisualTone.Success,
                         matchedBounds: matchedTitleBounds,
@@ -207,12 +210,12 @@ namespace Client.Services
                     $"当前「{detectedHeader}」→ 切换群「{cleanGroup}」",
                     OcrVisualTone.Scan);
 
-                // Ensure we are on the main「聊天」tab before searching (handles WeChat left on「通讯录」/「收藏」)
+                // Ensure we are on the main「聊天」tab before searching (17.5% top capture already sees「通讯录管理」/「全部收藏」!)
                 topBar = await EnsureOnMainChatTabIfNeededAsync(hwnd, rawRect, scale, topBar, slowPad, ct);
                 searchBarIdle = HasIdleSearchPlaceholder(topBar.Ocr, topBar.DividerX);
 
                 // If search bar had stale content from an earlier search (or WeChat was on a tab without search bar),
-                // dismiss with ESC and, if still missing「搜索」, click the left-rail「聊天」icon before locating search bar.
+                // dismiss with ESC, switch to Chat tab if needed, and escalate to full-window global OCR if still missing「搜索」.
                 if (!searchBarIdle)
                 {
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
@@ -226,10 +229,15 @@ namespace Client.Services
                             topBar = await ForceSwitchToMainChatTabAsync(
                                 hwnd, rawRect, scale, topBar, slowPad, ct);
                         }
+                        if (!HasIdleSearchPlaceholder(topBar.Ocr, topBar.DividerX))
+                        {
+                            var fullProbe = await CaptureFullWeChatWindowRoiAsync(hwnd, rawRect, "整窗全局定位搜索栏", ct);
+                            if (fullProbe is not null) topBar = fullProbe;
+                        }
                     }
                 }
 
-                var (searchX, searchY, searchBottomScreenY) = LocateSearchBarInTopBar(topBar.Ocr, topBar.CropRect, rawRect, scale, topBar.DividerX);
+                var (searchX, searchY, searchBottomScreenY) = LocateSearchBarInTopBar(topBar.Ocr, topBar.CropRect, rawRect, scale, topBar.DividerX, topBar.HeaderBottomY);
 
                 // Step 3: Search group -> confirm floating dropdown rendered -> click with up to 3 retry rounds
                 const int maxSwitchRounds = 3;
@@ -293,15 +301,14 @@ namespace Client.Services
                     await Task.Delay(300 + slowPad, ct);
                     if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
 
-                    // Fast strict Header-Bar ROI verification (~40ms)
+                    // Fast generous top-zone verification (~60ms)
                     var verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, $"核对切群标题(第{round}轮)", ct);
                     bool titleOk = false;
                     bool idleAfter = false;
                     PixelRect? verifiedBounds = null;
                     if (verifyTop is not null)
                     {
-                        (titleOk, detectedHeader, verifiedBounds) = VerifyOpenedChatTitle(
-                            verifyTop.Ocr, cleanGroup, isGroup: true, detectedDividerX: verifyTop.DividerX);
+                        (titleOk, detectedHeader, verifiedBounds) = VerifyOpenedChatTitle(verifyTop, cleanGroup, isGroup: true);
                         idleAfter = HasIdleSearchPlaceholder(verifyTop.Ocr, verifyTop.DividerX);
                         lastHeaderSeen = detectedHeader;
                     }
@@ -313,10 +320,21 @@ namespace Client.Services
                         verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, $"二次核对切群标题(第{round}轮)", ct);
                         if (verifyTop is not null)
                         {
-                            (titleOk, detectedHeader, verifiedBounds) = VerifyOpenedChatTitle(
-                                verifyTop.Ocr, cleanGroup, isGroup: true, detectedDividerX: verifyTop.DividerX);
+                            (titleOk, detectedHeader, verifiedBounds) = VerifyOpenedChatTitle(verifyTop, cleanGroup, isGroup: true);
                             idleAfter = HasIdleSearchPlaceholder(verifyTop.Ocr, verifyTop.DividerX);
                             lastHeaderSeen = detectedHeader;
+                        }
+                        // Escalate once to full-window global OCR if top strip failed to read any title text at all
+                        if (!titleOk && (verifyTop is null || detectedHeader.Contains("未识别", StringComparison.Ordinal)))
+                        {
+                            var fullVerify = await CaptureFullWeChatWindowRoiAsync(hwnd, rawRect, $"整窗全局核对群标题(第{round}轮)", ct);
+                            if (fullVerify is not null)
+                            {
+                                verifyTop = fullVerify;
+                                (titleOk, detectedHeader, verifiedBounds) = VerifyOpenedChatTitle(verifyTop, cleanGroup, isGroup: true);
+                                idleAfter = HasIdleSearchPlaceholder(verifyTop.Ocr, verifyTop.DividerX);
+                                lastHeaderSeen = detectedHeader;
+                            }
                         }
                     }
 
@@ -336,8 +354,7 @@ namespace Client.Services
                             verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, $"回车后核对标题(第{round}轮)", ct);
                             if (verifyTop is not null)
                             {
-                                (titleOk, detectedHeader, verifiedBounds) = VerifyOpenedChatTitle(
-                                    verifyTop.Ocr, cleanGroup, isGroup: true, detectedDividerX: verifyTop.DividerX);
+                                (titleOk, detectedHeader, verifiedBounds) = VerifyOpenedChatTitle(verifyTop, cleanGroup, isGroup: true);
                                 idleAfter = HasIdleSearchPlaceholder(verifyTop.Ocr, verifyTop.DividerX);
                                 lastHeaderSeen = detectedHeader;
                             }
@@ -353,8 +370,8 @@ namespace Client.Services
                     {
                         if (verifyTop is not null)
                         {
-                            OcrVisualOverlay.ShowOcrResult(
-                                verifyTop.CropRect, verifyTop.Ocr, $"切群核验通过(第{round}轮)",
+                            ShowTopBarVerdict(
+                                verifyTop, $"切群核验通过(第{round}轮)",
                                 verdictText: $"✓ 群标题确认：{detectedHeader}",
                                 tone: OcrVisualTone.Success,
                                 matchedBounds: verifiedBounds,
@@ -548,7 +565,7 @@ namespace Client.Services
                         {
                             var topCheck = await CaptureTopBarRoiAsync(preparedSession.Hwnd, curRect, "发送前复核群标题", ct);
                             bool stillTarget = topCheck is not null &&
-                                               VerifyOpenedChatTitle(topCheck.Ocr, cleanTarget, isGroup: true, detectedDividerX: topCheck.DividerX).Ok &&
+                                               VerifyOpenedChatTitle(topCheck, cleanTarget, isGroup: true).Ok &&
                                                HasIdleSearchPlaceholder(topCheck.Ocr, topCheck.DividerX);
 
                             if (stillTarget)
@@ -650,9 +667,8 @@ namespace Client.Services
                 };
 
                 // MANDATORY FINAL PRE-SEND TITLE GATE:
-                // Right before typing, pasting media, or starting voice recording, take one razor-tight header-bar
-                // screenshot (~35ms, zero chat bubbles / left list rows) and lock onto the exact right-pane title.
-                // Makes sending into whatever unrelated chat window WeChat happens to be parked on impossible.
+                // Generous upper-zone check with pixel-detected horizontal/vertical dividers; if it ever fails or misses,
+                // automatically escalates once to a FULL-WECHAT-WINDOW global OCR scan before deciding to abort!
                 var finalHeaderCheck = await CaptureTopBarRoiAsync(session.Hwnd, sessionRect, "发送前最终标题复核", ct);
                 if (finalHeaderCheck is not null && !HasIdleSearchPlaceholder(finalHeaderCheck.Ocr, finalHeaderCheck.DividerX))
                 {
@@ -663,17 +679,34 @@ namespace Client.Services
 
                 if (finalHeaderCheck is null)
                 {
+                    finalHeaderCheck = await CaptureFullWeChatWindowRoiAsync(session.Hwnd, sessionRect, "整窗全局最终复核", ct);
+                }
+
+                if (finalHeaderCheck is null)
+                {
                     return Fail($"发送前最终标题复核失败：无法截取微信顶部标题栏（目标=「{cleanTarget}」），已中止发送防误发。", sw);
                 }
 
                 var (finalTitleOk, finalDetectedHeader, finalTitleBounds) = VerifyOpenedChatTitle(
-                    finalHeaderCheck.Ocr, cleanTarget, isGroup, detectedDividerX: finalHeaderCheck.DividerX);
+                    finalHeaderCheck, cleanTarget, isGroup);
+
+                if (!finalTitleOk && !finalHeaderCheck.IsFullWindow)
+                {
+                    // Auto-escalate to FULL-WECHAT-WINDOW global OCR to eliminate any ROI edge-case before aborting!
+                    var fullGate = await CaptureFullWeChatWindowRoiAsync(session.Hwnd, sessionRect, "整窗全局最终复核", ct);
+                    if (fullGate is not null)
+                    {
+                        finalHeaderCheck = fullGate;
+                        (finalTitleOk, finalDetectedHeader, finalTitleBounds) = VerifyOpenedChatTitle(
+                            finalHeaderCheck, cleanTarget, isGroup);
+                    }
+                }
+
                 if (!finalTitleOk)
                 {
-                    OcrVisualOverlay.ShowOcrResult(
-                        finalHeaderCheck.CropRect,
-                        finalHeaderCheck.Ocr,
-                        "发送前最终标题复核",
+                    ShowTopBarVerdict(
+                        finalHeaderCheck,
+                        finalHeaderCheck.IsFullWindow ? "整窗全局最终复核" : "发送前最终标题复核",
                         verdictText: $"✕ 拦截误发：实际「{finalDetectedHeader}」≠ 目标「{cleanTarget}」",
                         tone: OcrVisualTone.Error,
                         matchedBounds: finalTitleBounds,
@@ -681,19 +714,18 @@ namespace Client.Services
                         matchedIsWarning: true,
                         holdMs: 3600);
 
-                    string rawLinesDiag = string.Join(" | ", finalHeaderCheck.Ocr.Lines.Take(8)
+                    string rawLinesDiag = string.Join(" | ", finalHeaderCheck.Ocr.Lines.Take(10)
                         .Select(l => $"{l.Text.Trim()}@({l.Bounds.X:F0},{l.Bounds.Y:F0})"));
                     AppServices.Logs.Error("AUTO",
-                        $"发送前最终标题复核拦截误发！期望{(isGroup ? "群聊" : "私聊")}「{cleanTarget}」，实际当前打开「{finalDetectedHeader}」（分隔线X={finalHeaderCheck.DividerX}，识别项：{rawLinesDiag}）。");
+                        $"发送前最终标题复核拦截误发！期望{(isGroup ? "群聊" : "私聊")}「{cleanTarget}」，实际当前打开「{finalDetectedHeader}」（divX={finalHeaderCheck.DividerX}, hdrY={finalHeaderCheck.HeaderBottomY}, 整窗={finalHeaderCheck.IsFullWindow}，识别项：{rawLinesDiag}）。");
                     return Fail(
                         $"发送前最终标题复核未通过：期望{(isGroup ? "群聊" : "私聊")}「{cleanTarget}」，实际当前聊天窗口为「{finalDetectedHeader}」，已安全拦截防止误发。",
                         sw);
                 }
 
-                OcrVisualOverlay.ShowOcrResult(
-                    finalHeaderCheck.CropRect,
-                    finalHeaderCheck.Ocr,
-                    "发送前最终标题复核",
+                ShowTopBarVerdict(
+                    finalHeaderCheck,
+                    finalHeaderCheck.IsFullWindow ? "整窗全局最终复核" : "发送前最终标题复核",
                     verdictText: $"✓ 标题锁死：{finalDetectedHeader}",
                     tone: OcrVisualTone.Success,
                     matchedBounds: finalTitleBounds,
@@ -1329,17 +1361,17 @@ namespace Client.Services
                 var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeChatWindowReadyAsync(slowPad, ct);
                 if (!readyOk) return (false, readyErr);
 
-                var topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "跳转私聊顶部快检", ct);
+                var topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "跳转私聊顶部宽裕快检", ct);
                 if (topCapture is null) return (false, "截取微信顶部栏失败，请确认微信窗口未最小化。");
 
                 var topBar = topCapture;
                 var (alreadyOpen, detectedHeader, matchedTitleBounds) = VerifyOpenedChatTitle(
-                    topBar.Ocr, cleanTitle, isGroup: false, detectedDividerX: topBar.DividerX);
+                    topBar, cleanTitle, isGroup: false);
                 bool searchIdle = HasIdleSearchPlaceholder(topBar.Ocr, topBar.DividerX);
                 if (alreadyOpen && searchIdle)
                 {
-                    OcrVisualOverlay.ShowOcrResult(
-                        topBar.CropRect, topBar.Ocr, "跳转私聊顶部快检",
+                    ShowTopBarVerdict(
+                        topBar, "跳转私聊顶部宽裕快检",
                         verdictText: $"✓ 已在私聊：{detectedHeader}",
                         tone: OcrVisualTone.Success,
                         matchedBounds: matchedTitleBounds,
@@ -1367,10 +1399,15 @@ namespace Client.Services
                             topBar = await ForceSwitchToMainChatTabAsync(
                                 hwnd, rawRect, scale, topBar, slowPad, ct);
                         }
+                        if (!HasIdleSearchPlaceholder(topBar.Ocr, topBar.DividerX))
+                        {
+                            var fullProbe = await CaptureFullWeChatWindowRoiAsync(hwnd, rawRect, "整窗全局定位搜索栏", ct);
+                            if (fullProbe is not null) topBar = fullProbe;
+                        }
                     }
                 }
 
-                var (searchX, searchY, searchBottomY) = LocateSearchBarInTopBar(topBar.Ocr, topBar.CropRect, rawRect, scale, topBar.DividerX);
+                var (searchX, searchY, searchBottomY) = LocateSearchBarInTopBar(topBar.Ocr, topBar.CropRect, rawRect, scale, topBar.DividerX, topBar.HeaderBottomY);
 
                 // Never search raw wxid_ / @chatroom IDs in WeChat search box; prefer display title & valid custom alias
                 static bool IsUnsearchableRawId(string s) =>
@@ -1428,8 +1465,7 @@ namespace Client.Services
                     PixelRect? hdrBounds = null;
                     if (verify is not null)
                     {
-                        (okTitle, header, hdrBounds) = VerifyOpenedChatTitle(
-                            verify.Ocr, cleanTitle, isGroup: false, detectedDividerX: verify.DividerX);
+                        (okTitle, header, hdrBounds) = VerifyOpenedChatTitle(verify, cleanTitle, isGroup: false);
                         if (!string.IsNullOrWhiteSpace(header)) lastHeaderSeen = header;
                     }
 
@@ -1441,16 +1477,26 @@ namespace Client.Services
                         if (verify2 is not null)
                         {
                             verify = verify2;
-                            (okTitle, header, hdrBounds) = VerifyOpenedChatTitle(
-                                verify.Ocr, cleanTitle, isGroup: false, detectedDividerX: verify.DividerX);
+                            (okTitle, header, hdrBounds) = VerifyOpenedChatTitle(verify, cleanTitle, isGroup: false);
                             if (!string.IsNullOrWhiteSpace(header)) lastHeaderSeen = header;
+                        }
+                        // Escalate once to full-window global OCR if top strip failed to read any title text at all
+                        if (!okTitle && (verify is null || header.Contains("未识别", StringComparison.Ordinal)))
+                        {
+                            var fullVerify = await CaptureFullWeChatWindowRoiAsync(hwnd, rawRect, "整窗全局核验好友标题", ct);
+                            if (fullVerify is not null)
+                            {
+                                verify = fullVerify;
+                                (okTitle, header, hdrBounds) = VerifyOpenedChatTitle(verify, cleanTitle, isGroup: false);
+                                if (!string.IsNullOrWhiteSpace(header)) lastHeaderSeen = header;
+                            }
                         }
                     }
 
                     if (okTitle && verify is not null)
                     {
-                        OcrVisualOverlay.ShowOcrResult(
-                            verify.CropRect, verify.Ocr, "核验打开好友窗口",
+                        ShowTopBarVerdict(
+                            verify, verify.IsFullWindow ? "整窗全局核验好友标题" : "核验打开好友窗口",
                             verdictText: $"✓ 标题核验通过：{header}",
                             tone: OcrVisualTone.Success,
                             matchedBounds: hdrBounds,
@@ -1465,7 +1511,7 @@ namespace Client.Services
                             .Select(l => $"{l.Text.Trim()}@({l.Bounds.X:F0},{l.Bounds.Y:F0})"));
                         OcrVisualOverlay.AnnotateLastResult($"⚠ 期望「{cleanTitle}」，实际「{header}」", OcrVisualTone.Warning);
                         AppServices.Logs.Warn("AUTO",
-                            $"点击搜索结果后窗口标题核验未通过：期望私聊「{cleanTitle}」，实际顶部=「{header}」(divX={verify.DividerX}，OCR={diagLines})，尝试 Enter 兜底并复核...");
+                            $"点击搜索结果后窗口标题核验未通过：期望私聊「{cleanTitle}」，实际顶部=「{header}」(divX={verify.DividerX}, hdrY={verify.HeaderBottomY}，OCR={diagLines})，尝试 Enter 兜底并复核...");
                     }
 
                     // Enter fallback ONLY if dropdown is still open, followed by MANDATORY title re-verification!
@@ -1477,12 +1523,12 @@ namespace Client.Services
                         if (verifyAfterEnter is not null)
                         {
                             var (okTitle2, header2, hdrBounds2) = VerifyOpenedChatTitle(
-                                verifyAfterEnter.Ocr, cleanTitle, isGroup: false, detectedDividerX: verifyAfterEnter.DividerX);
+                                verifyAfterEnter, cleanTitle, isGroup: false);
                             if (!string.IsNullOrWhiteSpace(header2)) lastHeaderSeen = header2;
                             if (okTitle2)
                             {
-                                OcrVisualOverlay.ShowOcrResult(
-                                    verifyAfterEnter.CropRect, verifyAfterEnter.Ocr, "Enter后核验好友标题",
+                                ShowTopBarVerdict(
+                                    verifyAfterEnter, "Enter后核验好友标题",
                                     verdictText: $"✓ 标题核验通过：{header2}",
                                     tone: OcrVisualTone.Success,
                                     matchedBounds: hdrBounds2,
@@ -1575,6 +1621,27 @@ namespace Client.Services
                     await InputSearchKeywordAsync(searchKey, ct);
                 }
             }
+
+            // Whole-WeChat-Window Global OCR escalation if cropped dropdown polls didn't catch it (e.g. wide overhanging dropdown)
+            if (!Win32WindowHelper.IsEscapePressed())
+            {
+                var full = await CaptureFullWeChatWindowRoiAsync(hwnd, rawRect, "整窗全局扫描联系人结果", ct);
+                if (full is not null)
+                {
+                    double fullMaxX = Math.Max(full.DividerX + 90, full.Ocr.ImageWidth * 0.56);
+                    var fullMatch = LocateContactInSearchDropdown(full.Ocr, full.CropRect, searchKey, expectedTitle, searchBottomScreenY, overrideMaxX: fullMaxX);
+                    if (fullMatch is not null && fullMatch.ConfirmedDropdownVisible)
+                    {
+                        ShowTopBarVerdict(
+                            full, "整窗全局扫描联系人结果",
+                            verdictText: $"✓ 整窗命中联系人：{fullMatch.Text}",
+                            tone: OcrVisualTone.Success,
+                            matchedBounds: fullMatch.Bounds,
+                            matchedTag: "联系人");
+                        return (full.Ocr, full.CropRect, fullMatch);
+                    }
+                }
+            }
             return (null, default, null);
         }
 
@@ -1598,12 +1665,13 @@ namespace Client.Services
             Win32WindowHelper.RECT cropRect,
             string searchKey,
             string expectedTitle,
-            int searchBottomScreenY)
+            int searchBottomScreenY,
+            double? overrideMaxX = null)
         {
             double syRatio = leftOcr.ImageHeight > 0 ? (double)cropRect.Height / leftOcr.ImageHeight : 1.0;
             double searchBottomLocalY = Math.Max(0, (searchBottomScreenY - cropRect.Top) / syRatio);
             double minX = leftOcr.ImageWidth * 0.06;
-            double maxX = leftOcr.ImageWidth * 0.86;
+            double maxX = overrideMaxX ?? (leftOcr.ImageWidth * 0.86);
 
             var dropdownLines = leftOcr.Lines
                 .Where(l => l.Bounds.X >= minX && l.Bounds.X <= maxX && l.Bounds.Y >= searchBottomLocalY - 2)
@@ -1841,6 +1909,27 @@ namespace Client.Services
                 }
             }
 
+            // Whole-WeChat-Window Global OCR escalation if cropped dropdown polls didn't catch it
+            if (!Win32WindowHelper.IsEscapePressed())
+            {
+                var full = await CaptureFullWeChatWindowRoiAsync(hwnd, rawRect, "整窗全局扫描群聊结果", ct);
+                if (full is not null)
+                {
+                    double fullMaxX = Math.Max(full.DividerX + 90, full.Ocr.ImageWidth * 0.56);
+                    var fullMatch = LocateGroupInSearchDropdown(full.Ocr, full.CropRect, cleanGroup, searchBottomScreenY, overrideMaxX: fullMaxX);
+                    if (fullMatch is not null && fullMatch.ConfirmedDropdownVisible)
+                    {
+                        ShowTopBarVerdict(
+                            full, "整窗全局扫描群聊结果",
+                            verdictText: $"✓ 整窗命中群聊：{fullMatch.Text}",
+                            tone: OcrVisualTone.Success,
+                            matchedBounds: fullMatch.Bounds,
+                            matchedTag: "目标群");
+                        return (full.Ocr, full.CropRect, fullMatch);
+                    }
+                }
+            }
+
             return (null, default, null);
         }
 
@@ -1866,12 +1955,26 @@ namespace Client.Services
         // ---- Cropped ROI Screen-Composited BitBlt + RapidOCR Helpers ----
 
         /// <summary>
-        /// Captures STRICTLY WeChat's visible top header bar (~68*scale px tall, ending ABOVE the 69..72*scale
-        /// horizontal divider line) so neither left chat-list row #1 nor top chat message bubbles can ever enter
-        /// title verification OCR. Also dynamically detects the exact vertical left/right pane divider column.
+        /// Captures a GENEROUS upper zone (~17.5% of WeChat's visible window height) so titles and search bars
+        /// can NEVER be clipped by DPI scaling or border offsets, while simultaneously detecting BOTH WeChat's
+        /// vertical left/right splitter (DividerX) and horizontal header divider (HeaderBottomY) directly from pixels.
+        /// Also sees「通讯录管理」/「全部收藏」in the same pass with zero extra OCR roundtrips!
         /// </summary>
-        private static async Task<TopBarCaptureResult?> CaptureTopBarRoiAsync(
-            nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct)
+        private static Task<TopBarCaptureResult?> CaptureTopBarRoiAsync(
+            nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>
+            CaptureWeChatZoneWithDividersAsync(hwnd, rawRect, fullWindow: false, stageLabel, ct);
+
+        /// <summary>
+        /// Whole-WeChat-Window Global OCR (100% of WeChat's visible window): automatically used as a self-healing
+        /// escalation whenever a cropped check misses a title, search bar, or overhanging search dropdown!
+        /// Still applies the exact same pixel-detected DividerX &amp; HeaderBottomY logical partition boundaries.
+        /// </summary>
+        private static Task<TopBarCaptureResult?> CaptureFullWeChatWindowRoiAsync(
+            nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>
+            CaptureWeChatZoneWithDividersAsync(hwnd, rawRect, fullWindow: true, stageLabel, ct);
+
+        private static async Task<TopBarCaptureResult?> CaptureWeChatZoneWithDividersAsync(
+            nint hwnd, Win32WindowHelper.RECT rawRect, bool fullWindow, string stageLabel, CancellationToken ct)
         {
             ClickVisualOverlay.HideImmediately();
             await Task.Delay(35, ct);
@@ -1892,18 +1995,24 @@ namespace Client.Services
 
             uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
             double scale = dpi >= 96 ? dpi / 96.0 : 1.0;
-            // Remote desktop / DPI virtualization can report 96 DPI even on 125%/150% scaled WeChat windows (e.g. 1300x900).
-            // EnsureFixedOcrWindowLayout normalizes WeChat to 1040x720 logical px, so min(W/1040, H/720) recovers true render scale!
             double effectiveScale = Math.Max(scale, Math.Min(visRect.Width / 1040.0, visRect.Height / 720.0));
 
             int left = visRect.Left;
             int top = visRect.Top;
             int width = Math.Max(200, visRect.Width);
-            // Measured WeChat 4.x visible header across 100%~150% DPI: title & search bar end at ~58..60*effScale,
-            // horizontal divider sits at ~72..78*effScale, message bubbles start below divider.
-            int maxFracH = Math.Max(60, (int)Math.Round(visRect.Height * 0.114));
-            int height = Math.Clamp((int)Math.Round(74 * effectiveScale), 60, Math.Min(maxFracH, 190));
-            if (top + height > visRect.Bottom) height = Math.Max(44, visRect.Bottom - top);
+            int height;
+            if (fullWindow)
+            {
+                height = Math.Max(200, visRect.Height);
+            }
+            else
+            {
+                // Generous 17.5% upper zone (~126px on 720p, ~158px on 900p): zero chance of clipping titles or search box,
+                // while HeaderBottomY logically partitions right-pane title bar from chat message bubbles below!
+                int maxCap = Math.Min(Math.Max(130, (int)Math.Round(visRect.Height * 0.20)), 260);
+                height = Math.Clamp((int)Math.Round(visRect.Height * 0.175), 112, maxCap);
+                if (top + height > visRect.Bottom) height = Math.Max(60, visRect.Bottom - top);
+            }
 
             var cropRect = new Win32WindowHelper.RECT
             {
@@ -1917,100 +2026,231 @@ namespace Client.Services
                 () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height),
                 ct);
             var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
-            int dividerX = DetectWeChatPaneDividerX(bmp, ocr, effectiveScale);
-            OcrVisualOverlay.ShowOcrResult(cropRect, ocr, stageLabel);
-            return new TopBarCaptureResult(ocr, cropRect, dividerX);
+            var (dividerX, headerBottomY) = DetectWeChatLayoutDividers(bmp, ocr, visRect.Height, effectiveScale);
+
+            OcrVisualOverlay.ShowOcrResult(
+                cropRect,
+                ocr,
+                stageLabel,
+                guideVerticalScreenX: cropRect.Left + dividerX,
+                guideHorizontalScreenY: cropRect.Top + headerBottomY);
+            return new TopBarCaptureResult(ocr, cropRect, dividerX, headerBottomY, IsFullWindow: fullWindow);
+        }
+
+        private static void ShowTopBarVerdict(
+            TopBarCaptureResult cap,
+            string stageLabel,
+            string verdictText,
+            OcrVisualTone tone,
+            PixelRect? matchedBounds = null,
+            string? matchedTag = null,
+            bool matchedIsWarning = false,
+            int holdMs = 2200)
+        {
+            OcrVisualOverlay.ShowOcrResult(
+                cap.CropRect,
+                cap.Ocr,
+                stageLabel,
+                verdictText: verdictText,
+                tone: tone,
+                matchedBounds: matchedBounds,
+                matchedTag: matchedTag,
+                matchedIsWarning: matchedIsWarning,
+                holdMs: holdMs,
+                guideVerticalScreenX: cap.CropRect.Left + cap.DividerX,
+                guideHorizontalScreenY: cap.CropRect.Top + cap.HeaderBottomY);
         }
 
         /// <summary>
-        /// Dynamically locates WeChat's vertical splitter column separating the left search/chat-list column
-        /// from the right chat pane inside the top header bitmap (works across Light/Dark themes and user-resized splitters,
-        /// from narrow 24% default sidebars up to wide 46%+ dragged sidebars).
+        /// Dynamically locates BOTH WeChat's vertical left/right splitter (DividerX) and horizontal right-pane
+        /// header divider line (HeaderBottomY) directly from the captured bitmap pixels.
+        /// Works identically on generous 17.5% upper strips AND 100% full-window captures across Light/Dark themes,
+        /// 100%~200% DPI, and narrow/wide user-dragged sidebars.
         /// </summary>
-        private static int DetectWeChatPaneDividerX(
+        private static (int DividerX, int HeaderBottomY) DetectWeChatLayoutDividers(
             Windows.Graphics.Imaging.SoftwareBitmap bmp,
-            OcrRecognitionResult topOcr,
+            OcrRecognitionResult ocr,
+            int fullWindowHeight,
             double scale)
         {
             int w = bmp.PixelWidth;
             int h = bmp.PixelHeight;
-            int fallbackX = (int)Math.Round(w * 0.24);
-            if (w < 260 || h < 28) return fallbackX;
+            int winH = Math.Max(h, fullWindowHeight);
+            int fallbackX = (int)Math.Round(w * 0.26);
+            int fallbackHeaderY = Math.Clamp((int)Math.Round(winH * 0.102), 54, Math.Max(54, h - 2));
+            if (w < 260 || h < 48) return (fallbackX, fallbackHeaderY);
 
-            // Anchor minimum X strictly right of the「搜索」placeholder text box when visible
-            double minAnchoredX = w * 0.20;
-            var searchLine = topOcr.Lines
+            var searchLine = ocr.Lines
                 .Where(l =>
-                    l.Bounds.X <= w * 0.34 &&
+                    l.Bounds.X <= w * 0.36 &&
+                    l.Bounds.Y <= winH * 0.12 &&
                     l.Text.Contains("搜索", StringComparison.Ordinal) &&
                     !l.Text.Contains("网络", StringComparison.Ordinal))
                 .OrderBy(l => l.Bounds.Y)
                 .FirstOrDefault();
+
+            double minAnchoredX = w * 0.20;
             if (searchLine is not null)
             {
                 minAnchoredX = Math.Max(minAnchoredX, searchLine.Bounds.X + searchLine.Bounds.Width + 24 * scale);
             }
 
+            int dividerX = fallbackX;
+            int headerBottomY = fallbackHeaderY;
+
             try
             {
                 byte[] pixels = AvatarImageService.CopyBgraPixels(bmp);
-                int y0 = Math.Clamp((int)Math.Round(h * 0.18), 2, Math.Max(2, h - 8));
-                int y1 = Math.Clamp((int)Math.Round(h * 0.94), y0 + 6, h - 1);
+
+                // 1. Vertical pane splitter DividerX across x in [20%..50%] of width
+                int y0 = Math.Clamp((int)Math.Round(h * 0.15), 2, Math.Max(2, h - 10));
+                int y1 = Math.Clamp((int)Math.Round(h * 0.92), y0 + 8, h - 1);
                 int rows = y1 - y0;
-                if (rows < 8) return fallbackX;
+                // Also evaluate upper header sub-band alone so an overhanging open search dropdown doesn't pull DividerX right
+                int hdrSubY1 = Math.Clamp((int)Math.Round(winH * 0.095), y0 + 6, y1);
+                int hdrSubRows = hdrSubY1 - y0;
 
                 int x0 = Math.Clamp((int)Math.Round(minAnchoredX), (int)(w * 0.20), (int)(w * 0.44));
                 int x1 = Math.Clamp((int)Math.Round(w * 0.50), x0 + 8, w - 4);
 
                 int bestX = -1;
-                double bestScore = 0;
+                double bestXScore = 0;
 
-                for (int x = x0; x < x1; x++)
+                if (rows >= 8)
                 {
-                    double sum = 0;
-                    double sumSq = 0;
-                    int sepHits = 0;
-                    int stepHits = 0;
-
-                    for (int y = y0; y < y1; y++)
+                    int yStep = rows > 240 ? Math.Max(1, rows / 160) : 1;
+                    for (int x = x0; x < x1; x++)
                     {
-                        int rowBase = y * w * 4;
-                        int iC = rowBase + x * 4;
-                        int iL = rowBase + (x - 2) * 4;
-                        int iR = rowBase + (x + 2) * 4;
+                        double sum = 0, sumSq = 0;
+                        int sampled = 0, sepHits = 0, stepHits = 0;
+                        int hdrSampled = 0, hdrSep = 0, hdrStep = 0;
 
-                        double gC = (pixels[iC] + pixels[iC + 1] + pixels[iC + 2]) / 3.0;
-                        double gL = (pixels[iL] + pixels[iL + 1] + pixels[iL + 2]) / 3.0;
-                        double gR = (pixels[iR] + pixels[iR + 1] + pixels[iR + 2]) / 3.0;
+                        for (int y = y0; y < y1; y += yStep)
+                        {
+                            int rowBase = y * w * 4;
+                            int iC = rowBase + x * 4;
+                            int iL = rowBase + (x - 2) * 4;
+                            int iR = rowBase + (x + 2) * 4;
 
-                        sum += gC;
-                        sumSq += gC * gC;
-                        if (Math.Abs(gC - gL) >= 4.0 && Math.Abs(gC - gR) >= 4.0) sepHits++;
-                        if (Math.Abs(gL - gR) >= 5.0) stepHits++;
+                            double gC = (pixels[iC] + pixels[iC + 1] + pixels[iC + 2]) / 3.0;
+                            double gL = (pixels[iL] + pixels[iL + 1] + pixels[iL + 2]) / 3.0;
+                            double gR = (pixels[iR] + pixels[iR + 1] + pixels[iR + 2]) / 3.0;
+
+                            sampled++;
+                            sum += gC;
+                            sumSq += gC * gC;
+                            bool isSep = Math.Abs(gC - gL) >= 3.5 && Math.Abs(gC - gR) >= 3.5;
+                            bool isStep = Math.Abs(gL - gR) >= 4.5;
+                            if (isSep) sepHits++;
+                            if (isStep) stepHits++;
+
+                            if (y < hdrSubY1)
+                            {
+                                hdrSampled++;
+                                if (isSep) hdrSep++;
+                                if (isStep) hdrStep++;
+                            }
+                        }
+
+                        if (sampled == 0) continue;
+                        double mean = sum / sampled;
+                        double std = Math.Sqrt(Math.Max(0, sumSq / sampled - mean * mean));
+                        if (std > 22.0) continue;
+
+                        double fullSc = Math.Max(sepHits, stepHits) / (double)sampled;
+                        double hdrSc = hdrSampled >= 6 ? Math.Max(hdrSep, hdrStep) / (double)hdrSampled : 0;
+                        double combined = Math.Max(fullSc, hdrSc * 0.92);
+                        if (combined > bestXScore)
+                        {
+                            bestXScore = combined;
+                            bestX = x;
+                        }
                     }
 
-                    double mean = sum / rows;
-                    double variance = Math.Max(0, sumSq / rows - mean * mean);
-                    double std = Math.Sqrt(variance);
-                    // A real vertical UI splitter line is vertically uniform (low std); text characters & icons have high std.
-                    if (std > 14.5) continue;
-
-                    double score = Math.Max(sepHits, stepHits) / (double)rows;
-                    if (score > bestScore)
+                    if (bestX > 0 && bestXScore >= 0.45)
                     {
-                        bestScore = score;
-                        bestX = x;
+                        dividerX = bestX;
+                    }
+                    else
+                    {
+                        dividerX = Math.Clamp((int)Math.Round(Math.Max(fallbackX, minAnchoredX)), (int)(w * 0.21), (int)(w * 0.30));
                     }
                 }
 
-                if (bestX > 0 && bestScore >= 0.48)
+                // 2. Horizontal header divider HeaderBottomY across the RIGHT pane (x in [dividerX+16 .. w-24])
+                int ry0 = Math.Clamp((int)Math.Round(winH * 0.080), 20, Math.Max(20, h - 6));
+                int ry1 = Math.Clamp((int)Math.Round(winH * 0.132), ry0 + 4, h - 3);
+                if (searchLine is not null)
                 {
-                    return bestX;
+                    double searchCy = searchLine.Bounds.Y + searchLine.Bounds.Height * 0.5;
+                    int anchoredMinY = (int)Math.Round(searchCy + winH * 0.016);
+                    int anchoredMaxY = (int)Math.Round(searchCy + winH * 0.056);
+                    if (anchoredMinY < anchoredMaxY - 4)
+                    {
+                        ry0 = Math.Clamp(Math.Max(ry0, anchoredMinY), 20, Math.Max(20, h - 6));
+                        ry1 = Math.Clamp(Math.Min(ry1, anchoredMaxY), ry0 + 4, h - 3);
+                    }
+                }
+
+                int rx0 = Math.Clamp(dividerX + 16, 40, Math.Max(40, w - 40));
+                int rx1 = Math.Max(rx0 + 20, w - 24);
+                int cols = rx1 - rx0;
+                int xStep = cols > 260 ? Math.Max(1, cols / 180) : 1;
+
+                int bestY = -1;
+                double bestYScore = 0;
+                var rowDiffs = new List<double>(200);
+
+                for (int y = ry0; y < ry1; y++)
+                {
+                    int rowOff = y * w * 4;
+                    int aboveOff = (y - 2) * w * 4;
+                    int sampled = 0, lineHits = 0, diffHits = 0;
+                    double prevG = -1;
+                    rowDiffs.Clear();
+
+                    for (int x = rx0; x < rx1; x += xStep)
+                    {
+                        int iC = rowOff + x * 4;
+                        int iA = aboveOff + x * 4;
+                        double gC = (pixels[iC] + pixels[iC + 1] + pixels[iC + 2]) / 3.0;
+                        double gA = (pixels[iA] + pixels[iA + 1] + pixels[iA + 2]) / 3.0;
+
+                        if (prevG >= 0) rowDiffs.Add(Math.Abs(gC - prevG));
+                        prevG = gC;
+
+                        sampled++;
+                        if ((gA - gC) >= 2.5) lineHits++;
+                        if (Math.Abs(gC - gA) >= 3.0) diffHits++;
+                    }
+
+                    if (sampled < 12 || rowDiffs.Count < 8) continue;
+                    rowDiffs.Sort();
+                    double medianHorizGrad = rowDiffs[rowDiffs.Count / 2];
+                    // True horizontal header divider is crisp and horizontally smooth across the entire right pane
+                    if (medianHorizGrad > 2.2) continue;
+
+                    double sc = Math.Max(lineHits, diffHits) / (double)sampled;
+                    if (sc > bestYScore)
+                    {
+                        bestYScore = sc;
+                        bestY = y;
+                    }
+                }
+
+                if (bestY > 0 && bestYScore >= 0.55)
+                {
+                    headerBottomY = bestY;
+                }
+                else if (searchLine is not null)
+                {
+                    double searchCy = searchLine.Bounds.Y + searchLine.Bounds.Height * 0.5;
+                    headerBottomY = Math.Clamp((int)Math.Round(searchCy + winH * 0.032), ry0, ry1);
                 }
             }
             catch { }
 
-            return Math.Clamp((int)Math.Round(Math.Max(fallbackX, minAnchoredX)), (int)(w * 0.21), (int)(w * 0.30));
+            return (dividerX, headerBottomY);
         }
 
         private static bool IsLikelyOnNonChatTab(OcrRecognitionResult ocr)
@@ -2032,8 +2272,8 @@ namespace Client.Services
 
         /// <summary>
         /// Self-healing guard: if WeChat was left on「通讯录」(e.g., after friend auto-accept or manual browsing)
-        /// or「收藏」tab, switches back to the main「聊天」tab before searching so Contacts' static section headers
-        /// (「群聊 / 联系人 / 公众号」) can never confuse search-dropdown detection.
+        /// or「收藏」tab, switches back to the main「聊天」tab before searching. Because CaptureTopBarRoiAsync
+        /// now captures a generous 17.5% upper zone, 「通讯录管理」/「全部收藏」are already visible in topBar.Ocr!
         /// </summary>
         private static async Task<TopBarCaptureResult> EnsureOnMainChatTabIfNeededAsync(
             nint hwnd,
@@ -2043,18 +2283,7 @@ namespace Client.Services
             int slowPad,
             CancellationToken ct)
         {
-            bool nonChat = IsLikelyOnNonChatTab(topBar.Ocr);
-            if (!nonChat)
-            {
-                // Inspect the compact upper-left column right below the search bar where「通讯录管理」/「全部收藏」live
-                var tabProbe = await CaptureCropOverWindowAndOcrAsync(hwnd, rawRect, 0.04, 0.09, 0.30, 0.16, "检测当前左侧导航页", ct);
-                if (tabProbe is not null)
-                {
-                    nonChat = IsLikelyOnNonChatTab(tabProbe.Value.Ocr);
-                }
-            }
-
-            if (!nonChat)
+            if (!IsLikelyOnNonChatTab(topBar.Ocr))
             {
                 return topBar;
             }
@@ -2175,13 +2404,17 @@ namespace Client.Services
             return (ocr, cropRect);
         }
 
-        private static bool HasIdleSearchPlaceholder(OcrRecognitionResult topOcr, int detectedDividerX = 0)
+        private static bool HasIdleSearchPlaceholder(OcrRecognitionResult topOcr, int detectedDividerX = 0, int detectedHeaderBottomY = 0)
         {
             double maxX = detectedDividerX > 0
                 ? Math.Min(topOcr.ImageWidth * 0.46, Math.Max(detectedDividerX - 4, topOcr.ImageWidth * 0.24))
                 : topOcr.ImageWidth * 0.36;
+            double maxY = detectedHeaderBottomY > 0
+                ? detectedHeaderBottomY + 8
+                : Math.Min(topOcr.ImageHeight, Math.Max(110.0, topOcr.ImageHeight * 0.65));
             return topOcr.Lines.Any(l =>
                 l.Bounds.X <= maxX &&
+                l.Bounds.Y <= maxY &&
                 l.Text.Contains("搜索", StringComparison.Ordinal) &&
                 !l.Text.Contains("网络", StringComparison.Ordinal));
         }
@@ -2191,15 +2424,20 @@ namespace Client.Services
             Win32WindowHelper.RECT topRect,
             Win32WindowHelper.RECT rawRect,
             double scale,
-            int detectedDividerX = 0)
+            int detectedDividerX = 0,
+            int detectedHeaderBottomY = 0)
         {
             double maxX = detectedDividerX > 0
                 ? Math.Min(topOcr.ImageWidth * 0.46, Math.Max(detectedDividerX - 4, topOcr.ImageWidth * 0.24))
                 : topOcr.ImageWidth * 0.38;
+            double maxY = detectedHeaderBottomY > 0
+                ? detectedHeaderBottomY + 10
+                : Math.Min(topOcr.ImageHeight, Math.Max(110.0, topOcr.ImageHeight * 0.72));
 
             var candidate = topOcr.Lines
                 .Where(l =>
                     l.Bounds.X <= maxX &&
+                    l.Bounds.Y <= maxY &&
                     l.Text.Contains("搜索", StringComparison.Ordinal) &&
                     !l.Text.Contains("网络", StringComparison.Ordinal))
                 .OrderBy(l => l.Bounds.Y)
@@ -2216,9 +2454,10 @@ namespace Client.Services
 
             double minXClamp = Math.Min(85 * scale, rawRect.Width * 0.22);
             double maxXClamp = Math.Max(minXClamp, rawRect.Width * 0.28);
+            int hdrH = detectedHeaderBottomY > 0 ? detectedHeaderBottomY : Math.Clamp((int)Math.Round(rawRect.Height * 0.102), 56, 140);
             int fsx = topRect.Left + (int)Math.Round(Math.Clamp(topRect.Width * 0.16, minXClamp, maxXClamp));
-            int fsy = topRect.Top + (int)Math.Round(topRect.Height * 0.68);
-            int fBottom = topRect.Bottom;
+            int fsy = topRect.Top + (int)Math.Round(hdrH * 0.68);
+            int fBottom = topRect.Top + hdrH;
             return (fsx, fsy, fBottom);
         }
 
@@ -2243,12 +2482,13 @@ namespace Client.Services
             OcrRecognitionResult leftOcr,
             Win32WindowHelper.RECT cropRect,
             string targetGroupName,
-            int searchBottomScreenY)
+            int searchBottomScreenY,
+            double? overrideMaxX = null)
         {
             double syRatio = leftOcr.ImageHeight > 0 ? (double)cropRect.Height / leftOcr.ImageHeight : 1.0;
             double searchBottomLocalY = Math.Max(0, (searchBottomScreenY - cropRect.Top) / syRatio);
             double minX = leftOcr.ImageWidth * 0.06;
-            double maxX = leftOcr.ImageWidth * 0.86;
+            double maxX = overrideMaxX ?? (leftOcr.ImageWidth * 0.86);
 
             var dropdownLines = leftOcr.Lines
                 .Where(l => l.Bounds.X >= minX && l.Bounds.X <= maxX && l.Bounds.Y >= searchBottomLocalY - 2)
@@ -2327,9 +2567,18 @@ namespace Client.Services
                 .First();
         }
 
+        private static (bool Ok, string DetectedHeader, PixelRect? MatchedBounds) VerifyOpenedChatTitle(
+            TopBarCaptureResult cap,
+            string targetName,
+            bool isGroup,
+            bool requireGroupHint = false) =>
+            VerifyOpenedChatTitle(cap.Ocr, targetName, isGroup, cap.DividerX, cap.HeaderBottomY, requireGroupHint);
+
         /// <summary>
         /// Strictly verifies that WeChat's RIGHT-PANE header bar title matches the exact expected target chat
-        /// and group/private polarity. Never falls back to left chat list rows or lower chat message bubbles.
+        /// and group/private polarity, using pixel-detected DividerX and HeaderBottomY to logically separate
+        /// the title bar from left chat list rows and chat message bubbles (works on both 17.5% generous strips
+        /// and 100% full-window global OCR!).
         /// Merges horizontally adjacent OCR fragments on the same title row (e.g. "测试用群" + "(6)").
         /// </summary>
         internal static (bool Ok, string DetectedHeader, PixelRect? MatchedBounds) VerifyOpenedChatTitle(
@@ -2337,14 +2586,17 @@ namespace Client.Services
             string targetName,
             bool isGroup,
             int detectedDividerX = 0,
+            int detectedHeaderBottomY = 0,
             bool requireGroupHint = false)
         {
             double minX = detectedDividerX > 0
                 ? Math.Max(detectedDividerX - 6, topOcr.ImageWidth * 0.20)
                 : topOcr.ImageWidth * 0.23;
             double maxX = topOcr.ImageWidth * 0.86;
-            double minY = topOcr.ImageHeight * 0.16;
-            double maxY = topOcr.ImageHeight * 0.96;
+            double maxY = detectedHeaderBottomY > 0
+                ? Math.Min(detectedHeaderBottomY - 2.0, topOcr.ImageHeight)
+                : topOcr.ImageHeight * 0.62;
+            double minY = Math.Min(16.0, maxY * 0.22);
 
             var rightHeaderBoxes = topOcr.Lines
                 .Where(l =>
@@ -2360,7 +2612,7 @@ namespace Client.Services
                         return false;
                     }
                     // Ignore top-right window pin/min/max icon OCR artifacts (e.g. 📌 misread as "平" or "—")
-                    if (l.Bounds.Y < topOcr.ImageHeight * 0.34 && l.Bounds.X > topOcr.ImageWidth * 0.72 && t.Length <= 2)
+                    if (l.Bounds.Y < maxY * 0.42 && l.Bounds.X > topOcr.ImageWidth * 0.72 && t.Length <= 2)
                     {
                         return false;
                     }
@@ -2600,12 +2852,11 @@ namespace Client.Services
                         var verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "会话列表兜底核验标题", ct);
                         if (verifyTop is not null)
                         {
-                            var (okTitle, header, hdrBounds) = VerifyOpenedChatTitle(
-                                verifyTop.Ocr, targetGroupName, isGroup, detectedDividerX: verifyTop.DividerX);
+                            var (okTitle, header, hdrBounds) = VerifyOpenedChatTitle(verifyTop, targetGroupName, isGroup);
                             if (okTitle || !verifyTitle)
                             {
-                                OcrVisualOverlay.ShowOcrResult(
-                                    verifyTop.CropRect, verifyTop.Ocr, "会话列表兜底核验标题",
+                                ShowTopBarVerdict(
+                                    verifyTop, "会话列表兜底核验标题",
                                     verdictText: $"✓ 标题核验通过：{header}",
                                     tone: OcrVisualTone.Success,
                                     matchedBounds: hdrBounds,

@@ -67,7 +67,9 @@ namespace Client.Services
             int HoldMs,
             long TimestampMs,
             bool ClearOnly = false,
-            ManualResetEventSlim? HideAck = null);
+            ManualResetEventSlim? HideAck = null,
+            int? GuideVerticalScreenX = null,
+            int? GuideHorizontalScreenY = null);
 
         private static readonly ConcurrentQueue<HudSnapshot> Queue = new();
         private static readonly AutoResetEvent WakeSignal = new(false);
@@ -92,7 +94,9 @@ namespace Client.Services
             PixelRect? matchedBounds = null,
             string? matchedTag = null,
             bool matchedIsWarning = false,
-            int holdMs = DefaultHoldMs)
+            int holdMs = DefaultHoldMs,
+            int? guideVerticalScreenX = null,
+            int? guideHorizontalScreenY = null)
         {
             if (!IsEnabled || ocr is null || cropRect.Width <= 4 || cropRect.Height <= 4)
             {
@@ -158,7 +162,9 @@ namespace Client.Services
                 VerdictText: verdictText,
                 Tone: tone,
                 HoldMs: Math.Clamp(holdMs, 600, 6000),
-                TimestampMs: Environment.TickCount64);
+                TimestampMs: Environment.TickCount64,
+                GuideVerticalScreenX: guideVerticalScreenX,
+                GuideHorizontalScreenY: guideHorizontalScreenY);
 
             EnqueueSnapshot(snap);
         }
@@ -585,6 +591,37 @@ namespace Client.Services
                                 : new SKColor(110, 231, 183)
                     };
                     canvas.DrawText(verdictText, curX + 8f, headerY + 16.8f, SKTextAlign.Left, fontBold, chipTextPaint);
+                }
+            }
+
+            // 3.5 Optional WeChat layout partition guide lines (vertical left/right pane divider & horizontal header divider)
+            if (snap.GuideVerticalScreenX is int gvSx && gvSx > roi.Left + 8 && gvSx < roi.Right - 8)
+            {
+                float gx = gvSx - winX;
+                using var guideDash = SKPathEffect.CreateDash([4f, 4f], 0f);
+                using var guidePaint = new SKPaint
+                {
+                    IsAntialias = true,
+                    Style = SKPaintStyle.Stroke,
+                    StrokeWidth = 1.25f,
+                    Color = new SKColor(56, 189, 248, 165),
+                    PathEffect = guideDash
+                };
+                canvas.DrawLine(gx, roiT + 2f, gx, roiB - 2f, guidePaint);
+
+                if (snap.GuideHorizontalScreenY is int ghSy && ghSy > roi.Top + 12 && ghSy < roi.Bottom - 2)
+                {
+                    float gy = ghSy - winY;
+                    canvas.DrawLine(gx, gy, roiR - 2f, gy, guidePaint);
+
+                    // Subtle tint over the logically locked right-pane header title quadrant
+                    using var zoneFill = new SKPaint
+                    {
+                        IsAntialias = true,
+                        Style = SKPaintStyle.Fill,
+                        Color = new SKColor(56, 189, 248, 14)
+                    };
+                    canvas.DrawRect(new SKRect(gx, roiT + 1f, roiR - 1f, gy), zoneFill);
                 }
             }
 

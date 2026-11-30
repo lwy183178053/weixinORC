@@ -152,7 +152,7 @@ namespace Client.Services
                     ImgResize = Math.Max(1440, Math.Min(1920, Math.Max(inputBitmap.Width, inputBitmap.Height) + 64)),
                     BoxScoreThresh = 0.45f,
                     BoxThresh = 0.28f,
-                    UnClipRatio = 1.75f,
+                    UnClipRatio = 1.60f,
                     TextScore = 0.40f
                 };
 

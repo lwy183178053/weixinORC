@@ -6,12 +6,18 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
+using Windows.UI;
 
 namespace Client.Pages
 {
     public sealed partial class OrgAuthPage : Page
     {
         private const int NetworkAutoRetrySeconds = 10;
+
+        private static readonly SolidColorBrush DotVerifyingBrush = new(Color.FromArgb(255, 165, 180, 252)); // Soft Indigo
+        private static readonly SolidColorBrush DotSuccessBrush = new(Color.FromArgb(255, 52, 211, 153));   // Emerald
+        private static readonly SolidColorBrush DotWarningBrush = new(Color.FromArgb(255, 251, 191, 36));   // Amber
+        private static readonly SolidColorBrush DotDangerBrush = new(Color.FromArgb(255, 252, 165, 165));   // Soft Rose
 
         private CancellationTokenSource? _verifyCts;
         private DispatcherQueueTimer? _retryCountdownTimer;
@@ -51,7 +57,7 @@ namespace Client.Pages
                 ShowFailedState(
                     isNetworkError: false,
                     title: "机构授权已失效",
-                    detail: reason);
+                    detail: SimplifyDetail(reason, isNetworkError: false));
                 return;
             }
 
@@ -69,13 +75,14 @@ namespace Client.Pages
         private void RefreshOrgMetadata()
         {
             var cfg = AppServices.ZhimeiConnector.Config;
-            OrgNameText.Text = string.IsNullOrWhiteSpace(cfg.OrgName) ? "未配置" : cfg.OrgName;
-            OrgLicenseText.Text = cfg.HasValidOrgLicense
+            OrgNameText.Text = string.IsNullOrWhiteSpace(cfg.OrgName) ? "未配置机构" : cfg.OrgName;
+            VersionText.Text = $"v{cfg.ConnectorVersion}";
+
+            string maskedKey = cfg.HasValidOrgLicense
                 ? ConnectorConfigService.MaskSecret(cfg.OrgLicense)
-                : "未配置（build_config.ini 缺失）";
-            ServerUrlText.Text = string.IsNullOrWhiteSpace(cfg.ImHttpBaseUrl) ? "未配置" : cfg.ImHttpBaseUrl;
-            ToolTipService.SetToolTip(ServerUrlText, ServerUrlText.Text);
-            VersionText.Text = $"连接器 v{cfg.ConnectorVersion}";
+                : "未配置";
+            string server = string.IsNullOrWhiteSpace(cfg.ImHttpBaseUrl) ? "未配置" : cfg.ImHttpBaseUrl;
+            ToolTipService.SetToolTip(OrgBadgeBorder, $"机构授权：{maskedKey}\n认证服务：{server}");
         }
 
         private void OnNetworkChanged(object? sender, EventArgs e)
@@ -125,7 +132,7 @@ namespace Client.Pages
                     cfg.SetVerifiedOrgName(result.OrgName);
                     RefreshOrgMetadata();
                     AppServices.Logs.Success("IM", $"启动机构认证通过：{cfg.OrgName}（{ConnectorConfigService.MaskSecret(cfg.OrgLicense)}）。");
-                    ShowSuccessState(cfg.OrgName);
+                    ShowSuccessState();
 
                     await Task.Delay(320, cts.Token);
                     if (!cts.IsCancellationRequested)
@@ -141,8 +148,8 @@ namespace Client.Pages
                     AppServices.Logs.Warn("IM", $"启动机构认证暂无法连接服务端：{result.Message}");
                     ShowFailedState(
                         isNetworkError: true,
-                        title: "无法连接认证服务器",
-                        detail: result.Message);
+                        title: "无法连接服务器",
+                        detail: SimplifyDetail(result.Message, isNetworkError: true));
                     StartNetworkRetryCountdown();
                 }
                 else
@@ -150,8 +157,8 @@ namespace Client.Pages
                     AppServices.Logs.Error("IM", $"启动机构认证被拒绝（code={result.ErrorCode}）：{result.Message}");
                     ShowFailedState(
                         isNetworkError: false,
-                        title: "机构认证未通过",
-                        detail: result.Message);
+                        title: "机构授权未通过",
+                        detail: SimplifyDetail(result.Message, isNetworkError: false));
                 }
             }
             catch (OperationCanceledException)
@@ -163,8 +170,8 @@ namespace Client.Pages
                 AppServices.Logs.Error("IM", $"启动机构认证异常：{ex.Message}");
                 ShowFailedState(
                     isNetworkError: true,
-                    title: "机构认证异常",
-                    detail: ex.Message);
+                    title: "无法连接服务器",
+                    detail: "请检查网络连接或服务端运行状态");
                 StartNetworkRetryCountdown();
             }
             finally
@@ -173,28 +180,44 @@ namespace Client.Pages
             }
         }
 
+        private static string SimplifyDetail(string? raw, bool isNetworkError)
+        {
+            string s = (raw ?? string.Empty).Trim();
+            if (isNetworkError)
+            {
+                return "服务未响应，联网后将自动重试";
+            }
+            if (string.IsNullOrWhiteSpace(s))
+            {
+                return "当前机构授权无效或已被停用，请联系管理员";
+            }
+            if (s.Length > 52)
+            {
+                s = s[..52].TrimEnd('，', '。', '；', ',', '.', ' ') + "…";
+            }
+            return s;
+        }
+
         private void ShowVerifyingState(bool isAutoRetry)
         {
             VerifyingPanel.Visibility = Visibility.Visible;
             VerifyProgressRing.IsActive = true;
             SuccessPanel.Visibility = Visibility.Collapsed;
             FailedPanel.Visibility = Visibility.Collapsed;
+            OrgStatusDot.Fill = DotVerifyingBrush;
 
-            VerifyingTitleText.Text = isAutoRetry
-                ? "网络已就绪，正在重新验证机构授权..."
-                : "正在连接服务器进行机构认证...";
-            VerifyingSubText.Text = "认证通过后将自动进入智美工作台";
+            VerifyingTitleText.Text = isAutoRetry ? "正在重新验证" : "正在验证机构授权";
+            VerifyingSubText.Text = "验证通过后将自动进入";
         }
 
-        private void ShowSuccessState(string orgName)
+        private void ShowSuccessState()
         {
             VerifyingPanel.Visibility = Visibility.Collapsed;
             VerifyProgressRing.IsActive = false;
             FailedPanel.Visibility = Visibility.Collapsed;
             SuccessPanel.Visibility = Visibility.Visible;
-            SuccessSubText.Text = string.IsNullOrWhiteSpace(orgName)
-                ? "正在为您打开智美工作台..."
-                : $"已验证机构「{orgName}」，正在进入工作台...";
+            OrgStatusDot.Fill = DotSuccessBrush;
+            SuccessSubText.Text = "正在打开工作台...";
         }
 
         private void ShowFailedState(bool isNetworkError, string title, string detail)
@@ -205,27 +228,24 @@ namespace Client.Pages
             FailedPanel.Visibility = Visibility.Visible;
 
             ErrorTitleText.Text = title;
-            ErrorDetailText.Text = string.IsNullOrWhiteSpace(detail)
-                ? "机构认证失败，暂时无法使用本客户端。"
-                : detail;
+            ErrorDetailText.Text = detail;
 
             if (isNetworkError)
             {
+                OrgStatusDot.Fill = DotWarningBrush;
                 ErrorIcon.Glyph = "\uE839";
                 ErrorIcon.Foreground = (Brush)Application.Current.Resources["WarningTextBrush"];
-                ErrorTitleText.Foreground = (Brush)Application.Current.Resources["WarningTextBrush"];
-                ErrorCardBorder.Background = (Brush)Application.Current.Resources["WarningBgBrush"];
-                ErrorCardBorder.BorderBrush = (Brush)Application.Current.Resources["WarningTextBrush"];
-                AutoRetryHintText.Text = $"网络恢复后将自动重新认证（{NetworkAutoRetrySeconds} 秒后自动重试）";
+                ErrorIconBg.Background = (Brush)Application.Current.Resources["WarningBgBrush"];
+                AutoRetryBadge.Visibility = Visibility.Visible;
+                AutoRetryHintText.Text = $"{NetworkAutoRetrySeconds} 秒后自动重试";
             }
             else
             {
-                ErrorIcon.Glyph = "\uEA39";
+                OrgStatusDot.Fill = DotDangerBrush;
+                ErrorIcon.Glyph = "\uE72E";
                 ErrorIcon.Foreground = (Brush)Application.Current.Resources["DangerTextBrush"];
-                ErrorTitleText.Foreground = (Brush)Application.Current.Resources["DangerTextBrush"];
-                ErrorCardBorder.Background = (Brush)Application.Current.Resources["DangerBgBrush"];
-                ErrorCardBorder.BorderBrush = (Brush)Application.Current.Resources["DangerBorderBrush"];
-                AutoRetryHintText.Text = "服务端机构授权不存在、已删除或已停用，无法进入应用。恢复授权后可点击「重试认证」。";
+                ErrorIconBg.Background = (Brush)Application.Current.Resources["DangerBgBrush"];
+                AutoRetryBadge.Visibility = Visibility.Collapsed;
             }
         }
 
@@ -257,7 +277,7 @@ namespace Client.Pages
             }
             else
             {
-                AutoRetryHintText.Text = $"网络恢复后将自动重新认证（{_countdownSec} 秒后自动重试）";
+                AutoRetryHintText.Text = $"{_countdownSec} 秒后自动重试";
             }
         }
 

@@ -1374,7 +1374,10 @@ function renderChatArea(force = false) {
       return;
     }
     el.innerHTML = allMsgs.map((m, i) => {
-      const dir = m.direction === 'uplink' ? '<span class="tag indigo">上行</span>' : '<span class="tag green">下行</span>';
+      const isSelfUplink = m.direction === 'uplink' && (m.sender_type === 'user' || m.sender_type === 'agent');
+      const dir = m.direction === 'downlink'
+        ? '<span class="tag green">下行</span>'
+        : (isSelfUplink ? '<span class="tag">本人发出</span>' : '<span class="tag indigo">上行</span>');
       const st = m.status === 'failed' ? `<span class="tag red">失败</span>` : (m.status === 'pending' ? `<span class="tag amber">发送中</span>` : '');
       return `<div class="stream-row" onclick="jumpFromStream(${i})">
         <div class="row-inline" style="justify-content:space-between;margin-bottom:4px;">
@@ -1416,12 +1419,15 @@ function renderChatArea(force = false) {
   }
 
   el.innerHTML = list.map(m => {
-    const isOut = m.direction === 'downlink';
+    const isSelfUplink = m.direction === 'uplink' && (m.sender_type === 'user' || m.sender_type === 'agent');
+    const isOut = m.direction === 'downlink' || isSelfUplink;
     const timeStr = (m.timestamp || '').slice(11, 19) || m.timestamp || '';
     const sender = !isOut && selectedTarget.target_type === 'group' ? (m.contact_name || m.sender_external_id || '') : '';
     const atTxt = (m.at_list && m.at_list.length) ? `<span class="tag amber">@${esc(m.at_list.join(','))}</span>` : '';
     let stHtml = '';
-    if (isOut) {
+    if (isSelfUplink) {
+      stHtml = '<div class="bubble-status">微信本人发出</div>';
+    } else if (m.direction === 'downlink') {
       if (m.status === 'sent') stHtml = '<div class="bubble-status ok">已送达</div>';
       else if (m.status === 'failed') stHtml = `<div class="bubble-status err">失败：${esc(m.error_message || '发送异常')}</div>`;
       else stHtml = '<div class="bubble-status">发送中…</div>';

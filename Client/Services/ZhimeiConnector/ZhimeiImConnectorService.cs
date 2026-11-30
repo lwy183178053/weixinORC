@@ -80,6 +80,7 @@ namespace Client.Services.ZhimeiConnector
 
         // Personal WeChat delta watcher baseline (prevents historical messages from flooding AI)
         private readonly Dictionary<string, long> _wxSessionWatermark = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, long> _wxSessionLocalIdWatermark = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, int> _wxSessionLagRetries = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _wxReportedExtIds = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (string Name, HashSet<string> Members)> _wxGroupSnapshots = new(StringComparer.OrdinalIgnoreCase);
@@ -198,6 +199,7 @@ namespace Client.Services.ZhimeiConnector
                 BoundPlatform = Platform;
                 _wxBaselineReady = false;
                 _wxSessionWatermark.Clear();
+                _wxSessionLocalIdWatermark.Clear();
                 _wxSessionLagRetries.Clear();
                 _wxGroupSnapshots.Clear();
                 _wxSyncedContactSnapshots.Clear();
@@ -1928,7 +1930,11 @@ namespace Client.Services.ZhimeiConnector
             if (!_wxBaselineReady)
             {
                 _wxConnectBaselineUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 5;
-                foreach (var kv in reader.SessionStates) _wxSessionWatermark[kv.Key] = kv.Value.LastTimestamp;
+                foreach (var kv in reader.SessionStates)
+                {
+                    _wxSessionWatermark[kv.Key] = kv.Value.LastTimestamp;
+                    if (kv.Value.LastMsgLocalId > 0) _wxSessionLocalIdWatermark[kv.Key] = kv.Value.LastMsgLocalId;
+                }
                 foreach (var g in reader.Groups)
                 {
                     _wxGroupSnapshots[g.Username] = (g.GroupName, g.Members.Select(m => m.Username).ToHashSet(StringComparer.OrdinalIgnoreCase));
@@ -1941,10 +1947,14 @@ namespace Client.Services.ZhimeiConnector
             {
                 string sessionKey = kv.Key;
                 long ts = kv.Value.LastTimestamp;
-                if (ts <= 0) continue;
+                long msgLocalId = kv.Value.LastMsgLocalId;
+                if (ts <= 0 && msgLocalId <= 0) continue;
                 bool hadPrev = _wxSessionWatermark.TryGetValue(sessionKey, out long prevTs);
+                bool hadPrevLocal = _wxSessionLocalIdWatermark.TryGetValue(sessionKey, out long prevLocalId);
+                bool localIdAdvanced = msgLocalId > 0 && (!hadPrevLocal || msgLocalId != prevLocalId);
                 bool hasLagRetry = _wxSessionLagRetries.TryGetValue(sessionKey, out int lagRetryCount) && lagRetryCount > 0;
-                if (hadPrev && ts <= prevTs && !hasLagRetry) continue;
+                if (hadPrev && ts <= prevTs && !localIdAdvanced && !hasLagRetry) continue;
+                if (msgLocalId > 0) _wxSessionLocalIdWatermark[sessionKey] = msgLocalId;
 
                 // Keep a 5-second lookback window deduplicated by _wxReportedExtIds so same-second messages
                 // and slight session.db/message.db WAL flush skew are never missed!

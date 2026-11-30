@@ -40,6 +40,7 @@ namespace Client.Services.WeChat4Db
         public string Summary { get; init; } = string.Empty;
         public long LastTimestamp { get; init; }
         public long SortTimestamp { get; init; }
+        public long LastMsgLocalId { get; init; }
     }
 
     public sealed class WeChat4TagOption : INotifyPropertyChanged

@@ -564,7 +564,7 @@ func buildAgentSystemPrompt(
 		sb.WriteString("\n【最近对话上下文】\n")
 		for _, m := range req.History {
 			who := store.FirstNonEmpty(m.ContactName, "对方")
-			if m.Direction == "downlink" || strings.EqualFold(m.SenderType, "agent") {
+			if m.Direction == "downlink" || strings.EqualFold(m.SenderType, "agent") || strings.EqualFold(m.SenderType, "user") {
 				who = "我"
 			}
 			sb.WriteString(fmt.Sprintf("[%s] %s\n", who, truncateRunes(m.Content, 200)))

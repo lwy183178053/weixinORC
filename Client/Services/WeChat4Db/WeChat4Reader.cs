@@ -654,6 +654,7 @@ namespace Client.Services.WeChat4Db
                     bool isHidden = GetColInt(r, "is_hidden") != 0;
                     long lastTs = GetColLong(r, "last_timestamp");
                     long sortTs = GetColLong(r, "sort_timestamp");
+                    long lastMsgLocalId = GetColLong(r, "last_msg_locald_id", "last_msg_local_id");
                     int isTopCol = GetColInt(r, "is_top", "is_pinned", "is_sticky");
 
                     // WeChat often encodes pinned sessions via an explicit is_top flag OR an inflated sort_timestamp (> year 2100 or >> last_timestamp).
@@ -675,7 +676,8 @@ namespace Client.Services.WeChat4Db
                         Draft = draft,
                         Summary = summary,
                         LastTimestamp = lastTs,
-                        SortTimestamp = sortTs
+                        SortTimestamp = sortTs,
+                        LastMsgLocalId = lastMsgLocalId
                     };
                     SessionStates[username] = state;
 

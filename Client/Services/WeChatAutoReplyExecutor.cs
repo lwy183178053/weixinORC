@@ -204,21 +204,29 @@ namespace Client.Services
                         : (round - 2 < groupFallbackQueries.Count ? groupFallbackQueries[round - 2] : cleanGroup);
 
                     rawRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: false);
+                    var leftDropRect = ComputeLeftDropdownScreenRect(hwnd, rawRect, topBar.DividerX);
+                    bool searchAlreadyEmpty = round == 1 && HasIdleSearchPlaceholder(topBar);
 
                     Win32WindowHelper.LeftClickAt(searchX, searchY, hwnd, $"点击微信搜索栏(第{round}轮)", skipReactivate: true);
-                    await Task.Delay(220 + slowPad, ct);
+                    await Task.Delay(120 + slowPad, ct);
 
                     if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
+
+                    // Snapshot left dropdown pixels RIGHT BEFORE pasting keyword so WaitForTargetInDropdownAsync
+                    // reacts dynamically the instant WeChat renders the search results (no fixed long wait!)
+                    byte[]? beforeSearchBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                        leftDropRect.Left, leftDropRect.Top, leftDropRect.Width, leftDropRect.Height);
 
                     clipScope.MarkTouched();
                     if (!string.Equals(roundQuery, cleanGroup, StringComparison.Ordinal))
                     {
                         AppServices.Logs.Info("AUTO", $"第 {round} 轮使用去空格/符号关键词「{roundQuery}」检索群聊「{cleanGroup}」...");
                     }
-                    await InputSearchKeywordAsync(roundQuery, ct);
+                    await InputSearchKeywordAsync(roundQuery, ct, alreadyEmpty: searchAlreadyEmpty);
 
                     var (dropdownOcr, dropdownRect, matchedGroup) = await WaitForTargetInDropdownAsync(
-                        hwnd, rawRect, roundQuery, cleanGroup, isGroup: true, searchBottomScreenY, topBar.DividerX, slowPad, ct);
+                        hwnd, rawRect, roundQuery, cleanGroup, isGroup: true, searchBottomScreenY, topBar.DividerX, slowPad, ct,
+                        beforeSearchLeftBgra: beforeSearchBgra);
 
                     if (Win32WindowHelper.IsEscapePressed())
                     {
@@ -230,7 +238,7 @@ namespace Client.Services
                     {
                         AppServices.Logs.Warn("AUTO", $"第 {round}/{maxSwitchRounds} 轮未在搜索下拉框中确认到群聊「{cleanGroup}」，关闭搜索框准备重试...");
                         Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                        await Task.Delay(240 + slowPad, ct);
+                        await Task.Delay(150 + slowPad, ct);
                         continue;
                     }
 
@@ -239,6 +247,10 @@ namespace Client.Services
                     double targetImgY = matchedGroup.Bounds.Y + matchedGroup.Bounds.Height * 0.5 + dy * scale;
                     var (grpClickX, grpClickY) = OcrRpaHelper.ImageToScreen(dropdownRect, dropdownOcr, targetImgX, targetImgY);
 
+                    // Snapshot dropdown pixels BEFORE clicking so we dynamically detect the exact moment WeChat closes it!
+                    byte[]? beforeClickDropBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                        dropdownRect.Left, dropdownRect.Top, dropdownRect.Width, dropdownRect.Height);
+
                     var clickDiag = Win32WindowHelper.LeftClickAt(
                         grpClickX,
                         grpClickY,
@@ -246,13 +258,20 @@ namespace Client.Services
                         $"点击群聊搜索结果「{cleanGroup}」#{round}",
                         skipReactivate: true);
 
-                    await Task.Delay(320 + slowPad, ct);
+                    var (dropChangedAfterClick, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                        dropdownRect, beforeClickDropBgra,
+                        minDiffPixels: 90, maxWaitMs: 480 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
                     if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
 
-                    // Confirm the search dropdown actually closed (meaning WeChat switched into the clicked #1 group result);
-                    // do NOT block on secondary right-pane title text matching (icons/emojis/member counts vary wildly).
-                    var afterClickTop = await CaptureTopBarRoiAsync(hwnd, rawRect, $"确认切群完成(第{round}轮)", ct);
-                    bool dropdownClosed = afterClickTop is not null && HasIdleSearchPlaceholder(afterClickTop);
+                    // Fast confirmation: if the dropdown pixels vanished cleanly, confirm via one top-bar capture;
+                    // only check dropdown OCR / press Enter if pixels did not clearly close!
+                    bool dropdownClosed = dropChangedAfterClick;
+                    TopBarCaptureResult? afterClickTop = null;
+                    if (!dropdownClosed)
+                    {
+                        afterClickTop = await CaptureTopBarRoiAsync(hwnd, rawRect, $"确认切群完成(第{round}轮)", ct);
+                        dropdownClosed = afterClickTop is not null && HasIdleSearchPlaceholder(afterClickTop);
+                    }
 
                     if (!dropdownClosed)
                     {
@@ -263,12 +282,23 @@ namespace Client.Services
                         {
                             AppServices.Logs.Info("AUTO",
                                 $"第 {round} 轮点击后下拉框仍未关闭（命中窗口={clickDiag.HitWindowClass}），补发回车确认进入群「{cleanGroup}」...");
+                            byte[]? beforeEnterBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                                dropdownRect.Left, dropdownRect.Top, dropdownRect.Width, dropdownRect.Height);
                             Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                            await Task.Delay(340 + slowPad, ct);
+                            var (enterChanged, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                                dropdownRect, beforeEnterBgra,
+                                minDiffPixels: 90, maxWaitMs: 450 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
 
-                            var afterEnterDrop = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, $"回车后确认下拉框关闭(第{round}轮)", ct);
-                            dropdownClosed = afterEnterDrop is null ||
-                                             !IsSearchDropdownStillOpen(afterEnterDrop.Value.Ocr, afterEnterDrop.Value.CropRect, searchBottomScreenY);
+                            if (enterChanged)
+                            {
+                                dropdownClosed = true;
+                            }
+                            else
+                            {
+                                var afterEnterDrop = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, $"回车后确认下拉框关闭(第{round}轮)", ct);
+                                dropdownClosed = afterEnterDrop is null ||
+                                                 !IsSearchDropdownStillOpen(afterEnterDrop.Value.Ocr, afterEnterDrop.Value.CropRect, searchBottomScreenY);
+                            }
                         }
                         else
                         {
@@ -295,7 +325,7 @@ namespace Client.Services
                     AppServices.Logs.Warn("AUTO",
                         $"第 {round}/{maxSwitchRounds} 轮点击后搜索下拉框仍未关闭（目标群「{cleanGroup}」），收起搜索框准备重试...");
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                    await Task.Delay(280 + slowPad, ct);
+                    await Task.Delay(180 + slowPad, ct);
                 }
 
                 if (!switchedOk)
@@ -520,12 +550,9 @@ namespace Client.Services
                 }
                 else
                 {
-                    var (openOk, openMsg) = await OpenChatSessionInWeChatAsync(
-                        cleanKey, cleanTarget, isGroup: false, fallbackSearchKey: fallbackSearchKey, ct: ct);
+                    var (openOk, openMsg, hwnd, rawRect, scale) = await OpenPrivateChatCoreAsync(
+                        cleanKey, cleanTarget, fallbackSearchKey, slowPad, ct);
                     if (!openOk) return Fail(openMsg, sw);
-
-                    var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeChatWindowReadyAsync(slowPad, ct);
-                    if (!readyOk) return Fail(readyErr, sw);
 
                     var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(hwnd, rawRect, scale, ct);
                     session = new PreparedGroupSession
@@ -613,7 +640,7 @@ namespace Client.Services
                     _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
 
                     Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "点击微信消息输入框", skipReactivate: true);
-                    await Task.Delay(220 + slowPad, ct);
+                    await Task.Delay(130 + slowPad, ct);
                     if (CheckEscAborted(out escRes, sw)) return escRes;
 
                     // Snapshot input box pixels right before pasting (<5ms) starting from the left edge of the right-pane
@@ -623,37 +650,40 @@ namespace Client.Services
                     clipScope.MarkTouched();
                     if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
                     {
-                        await Task.Delay(75, ct);
+                        await Task.Delay(45, ct);
                         Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
                     }
                     else
                     {
                         Win32WindowHelper.SendUnicodeText(cleanReply);
                     }
-                    await Task.Delay(280 + slowPad, ct);
 
-                    // Self-healing paste guard: if the input box pixels didn't change, re-focus squarely inside
-                    // WeChat 4.x's white text area (~89.5% height) and retry pasting once before pressing Send!
-                    byte[]? afterInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.30);
-                    if (beforeInputPixels is not null && afterInputPixels is not null &&
-                        OcrRpaHelper.CountDifferingPixels(beforeInputPixels, afterInputPixels) < 10)
+                    // Dynamic paste guard: polls every 35ms until text visibly renders in the input box (typically 45~80ms
+                    // instead of blind 280ms sleep); if unchanged after 320ms, refocuses and retries pasting once!
+                    bool pasteRendered = await OcrRpaHelper.WaitForInputStripChangeAsync(
+                        visRect, session.InputY, effScale, beforeInputPixels,
+                        leftFraction: 0.30, minDiffPixels: 10, maxWaitMs: 320 + slowPad, ct: ct);
+                    if (!pasteRendered)
                     {
                         AppServices.Logs.Warn("AUTO", "首次粘贴后检测到微信输入框画面无变化，重新聚焦输入框并重试粘贴...");
                         _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
                         int retryX = visRect.Left + (int)Math.Round(visRect.Width * 0.52);
                         int retryY = visRect.Top + (int)Math.Round(visRect.Height * 0.895);
                         Win32WindowHelper.LeftClickAt(retryX, retryY, session.Hwnd, "重试聚焦微信输入框", skipReactivate: true);
-                        await Task.Delay(260 + slowPad, ct);
+                        await Task.Delay(180 + slowPad, ct);
+                        byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(visRect, retryY, effScale, leftFraction: 0.30);
                         if (Win32WindowHelper.SetClipboardUnicodeText(cleanReply))
                         {
-                            await Task.Delay(80, ct);
+                            await Task.Delay(50, ct);
                             Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
                         }
                         else
                         {
                             Win32WindowHelper.SendUnicodeText(cleanReply);
                         }
-                        await Task.Delay(300 + slowPad, ct);
+                        _ = await OcrRpaHelper.WaitForInputStripChangeAsync(
+                            visRect, retryY, effScale, retryBefore,
+                            leftFraction: 0.30, minDiffPixels: 10, maxWaitMs: 340 + slowPad, ct: ct);
                     }
 
                     if (autoSend)
@@ -817,22 +847,34 @@ namespace Client.Services
                 return (prep.Success, prep.Message);
             }
 
+            int slowPad = cfg.RpaSlowStableMode ? 240 : 0;
+            var (ok, msg, _, _, _) = await OpenPrivateChatCoreAsync(cleanKey, cleanTitle, fallbackSearchKey, slowPad, ct);
+            return (ok, msg);
+        }
+
+        private async Task<(bool Success, string Message, nint Hwnd, Win32WindowHelper.RECT RawRect, double Scale)> OpenPrivateChatCoreAsync(
+            string cleanKey,
+            string cleanTitle,
+            string? fallbackSearchKey,
+            int slowPad,
+            CancellationToken ct)
+        {
+            var cfg = AppServices.Settings.Current;
             if (!AppServices.Ocr.RapidEngine.IsAvailable)
             {
-                return (false, $"本地图文识别组件不可用：{AppServices.Ocr.RapidEngine.AvailabilityNote}");
+                return (false, $"本地图文识别组件不可用：{AppServices.Ocr.RapidEngine.AvailabilityNote}", 0, default, 1.0);
             }
 
-            int slowPad = cfg.RpaSlowStableMode ? 240 : 0;
             using var overlayScope = OcrRpaHelper.RpaOverlayScope.FromSettings(cfg);
             using var clipScope = new OcrRpaHelper.ClipboardBackupScope(cfg.RpaRestoreClipboardAfterSend);
 
             try
             {
                 var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeChatWindowReadyAsync(slowPad, ct);
-                if (!readyOk) return (false, readyErr);
+                if (!readyOk) return (false, readyErr, 0, default, 1.0);
 
                 var topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "跳转私聊顶部宽裕快检", ct);
-                if (topCapture is null) return (false, "截取微信顶部栏失败，请确认微信窗口未最小化。");
+                if (topCapture is null) return (false, "截取微信顶部栏失败，请确认微信窗口未最小化。", hwnd, rawRect, scale);
 
                 var topBar = topCapture;
                 var (alreadyOpen, detectedHeader, matchedTitleBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
@@ -841,10 +883,8 @@ namespace Client.Services
 
                 if (alreadyOpen && !searchIdle)
                 {
-                    // Parity with group fast-path: if right header ALREADY matches target private chat,
-                    // dismiss any stale search focus with ESC and confirm dropdown is closed -> skip searching completely!
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                    await Task.Delay(200 + slowPad, ct);
+                    await Task.Delay(140 + slowPad, ct);
                     var afterEsc = await CaptureTopBarRoiAsync(hwnd, rawRect, "收起搜索框后私聊快检", ct);
                     if (afterEsc is not null)
                     {
@@ -870,7 +910,7 @@ namespace Client.Services
                         tone: OcrVisualTone.Success,
                         matchedBounds: matchedTitleBounds,
                         matchedTag: "当前私聊");
-                    return (true, $"微信已处于「{detectedHeader}」私聊窗口。");
+                    return (true, $"微信已处于「{detectedHeader}」私聊窗口。", hwnd, rawRect, scale);
                 }
 
                 OcrVisualOverlay.AnnotateLastResult(
@@ -881,8 +921,6 @@ namespace Client.Services
                 (topBar, searchX, searchY, searchBottomY) = await EnsureCleanTopBarAndSearchBoxAsync(
                     hwnd, rawRect, scale, topBar, slowPad, ct);
 
-                // Never search raw wxid_ / @chatroom IDs in WeChat search box; try primary key (unique name or homonym alias),
-                // secondary key (alias or name), and at most one clean space/emoji-normalized fallback keyword!
                 var keysToTry = new List<string>(4);
                 void AddUniqueKey(string? k)
                 {
@@ -909,38 +947,56 @@ namespace Client.Services
 
                 if (keysToTry.Count == 0)
                 {
-                    return (false, $"目标联系人缺少可搜索的昵称或微信号（{cleanTitle}），已拒绝用原始 ID 搜索防误发。");
+                    return (false, $"目标联系人缺少可搜索的昵称或微信号（{cleanTitle}），已拒绝用原始 ID 搜索防误发。", hwnd, rawRect, scale);
                 }
 
+                bool firstRound = true;
                 foreach (string query in keysToTry)
                 {
-                    if (Win32WindowHelper.IsEscapePressed()) return (false, "已按 ESC 取消跳转。");
+                    if (Win32WindowHelper.IsEscapePressed()) return (false, "已按 ESC 取消跳转。", hwnd, rawRect, scale);
+
+                    var leftDropRect = ComputeLeftDropdownScreenRect(hwnd, rawRect, topBar.DividerX);
+                    bool searchAlreadyEmpty = firstRound && HasIdleSearchPlaceholder(topBar);
+                    firstRound = false;
 
                     AppServices.Logs.Info("AUTO", $"正在微信中精准定位好友：搜索「{query}」（目标显示名=「{cleanTitle}」）");
                     Win32WindowHelper.LeftClickAt(searchX, searchY, hwnd, "点击微信搜索栏(跳转好友)", skipReactivate: true);
-                    await Task.Delay(220 + slowPad, ct);
+                    await Task.Delay(120 + slowPad, ct);
+
+                    byte[]? beforeSearchBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                        leftDropRect.Left, leftDropRect.Top, leftDropRect.Width, leftDropRect.Height);
 
                     clipScope.MarkTouched();
-                    await InputSearchKeywordAsync(query, ct);
+                    await InputSearchKeywordAsync(query, ct, alreadyEmpty: searchAlreadyEmpty);
 
                     var (dropOcr, dropRect, matched) = await WaitForTargetInDropdownAsync(
-                        hwnd, rawRect, query, cleanTitle, isGroup: false, searchBottomY, topBar.DividerX, slowPad, ct, secondaryKey: secondaryMatchKey);
+                        hwnd, rawRect, query, cleanTitle, isGroup: false, searchBottomY, topBar.DividerX, slowPad, ct,
+                        secondaryKey: secondaryMatchKey, beforeSearchLeftBgra: beforeSearchBgra);
 
                     if (dropOcr is null || matched is null)
                     {
                         Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                        await Task.Delay(200 + slowPad, ct);
+                        await Task.Delay(140 + slowPad, ct);
                         continue;
                     }
 
                     var (clickX, clickY) = OcrRpaHelper.ImageCenterToScreen(dropRect, dropOcr, matched.Bounds);
-                    Win32WindowHelper.LeftClickAt(clickX, clickY, hwnd, $"点击联系人「{cleanTitle}」", skipReactivate: true);
-                    await Task.Delay(320 + slowPad, ct);
+                    byte[]? beforeClickDropBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                        dropRect.Left, dropRect.Top, dropRect.Width, dropRect.Height);
 
-                    // Confirm the search dropdown closed after clicking the #1 contact result;
-                    // do NOT block on secondary right-pane display-name matching (contacts often rename or contain emojis/icons).
-                    var afterClickTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "确认进入私聊窗口", ct);
-                    bool dropdownClosed = afterClickTop is not null && HasIdleSearchPlaceholder(afterClickTop);
+                    Win32WindowHelper.LeftClickAt(clickX, clickY, hwnd, $"点击联系人「{cleanTitle}」", skipReactivate: true);
+
+                    var (dropChangedAfterClick, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                        dropRect, beforeClickDropBgra,
+                        minDiffPixels: 90, maxWaitMs: 480 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
+
+                    bool dropdownClosed = dropChangedAfterClick;
+                    TopBarCaptureResult? afterClickTop = null;
+                    if (!dropdownClosed)
+                    {
+                        afterClickTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "确认进入私聊窗口", ct);
+                        dropdownClosed = afterClickTop is not null && HasIdleSearchPlaceholder(afterClickTop);
+                    }
 
                     if (!dropdownClosed)
                     {
@@ -950,11 +1006,23 @@ namespace Client.Services
                         if (stillOpen)
                         {
                             AppServices.Logs.Info("AUTO", $"点击联系人后下拉框仍未关闭（搜索键=「{query}」），补发回车确认进入...");
+                            byte[]? beforeEnterBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                                dropRect.Left, dropRect.Top, dropRect.Width, dropRect.Height);
                             Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                            await Task.Delay(340 + slowPad, ct);
-                            var afterEnterDrop = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "回车后确认私聊下拉框关闭", ct);
-                            dropdownClosed = afterEnterDrop is null ||
-                                             !IsSearchDropdownStillOpen(afterEnterDrop.Value.Ocr, afterEnterDrop.Value.CropRect, searchBottomY);
+                            var (enterChanged, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                                dropRect, beforeEnterBgra,
+                                minDiffPixels: 90, maxWaitMs: 450 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
+
+                            if (enterChanged)
+                            {
+                                dropdownClosed = true;
+                            }
+                            else
+                            {
+                                var afterEnterDrop = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, topBar.DividerX, "回车后确认私聊下拉框关闭", ct);
+                                dropdownClosed = afterEnterDrop is null ||
+                                                 !IsSearchDropdownStillOpen(afterEnterDrop.Value.Ocr, afterEnterDrop.Value.CropRect, searchBottomY);
+                            }
                         }
                         else
                         {
@@ -972,34 +1040,34 @@ namespace Client.Services
                                 tone: OcrVisualTone.Success);
                         }
                         AppServices.Logs.Success("AUTO", $"已在微信中点击搜索结果「{matched.Text}」并进入私聊「{cleanTitle}」（搜索键=「{query}」）。");
-                        return (true, $"已在微信中打开「{cleanTitle}」。");
+                        return (true, $"已在微信中打开「{cleanTitle}」。", hwnd, rawRect, scale);
                     }
 
                     AppServices.Logs.Warn("AUTO", $"点击联系人结果后搜索下拉框仍未关闭（搜索键=「{query}」），收起搜索框准备尝试下一搜索键...");
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                    await Task.Delay(260 + slowPad, ct);
+                    await Task.Delay(180 + slowPad, ct);
                 }
 
                 // Fallback: newly-added / active private friends are right at the top of the left recent chat list!
                 Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                await Task.Delay(220 + slowPad, ct);
+                await Task.Delay(150 + slowPad, ct);
                 var (listOk, _) = await TryLocateGroupInSessionListAsync(
                     hwnd, rawRect, cleanTitle, isGroup: false, verifyTitle: false, topBar.DividerX, slowPad, ct);
                 if (listOk)
                 {
                     AppServices.Logs.Success("AUTO", $"已通过左侧最近会话列表打开私聊「{cleanTitle}」。");
-                    return (true, $"已在微信中打开「{cleanTitle}」。");
+                    return (true, $"已在微信中打开「{cleanTitle}」。", hwnd, rawRect, scale);
                 }
 
-                return (false, $"未能在微信搜索下拉框中找到「{cleanTitle}」（搜索键：{string.Join(" / ", keysToTry)}），已中止发送防止误发。");
+                return (false, $"未能在微信搜索下拉框中找到「{cleanTitle}」（搜索键：{string.Join(" / ", keysToTry)}），已中止发送防止误发。", hwnd, rawRect, scale);
             }
             catch (OperationCanceledException)
             {
-                return (false, "已取消打开微信窗口。");
+                return (false, "已取消打开微信窗口。", 0, default, 1.0);
             }
             catch (Exception ex)
             {
-                return (false, $"打开微信聊天窗口异常：{ex.Message}");
+                return (false, $"打开微信聊天窗口异常：{ex.Message}", 0, default, 1.0);
             }
         }
 

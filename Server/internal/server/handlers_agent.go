@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"zhimei-mock-im-server/internal/agent"
+	"zhimei-mock-im-server/internal/media"
 	"zhimei-mock-im-server/internal/model"
 	"zhimei-mock-im-server/internal/store"
 )
@@ -113,6 +114,94 @@ func (app *App) handleAdminAgentTestSearch(w http.ResponseWriter, r *http.Reques
 		"latency_ms": elapsed,
 		"results":    results,
 		"message":    fmt.Sprintf("联网搜索正常（通道：%s，命中 %d 条，耗时 %d ms）", source, len(results), elapsed),
+	})
+}
+
+// POST /admin/api/agent/test-vision
+func (app *App) handleAdminAgentTestVision(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	var req struct {
+		ImageURL string             `json:"image_url"`
+		Config   *model.AgentConfig `json:"config,omitempty"`
+	}
+	_ = decodeJSONBody(r, &req)
+	cfg := app.store.GetAgentConfig()
+	if req.Config != nil {
+		cfg = app.store.SaveAgentConfig(*req.Config)
+	}
+	imgURL := strings.TrimSpace(req.ImageURL)
+	if imgURL == "" {
+		// Use a fresh sample PNG so users can 1-click verify their vision model without manually uploading a file
+		sampleRec, err := app.SaveMediaBytes(app.requestBaseURL(r), "vision_test_"+store.RandomHex(3)+".png", media.BuildSamplePNG())
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"success": false, "message": "生成测试图失败：" + err.Error()})
+			return
+		}
+		imgURL = sampleRec.FileURL
+	}
+	start := time.Now()
+	desc, mdl, err := app.agent.DescribeImage(r.Context(), cfg, imgURL, "请简述这张测试图片里的视觉元素和文字")
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":    false,
+			"latency_ms": elapsed,
+			"message":    "图像理解测试失败：" + err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":     true,
+		"latency_ms":  elapsed,
+		"description": desc,
+		"message":     fmt.Sprintf("图像理解正常（模型：%s，耗时 %d ms）：%s", mdl, elapsed, desc),
+	})
+}
+
+// POST /admin/api/agent/test-stt
+func (app *App) handleAdminAgentTestSTT(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	var req struct {
+		AudioURL string             `json:"audio_url"`
+		Config   *model.AgentConfig `json:"config,omitempty"`
+	}
+	_ = decodeJSONBody(r, &req)
+	cfg := app.store.GetAgentConfig()
+	if req.Config != nil {
+		cfg = app.store.SaveAgentConfig(*req.Config)
+	}
+	audioURL := strings.TrimSpace(req.AudioURL)
+	if audioURL == "" {
+		// Synthesize a quick Chinese test voice WAV via TTS and immediately run STT round-trip verification!
+		ttsRec, _, err := app.agent.SynthesizeVoice(r.Context(), cfg, "你好，测试语音转文字功能是否正常。")
+		if err != nil || ttsRec == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"success": false, "message": "生成测试语音失败：" + fmt.Sprint(err)})
+			return
+		}
+		audioURL = ttsRec.FileURL
+	}
+	start := time.Now()
+	text, engine, err := app.agent.TranscribeAudio(r.Context(), cfg, audioURL)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":    false,
+			"latency_ms": elapsed,
+			"message":    "语音转文字失败：" + err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":    true,
+		"latency_ms": elapsed,
+		"transcript": text,
+		"message":    fmt.Sprintf("语音识别正常（%s，耗时 %d ms）：「%s」", engine, elapsed, text),
 	})
 }
 

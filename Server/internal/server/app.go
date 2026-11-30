@@ -91,6 +91,8 @@ func (app *App) Handler() http.Handler {
 	mux.HandleFunc("/admin/api/agent/voices", app.handleAdminAgentVoices)
 	mux.HandleFunc("/admin/api/agent/test-llm", app.handleAdminAgentTestLLM)
 	mux.HandleFunc("/admin/api/agent/test-search", app.handleAdminAgentTestSearch)
+	mux.HandleFunc("/admin/api/agent/test-vision", app.handleAdminAgentTestVision)
+	mux.HandleFunc("/admin/api/agent/test-stt", app.handleAdminAgentTestSTT)
 	mux.HandleFunc("/admin/api/agent/test-image", app.handleAdminAgentTestImage)
 	mux.HandleFunc("/admin/api/agent/test-tts", app.handleAdminAgentTestTTS)
 	mux.HandleFunc("/admin/api/agent/test-chat", app.handleAdminAgentTestChat)

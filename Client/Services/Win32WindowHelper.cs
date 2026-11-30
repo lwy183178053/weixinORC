@@ -1097,7 +1097,7 @@ namespace Client.Services
                 double dist = Math.Sqrt(dx * dx + dy * dy);
                 if (dist > 48)
                 {
-                    int steps = dist > 350 ? 6 : 4;
+                    int steps = dist > 350 ? 4 : 3;
                     for (int i = 1; i < steps; i++)
                     {
                         double t = (double)i / steps;
@@ -1113,7 +1113,7 @@ namespace Client.Services
                             stepMove[0].u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
                             _ = SendInput(1, stepMove, Marshal.SizeOf<INPUT>());
                         }
-                        Thread.Sleep(9);
+                        Thread.Sleep(6);
                     }
                 }
             }
@@ -1262,7 +1262,7 @@ namespace Client.Services
             // Show click-through visual target reticle + action label pill right at the click point!
             ClickVisualOverlay.FlashAt(screenX, screenY, isWarning: !hitTarget || !active, label: debugLabel);
 
-            Thread.Sleep(65);
+            Thread.Sleep(35);
 
             bool hasNorm = TryComputeVirtualDesktopNormalized(screenX, screenY, out int normX, out int normY);
             uint posFlags = hasNorm ? (MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK) : 0;
@@ -1275,7 +1275,7 @@ namespace Client.Services
             uint sentDown = SendInput(1, down, Marshal.SizeOf<INPUT>());
             int lastErr = sentDown == 0 ? Marshal.GetLastWin32Error() : 0;
 
-            Thread.Sleep(65);
+            Thread.Sleep(45);
 
             var up = new INPUT[1];
             up[0].type = INPUT_MOUSE;
@@ -1477,20 +1477,20 @@ namespace Client.Services
             _ = SendInput(1, modDown, Marshal.SizeOf<INPUT>());
             try
             {
-                Thread.Sleep(35);
+                Thread.Sleep(22);
 
                 var keyDown = new INPUT[1];
                 keyDown[0].type = INPUT_KEYBOARD;
                 keyDown[0].u.ki.wVk = keyVk;
                 _ = SendInput(1, keyDown, Marshal.SizeOf<INPUT>());
-                Thread.Sleep(45);
+                Thread.Sleep(32);
 
                 var keyUp = new INPUT[1];
                 keyUp[0].type = INPUT_KEYBOARD;
                 keyUp[0].u.ki.wVk = keyVk;
                 keyUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
                 _ = SendInput(1, keyUp, Marshal.SizeOf<INPUT>());
-                Thread.Sleep(35);
+                Thread.Sleep(22);
             }
             finally
             {
@@ -1499,7 +1499,7 @@ namespace Client.Services
                 modUp[0].u.ki.wVk = modifierVk;
                 modUp[0].u.ki.dwFlags = KEYEVENTF_KEYUP;
                 _ = SendInput(1, modUp, Marshal.SizeOf<INPUT>());
-                Thread.Sleep(20);
+                Thread.Sleep(15);
             }
         }
 

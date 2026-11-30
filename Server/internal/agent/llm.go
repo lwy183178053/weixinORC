@@ -38,7 +38,7 @@ type openAIToolCall struct {
 
 type chatMessage struct {
 	Role             string           `json:"role"`
-	Content          string           `json:"content"`
+	Content          any              `json:"content"`
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
 	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
@@ -120,20 +120,31 @@ func isToolsUnsupportedError(err error) bool {
 		(strings.Contains(lower, "tool") || strings.Contains(lower, "function"))
 }
 
+func isVisionUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return (strings.Contains(lower, "http 400") || strings.Contains(lower, "http 422") || strings.Contains(lower, "http 501")) &&
+		(strings.Contains(lower, "image_url") || strings.Contains(lower, "vision") || strings.Contains(lower, "multimodal") ||
+			strings.Contains(lower, "unknown variant") || strings.Contains(lower, "content") && strings.Contains(lower, "string"))
+}
+
 // callChatCompletion runs a single-turn chat completion without tools (used for health checks).
 func (s *Service) callChatCompletion(ctx context.Context, cfg model.AgentConfig, systemPrompt, userPrompt string, maxTokens int) (chatCompletionResult, error) {
-	return s.callChatCompletionWithTools(ctx, cfg, systemPrompt, userPrompt, maxTokens, false)
+	return s.callChatCompletionWithTools(ctx, cfg, systemPrompt, userPrompt, maxTokens, false, nil)
 }
 
 // callChatCompletionWithTools runs OpenAI-compatible chat completion with an optional multi-round
-// Function Calling loop (web_search + get_current_time), automatic fallback when an upstream model
-// does not support tools, and a strict end-to-end time budget so slow searches never stall replies.
+// Function Calling loop (web_search + get_current_time), optional multimodal image_url attachments,
+// automatic fallback when an upstream model does not support tools or vision, and a strict time budget.
 func (s *Service) callChatCompletionWithTools(
 	ctx context.Context,
 	cfg model.AgentConfig,
 	systemPrompt, userPrompt string,
 	maxTokens int,
 	enableTools bool,
+	imageDataURIs []string,
 ) (chatCompletionResult, error) {
 	if !cfg.LlmEnabled {
 		return chatCompletionResult{}, fmt.Errorf("对话大模型开关已关闭")
@@ -161,9 +172,23 @@ func (s *Service) callChatCompletionWithTools(
 	loopCtx, cancelLoop := context.WithTimeout(ctx, totalBudget)
 	defer cancelLoop()
 
+	var userContent any = userPrompt
+	hasInlineImages := len(imageDataURIs) > 0
+	if hasInlineImages {
+		parts := make([]map[string]any, 0, len(imageDataURIs)+1)
+		parts = append(parts, map[string]any{"type": "text", "text": userPrompt})
+		for _, uri := range imageDataURIs {
+			parts = append(parts, map[string]any{
+				"type":      "image_url",
+				"image_url": map[string]any{"url": uri},
+			})
+		}
+		userContent = parts
+	}
+
 	messages := []chatMessage{
 		{Role: "system", Content: systemPrompt},
-		{Role: "user", Content: userPrompt},
+		{Role: "user", Content: userContent},
 	}
 
 	var tools []openAITool
@@ -195,8 +220,15 @@ func (s *Service) callChatCompletionWithTools(
 
 		turnRes, err := s.callChatTurnWithRetry(loopCtx, endpoint, cfg.LlmAPIKey, cfg.LlmModel, maxTokens, messages, roundTools, perCallTimeout)
 		if err != nil {
+			// Auto-degrade gracefully if an upstream text-only model (e.g. DeepSeek) rejects multimodal image_url
+			if round == 0 && hasInlineImages && isVisionUnsupportedError(err) {
+				hasInlineImages = false
+				messages[1].Content = userPrompt + "\n（系统提示：当前主对话模型不支持直接查看图片，请礼貌告知对方如需看图可在服务端控制台「图像理解」中配置独立视觉模型，或请对方文字描述图片内容。）"
+				toolsUsed = append(toolsUsed, "看图降级(主模型不支持视觉)")
+				turnRes, err = s.callChatTurnWithRetry(loopCtx, endpoint, cfg.LlmAPIKey, cfg.LlmModel, maxTokens, messages, roundTools, perCallTimeout)
+			}
 			// Auto-degrade gracefully if an upstream model/proxy doesn't support OpenAI function calling
-			if offerTools && round == 0 && isToolsUnsupportedError(err) {
+			if err != nil && offerTools && round == 0 && isToolsUnsupportedError(err) {
 				tools = nil
 				turnRes, err = s.callChatTurnWithRetry(loopCtx, endpoint, cfg.LlmAPIKey, cfg.LlmModel, maxTokens, messages, nil, perCallTimeout)
 			}

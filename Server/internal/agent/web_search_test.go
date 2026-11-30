@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"zhimei-mock-im-server/internal/media"
 	"zhimei-mock-im-server/internal/model"
 	"zhimei-mock-im-server/internal/store"
 )
@@ -91,7 +94,6 @@ func TestCallChatCompletionWithToolsLoopAndFallback(t *testing.T) {
 	defer rssSrv.Close()
 	bingSearchBaseURL = rssSrv.URL
 
-	// Mock OpenAI/DeepSeek endpoint: Round 1 triggers web_search tool_call, Round 2 synthesizes answer from tool output
 	var callCount atomic.Int32
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := callCount.Add(1)
@@ -148,7 +150,7 @@ func TestCallChatCompletionWithToolsLoopAndFallback(t *testing.T) {
 	cfg.LlmAPIKey = "test-key"
 	cfg.LlmModel = "deepseek-chat"
 
-	res, err := svc.callChatCompletionWithTools(context.Background(), cfg, "sys", "上海今天天气怎么样？", 512, true)
+	res, err := svc.callChatCompletionWithTools(context.Background(), cfg, "sys", "上海今天天气怎么样？", 512, true, nil)
 	if err != nil {
 		t.Fatalf("tool loop failed: %v", err)
 	}
@@ -176,8 +178,129 @@ func TestCallChatCompletionWithToolsLoopAndFallback(t *testing.T) {
 	defer noToolSrv.Close()
 
 	cfg.LlmBaseURL = noToolSrv.URL
-	fbRes, fbErr := svc.callChatCompletionWithTools(context.Background(), cfg, "sys", "你好", 512, true)
+	fbRes, fbErr := svc.callChatCompletionWithTools(context.Background(), cfg, "sys", "你好", 512, true, nil)
 	if fbErr != nil || fbRes.Reply != "已降级正常回复" || fbCalls.Load() != 2 {
 		t.Fatalf("expected clean fallback on tools-unsupported 400, got reply=%q calls=%d err=%v", fbRes.Reply, fbCalls.Load(), fbErr)
+	}
+}
+
+func TestVisionSTTContextAndGroupVoiceSplitDelivery(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+
+	// Write a sample uploaded image and audio directly into UploadsDir
+	imgName := "f_test_img.png"
+	if err := os.WriteFile(filepath.Join(st.UploadsDir(), imgName), media.BuildSamplePNG(), 0o644); err != nil {
+		t.Fatalf("write sample png failed: %v", err)
+	}
+	wavName := "f_test_voice.wav"
+	if err := os.WriteFile(filepath.Join(st.UploadsDir(), wavName), media.BuildSampleWAV(1), 0o644); err != nil {
+		t.Fatalf("write sample wav failed: %v", err)
+	}
+
+	// Mock STT + Vision + LLM server
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/audio/transcriptions") {
+			_, _ = w.Write([]byte(`{"text":"请问明天的活动几点开始"}`))
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawBody, _ := json.Marshal(body)
+		// Dedicated vision request
+		if strings.Contains(string(rawBody), "image_url") {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"一张活动海报，写着周六上午十点签到。"}}]}`))
+			return
+		}
+		// Main chat LLM must receive BOTH the voice transcript AND the vision description + current sender context!
+		s := string(rawBody)
+		if !strings.Contains(s, "请问明天的活动几点开始") || !strings.Contains(s, "周六上午十点签到") || !strings.Contains(s, "当前提问者") {
+			t.Errorf("expected full voice+image+sender context in LLM prompt, got: %s", s)
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"活动是周六上午十点开始签到哦～"}}]}`))
+	}))
+	defer apiSrv.Close()
+
+	var sentOrder []DownlinkRequest
+	svc := NewService(st, nil, func(req DownlinkRequest) (string, error) {
+		sentOrder = append(sentOrder, req)
+		return "ok", nil
+	})
+
+	cfg := model.DefaultAgentConfig()
+	cfg.LlmEnabled = true
+	cfg.LlmBaseURL = apiSrv.URL
+	cfg.LlmAPIKey = "test-key"
+	cfg.LlmModel = "deepseek-chat"
+	cfg.VisionEnabled = true
+	cfg.VisionUseMainAPI = false
+	cfg.VisionBaseURL = apiSrv.URL
+	cfg.VisionAPIKey = "v-key"
+	cfg.VisionModel = "qwen-vl"
+	cfg.SttEnabled = true
+	cfg.SttProviderMode = "openai_api"
+	cfg.SttBaseURL = apiSrv.URL
+	cfg.SttAPIKey = "s-key"
+	cfg.SttModel = "whisper-1"
+	st.SaveAgentConfig(cfg)
+
+	// 1. Verify STT transcription via OpenAI-compatible API
+	txt, _, err := svc.TranscribeAudio(context.Background(), cfg, "http://127.0.0.1:18080/files/"+wavName)
+	if err != nil || txt != "请问明天的活动几点开始" {
+		t.Fatalf("TranscribeAudio failed: txt=%q err=%v", txt, err)
+	}
+
+	// 2. Verify bare "@机器人" in group chat seamlessly pulls prior voice transcript + prior image from the same sender!
+	hist := []model.MessageRecord{
+		{
+			ID: "m1", Direction: "uplink", ContentType: "audio", SenderType: "customer",
+			SenderExternalID: "wxid_apple", ContactName: "Apple",
+			Content: "http://127.0.0.1:18080/files/" + wavName, Transcript: txt,
+			Timestamp: "2026-12-01T00:10:00+08:00",
+		},
+		{
+			ID: "m2", Direction: "uplink", ContentType: "image", SenderType: "customer",
+			SenderExternalID: "wxid_apple", ContactName: "Apple",
+			Content: "http://127.0.0.1:18080/files/" + imgName,
+			Timestamp: "2026-12-01T00:10:05+08:00",
+		},
+		{
+			ID: "m3", Direction: "uplink", ContentType: "text", SenderType: "customer",
+			SenderExternalID: "wxid_apple", ContactName: "Apple",
+			Content: "@世味煮成茶",
+			Timestamp: "2026-12-01T00:10:08+08:00",
+		},
+	}
+
+	plan := svc.RunPlan(context.Background(), PlanRequest{
+		Platform:         "wechat",
+		TargetType:       "group",
+		ExternalID:       "123@chatroom",
+		GroupName:        "测试群",
+		SenderName:       "Apple",
+		SenderExternalID: "wxid_apple",
+		TriggerMessageID: "m3",
+		TriggerType:      "text",
+		TriggerMessage:   stripLeadingMention("@世味煮成茶"), // empty string -> bare @ trigger!
+		History:          hist,
+	})
+	if !plan.Success || !strings.Contains(plan.ReplyText, "十点") {
+		t.Fatalf("bare @ RunPlan with voice+image history failed: %+v", plan)
+	}
+
+	// 3. Verify split group voice-then-@ delivery order (AUDIO FIRST, then TEXT with @AtList!)
+	err = svc.DispatchPlan("LIC_1", "123@chatroom", "group", []string{"wxid_apple"}, PlanResult{
+		Success:   true,
+		ReplyText: "", // voice-only mode
+		AudioURL:  "http://127.0.0.1:18080/files/" + wavName,
+	})
+	if err != nil {
+		t.Fatalf("DispatchPlan failed: %v", err)
+	}
+	if len(sentOrder) != 2 || sentOrder[0].ContentType != "audio" || sentOrder[1].ContentType != "text" || len(sentOrder[1].AtList) != 1 || sentOrder[1].AtList[0] != "wxid_apple" {
+		t.Fatalf("expected [audio, text+@wxid_apple], got: %+v", sentOrder)
 	}
 }

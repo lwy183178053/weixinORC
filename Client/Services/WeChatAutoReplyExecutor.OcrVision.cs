@@ -28,10 +28,22 @@ namespace Client.Services
             "聊天记录", "联系人", "最常使用", "搜一搜", "功能", "微信号"
         ];
 
+        // Markers that ONLY appear in an open WeChat search dropdown (never as a normal left-sidebar chat name like "群聊")
+        private static readonly string[] StrongDropdownOnlyMarkers =
+        [
+            "搜索网络结果", "网络查找微信号", "查看全部", "最近使用过的小程序",
+            "聊天记录", "最常使用", "搜一搜", "微信号", "企业微信群", "企业联系人群聊", "企业微信联系人"
+        ];
+
         private static readonly string[] ContainsStopMarkers =
         [
             "搜索网络结果", "网络查找微信号", "查看全部", "最近使用过的小程序", "聊天记录"
         ];
+
+        // Cache bottom-right Send/Input relative offsets per (VisWidth, VisHeight, Dpi) so repeated sends
+        // on our fixed 1040x720 window layout skip redundant ~90ms bottom-right OCR scans!
+        private static readonly object ComposerGeomLock = new();
+        private static (int VisW, int VisH, uint Dpi, int RelInputX, int RelInputY, int RelSendX, int RelSendY, bool HasSend) _cachedComposerGeom;
 
         private sealed record MatchedDropdownLine(
             string Text,
@@ -73,9 +85,6 @@ namespace Client.Services
         private static async Task<TopBarCaptureResult?> CaptureWeChatZoneWithDividersAsync(
             nint hwnd, Win32WindowHelper.RECT rawRect, bool fullWindow, string stageLabel, CancellationToken ct)
         {
-            ClickVisualOverlay.HideImmediately();
-            await Task.Delay(35, ct);
-
             var visRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
             uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
             double scale = dpi >= 96 ? dpi / 96.0 : 1.0;
@@ -121,6 +130,28 @@ namespace Client.Services
             return new TopBarCaptureResult(ocr, cropRect, dividerX, headerBottomY, IsFullWindow: fullWindow);
         }
 
+        private static Win32WindowHelper.RECT ComputeLeftDropdownScreenRect(
+            nint hwnd, Win32WindowHelper.RECT rawRect, int detectedDividerX)
+        {
+            var visRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
+            double fracW = detectedDividerX > 0 && visRect.Width >= 300
+                ? Math.Clamp((detectedDividerX + 6.0) / visRect.Width, 0.28, 0.46)
+                : 0.44;
+            int left = visRect.Left;
+            int top = visRect.Top + (int)Math.Floor(visRect.Height * 0.05);
+            int width = Math.Max(64, (int)Math.Ceiling(visRect.Width * fracW));
+            int height = Math.Max(48, (int)Math.Ceiling(visRect.Height * 0.84));
+            if (left + width > visRect.Right) width = Math.Max(64, visRect.Right - left);
+            if (top + height > visRect.Bottom) height = Math.Max(48, visRect.Bottom - top);
+            return new Win32WindowHelper.RECT
+            {
+                Left = left,
+                Top = top,
+                Right = left + width,
+                Bottom = top + height
+            };
+        }
+
         private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureLeftDropdownRoiAsync(
             nint hwnd, Win32WindowHelper.RECT rawRect, int detectedDividerX, string stageLabel, CancellationToken ct)
         {
@@ -132,12 +163,12 @@ namespace Client.Services
                 : 0.44;
             return OcrRpaHelper.CaptureWindowCropAndOcrAsync(
                 hwnd, visRect, 0.0, 0.05, fracW, 0.84, stageLabel, ct,
-                settleDelayMs: 40, preferVisibleBounds: true);
+                settleDelayMs: 0, preferVisibleBounds: true);
         }
 
         private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureBottomRightRoiAsync(
             nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>
-            OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, 0.65, 0.74, 0.35, 0.26, stageLabel, ct, settleDelayMs: 40);
+            OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, 0.65, 0.74, 0.35, 0.26, stageLabel, ct, settleDelayMs: 0);
 
         private static void ShowTopBarVerdict(
             TopBarCaptureResult cap,
@@ -369,12 +400,15 @@ namespace Client.Services
             return (fsx, fsy, fBottom);
         }
 
-        private static async Task InputSearchKeywordAsync(string keyword, CancellationToken ct)
+        private static async Task InputSearchKeywordAsync(string keyword, CancellationToken ct, bool alreadyEmpty = false)
         {
-            Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
-            await Task.Delay(50, ct);
-            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_BACK);
-            await Task.Delay(65, ct);
+            if (!alreadyEmpty)
+            {
+                Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
+                await Task.Delay(35, ct);
+                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_BACK);
+                await Task.Delay(45, ct);
+            }
 
             if (!Win32WindowHelper.SetClipboardUnicodeText(keyword))
             {
@@ -383,18 +417,18 @@ namespace Client.Services
             }
             else
             {
-                await Task.Delay(40, ct);
+                await Task.Delay(30, ct);
                 Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
             }
         }
 
         // =========================================================================
-        // 3. Unified Search Dropdown Polling, Matching & Whole-Window Escalation
+        // 3. Dynamic Pixel-Driven Search Dropdown Polling, Matching & Escalation
         // =========================================================================
 
         /// <summary>
-        /// Polls up to 5 times with cropped Left-Dropdown BitBlt + OCR (up to ~2.3s for large 8,000+ contact accounts)
-        /// until the floating search dropdown renders and matches the target group or contact.
+        /// Dynamically waits for WeChat's floating search dropdown to visually paint &amp; settle (via &lt;3ms BGRA pixel diff)
+        /// before running RapidOCR, instead of sleeping fixed long delays.
         /// Includes Ctrl+F self-healing if Poll #1 sees an unfocused search box, and automatically escalates to
         /// whole-WeChat-window global OCR if cropped polls miss an overhanging dropdown!
         /// </summary>
@@ -408,21 +442,37 @@ namespace Client.Services
             int detectedDividerX,
             int slowPad,
             CancellationToken ct,
-            string? secondaryKey = null)
+            string? secondaryKey = null,
+            byte[]? beforeSearchLeftBgra = null)
         {
-            int[] pollDelaysMs = [260, 340, 440, 560, 720];
+            const int maxDynamicPolls = 4;
             bool retriedFocusWithCtrlF = false;
             string kindLabel = isGroup ? "群聊" : "联系人";
             string matchedTag = isGroup ? "目标群" : "联系人";
+            var leftDropRect = ComputeLeftDropdownScreenRect(hwnd, rawRect, detectedDividerX);
+            byte[]? baselineBgra = beforeSearchLeftBgra;
 
-            for (int poll = 0; poll < pollDelaysMs.Length; poll++)
+            for (int poll = 0; poll < maxDynamicPolls; poll++)
             {
-                await Task.Delay(pollDelaysMs[poll] + slowPad, ct);
+                int maxWaitMs = poll == 0 ? (620 + slowPad) : (420 + slowPad);
+                var (_, latestBgra, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                    leftDropRect,
+                    baselineBgra,
+                    minDiffPixels: poll == 0 ? 45 : 30,
+                    maxWaitMs: maxWaitMs,
+                    pollIntervalMs: 35,
+                    settleMs: 50,
+                    pixelStep: 2,
+                    ct: ct);
+                if (latestBgra is not null)
+                {
+                    baselineBgra = latestBgra;
+                }
                 if (Win32WindowHelper.IsEscapePressed()) return (null, default, null);
 
                 string stageLabel = isGroup
-                    ? $"确认搜索下拉框({poll + 1}/{pollDelaysMs.Length})"
-                    : $"定位联系人下拉框({poll + 1}/{pollDelaysMs.Length})";
+                    ? $"动态识别搜索下拉框({poll + 1}/{maxDynamicPolls})"
+                    : $"动态定位联系人下拉框({poll + 1}/{maxDynamicPolls})";
                 var cap = await CaptureLeftDropdownRoiAsync(hwnd, rawRect, detectedDividerX, stageLabel, ct);
                 if (cap is null) continue;
 
@@ -449,9 +499,11 @@ namespace Client.Services
                 {
                     retriedFocusWithCtrlF = true;
                     AppServices.Logs.Info("AUTO", $"检测到微信搜索框尚未激活，使用 Ctrl+F 唤起搜索并重新输入「{searchKey}」...");
+                    baselineBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                        leftDropRect.Left, leftDropRect.Top, leftDropRect.Width, leftDropRect.Height);
                     Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_F);
-                    await Task.Delay(200 + slowPad, ct);
-                    await InputSearchKeywordAsync(searchKey, ct);
+                    await Task.Delay(120 + slowPad, ct);
+                    await InputSearchKeywordAsync(searchKey, ct, alreadyEmpty: false);
                 }
             }
 
@@ -501,6 +553,53 @@ namespace Client.Services
             return !hasAnyDropdownHeader;
         }
 
+        /// <summary>
+        /// Distinguishes a normal left-sidebar chat session row (e.g. a chat literally named「群聊」with a right-aligned
+        /// timestamp like「昨天 22:50」or preview like「你已退出该群聊」) from a real search-dropdown section header.
+        /// </summary>
+        private static bool IsSessionListChatRow(OcrLineResult candidate, IReadOnlyList<OcrLineResult> allLines)
+        {
+            double cy = candidate.Bounds.Y + candidate.Bounds.Height * 0.5;
+            foreach (var other in allLines)
+            {
+                if (ReferenceEquals(other, candidate)) continue;
+                string ot = other.Text.Trim();
+                if (string.IsNullOrEmpty(ot)) continue;
+
+                // Same horizontal row with a session timestamp to the right (e.g. "00:11", "昨天 22:50", "星期六")
+                double ocy = other.Bounds.Y + other.Bounds.Height * 0.5;
+                if (Math.Abs(ocy - cy) <= Math.Max(14.0, candidate.Bounds.Height * 0.85) &&
+                    other.Bounds.X > candidate.Bounds.X + 36 &&
+                    OcrTextMatcher.IsSessionTimestamp(ot))
+                {
+                    return true;
+                }
+
+                // Immediate chat-preview subtitle directly underneath (e.g. "你已退出该群聊", "[语音]", "[图片]")
+                double dy = other.Bounds.Y - candidate.Bounds.Y;
+                if (dy > 8 && dy <= 42 &&
+                    Math.Abs(other.Bounds.X - candidate.Bounds.X) <= 36 &&
+                    (ot.Contains("已退出", StringComparison.Ordinal) ||
+                     ot.StartsWith("[语音", StringComparison.Ordinal) ||
+                     ot.StartsWith("[图片", StringComparison.Ordinal) ||
+                     ot.StartsWith("[动画表情", StringComparison.Ordinal) ||
+                     ot.StartsWith("[视频", StringComparison.Ordinal) ||
+                     ot.StartsWith("[文件", StringComparison.Ordinal)))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool MatchesStrongDropdownMarker(string raw)
+        {
+            string t = (raw ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(t)) return false;
+            return StrongDropdownOnlyMarkers.Any(m => t.StartsWith(m, StringComparison.Ordinal)) ||
+                   ContainsStopMarkers.Any(m => t.Contains(m, StringComparison.Ordinal));
+        }
+
         private static bool MatchesDropdownPresenceMarker(string raw)
         {
             string t = (raw ?? string.Empty).Trim();
@@ -527,11 +626,19 @@ namespace Client.Services
             double minX = leftOcr.ImageWidth * 0.06;
             double maxX = leftOcr.ImageWidth * 0.92;
 
-            return leftOcr.Lines.Any(l =>
-                l.Bounds.X >= minX &&
-                l.Bounds.X <= maxX &&
-                l.Bounds.Y >= minLocalY &&
-                MatchesDropdownPresenceMarker(l.Text));
+            var belowLines = leftOcr.Lines
+                .Where(l => l.Bounds.X >= minX && l.Bounds.X <= maxX && l.Bounds.Y >= minLocalY)
+                .ToList();
+
+            foreach (var l in belowLines)
+            {
+                if (MatchesStrongDropdownMarker(l.Text)) return true;
+                if (MatchesDropdownPresenceMarker(l.Text) && !IsSessionListChatRow(l, belowLines))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static MatchedDropdownLine? LocateGroupInSearchDropdown(
@@ -554,9 +661,10 @@ namespace Client.Services
             var groupHeader = dropdownLines.FirstOrDefault(l =>
             {
                 string t = l.Text.Trim();
-                return GroupDropdownHeaders.Any(h =>
+                bool matchesHdr = GroupDropdownHeaders.Any(h =>
                     t.Equals(h, StringComparison.Ordinal) ||
                     (t.StartsWith(h, StringComparison.Ordinal) && t.Length <= h.Length + 3));
+                return matchesHdr && !IsSessionListChatRow(l, dropdownLines);
             });
 
             var recentHeader = dropdownLines.FirstOrDefault(l => l.Text.Trim() == "最常使用");
@@ -568,9 +676,9 @@ namespace Client.Services
 
             // STRICT section scoping: prefer「群聊」section, else「最常使用」;
             // if WeChat's faint-gray top「群聊」label wasn't read by OCR yet the dropdown itself is unmistakably visible
-            // (e.g.「搜索网络结果」「查看全部」「最近使用过的小程序」below), scan ONLY the top band before the first stop header!
+            // (strong search-only markers below), scan ONLY the top band before the first stop header!
             OcrLineResult? activeSectionHeader = groupHeader ?? recentHeader;
-            bool dropdownConfirmedByMarkers = dropdownLines.Any(l => MatchesDropdownPresenceMarker(l.Text));
+            bool dropdownConfirmedByMarkers = dropdownLines.Any(l => MatchesStrongDropdownMarker(l.Text));
             if (activeSectionHeader is null && !dropdownConfirmedByMarkers) return null;
 
             bool insideGroupSection = groupHeader is not null;
@@ -658,13 +766,13 @@ namespace Client.Services
                     .First();
             }
 
-            // Trust WeChat's own top search ranking inside the「群聊」/「最常使用」section:
-            // if a valid group row appeared in the section (e.g. name has emojis/icons/abbreviations), click the #1 result!
-            if (validRows.Count > 0 && (insideGroupSection || recentHeader is not null))
+            // Trust WeChat's own top search ranking ONLY inside the actual filtered「群聊」section!
+            // NEVER blindly click the #1 item under「最常使用」(which shows unfiltered recent chats before search finishes!).
+            if (validRows.Count > 0 && insideGroupSection)
             {
                 var first = validRows.OrderBy(r => r.Bounds.Y).First();
-                AppServices.Logs.Info("OCR", $"下拉框按微信默认排序选取首条群聊结果：「{first.Text}」（目标=「{targetGroupName}」）");
-                return new MatchedDropdownLine(first.Text, first.Bounds, 0.75, ConfirmedDropdownVisible: true, InsideGroupSection: insideGroupSection);
+                AppServices.Logs.Info("OCR", $"下拉框「群聊」区按微信默认排序选取首条结果：「{first.Text}」（目标=「{targetGroupName}」）");
+                return new MatchedDropdownLine(first.Text, first.Bounds, 0.75, ConfirmedDropdownVisible: true, InsideGroupSection: true);
             }
 
             string preview = string.Join(" | ", dropdownLines.Take(10).Select(l => $"{l.Text}@{l.Bounds.Y:F0}"));
@@ -691,18 +799,23 @@ namespace Client.Services
                 .OrderBy(l => l.Bounds.Y)
                 .ToList();
 
-            var contactHeader = dropdownLines.FirstOrDefault(l =>
+            var explicitContactHeader = dropdownLines.FirstOrDefault(l =>
             {
                 string t = l.Text.Trim();
-                return t == "联系人" || (t.StartsWith("联系人", StringComparison.Ordinal) && t.Length <= 5);
-            }) ?? dropdownLines.FirstOrDefault(l => l.Text.Trim() == "最常使用");
+                bool isHdr = t == "联系人" ||
+                             t == "企业微信联系人" ||
+                             (t.StartsWith("联系人", StringComparison.Ordinal) && t.Length <= 5);
+                return isHdr && !IsSessionListChatRow(l, dropdownLines);
+            });
+            var recentContactHeader = dropdownLines.FirstOrDefault(l => l.Text.Trim() == "最常使用");
+            var contactHeader = explicitContactHeader ?? recentContactHeader;
 
             var otherHeaders = dropdownLines
                 .Where(l => MatchesStopHeader(l.Text, ContactDropdownStopHeaders))
                 .OrderBy(l => l.Bounds.Y)
                 .ToList();
 
-            bool dropdownConfirmedByMarkers = dropdownLines.Any(l => MatchesDropdownPresenceMarker(l.Text));
+            bool dropdownConfirmedByMarkers = dropdownLines.Any(l => MatchesStrongDropdownMarker(l.Text));
             if (contactHeader is null && !dropdownConfirmedByMarkers) return null;
 
             double bandTop = contactHeader is not null
@@ -814,15 +927,15 @@ namespace Client.Services
                 return scored.OrderByDescending(x => x.Score).ThenBy(x => x.Bounds.Y).First();
             }
 
-            // Trust WeChat's #1 contact search result under「联系人」/「最常使用」(e.g. user searched unique WeChat ID
-            // and contact recently changed display name or OCR read a short CJK name imperfectly):
-            if (validContactRows.Count > 0 && contactHeader is not null)
+            // Trust WeChat's #1 contact search result ONLY inside the filtered「联系人」section!
+            // NEVER blindly click the #1 item under「最常使用」(unfiltered recent chats before search finishes).
+            if (validContactRows.Count > 0 && explicitContactHeader is not null)
             {
                 var first = validContactRows
                     .OrderBy(r => r.IsSubtitle ? 1 : 0)
                     .ThenBy(r => r.Bounds.Y)
                     .First();
-                AppServices.Logs.Info("OCR", $"下拉框按微信默认排序选取首条联系人结果：「{first.Text}」（搜索键=「{searchKey}」）");
+                AppServices.Logs.Info("OCR", $"下拉框「联系人」区按微信默认排序选取首条结果：「{first.Text}」（搜索键=「{searchKey}」）");
                 return new MatchedDropdownLine(first.Text, first.Bounds, 0.75, ConfirmedDropdownVisible: true, InsideGroupSection: true);
             }
 
@@ -1061,6 +1174,23 @@ namespace Client.Services
             CancellationToken ct)
         {
             var visRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
+            uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
+            lock (ComposerGeomLock)
+            {
+                if (_cachedComposerGeom.HasSend &&
+                    Math.Abs(_cachedComposerGeom.VisW - visRect.Width) <= 8 &&
+                    Math.Abs(_cachedComposerGeom.VisH - visRect.Height) <= 8 &&
+                    _cachedComposerGeom.Dpi == dpi)
+                {
+                    return (
+                        visRect.Left + _cachedComposerGeom.RelInputX,
+                        visRect.Top + _cachedComposerGeom.RelInputY,
+                        visRect.Left + _cachedComposerGeom.RelSendX,
+                        visRect.Top + _cachedComposerGeom.RelSendY,
+                        true);
+                }
+            }
+
             double effectiveScale = Math.Max(scale, Math.Min(visRect.Width / 1040.0, visRect.Height / 720.0));
 
             var sendCapture = await CaptureBottomRightRoiAsync(hwnd, visRect, "定位发送按钮", ct);
@@ -1088,6 +1218,15 @@ namespace Client.Services
                     int minInputY = visRect.Top + (int)Math.Round(visRect.Height * 0.870);
                     int maxInputY = Math.Max(minInputY, sendY - (int)Math.Round(30 * effectiveScale));
                     int inputY = Math.Clamp(sendY - (int)Math.Round(48 * effectiveScale), minInputY, maxInputY);
+
+                    lock (ComposerGeomLock)
+                    {
+                        _cachedComposerGeom = (
+                            visRect.Width, visRect.Height, dpi,
+                            inputX - visRect.Left, inputY - visRect.Top,
+                            sendX - visRect.Left, sendY - visRect.Top,
+                            true);
+                    }
 
                     return (inputX, inputY, sendX, sendY, true);
                 }

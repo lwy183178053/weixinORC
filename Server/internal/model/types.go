@@ -93,6 +93,7 @@ type MessageRecord struct {
 	AtList            []string       `json:"at_list,omitempty"`
 	Status            string         `json:"status"` // "received" | "pending" | "sent" | "failed"
 	ErrorMessage      string         `json:"error_message,omitempty"`
+	Transcript        string         `json:"transcript,omitempty"` // Voice-to-text transcript or Vision image summary
 	Timestamp         string         `json:"timestamp"`
 }
 
@@ -230,6 +231,21 @@ type AgentConfig struct {
 	WindowsTtsVoiceName string  `json:"windows_tts_voice_name"`
 	TtsSpeed            float64 `json:"tts_speed"`
 
+	// Image Understanding (Vision / VLM: reuse multimodal main LLM OR dedicated Vision API)
+	VisionEnabled    bool   `json:"vision_enabled"`
+	VisionUseMainAPI bool   `json:"vision_use_main_api"`
+	VisionBaseURL    string `json:"vision_base_url"`
+	VisionAPIKey     string `json:"vision_api_key"`
+	VisionModel      string `json:"vision_model"`
+
+	// Voice-to-Text Understanding (STT / ASR: auto -> OpenAI /audio/transcriptions or Windows offline zh-CN)
+	SttEnabled      bool   `json:"stt_enabled"`
+	SttProviderMode string `json:"stt_provider_mode"` // "auto" | "windows_local" | "openai_api"
+	SttUseMainAPI   bool   `json:"stt_use_main_api"`
+	SttBaseURL      string `json:"stt_base_url"`
+	SttAPIKey       string `json:"stt_api_key"`
+	SttModel        string `json:"stt_model"`
+
 	// Q&A reference examples
 	Examples []AgentExample `json:"examples"`
 }
@@ -274,6 +290,17 @@ func DefaultAgentConfig() AgentConfig {
 		TtsVoice:               "alloy",
 		WindowsTtsVoiceName:    "",
 		TtsSpeed:               1.0,
+		VisionEnabled:          true,
+		VisionUseMainAPI:       true,
+		VisionBaseURL:          "https://api.openai.com/v1",
+		VisionAPIKey:           "",
+		VisionModel:            "gpt-4o-mini",
+		SttEnabled:             true,
+		SttProviderMode:        "auto",
+		SttUseMainAPI:          false,
+		SttBaseURL:             "https://api.openai.com/v1",
+		SttAPIKey:              "",
+		SttModel:               "whisper-1",
 		Examples: []AgentExample{
 			{
 				ID:              "ex_hours",

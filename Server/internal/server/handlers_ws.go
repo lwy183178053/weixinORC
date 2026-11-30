@@ -162,6 +162,14 @@ func (app *App) handleIncomingWSFrame(sess *model.LiveSession, raw string) {
 		if ci, ok := env.Data["contact_info"].(map[string]any); ok {
 			contactName = store.FirstNonEmpty(strVal(ci["remark"]), strVal(ci["name"]))
 		}
+		if contactName == "" {
+			if ex, ok := env.Data["extra"].(map[string]any); ok {
+				contactName = strVal(ex["sender_name"])
+			}
+		}
+		if contactName == "" && strings.EqualFold(targetType, "group") && senderExtID != "" {
+			contactName = app.store.GetGroupMemberName(sess.Platform, sess.ThirdAccountID, extID, senderExtID)
+		}
 		var attrs map[string]any
 		if ca, ok := env.Data["content_attributes"].(map[string]any); ok {
 			attrs = ca

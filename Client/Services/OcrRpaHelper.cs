@@ -144,13 +144,13 @@ namespace Client.Services
             double fracH,
             string stageLabel,
             CancellationToken ct,
-            int settleDelayMs = 35,
+            int settleDelayMs = 0,
             bool showOverlay = true,
             bool preferVisibleBounds = false)
         {
-            ClickVisualOverlay.HideImmediately();
             if (settleDelayMs > 0)
             {
+                ClickVisualOverlay.HideImmediately();
                 await Task.Delay(settleDelayMs, ct);
             }
 
@@ -399,20 +399,126 @@ namespace Client.Services
             }
         }
 
-        internal static int CountDifferingPixels(byte[] a, byte[] b)
+        internal static int CountDifferingPixels(byte[] a, byte[] b, int threshold = 36, int stopAt = 32, int pixelStep = 1)
         {
             int len = Math.Min(a.Length, b.Length);
+            int byteStep = Math.Max(1, pixelStep) * 4;
             int diffCount = 0;
-            for (int i = 0; i + 2 < len; i += 4)
+            for (int i = 0; i + 2 < len; i += byteStep)
             {
                 int delta = Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]);
-                if (delta > 36)
+                if (delta > threshold)
                 {
                     diffCount++;
-                    if (diffCount >= 32) return diffCount;
+                    if (diffCount >= stopAt) return diffCount;
                 }
             }
             return diffCount;
+        }
+
+        /// <summary>
+        /// Dynamically waits for a target screen region to visually change relative to <paramref name="baselineBgra"/>
+        /// and briefly settle (no longer mid-animation), instead of sleeping for a fixed blind delay.
+        /// Uses subsampled BGRA diffs (&lt;3ms per poll) so UI updates (search dropdown rendering, dropdown closing,
+        /// chat switching, paste rendering) are detected as soon as Qt6 / WXWork actually paints them.
+        /// </summary>
+        internal static async Task<(bool Changed, byte[]? LatestBgra, long ElapsedMs)> WaitForRegionVisualChangeAndSettleAsync(
+            Win32WindowHelper.RECT screenRect,
+            byte[]? baselineBgra,
+            int minDiffPixels,
+            int maxWaitMs,
+            int pollIntervalMs = 35,
+            int settleMs = 50,
+            int pixelStep = 2,
+            CancellationToken ct = default)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            if (baselineBgra is null || screenRect.Width <= 8 || screenRect.Height <= 8)
+            {
+                int fbDelay = Math.Clamp(maxWaitMs / 3, 60, 220);
+                await Task.Delay(fbDelay, ct);
+                return (false, null, sw.ElapsedMilliseconds);
+            }
+
+            byte[]? latest = null;
+            bool changed = false;
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                await Task.Delay(pollIntervalMs, ct);
+                if (Win32WindowHelper.IsEscapePressed())
+                {
+                    return (false, latest, sw.ElapsedMilliseconds);
+                }
+
+                latest = Win32WindowHelper.CaptureScreenRectBgra(
+                    screenRect.Left, screenRect.Top, screenRect.Width, screenRect.Height);
+                if (latest is null) continue;
+
+                int diff = CountDifferingPixels(baselineBgra, latest, threshold: 28, stopAt: minDiffPixels, pixelStep: pixelStep);
+                if (diff >= minDiffPixels)
+                {
+                    changed = true;
+                    break;
+                }
+            }
+
+            if (changed && settleMs > 0 && latest is not null)
+            {
+                // Brief settle check so mid-animation Qt6 frames finish painting before OCR reads them
+                await Task.Delay(settleMs, ct);
+                byte[]? settled = Win32WindowHelper.CaptureScreenRectBgra(
+                    screenRect.Left, screenRect.Top, screenRect.Width, screenRect.Height);
+                if (settled is not null)
+                {
+                    int animDiff = CountDifferingPixels(latest, settled, threshold: 28, stopAt: Math.Max(12, minDiffPixels / 2), pixelStep: pixelStep);
+                    latest = settled;
+                    if (animDiff >= Math.Max(12, minDiffPixels / 2))
+                    {
+                        await Task.Delay(settleMs, ct);
+                        latest = Win32WindowHelper.CaptureScreenRectBgra(
+                            screenRect.Left, screenRect.Top, screenRect.Width, screenRect.Height) ?? latest;
+                    }
+                }
+            }
+
+            return (changed, latest, sw.ElapsedMilliseconds);
+        }
+
+        /// <summary>
+        /// Dynamically polls the input-box BGRA strip after Ctrl+V until pasted text visibly renders
+        /// (typically 40~80ms instead of a blind 280ms sleep), returning false if unchanged within <paramref name="maxWaitMs"/>.
+        /// </summary>
+        internal static async Task<bool> WaitForInputStripChangeAsync(
+            Win32WindowHelper.RECT winRect,
+            int inputY,
+            double scale,
+            byte[]? beforeInputPixels,
+            double leftFraction,
+            int minDiffPixels,
+            int maxWaitMs,
+            CancellationToken ct)
+        {
+            if (beforeInputPixels is null)
+            {
+                await Task.Delay(Math.Min(180, maxWaitMs), ct);
+                return true;
+            }
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                await Task.Delay(35, ct);
+                if (Win32WindowHelper.IsEscapePressed()) return false;
+
+                byte[]? after = TryCaptureInputStripBgra(winRect, inputY, scale, leftFraction);
+                if (after is not null && CountDifferingPixels(beforeInputPixels, after, threshold: 36, stopAt: minDiffPixels) >= minDiffPixels)
+                {
+                    // Short 30ms settle so WeChat's Send button activates right after text appears
+                    await Task.Delay(30, ct);
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

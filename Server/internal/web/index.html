@@ -591,6 +591,67 @@
                 <div id="ag-tts-preview" style="margin-top:8px;"></div>
               </div>
             </div>
+
+            <div class="grid-2" style="margin-top:12px;">
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-hd">
+                  <div class="card-title">
+                    <span>图像理解 (Vision)</span>
+                    <label class="check"><input type="checkbox" id="ag-vision-enabled" /> 启用</label>
+                  </div>
+                  <label class="check"><input type="checkbox" id="ag-vision-use-main" onchange="syncAgentFieldStates()" /> 复用主模型 API</label>
+                </div>
+                <div id="ag-vision-main-tip" style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5;">
+                  启用后 Agent 可读懂客户发来的图片并结合上下文回复。若主模型为 DeepSeek 等纯文本模型，请取消勾选并配置独立视觉模型（如 Qwen2.5-VL / GPT-4o-mini）。
+                </div>
+                <div id="ag-vision-custom" style="display:none;">
+                  <div class="grid-2" style="margin-bottom:10px;">
+                    <div class="field"><label>Base URL</label><input class="input" id="ag-vision-url" placeholder="https://api.siliconflow.cn/v1" /></div>
+                    <div class="field"><label>API Key</label>
+                      <div class="pwd-wrap"><input class="input" type="password" id="ag-vision-key" placeholder="sk-..." /><button class="pwd-eye" type="button" onclick="togglePwd('ag-vision-key',this)">显示</button></div>
+                    </div>
+                  </div>
+                  <div class="field" style="margin-bottom:10px;"><label>Vision Model</label><input class="input" id="ag-vision-model" placeholder="Qwen/Qwen2.5-VL-72B-Instruct 或 gpt-4o-mini" /></div>
+                </div>
+                <div class="row-inline" style="justify-content:space-between;">
+                  <span style="font-size:11.5px;color:var(--muted);">使用内置测试图一键验证识图通道</span>
+                  <button class="btn btn-sm" id="btn-test-vision" onclick="testAgentVision()">测试看图</button>
+                </div>
+                <div class="inline-msg" id="ag-vision-msg"></div>
+              </div>
+
+              <div class="card" style="margin-bottom:0;">
+                <div class="card-hd">
+                  <div class="card-title">
+                    <span>语音转文字 (STT)</span>
+                    <label class="check"><input type="checkbox" id="ag-stt-enabled" /> 启用</label>
+                  </div>
+                  <select class="select" style="width:auto;height:28px;font-size:12px;" id="ag-stt-mode" onchange="syncAgentFieldStates()">
+                    <option value="auto">自动（API 优先 / 离线兜底）</option>
+                    <option value="windows_local">Windows 离线中文</option>
+                    <option value="openai_api">Whisper / 兼容 API</option>
+                  </select>
+                </div>
+                <div id="ag-stt-win-tip" style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5;">
+                  收到客户语音后自动转文字并写入对话上下文（群聊先发语音再 @ 机器人也能读懂）。本机 Windows 中文离线引擎免 Key 可用；配置 SenseVoice / Whisper API 识别更精准。
+                </div>
+                <div id="ag-stt-api" style="display:none;">
+                  <div style="margin-bottom:8px;"><label class="check"><input type="checkbox" id="ag-stt-use-main" onchange="syncAgentFieldStates()" /> 复用主模型 Key</label></div>
+                  <div id="ag-stt-custom" class="grid-2" style="margin-bottom:10px;">
+                    <div class="field"><label>Base URL</label><input class="input" id="ag-stt-url" placeholder="https://api.siliconflow.cn/v1" /></div>
+                    <div class="field"><label>API Key</label>
+                      <div class="pwd-wrap"><input class="input" type="password" id="ag-stt-key" placeholder="sk-..." /><button class="pwd-eye" type="button" onclick="togglePwd('ag-stt-key',this)">显示</button></div>
+                    </div>
+                  </div>
+                  <div class="field" style="margin-bottom:10px;"><label>STT Model</label><input class="input" id="ag-stt-model" placeholder="FunAudioLLM/SenseVoiceSmall 或 whisper-1" /></div>
+                </div>
+                <div class="row-inline" style="justify-content:space-between;">
+                  <span style="font-size:11.5px;color:var(--muted);">自动合成测试语音并完成转文字闭环验证</span>
+                  <button class="btn btn-sm" id="btn-test-stt" onclick="testAgentSTT()">测试识别</button>
+                </div>
+                <div class="inline-msg" id="ag-stt-msg"></div>
+              </div>
+            </div>
           </div>
 
           <!-- Tab 2: Trigger Rules & Examples -->
@@ -1362,11 +1423,18 @@ function toggleAt(id) {
 }
 
 function renderMessageContent(m) {
+  const transcript = (m.transcript || '').trim();
   if (m.content_type === 'image' && /^https?:\/\//i.test(m.content || '')) {
-    return `<a href="${esc(m.content)}" target="_blank"><img class="msg-img" src="${esc(m.content)}" /></a>`;
+    const cap = transcript
+      ? `<div style="margin-top:6px;padding:4px 8px;border-radius:6px;background:rgba(0,0,0,0.045);font-size:11.5px;color:var(--ink-2);line-height:1.45;white-space:pre-wrap;">🖼️ 识图：${esc(transcript)}</div>`
+      : '';
+    return `<a href="${esc(m.content)}" target="_blank"><img class="msg-img" src="${esc(m.content)}" /></a>${cap}`;
   }
   if (m.content_type === 'audio' && /^https?:\/\//i.test(m.content || '')) {
-    return `<audio controls src="${esc(m.content)}"></audio>`;
+    const cap = transcript
+      ? `<div style="margin-top:5px;padding:4px 8px;border-radius:6px;background:rgba(0,0,0,0.045);font-size:11.5px;color:var(--ink-2);line-height:1.45;white-space:pre-wrap;">📝 转文字：${esc(transcript)}</div>`
+      : '';
+    return `<audio controls src="${esc(m.content)}"></audio>${cap}`;
   }
   if (m.content_type === 'file' && /^https?:\/\//i.test(m.content || '')) {
     const fn = (m.content_attributes && m.content_attributes.original_filename) || m.content.split('/').pop() || '文件';
@@ -1380,7 +1448,7 @@ function renderChatArea(force = false) {
   const el = document.getElementById('chat-body');
 
   if (globalStreamMode) {
-    const sig = 'STREAM|' + allMsgs.map(m => m.id + ':' + m.status).join(',');
+    const sig = 'STREAM|' + allMsgs.map(m => m.id + ':' + m.status + ':' + (m.transcript || '').length).join(',');
     if (!force && sig === lastChatRenderSig) return;
     lastChatRenderSig = sig;
     if (allMsgs.length === 0) {
@@ -1423,7 +1491,7 @@ function renderChatArea(force = false) {
     String(m.external_id || '').toLowerCase() === String(selectedTarget.external_id || '').toLowerCase()
   ).slice().reverse();
 
-  const sig = 'CHAT|' + selectedTarget.external_id + '|' + list.map(m => m.id + ':' + m.status).join(',');
+  const sig = 'CHAT|' + selectedTarget.external_id + '|' + list.map(m => m.id + ':' + m.status + ':' + (m.transcript || '').length).join(',');
   if (!force && sig === lastChatRenderSig) return;
   lastChatRenderSig = sig;
 
@@ -2167,6 +2235,19 @@ function hydrateAgentForm(c) {
   document.getElementById('ag-tts-model').value = c.tts_model || 'tts-1';
   document.getElementById('ag-tts-voice').value = c.tts_voice || 'alloy';
 
+  document.getElementById('ag-vision-enabled').checked = c.vision_enabled !== false;
+  document.getElementById('ag-vision-use-main').checked = c.vision_use_main_api !== false;
+  document.getElementById('ag-vision-url').value = c.vision_base_url || 'https://api.openai.com/v1';
+  document.getElementById('ag-vision-key').value = c.vision_api_key || '';
+  document.getElementById('ag-vision-model').value = c.vision_model || 'gpt-4o-mini';
+
+  document.getElementById('ag-stt-enabled').checked = c.stt_enabled !== false;
+  document.getElementById('ag-stt-mode').value = c.stt_provider_mode || 'auto';
+  document.getElementById('ag-stt-use-main').checked = !!c.stt_use_main_api;
+  document.getElementById('ag-stt-url').value = c.stt_base_url || 'https://api.openai.com/v1';
+  document.getElementById('ag-stt-key').value = c.stt_api_key || '';
+  document.getElementById('ag-stt-model').value = c.stt_model || 'whisper-1';
+
   document.getElementById('ag-reply-wechat').checked = c.reply_wechat !== false;
   document.getElementById('ag-reply-wecom').checked = c.reply_wecom !== false;
   document.getElementById('ag-reply-direct').checked = c.reply_direct_chat !== false;
@@ -2211,6 +2292,17 @@ function collectAgentConfig() {
     tts_api_key: document.getElementById('ag-tts-key').value.trim(),
     tts_model: document.getElementById('ag-tts-model').value.trim(),
     tts_voice: document.getElementById('ag-tts-voice').value.trim(),
+    vision_enabled: document.getElementById('ag-vision-enabled').checked,
+    vision_use_main_api: document.getElementById('ag-vision-use-main').checked,
+    vision_base_url: document.getElementById('ag-vision-url').value.trim(),
+    vision_api_key: document.getElementById('ag-vision-key').value.trim(),
+    vision_model: document.getElementById('ag-vision-model').value.trim(),
+    stt_enabled: document.getElementById('ag-stt-enabled').checked,
+    stt_provider_mode: document.getElementById('ag-stt-mode').value,
+    stt_use_main_api: document.getElementById('ag-stt-use-main').checked,
+    stt_base_url: document.getElementById('ag-stt-url').value.trim(),
+    stt_api_key: document.getElementById('ag-stt-key').value.trim(),
+    stt_model: document.getElementById('ag-stt-model').value.trim(),
     reply_wechat: document.getElementById('ag-reply-wechat').checked,
     reply_wecom: document.getElementById('ag-reply-wecom').checked,
     reply_direct_chat: document.getElementById('ag-reply-direct').checked,
@@ -2236,6 +2328,16 @@ function syncAgentFieldStates() {
   document.getElementById('ag-tts-api').style.display = ttsApi ? 'block' : 'none';
   const ttsMain = document.getElementById('ag-tts-use-main').checked;
   document.getElementById('ag-tts-custom').style.display = ttsMain ? 'none' : 'grid';
+
+  const visMain = document.getElementById('ag-vision-use-main').checked;
+  document.getElementById('ag-vision-custom').style.display = visMain ? 'none' : 'block';
+  document.getElementById('ag-vision-main-tip').style.display = visMain ? 'block' : 'none';
+
+  const sttMode = document.getElementById('ag-stt-mode').value;
+  const showSttApi = sttMode !== 'windows_local';
+  document.getElementById('ag-stt-api').style.display = showSttApi ? 'block' : 'none';
+  const sttMain = document.getElementById('ag-stt-use-main').checked;
+  document.getElementById('ag-stt-custom').style.display = sttMain ? 'none' : 'grid';
 }
 
 async function saveAgentConfig(showToast = true) {
@@ -2309,6 +2411,26 @@ async function testAgentTTS() {
     if (res.success && res.file && res.file.file_url) {
       document.getElementById('ag-tts-preview').innerHTML = `<audio controls src="${esc(res.file.file_url)}" style="height:32px;width:100%;"></audio>`;
     }
+  } finally { btn.disabled = false; }
+}
+
+async function testAgentVision() {
+  const btn = document.getElementById('btn-test-vision');
+  btn.disabled = true;
+  setInlineMsg('ag-vision-msg', '正在调用视觉模型识别测试图片…', null);
+  try {
+    const res = await api('/admin/api/agent/test-vision', { config: collectAgentConfig() });
+    setInlineMsg('ag-vision-msg', esc(res.message || ''), !!res.success);
+  } finally { btn.disabled = false; }
+}
+
+async function testAgentSTT() {
+  const btn = document.getElementById('btn-test-stt');
+  btn.disabled = true;
+  setInlineMsg('ag-stt-msg', '正在合成测试语音并执行语音转文字…', null);
+  try {
+    const res = await api('/admin/api/agent/test-stt', { config: collectAgentConfig() });
+    setInlineMsg('ag-stt-msg', esc(res.message || ''), !!res.success);
   } finally { btn.disabled = false; }
 }
 

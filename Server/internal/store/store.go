@@ -217,10 +217,18 @@ func (s *Store) load() bool {
 		s.files = ps.Files
 	}
 	if ps.AgentConfig != nil {
-		// Backward-compatible migration: enable free web search by default for older state.json files
-		// that predate the web_search_enabled field.
-		if !strings.Contains(string(raw), `"web_search_enabled"`) {
+		rawText := string(raw)
+		// Backward-compatible migration: enable web search, vision, and STT by default for older state.json files.
+		if !strings.Contains(rawText, `"web_search_enabled"`) {
 			ps.AgentConfig.WebSearchEnabled = true
+		}
+		if !strings.Contains(rawText, `"vision_enabled"`) {
+			ps.AgentConfig.VisionEnabled = true
+			ps.AgentConfig.VisionUseMainAPI = true
+		}
+		if !strings.Contains(rawText, `"stt_enabled"`) {
+			ps.AgentConfig.SttEnabled = true
+			ps.AgentConfig.SttProviderMode = "auto"
 		}
 		s.agentConfig = normalizeAgentConfig(*ps.AgentConfig)
 	}
@@ -313,6 +321,31 @@ func normalizeAgentConfig(c model.AgentConfig) model.AgentConfig {
 	}
 	if c.TtsSpeed < 0.5 || c.TtsSpeed > 2.0 {
 		c.TtsSpeed = 1.0
+	}
+
+	c.VisionBaseURL = strings.TrimRight(strings.TrimSpace(c.VisionBaseURL), "/")
+	if c.VisionBaseURL == "" {
+		c.VisionBaseURL = "https://api.openai.com/v1"
+	}
+	c.VisionAPIKey = strings.TrimSpace(c.VisionAPIKey)
+	c.VisionModel = strings.TrimSpace(c.VisionModel)
+	if c.VisionModel == "" {
+		c.VisionModel = "gpt-4o-mini"
+	}
+
+	sttMode := strings.ToLower(strings.TrimSpace(c.SttProviderMode))
+	if sttMode != "windows_local" && sttMode != "openai_api" {
+		sttMode = "auto"
+	}
+	c.SttProviderMode = sttMode
+	c.SttBaseURL = strings.TrimRight(strings.TrimSpace(c.SttBaseURL), "/")
+	if c.SttBaseURL == "" {
+		c.SttBaseURL = "https://api.openai.com/v1"
+	}
+	c.SttAPIKey = strings.TrimSpace(c.SttAPIKey)
+	c.SttModel = strings.TrimSpace(c.SttModel)
+	if c.SttModel == "" {
+		c.SttModel = "whisper-1"
 	}
 	if c.Examples == nil {
 		c.Examples = []model.AgentExample{}
@@ -761,6 +794,60 @@ func (s *Store) UpdateDownlinkStatus(origID, platform, status, errMsg string) {
 		summary = fmt.Sprintf("下行消息发送失败：%s（%s）", origID, errMsg)
 	}
 	s.addEventLocked(lvl, "RECEIPT", platform, summary, errMsg)
+}
+
+// UpdateMessageTranscript attaches a voice-to-text transcript or vision caption onto an existing message record.
+func (s *Store) UpdateMessageTranscript(msgID, transcript string) {
+	id := strings.TrimSpace(msgID)
+	text := strings.TrimSpace(transcript)
+	if id == "" || text == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		if s.messages[i].ID == id {
+			s.messages[i].Transcript = text
+			s.dirVersion++
+			break
+		}
+	}
+}
+
+// GetGroupMemberName looks up a group member's public nickname from synced group rosters.
+func (s *Store) GetGroupMemberName(platform string, thirdAccountID int, gid, memberID string) string {
+	mid := strings.TrimSpace(memberID)
+	if mid == "" {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	key := fmt.Sprintf("%s|%d|%s", platform, thirdAccountID, gid)
+	if g, ok := s.groups[key]; ok && g != nil {
+		for _, m := range g.Members {
+			if strings.EqualFold(strings.TrimSpace(strFromMap(m, "user_id")), mid) ||
+				strings.EqualFold(strings.TrimSpace(strFromMap(m, "external_id")), mid) {
+				if v := FirstNonEmpty(strFromMap(m, "group_nickname"), strFromMap(m, "name"), strFromMap(m, "display_name")); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	ck := fmt.Sprintf("%s|%d|%s", platform, thirdAccountID, mid)
+	if c, ok := s.contacts[ck]; ok && c != nil {
+		return FirstNonEmpty(c.Name, c.RemarkName)
+	}
+	return ""
+}
+
+func strFromMap(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	if v, ok := m[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
 }
 
 // ListConversationMessages returns recent messages (chronological oldest -> newest) for a given conversation.

@@ -66,14 +66,32 @@ namespace Client.Dialogs
         {
             AppServices.Settings.ThemeChanged += Settings_ThemeChanged;
 
-            // Load general operator name, friend auto-accept toggle & built-in virtual sound card status
+            // Load general operator name, friend auto-accept rules, standalone window pool & built-in virtual sound card status
             _isLoadingGeneralUi = true;
             try
             {
-                LocalOperatorNameBox.Text = AppServices.Settings.Current.LocalOperatorName;
-                AutoAcceptFriendToggle.IsOn = AppServices.Settings.Current.AutoAcceptFriendEnabled;
-                ShowOcrOverlayToggle.IsOn = AppServices.Settings.Current.RpaShowOcrOverlay;
-                ShowClickOverlayToggle.IsOn = AppServices.Settings.Current.RpaShowClickOverlay;
+                var cfg = AppServices.Settings.Current;
+                LocalOperatorNameBox.Text = cfg.LocalOperatorName;
+
+                AutoAcceptFriendToggle.IsOn = cfg.AutoAcceptFriendEnabled;
+                AutoAcceptCountPillText.Text = $"累计通过 {cfg.AutoAcceptTotalAcceptedCount} 人";
+                AutoAcceptRemarkPrefixBox.Text = cfg.AutoAcceptRemarkPrefix ?? string.Empty;
+                AutoAcceptKeywordFilterBox.Text = cfg.AutoAcceptKeywordFilter ?? string.Empty;
+                AutoAcceptOnlyWhenIdleCheck.IsChecked = cfg.AutoAcceptOnlyWhenIdle;
+                AutoAcceptChatOnlyPermissionCheck.IsChecked = cfg.AutoAcceptChatOnlyPermission;
+                AutoAcceptReturnToChatTabCheck.IsChecked = cfg.AutoAcceptReturnToChatTab;
+                AutoAcceptIncludeExpiredCheck.IsChecked = cfg.AutoAcceptIncludeExpired;
+                SelectComboByTag(AutoAcceptTriggerModeCombo, cfg.AutoAcceptTriggerMode ?? "smart");
+                UpdateAutoAcceptConfigPanelVisual(cfg.AutoAcceptFriendEnabled);
+
+                AutoPopoutChatsToggle.IsOn = cfg.RpaAutoPopoutActiveChats;
+                MaxPopoutWindowsBox.Value = cfg.RpaMaxPopoutWindows;
+                MaxPopoutWindowsBox.IsEnabled = cfg.RpaAutoPopoutActiveChats;
+                HumanIdleGuardToggle.IsOn = cfg.RpaHumanIdleGuardMs > 0;
+                RefreshPopoutPoolStatusPill();
+
+                ShowOcrOverlayToggle.IsOn = cfg.RpaShowOcrOverlay;
+                ShowClickOverlayToggle.IsOn = cfg.RpaShowClickOverlay;
             }
             finally
             {
@@ -128,11 +146,118 @@ namespace Client.Dialogs
             AppServices.Logs.Success("SYS", $"已更新本地工作台昵称为「{name}」。");
         }
 
+        private static void SelectComboByTag(ComboBox combo, string tag)
+        {
+            for (int i = 0; i < combo.Items.Count; i++)
+            {
+                if (combo.Items[i] is ComboBoxItem item &&
+                    string.Equals(item.Tag as string, tag, StringComparison.OrdinalIgnoreCase))
+                {
+                    combo.SelectedIndex = i;
+                    return;
+                }
+            }
+            if (combo.Items.Count > 0) combo.SelectedIndex = 0;
+        }
+
+        private void UpdateAutoAcceptConfigPanelVisual(bool enabled)
+        {
+            AutoAcceptConfigPanel.Opacity = enabled ? 1.0 : 0.56;
+        }
+
+        private void RefreshPopoutPoolStatusPill()
+        {
+            var (total, wx, wc) = StandaloneChatWindowPool.GetLiveAutoOpenedCounts();
+            PopoutPoolCountPillText.Text = total > 0
+                ? $"自动托管 {total} 个（个微 {wx} · 企微 {wc}）"
+                : "自动托管 0 个";
+        }
+
         private void AutoAcceptFriendToggle_Toggled(object sender, RoutedEventArgs e)
         {
             if (_isLoadingGeneralUi) return;
             bool enabled = AutoAcceptFriendToggle.IsOn;
+            UpdateAutoAcceptConfigPanelVisual(enabled);
             AppServices.FriendAutoAccept.ConfigureEnabled(enabled);
+        }
+
+        private void PersistAutoAcceptRules(bool logNotice)
+        {
+            var cfg = AppServices.Settings.Current;
+            string mode = ((AutoAcceptTriggerModeCombo.SelectedItem as ComboBoxItem)?.Tag as string) ?? "smart";
+            cfg.AutoAcceptTriggerMode = mode;
+            cfg.AutoAcceptRemarkPrefix = (AutoAcceptRemarkPrefixBox.Text ?? string.Empty).Trim();
+            cfg.AutoAcceptKeywordFilter = (AutoAcceptKeywordFilterBox.Text ?? string.Empty).Trim();
+            cfg.AutoAcceptOnlyWhenIdle = AutoAcceptOnlyWhenIdleCheck.IsChecked == true;
+            cfg.AutoAcceptChatOnlyPermission = AutoAcceptChatOnlyPermissionCheck.IsChecked == true;
+            cfg.AutoAcceptReturnToChatTab = AutoAcceptReturnToChatTabCheck.IsChecked == true;
+            cfg.AutoAcceptIncludeExpired = AutoAcceptIncludeExpiredCheck.IsChecked == true;
+            AppServices.Settings.Save();
+            if (logNotice)
+            {
+                AppServices.Logs.Success("FRIEND", $"已保存自动同意好友规则（模式={mode}，备注前缀=「{cfg.AutoAcceptRemarkPrefix}」，关键词=「{cfg.AutoAcceptKeywordFilter}」）。");
+            }
+        }
+
+        private void AutoAcceptRuleControl_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingGeneralUi) return;
+            PersistAutoAcceptRules(logNotice: false);
+        }
+
+        private void AutoAcceptRuleText_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingGeneralUi) return;
+            PersistAutoAcceptRules(logNotice: false);
+        }
+
+        private void SaveAutoAcceptRules_Click(object sender, RoutedEventArgs e)
+        {
+            PersistAutoAcceptRules(logNotice: true);
+        }
+
+        private void AutoPopoutChatsToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingGeneralUi) return;
+            var cfg = AppServices.Settings.Current;
+            cfg.RpaAutoPopoutActiveChats = AutoPopoutChatsToggle.IsOn;
+            MaxPopoutWindowsBox.IsEnabled = cfg.RpaAutoPopoutActiveChats;
+            AppServices.Settings.Save();
+            AppServices.Logs.Info("SYS",
+                cfg.RpaAutoPopoutActiveChats
+                    ? $"已开启独立聊天窗口自动常驻（最大 {cfg.RpaMaxPopoutWindows} 个）。"
+                    : "已关闭自动双击弹出独立窗（仍会自动 0.05ms 复用人工手动打开的独立窗）。");
+        }
+
+        private void MaxPopoutWindowsBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+        {
+            if (_isLoadingGeneralUi || double.IsNaN(args.NewValue)) return;
+            int val = Math.Clamp((int)Math.Round(args.NewValue), 0, 30);
+            if (AppServices.Settings.Current.RpaMaxPopoutWindows == val) return;
+            AppServices.Settings.Current.RpaMaxPopoutWindows = val;
+            AppServices.Settings.Save();
+            AppServices.Logs.Info("SYS", $"已更新最大常驻自动独立窗口数：{val} 个（超限将自动关闭最久未用的程序独立窗）。");
+        }
+
+        private void CloseAutoPopoutWindows_Click(object sender, RoutedEventArgs e)
+        {
+            int closed = StandaloneChatWindowPool.CloseAllAutoOpenedWindows();
+            RefreshPopoutPoolStatusPill();
+            if (closed == 0)
+            {
+                AppServices.Logs.Info("SYS", "当前没有需要清理的程序自动独立聊天窗口。");
+            }
+        }
+
+        private void HumanIdleGuardToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingGeneralUi) return;
+            AppServices.Settings.Current.RpaHumanIdleGuardMs = HumanIdleGuardToggle.IsOn ? 900 : 0;
+            AppServices.Settings.Save();
+            AppServices.Logs.Info("SYS",
+                HumanIdleGuardToggle.IsOn
+                    ? "已开启防人机抢焦点智能礼让（检测到人工操作键鼠时自动礼让最多 2.5s）。"
+                    : "已关闭防人机抢焦点礼让。");
         }
 
         private void VisualOverlayToggle_Toggled(object sender, RoutedEventArgs e)

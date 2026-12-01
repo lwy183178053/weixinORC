@@ -260,33 +260,230 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- Friend Auto-Accept OCR (Default ON, Zero-Config Toggle) -->
+                        <!-- Friend Auto-Accept OCR (Configurable Rules & Master Switch) -->
                         <Border
                             Padding="16"
                             Background="{StaticResource AppSurfaceBrush}"
                             BorderBrush="{StaticResource AppBorderBrush}"
                             BorderThickness="1"
                             CornerRadius="10">
-                            <Grid ColumnSpacing="14">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="3">
-                                    <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="自动同意微信好友申请（OCR）" />
-                                    <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="默认自动开启，后台持续监听个人微信新好友申请并自动通过，通过后自动增量同步联系人" TextWrapping="Wrap" />
+                            <StackPanel Spacing="12">
+                                <Grid ColumnSpacing="14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="3">
+                                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="自动同意微信好友申请（OCR）" />
+                                            <Border Padding="7,1.5" Background="{StaticResource InfoBgBrush}" CornerRadius="8">
+                                                <TextBlock x:Name="AutoAcceptCountPillText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource InfoTextBrush}" Text="累计通过 0 人" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="后台自动监听个人微信新好友申请并按规则通过，通过后自动增量同步联系人" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <ToggleSwitch
+                                        x:Name="AutoAcceptFriendToggle"
+                                        Grid.Column="1"
+                                        MinWidth="0"
+                                        Padding="0"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center"
+                                        OffContent="已关闭"
+                                        OnContent="已开启"
+                                        Toggled="AutoAcceptFriendToggle_Toggled" />
+                                </Grid>
+
+                                <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                <StackPanel x:Name="AutoAcceptConfigPanel" Spacing="10">
+                                    <Grid ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Spacing="4">
+                                            <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="触发模式" />
+                                            <ComboBox
+                                                x:Name="AutoAcceptTriggerModeCombo"
+                                                HorizontalAlignment="Stretch"
+                                                SelectionChanged="AutoAcceptRuleControl_Changed">
+                                                <ComboBoxItem Content="智能监听（新申请触发，推荐）" Tag="smart" />
+                                                <ComboBoxItem Content="每 30 秒定时巡检" Tag="interval_30" />
+                                                <ComboBoxItem Content="每 60 秒定时巡检" Tag="interval_60" />
+                                                <ComboBoxItem Content="每 2 分钟定时巡检" Tag="interval_120" />
+                                            </ComboBox>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1" Spacing="4">
+                                            <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="自动备注前缀" />
+                                            <TextBox
+                                                x:Name="AutoAcceptRemarkPrefixBox"
+                                                Height="32"
+                                                LostFocus="AutoAcceptRuleText_LostFocus"
+                                                PlaceholderText="留空不改备注，如：AI客户-"
+                                                Style="{StaticResource SoftTextBoxStyle}" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Spacing="4">
+                                            <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="验证语关键词过滤（留空全部通过，多词用逗号分隔）" />
+                                            <TextBox
+                                                x:Name="AutoAcceptKeywordFilterBox"
+                                                Height="32"
+                                                LostFocus="AutoAcceptRuleText_LostFocus"
+                                                PlaceholderText="例如：咨询,报名,课程"
+                                                Style="{StaticResource SoftTextBoxStyle}" />
+                                        </StackPanel>
+                                        <Button
+                                            Grid.Column="1"
+                                            Height="32"
+                                            Padding="12,0"
+                                            VerticalAlignment="Bottom"
+                                            Click="SaveAutoAcceptRules_Click"
+                                            Content="保存规则"
+                                            FontSize="12"
+                                            Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                    </Grid>
+
+                                    <Grid ColumnSpacing="12" RowSpacing="4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <CheckBox
+                                            x:Name="AutoAcceptOnlyWhenIdleCheck"
+                                            Grid.Row="0"
+                                            Grid.Column="0"
+                                            Click="AutoAcceptRuleControl_Changed"
+                                            Content="仅在键鼠空闲时自动通过"
+                                            FontSize="12" />
+                                        <CheckBox
+                                            x:Name="AutoAcceptChatOnlyPermissionCheck"
+                                            Grid.Row="0"
+                                            Grid.Column="1"
+                                            Click="AutoAcceptRuleControl_Changed"
+                                            Content="默认设为「仅聊天」权限"
+                                            FontSize="12" />
+                                        <CheckBox
+                                            x:Name="AutoAcceptReturnToChatTabCheck"
+                                            Grid.Row="1"
+                                            Grid.Column="0"
+                                            Click="AutoAcceptRuleControl_Changed"
+                                            Content="通过后自动切回「聊天」界面"
+                                            FontSize="12" />
+                                        <CheckBox
+                                            x:Name="AutoAcceptIncludeExpiredCheck"
+                                            Grid.Row="1"
+                                            Grid.Column="1"
+                                            Click="AutoAcceptRuleControl_Changed"
+                                            Content="包含已过期申请（尝试加回）"
+                                            FontSize="12" />
+                                    </Grid>
                                 </StackPanel>
-                                <ToggleSwitch
-                                    x:Name="AutoAcceptFriendToggle"
-                                    Grid.Column="1"
-                                    MinWidth="0"
-                                    Padding="0"
-                                    HorizontalAlignment="Right"
-                                    VerticalAlignment="Center"
-                                    OffContent="已关闭"
-                                    OnContent="已开启"
-                                    Toggled="AutoAcceptFriendToggle_Toggled" />
-                            </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Standalone Pop-Out Chat Window Pool & Human-Idle Guard (WeChat & WeCom) -->
+                        <Border
+                            Padding="16"
+                            Background="{StaticResource AppSurfaceBrush}"
+                            BorderBrush="{StaticResource AppBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10">
+                            <StackPanel Spacing="12">
+                                <Grid ColumnSpacing="14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="3">
+                                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="独立聊天窗口极速直发（微信 / 企微）" />
+                                            <Border Padding="7,1.5" Background="{StaticResource SuccessBgBrush}" CornerRadius="8">
+                                                <TextBlock x:Name="PopoutPoolCountPillText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SuccessTextBrush}" Text="自动托管 0 个" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="优先实时枚举已打开的独立聊天窗 0.05ms 零 OCR 直发；开启自动弹窗后，切入活跃会话时自动双击弹出独立窗并常驻，超限时自动关闭最久未用的程序窗口（绝不关闭人工手动打开的窗口）" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <ToggleSwitch
+                                        x:Name="AutoPopoutChatsToggle"
+                                        Grid.Column="1"
+                                        MinWidth="0"
+                                        Padding="0"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center"
+                                        OffContent="已关闭"
+                                        OnContent="已开启"
+                                        Toggled="AutoPopoutChatsToggle_Toggled" />
+                                </Grid>
+
+                                <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="1">
+                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="最大常驻自动独立窗口数" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="范围 0~30，默认 15（个微与企微分别计数；超限自动关闭最久未用窗口）" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <NumberBox
+                                        x:Name="MaxPopoutWindowsBox"
+                                        Grid.Column="1"
+                                        Width="112"
+                                        VerticalAlignment="Center"
+                                        LargeChange="5"
+                                        Maximum="30"
+                                        Minimum="0"
+                                        SmallChange="1"
+                                        SpinButtonPlacementMode="Inline"
+                                        ValueChanged="MaxPopoutWindowsBox_ValueChanged" />
+                                    <Button
+                                        x:Name="CloseAutoPopoutBtn"
+                                        Grid.Column="2"
+                                        Height="32"
+                                        Padding="10,0"
+                                        VerticalAlignment="Center"
+                                        Click="CloseAutoPopoutWindows_Click"
+                                        Content="清理自动窗"
+                                        FontSize="12"
+                                        Style="{StaticResource SecondaryOutlineButtonStyle}" />
+                                </Grid>
+
+                                <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
+
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="1">
+                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="防人机抢焦点智能礼让" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="自动回复/下行发送前检测人工键鼠活动，操作中自动礼让最多 2.5 秒再发送" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <ToggleSwitch
+                                        x:Name="HumanIdleGuardToggle"
+                                        Grid.Column="1"
+                                        MinWidth="0"
+                                        Padding="0"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center"
+                                        OffContent="关闭"
+                                        OnContent="开启"
+                                        Toggled="HumanIdleGuardToggle_Toggled" />
+                                </Grid>
+                            </StackPanel>
                         </Border>
 
                         <!-- Desktop Visual OCR HUD & Click Overlay -->

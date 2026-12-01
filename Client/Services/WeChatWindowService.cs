@@ -33,16 +33,23 @@ namespace Client.Services
 
         private static readonly HashSet<string> StandaloneExcludedTitles = new(StringComparer.OrdinalIgnoreCase)
         {
-            "微信", "WeChat", "Weixin", "企业微信",
+            "微信", "WeChat", "Weixin", "企业微信", "WeCom", "WXWork",
             "设置", "朋友圈", "视频号", "搜一搜", "看一看", "小程序",
-            "通讯录管理", "聊天记录", "图片查看", "图片和视频", "文件预览",
-            "语音通话", "视频通话", "登录", "安全验证", "微信更新", "收藏", "笔记"
+            "通讯录管理", "通讯录", "聊天记录", "图片查看", "图片和视频", "文件预览",
+            "语音通话", "视频通话", "登录", "安全验证", "微信更新", "收藏", "笔记",
+            "文档", "微盘", "邮件", "日程", "会议", "工作台", "审批", "打卡", "汇报", "企业微信-文档"
         };
+
+        private static readonly string[] StandaloneExcludedTitleSubstrings =
+        [
+            "登录", "安全验证", "通讯录管理", "企业微信-文档", "微盘", "视频会议", "语音通话", "视频通话"
+        ];
 
         private static readonly string[] StandaloneExcludedClassKeywords =
         [
             "ImagePreview", "ContactManage", "Setting", "SnsWnd", "Chrome_WidgetWin",
-            "Tray", "Menu", "Toast", "Notify", "Tooltip", "Shadow", "Splash", "Update", "Voip"
+            "Tray", "Menu", "Toast", "Notify", "Tooltip", "Shadow", "Splash", "Update", "Voip",
+            "Doc", "Mail", "Calendar", "Meeting", "Browser"
         ];
 
         public sealed record StandaloneChatWindowMatch(
@@ -54,32 +61,48 @@ namespace Client.Services
             bool IsForeground,
             double Score);
 
+        internal static bool IsGenericChatWindowTitle(ImPlatform platform, string? title)
+        {
+            _ = platform;
+            string t = (title ?? string.Empty).Trim();
+            return string.IsNullOrEmpty(t) || StandaloneExcludedTitles.Contains(t);
+        }
+
         /// <summary>
-        /// Enumerates open personal WeChat standalone pop-out chat windows (e.g. WeChat 4.x mmui::ChatSingleWindow
-        /// or WeChat 3.x ChatWnd) in ~0.05ms via pure Win32 EnumWindows + GetWindowText (0 OCR!).
+        /// Lists all currently visible non-main, non-login, non-tool top-level secondary windows for either
+        /// Personal WeChat (<c>Weixin</c>/<c>WeChat</c>) or Enterprise WeCom (<c>WXWork</c>), used to discover
+        /// both manually popped-out chat windows and brand-new windows spawned by double-clicking a chat row.
         /// </summary>
-        public List<StandaloneChatWindowMatch> ListStandaloneWeChatChatWindows()
+        public List<StandaloneChatWindowMatch> ListVisibleSecondaryWindows(ImPlatform platform, nint excludeMainHwnd = 0)
         {
             var matches = new List<StandaloneChatWindowMatch>();
             var processCache = new Dictionary<int, string>();
-            var weixinChildPids = Win32WindowHelper.GetChildSubprocessPidsByExeName("Weixin.exe");
+            bool isWeCom = platform == ImPlatform.WeCom;
+            var childPids = isWeCom
+                ? new HashSet<int>() // Multi-corp WXWork uses --switch-account child processes that can own real chat windows
+                : Win32WindowHelper.GetChildSubprocessPidsByExeName("Weixin.exe");
             int currentPid = Environment.ProcessId;
             nint fgHwnd = Win32WindowHelper.GetForegroundWindow();
 
             Win32WindowHelper.EnumWindows((hWnd, lParam) =>
             {
+                if (hWnd == excludeMainHwnd) return true;
                 if (!Win32WindowHelper.IsWindowVisible(hWnd)) return true;
 
                 _ = Win32WindowHelper.GetWindowThreadProcessId(hWnd, out uint rawPid);
                 int pid = unchecked((int)rawPid);
-                if (pid <= 0 || pid == currentPid || weixinChildPids.Contains(pid)) return true;
+                if (pid <= 0 || pid == currentPid || childPids.Contains(pid)) return true;
 
                 if (!processCache.TryGetValue(pid, out string? procName))
                 {
                     procName = TryGetProcessName(pid);
                     processCache[pid] = procName;
                 }
-                if (string.IsNullOrEmpty(procName) || !PersonalWeChatProcesses.Contains(procName)) return true;
+                if (string.IsNullOrEmpty(procName)) return true;
+                bool procMatch = isWeCom
+                    ? EnterpriseWeChatProcesses.Contains(procName)
+                    : PersonalWeChatProcesses.Contains(procName);
+                if (!procMatch) return true;
 
                 string cls = Win32WindowHelper.GetWindowClassName(hWnd);
                 if (KnownMainClasses.Contains(cls) || KnownLoginClasses.Contains(cls)) return true;
@@ -90,10 +113,19 @@ namespace Client.Services
                 }
 
                 string title = Win32WindowHelper.GetWindowTitleText(hWnd).Trim();
-                if (string.IsNullOrWhiteSpace(title) || StandaloneExcludedTitles.Contains(title)) return true;
-                if (title.Contains("登录", StringComparison.Ordinal) ||
-                    title.Contains("安全验证", StringComparison.Ordinal) ||
-                    title.Contains("通讯录管理", StringComparison.Ordinal))
+                foreach (string badSub in StandaloneExcludedTitleSubstrings)
+                {
+                    if (title.Contains(badSub, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                if (title.Equals("设置", StringComparison.Ordinal) ||
+                    title.Equals("朋友圈", StringComparison.Ordinal) ||
+                    title.Equals("视频号", StringComparison.Ordinal) ||
+                    title.Equals("小程序", StringComparison.Ordinal) ||
+                    title.Equals("工作台", StringComparison.Ordinal) ||
+                    title.Equals("文档", StringComparison.Ordinal) ||
+                    title.Equals("邮件", StringComparison.Ordinal) ||
+                    title.Equals("日程", StringComparison.Ordinal) ||
+                    title.Equals("会议", StringComparison.Ordinal))
                 {
                     return true;
                 }
@@ -121,6 +153,15 @@ namespace Client.Services
 
             return matches;
         }
+
+        /// <summary>
+        /// Enumerates open standalone pop-out chat windows with non-generic Win32 titles in ~0.05ms
+        /// via pure Win32 EnumWindows + GetWindowText (works for both WeChat &amp; WeCom).
+        /// </summary>
+        public List<StandaloneChatWindowMatch> ListStandaloneChatWindows(ImPlatform platform) =>
+            ListVisibleSecondaryWindows(platform)
+                .Where(w => !IsGenericChatWindowTitle(platform, w.Title))
+                .ToList();
 
         internal static bool MatchesStandaloneChatTitle(
             string expectedTitle,
@@ -158,10 +199,11 @@ namespace Client.Services
         }
 
         /// <summary>
-        /// Finds an open personal WeChat standalone pop-out chat window whose exact Win32 title strictly matches
+        /// Finds an open standalone pop-out chat window whose exact Win32 title strictly matches
         /// <paramref name="expectedTitle"/> (~0.05ms, zero OCR, zero search). Enforces group/private polarity guards.
         /// </summary>
-        public StandaloneChatWindowMatch? FindStandaloneWeChatChatWindow(
+        public StandaloneChatWindowMatch? FindStandaloneChatWindow(
+            ImPlatform platform,
             string expectedTitle,
             bool isGroup,
             bool hasCollidingPrivateFriend = false)
@@ -170,7 +212,7 @@ namespace Client.Services
             if (string.IsNullOrWhiteSpace(cleanExpected)) return null;
 
             StandaloneChatWindowMatch? best = null;
-            foreach (var w in ListStandaloneWeChatChatWindows())
+            foreach (var w in ListStandaloneChatWindows(platform))
             {
                 if (!MatchesStandaloneChatTitle(cleanExpected, w.Title, isGroup, hasCollidingPrivateFriend, out double score))
                 {

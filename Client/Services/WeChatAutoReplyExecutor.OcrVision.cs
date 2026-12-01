@@ -1307,24 +1307,6 @@ namespace Client.Services
                     Bottom = Math.Min(visRect.Bottom, visRect.Top + hdrH)
                 };
 
-                async Task<WeChatWindowService.StandaloneChatWindowMatch?> WaitForPoppedStandaloneAsync()
-                {
-                    bool hasCollision = HasCollidingPrivateFriend(targetGroupName, isGroup);
-                    int waited = 0;
-                    int maxPopWait = 360 + slowPad / 2;
-                    while (waited < maxPopWait && !ct.IsCancellationRequested)
-                    {
-                        await Task.Delay(45, ct);
-                        waited += 45;
-                        var popped = AppServices.WeChatWindows.FindStandaloneWeChatChatWindow(targetGroupName, isGroup, hasCollision);
-                        if (popped is not null)
-                        {
-                            return popped;
-                        }
-                    }
-                    return null;
-                }
-
                 int totalPasses = Math.Clamp(maxPasses, 1, 2);
                 for (int pass = 0; pass < totalPasses; pass++)
                 {
@@ -1382,11 +1364,18 @@ namespace Client.Services
 
                         if (tryAutoPopout)
                         {
+                            var beforeHwnds = StandaloneChatWindowPool.SnapshotSecondaryHwnds(ImPlatform.WeChat, excludeMainHwnd: hwnd);
                             Win32WindowHelper.DoubleClickAt(cx, cy, hwnd, $"双击弹出独立窗「{targetGroupName}」", skipReactivate: true);
-                            var popped = await WaitForPoppedStandaloneAsync();
+                            var popped = await StandaloneChatWindowPool.WaitForNewlyPoppedWindowAsync(
+                                ImPlatform.WeChat, hwnd, beforeHwnds, targetGroupName, isGroup, maxWaitMs: 450 + slowPad / 2, ct);
                             if (popped is not null)
                             {
-                                return (true, popped.Title, popped.Hwnd);
+                                string resolvedPopTitle = WeChatWindowService.IsGenericChatWindowTitle(ImPlatform.WeChat, popped.Title)
+                                    ? targetGroupName
+                                    : popped.Title;
+                                AppServices.Logs.Info("AUTO",
+                                    $"双击弹出独立窗成功：HWND=0x{popped.Hwnd:X}, cls={popped.ClassName}, osTitle=「{popped.Title}」 -> 「{resolvedPopTitle}」");
+                                return (true, resolvedPopTitle, popped.Hwnd);
                             }
                         }
                         else

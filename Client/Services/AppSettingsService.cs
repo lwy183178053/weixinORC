@@ -44,7 +44,7 @@ namespace Client.Services
         public bool RpaShowOcrOverlay { get; set; } = true;
         public bool RpaRestoreClipboardAfterSend { get; set; } = true;
         public bool RpaAutoPopoutActiveChats { get; set; } = true;
-        public int RpaMaxPopoutWindows { get; set; } = 6;
+        public int RpaMaxPopoutWindows { get; set; } = 15;
         public int RpaHumanIdleGuardMs { get; set; } = 900;
     }
 
@@ -127,7 +127,7 @@ namespace Client.Services
             Current.AutoAcceptAutoTag ??= string.Empty;
             Current.AutoAcceptKeywordFilter ??= string.Empty;
             if (Current.AutoAcceptTotalAcceptedCount < 0) Current.AutoAcceptTotalAcceptedCount = 0;
-            Current.RpaMaxPopoutWindows = Math.Clamp(Current.RpaMaxPopoutWindows, 0, 15);
+            Current.RpaMaxPopoutWindows = Math.Clamp(Current.RpaMaxPopoutWindows, 0, 30);
             Current.RpaHumanIdleGuardMs = Math.Clamp(Current.RpaHumanIdleGuardMs, 0, 3000);
 
             // One-time upgrade so auto-sync (chat/images/avatars) & friend auto-accept OCR default ON out of the box

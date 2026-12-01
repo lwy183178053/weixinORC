@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using Client.Models;
 
@@ -70,87 +69,8 @@ namespace Client.Services
             bool HasSendButton,
             DateTimeOffset LastSentUtc);
 
-        private sealed record ManagedPopoutEntry(
-            nint Hwnd,
-            string SessionKey,
-            string Title,
-            bool OpenedByUs,
-            DateTimeOffset LastUsedUtc);
-
         private static readonly object RecentSessionLock = new();
         private static RecentActiveWeChatSession? _recentActiveSession;
-        private static readonly ConcurrentDictionary<nint, ManagedPopoutEntry> ManagedPopoutWindows = new();
-
-        internal static bool HasCollidingPrivateFriend(string targetName, bool isGroup)
-        {
-            if (!isGroup || string.IsNullOrWhiteSpace(targetName)) return false;
-            if (OcrTextMatcher.ExtractTitleCore(targetName).Length > 10) return false;
-            var reader = AppServices.WeChat4Sync.ActiveReader;
-            if (reader is null) return false;
-            foreach (var f in reader.Friends)
-            {
-                if (!string.IsNullOrWhiteSpace(f.DisplayName) &&
-                    OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetName, f.DisplayName) >= 0.85)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private static void TrackAndEnforcePopoutLru(
-            nint hwnd,
-            string sessionKey,
-            string title,
-            bool openedByUs,
-            int maxPoolSize)
-        {
-            if (hwnd == nint.Zero) return;
-            var now = DateTimeOffset.UtcNow;
-
-            // Preserve OpenedByUs=true if already opened by us; never hijack user-opened standalone windows!
-            ManagedPopoutWindows.AddOrUpdate(
-                hwnd,
-                _ => new ManagedPopoutEntry(hwnd, sessionKey, title, openedByUs, now),
-                (_, existing) => existing with
-                {
-                    SessionKey = string.IsNullOrWhiteSpace(sessionKey) ? existing.SessionKey : sessionKey,
-                    Title = string.IsNullOrWhiteSpace(title) ? existing.Title : title,
-                    OpenedByUs = existing.OpenedByUs || openedByUs,
-                    LastUsedUtc = now
-                });
-
-            // Prune closed or hidden windows from tracking table
-            foreach (var kv in ManagedPopoutWindows)
-            {
-                if (!Win32WindowHelper.IsWindow(kv.Key) || !Win32WindowHelper.IsWindowVisible(kv.Key))
-                {
-                    ManagedPopoutWindows.TryRemove(kv.Key, out _);
-                }
-            }
-
-            if (maxPoolSize <= 0) return;
-
-            var ourLiveWindows = ManagedPopoutWindows.Values
-                .Where(e => e.OpenedByUs && Win32WindowHelper.IsWindow(e.Hwnd) && Win32WindowHelper.IsWindowVisible(e.Hwnd))
-                .OrderBy(e => e.LastUsedUtc)
-                .ToList();
-
-            int excess = ourLiveWindows.Count - maxPoolSize;
-            foreach (var victim in ourLiveWindows)
-            {
-                if (excess <= 0) break;
-                if (victim.Hwnd == hwnd) continue;
-
-                if (Win32WindowHelper.PostCloseMessage(victim.Hwnd))
-                {
-                    ManagedPopoutWindows.TryRemove(victim.Hwnd, out _);
-                    excess--;
-                    AppServices.Logs.Info("AUTO",
-                        $"独立窗口池已达上限({maxPoolSize})，已优雅关闭最久未用的自动独立窗「{victim.Title}」(0x{victim.Hwnd:X})。");
-                }
-            }
-        }
 
         /// <summary>
         /// Zero-cost check (~0.05ms, no focus steal, no OCR) used by speculative pre-warm to skip work when the
@@ -165,8 +85,7 @@ namespace Client.Services
             {
                 return true;
             }
-            return AppServices.WeChatWindows.FindStandaloneWeChatChatWindow(
-                cleanTarget, isGroup, HasCollidingPrivateFriend(cleanTarget, isGroup)) is not null;
+            return StandaloneChatWindowPool.FindExisting(ImPlatform.WeChat, cleanTarget, isGroup, verifySessionKey) is not null;
         }
 
         private static async Task<PreparedGroupSession?> TryAcquireStandaloneChatWindowAsync(
@@ -176,13 +95,12 @@ namespace Client.Services
             int slowPad,
             CancellationToken ct)
         {
-            var match = AppServices.WeChatWindows.FindStandaloneWeChatChatWindow(
-                cleanTarget, isGroup, HasCollidingPrivateFriend(cleanTarget, isGroup));
-            if (match is null) return null;
+            var found = StandaloneChatWindowPool.FindExisting(ImPlatform.WeChat, cleanTarget, isGroup, verifySessionKey);
+            if (found is null) return null;
 
             return await BuildStandaloneSessionFromHwndAsync(
-                match.Hwnd, cleanTarget, match.Title, match.ClassName,
-                verifySessionKey, openedByUs: false, slowPad, ct);
+                found.Value.Hwnd, cleanTarget, found.Value.Title, found.Value.ClassName, isGroup,
+                verifySessionKey, openedByUs: found.Value.OpenedByUs, slowPad, ct);
         }
 
         private static async Task<PreparedGroupSession?> BuildStandaloneSessionFromHwndAsync(
@@ -190,6 +108,7 @@ namespace Client.Services
             string cleanTarget,
             string windowTitle,
             string className,
+            bool isGroup,
             string? verifySessionKey,
             bool openedByUs,
             int slowPad,
@@ -225,9 +144,9 @@ namespace Client.Services
                 return null;
             }
 
-            // Final 0.01ms Unicode title sanity confirmation after activation
+            // Final 0.01ms Unicode title sanity confirmation after activation (when OS provides a non-generic title)
             string liveTitle = Win32WindowHelper.GetWindowTitleText(standaloneHwnd).Trim();
-            if (!string.IsNullOrWhiteSpace(liveTitle) &&
+            if (!WeChatWindowService.IsGenericChatWindowTitle(ImPlatform.WeChat, liveTitle) &&
                 OcrTextMatcher.ComputeStrictChatTitleSimilarity(cleanTarget, liveTitle) < 0.85)
             {
                 return null;
@@ -238,15 +157,21 @@ namespace Client.Services
             var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(
                 standaloneHwnd, curRect, scale, ct, isStandalone: true);
 
-            TrackAndEnforcePopoutLru(
+            string effectiveTitle = !WeChatWindowService.IsGenericChatWindowTitle(ImPlatform.WeChat, liveTitle)
+                ? liveTitle
+                : (string.IsNullOrWhiteSpace(windowTitle) ? cleanTarget : windowTitle);
+
+            StandaloneChatWindowPool.TrackAndEnforceLru(
+                ImPlatform.WeChat,
                 standaloneHwnd,
                 (verifySessionKey ?? cleanTarget).Trim(),
-                string.IsNullOrWhiteSpace(liveTitle) ? windowTitle : liveTitle,
+                effectiveTitle,
+                isGroup,
                 openedByUs,
                 AppServices.Settings.Current.RpaMaxPopoutWindows);
 
             AppServices.Logs.Success("AUTO",
-                $"独立聊天窗口 0.05ms 零搜索直达：「{(string.IsNullOrWhiteSpace(liveTitle) ? windowTitle : liveTitle)}」(0x{standaloneHwnd:X}, {className}, {curRect.Width}x{curRect.Height})");
+                $"独立聊天窗口 0.05ms 零搜索直达：「{effectiveTitle}」(0x{standaloneHwnd:X}, {className}, osTitle=「{liveTitle}」, {curRect.Width}x{curRect.Height})");
 
             return new PreparedGroupSession
             {
@@ -254,7 +179,7 @@ namespace Client.Services
                 UsedFastPathAlreadyInGroup = true,
                 IsStandaloneWindow = true,
                 GroupName = cleanTarget,
-                DetectedHeader = string.IsNullOrWhiteSpace(liveTitle) ? windowTitle : liveTitle,
+                DetectedHeader = effectiveTitle,
                 Hwnd = standaloneHwnd,
                 WindowLeft = curRect.Left,
                 WindowTop = curRect.Top,
@@ -265,7 +190,7 @@ namespace Client.Services
                 SendX = sX,
                 SendY = sY,
                 HasSendButton = hasSend,
-                Message = $"已通过独立聊天窗口直达「{(string.IsNullOrWhiteSpace(liveTitle) ? windowTitle : liveTitle)}」。"
+                Message = $"已通过独立聊天窗口直达「{effectiveTitle}」。"
             };
         }
 
@@ -510,7 +435,7 @@ namespace Client.Services
                         {
                             var poppedSession = await BuildStandaloneSessionFromHwndAsync(
                                 poppedHwnd, cleanGroup, directHeader, Win32WindowHelper.GetWindowClassName(poppedHwnd),
-                                verifySessionKey, openedByUs: true, slowPad, ct);
+                                isGroup: true, verifySessionKey, openedByUs: true, slowPad, ct);
                             if (poppedSession is not null)
                             {
                                 sw.Stop();
@@ -656,7 +581,7 @@ namespace Client.Services
                         {
                             var poppedSession = await BuildStandaloneSessionFromHwndAsync(
                                 listPoppedHwnd, cleanGroup, listHeader, Win32WindowHelper.GetWindowClassName(listPoppedHwnd),
-                                verifySessionKey, openedByUs: true, slowPad, ct);
+                                isGroup: true, verifySessionKey, openedByUs: true, slowPad, ct);
                             if (poppedSession is not null)
                             {
                                 sw.Stop();
@@ -846,7 +771,7 @@ namespace Client.Services
                             if (preparedSession.IsStandaloneWindow)
                             {
                                 string liveStandTitle = Win32WindowHelper.GetWindowTitleText(preparedSession.Hwnd).Trim();
-                                stillTarget = !string.IsNullOrWhiteSpace(liveStandTitle) &&
+                                stillTarget = WeChatWindowService.IsGenericChatWindowTitle(ImPlatform.WeChat, liveStandTitle) ||
                                               OcrTextMatcher.ComputeStrictChatTitleSimilarity(cleanTarget, liveStandTitle) >= 0.85;
                             }
                             else
@@ -981,7 +906,7 @@ namespace Client.Services
                 double textEffScale = winScale;
 
                 // Step A: Files / images / videos via CF_HDROP paste (pixel-change settle + single send trigger)
-                double inputLeftFraction = session.IsStandaloneWindow ? 0.06 : 0.30;
+                double inputLeftFraction = session.IsStandaloneWindow ? 0.03 : 0.30;
                 if (validFiles.Count > 0)
                 {
                     var mediaVisRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
@@ -1464,7 +1389,7 @@ namespace Client.Services
                         {
                             var poppedSession = await BuildStandaloneSessionFromHwndAsync(
                                 poppedHwnd, cleanTitle, directHeader, Win32WindowHelper.GetWindowClassName(poppedHwnd),
-                                verifySessionKey, openedByUs: true, slowPad, ct);
+                                isGroup: false, verifySessionKey, openedByUs: true, slowPad, ct);
                             if (poppedSession is not null)
                             {
                                 var pRect = new Win32WindowHelper.RECT
@@ -1584,7 +1509,7 @@ namespace Client.Services
                     {
                         var poppedSession = await BuildStandaloneSessionFromHwndAsync(
                             listPoppedHwnd, cleanTitle, listHeader, Win32WindowHelper.GetWindowClassName(listPoppedHwnd),
-                            verifySessionKey, openedByUs: true, slowPad, ct);
+                            isGroup: false, verifySessionKey, openedByUs: true, slowPad, ct);
                         if (poppedSession is not null)
                         {
                             var pRect = new Win32WindowHelper.RECT
@@ -1740,7 +1665,7 @@ namespace Client.Services
                 return OcrRpaHelper.IsWeChatSendButtonActiveGreen(session.SendX, session.SendY);
             }
             return OcrRpaHelper.HasVisibleInkInInputBox(
-                visRect, session.InputY, effScale, leftFraction: session.IsStandaloneWindow ? 0.06 : 0.30);
+                visRect, session.InputY, effScale, leftFraction: session.IsStandaloneWindow ? 0.03 : 0.30);
         }
 
         private static void TriggerWeChatSendAction(PreparedGroupSession session, string label)

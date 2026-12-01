@@ -516,9 +516,22 @@ namespace Client.Services
                     return Fail($"发送前检测到微信窗口已关闭或隐藏（目标=「{cleanTarget}」），已中止发送。", sw);
                 }
 
+                // Capture pre-send local DB watermark & FSW change generation BEFORE sending so post-send confirmation
+                // strictly verifies a brand-new outgoing row (zero false positives from earlier identical messages!).
+                bool needWalVerify = autoSend && verifyWal && !string.IsNullOrWhiteSpace(verifySessionKey);
+                WeChat4Db.WeChat4Reader.WeChat4DeliveryWatermark preSendWatermark = default;
+                long preSendDbGen = AppServices.WeChat4Sync.CurrentMessageDbChangeGen;
+                if (needWalVerify)
+                {
+                    (preSendWatermark, preSendDbGen) = await AppServices.WeChat4Sync.CaptureDeliveryWatermarkAsync(verifySessionKey!, ct);
+                }
+
                 DateTimeOffset sentWindowStartUtc = DateTimeOffset.UtcNow;
                 var deliveredNotes = new List<string>(4);
                 bool usedNativeVoice = false;
+                byte[]? prePasteCleanInputStrip = null;
+                Win32WindowHelper.RECT textVisRect = default;
+                double textEffScale = winScale;
 
                 // Step A: Files / images / videos via CF_HDROP paste
                 if (validFiles.Count > 0)
@@ -560,17 +573,45 @@ namespace Client.Services
                 // so the full message pastes atomically in one Ctrl+V with zero @-popup interference)
                 if (!string.IsNullOrWhiteSpace(cleanReply))
                 {
-                    var visRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
-                    double effScale = Math.Max(winScale, Math.Min(visRect.Width / 1040.0, visRect.Height / 720.0));
+                    textVisRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
+                    textEffScale = Math.Max(winScale, Math.Min(textVisRect.Width / 1040.0, textVisRect.Height / 720.0));
                     _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
 
                     Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "点击微信消息输入框", skipReactivate: true);
-                    await Task.Delay(130 + slowPad, ct);
+                    await Task.Delay(110 + slowPad, ct);
                     if (CheckEscAborted(out escRes, sw)) return escRes;
 
-                    // Snapshot input box pixels right before pasting (<5ms) starting from the left edge of the right-pane
+                    // Pre-paste leftover guard: if unsent text is ALREADY sitting in this chat's input box
+                    // (e.g. from an earlier stalled send), click Send ONCE to flush it cleanly before pasting the new text!
+                    if (autoSend && IsWeChatInputNonEmpty(textVisRect, session, textEffScale))
+                    {
+                        AppServices.Logs.Warn("AUTO", $"检测到「{cleanTarget}」微信输入框已有残留未发文字，先补点一次发送清空后再粘贴本次消息...");
+                        TriggerWeChatSendAction(session, "清空残留文字点击微信发送");
+
+                        var flushSw = Stopwatch.StartNew();
+                        int flushMaxMs = 320 + slowPad;
+                        while (flushSw.ElapsedMilliseconds < flushMaxMs)
+                        {
+                            await Task.Delay(35, ct);
+                            if (CheckEscAborted(out escRes, sw)) return escRes;
+                            if (!IsWeChatInputNonEmpty(textVisRect, session, textEffScale)) break;
+                        }
+
+                        await Task.Delay(110, ct);
+                        Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "清空残留后重聚微信输入框", skipReactivate: true);
+                        await Task.Delay(80 + slowPad, ct);
+
+                        // Refresh pre-send DB watermark after flushing leftover text so the flushed draft can never be mistaken for the new reply!
+                        if (needWalVerify)
+                        {
+                            (preSendWatermark, preSendDbGen) = await AppServices.WeChat4Sync.CaptureDeliveryWatermarkAsync(verifySessionKey!, ct);
+                        }
+                        sentWindowStartUtc = DateTimeOffset.UtcNow;
+                    }
+
+                    // Snapshot clean empty input box pixels right before pasting (<5ms) starting from the left edge of the right-pane
                     // composer (~30% width) so even short replies like "@Apple 好的" trigger pixel-diff cleanly
-                    byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(visRect, session.InputY, effScale, leftFraction: 0.30);
+                    prePasteCleanInputStrip = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, session.InputY, textEffScale, leftFraction: 0.30);
 
                     clipScope.MarkTouched();
                     await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 45, ct);
@@ -578,35 +619,34 @@ namespace Client.Services
                     // Dynamic paste guard: polls every 35ms until text visibly renders in the input box (typically 45~80ms
                     // instead of blind 280ms sleep); if unchanged after 320ms, refocuses and retries pasting once!
                     bool pasteRendered = await OcrRpaHelper.WaitForInputStripChangeAsync(
-                        visRect, session.InputY, effScale, beforeInputPixels,
+                        textVisRect, session.InputY, textEffScale, prePasteCleanInputStrip,
                         leftFraction: 0.30, minDiffPixels: 10, maxWaitMs: 320 + slowPad, ct: ct);
                     if (!pasteRendered)
                     {
                         AppServices.Logs.Warn("AUTO", "首次粘贴后检测到微信输入框画面无变化，重新聚焦输入框并重试粘贴...");
                         _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
-                        int retryX = visRect.Left + (int)Math.Round(visRect.Width * 0.52);
-                        int retryY = visRect.Top + (int)Math.Round(visRect.Height * 0.895);
+                        int retryX = textVisRect.Left + (int)Math.Round(textVisRect.Width * 0.52);
+                        int retryY = textVisRect.Top + (int)Math.Round(textVisRect.Height * 0.895);
                         Win32WindowHelper.LeftClickAt(retryX, retryY, session.Hwnd, "重试聚焦微信输入框", skipReactivate: true);
                         await Task.Delay(180 + slowPad, ct);
-                        byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(visRect, retryY, effScale, leftFraction: 0.30);
+                        byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, retryY, textEffScale, leftFraction: 0.30);
+                        prePasteCleanInputStrip = retryBefore ?? prePasteCleanInputStrip;
                         await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 50, ct);
                         _ = await OcrRpaHelper.WaitForInputStripChangeAsync(
-                            visRect, retryY, effScale, retryBefore,
+                            textVisRect, retryY, textEffScale, retryBefore,
                             leftFraction: 0.30, minDiffPixels: 10, maxWaitMs: 340 + slowPad, ct: ct);
                     }
 
                     if (autoSend)
                     {
                         if (CheckEscAborted(out escRes, sw)) return escRes;
-                        if (session.HasSendButton)
+                        preSendDbGen = AppServices.WeChat4Sync.CurrentMessageDbChangeGen;
+                        sentWindowStartUtc = DateTimeOffset.UtcNow;
+                        TriggerWeChatSendAction(session, "点击微信发送按钮");
+                        if (!needWalVerify)
                         {
-                            Win32WindowHelper.LeftClickAt(session.SendX, session.SendY, session.Hwnd, "点击微信发送按钮", skipReactivate: true);
+                            await Task.Delay(160 + slowPad, ct);
                         }
-                        else
-                        {
-                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                        }
-                        await Task.Delay(200 + slowPad, ct);
                         deliveredNotes.Add("文本已发送");
                     }
                     else
@@ -643,10 +683,12 @@ namespace Client.Services
                     }
                 }
 
-                // Step D: Post-send WAL verification (supports text AND standalone image/voice/video/file!)
+                // Step D: Unified event-driven local DB/WAL confirmation gate (wakes immediately on FileSystemWatcher
+                // message_*.db-wal write, retries Send ONCE if unsent text is still sitting in input box, and rejects
+                // fake "sent" receipts if the message never persists into local chat history!).
                 bool walConfirmed = false;
                 string walNote = string.Empty;
-                if (autoSend && verifyWal && !string.IsNullOrWhiteSpace(verifySessionKey))
+                if (needWalVerify)
                 {
                     int expectedMediaBaseType = 0;
                     if (string.IsNullOrWhiteSpace(cleanReply))
@@ -672,10 +714,64 @@ namespace Client.Services
 
                     if (!string.IsNullOrWhiteSpace(cleanReply) || expectedMediaBaseType != 0)
                     {
-                        var (okWal, detailWal) = await AppServices.WeChat4Sync.VerifyOutgoingMessageDeliveredAsync(
-                            verifySessionKey, cleanReply, expectedMediaBaseType, sentWindowStartUtc, ct);
+                        Func<Task<bool>>? tryResendIfStuckAsync = null;
+                        if (!string.IsNullOrWhiteSpace(cleanReply))
+                        {
+                            tryResendIfStuckAsync = async () =>
+                            {
+                                if (session.Hwnd == nint.Zero || !Win32WindowHelper.IsWindow(session.Hwnd) || !Win32WindowHelper.IsWindowVisible(session.Hwnd))
+                                {
+                                    return false;
+                                }
+                                bool stillHasUnsent = IsWeChatInputNonEmpty(textVisRect, session, textEffScale);
+                                if (!stillHasUnsent && prePasteCleanInputStrip is not null)
+                                {
+                                    byte[]? curStrip = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, session.InputY, textEffScale, leftFraction: 0.30);
+                                    if (curStrip is not null &&
+                                        OcrRpaHelper.CountDifferingPixels(prePasteCleanInputStrip, curStrip, threshold: 36, stopAt: 12) >= 12)
+                                    {
+                                        stillHasUnsent = true;
+                                    }
+                                }
+                                if (!stillHasUnsent) return false;
+
+                                AppServices.Logs.Warn("AUTO", $"首次发送后未检测到「{cleanTarget}」本地 DB 落库且输入框仍有未发文字，自动补点一次发送...");
+                                _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
+                                await Task.Delay(50, ct);
+                                TriggerWeChatSendAction(session, "未落库补点微信发送按钮");
+                                return true;
+                            };
+                        }
+
+                        var (okWal, _, detailWal) = await AppServices.WeChat4Sync.VerifyOutgoingMessageDeliveredAsync(
+                            verifySessionKey!,
+                            cleanReply,
+                            expectedMediaBaseType,
+                            sentWindowStartUtc,
+                            watermark: preSendWatermark,
+                            initialDbChangeGen: preSendDbGen,
+                            tryResendIfStuckAsync: tryResendIfStuckAsync,
+                            maxWaitMs: 5000 + slowPad * 4,
+                            ct: ct);
                         walConfirmed = okWal;
                         if (!string.IsNullOrWhiteSpace(detailWal)) walNote = " " + detailWal;
+
+                        if (!walConfirmed)
+                        {
+                            sw.Stop();
+                            AppServices.Logs.Warn("AUTO",
+                                $"微信发送未通过本地聊天记录确权（目标=「{cleanTarget}」，耗时 {sw.ElapsedMilliseconds} ms）：{detailWal}");
+                            return new AutoReplyAutomationResult
+                            {
+                                Success = false,
+                                WasSent = false,
+                                VerifiedWal = false,
+                                UsedNativeVoiceBubble = usedNativeVoice,
+                                Message = $"向「{cleanTarget}」发送未确权：{detailWal}",
+                                ElapsedMs = sw.ElapsedMilliseconds,
+                                Session = isGroup ? session : null
+                            };
+                        }
                     }
                 }
 
@@ -694,7 +790,7 @@ namespace Client.Services
                     };
                 }
 
-                AppServices.Logs.Success("AUTO", $"微信发送完成：目标=「{cleanTarget}」，{summary}，耗时 {sw.ElapsedMilliseconds} ms，WAL={(walConfirmed ? "已确权" : "已触发")}。");
+                AppServices.Logs.Success("AUTO", $"微信发送完成：目标=「{cleanTarget}」，{summary}，耗时 {sw.ElapsedMilliseconds} ms，WAL={(walConfirmed ? "本地DB已确权" : "免确权")}。");
                 return new AutoReplyAutomationResult
                 {
                     Success = true,
@@ -1031,6 +1127,27 @@ namespace Client.Services
             }
 
             return (dropdownClosed, afterClickTop);
+        }
+
+        private static bool IsWeChatInputNonEmpty(Win32WindowHelper.RECT visRect, PreparedGroupSession session, double effScale)
+        {
+            if (session.HasSendButton)
+            {
+                return OcrRpaHelper.IsWeChatSendButtonActiveGreen(session.SendX, session.SendY);
+            }
+            return OcrRpaHelper.HasVisibleInkInInputBox(visRect, session.InputY, effScale, leftFraction: 0.30);
+        }
+
+        private static void TriggerWeChatSendAction(PreparedGroupSession session, string label)
+        {
+            if (session.HasSendButton)
+            {
+                Win32WindowHelper.LeftClickAt(session.SendX, session.SendY, session.Hwnd, label, skipReactivate: true);
+            }
+            else
+            {
+                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+            }
         }
 
         private static async Task PasteOrTypeUnicodeTextAsync(string text, int pasteDelayMs, CancellationToken ct)

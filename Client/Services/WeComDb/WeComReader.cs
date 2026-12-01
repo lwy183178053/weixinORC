@@ -666,7 +666,32 @@ namespace Client.Services.WeComDb
             return list;
         }
 
-        public bool HasRecentOutgoingMessageMatching(string conversationId, string expectedText, long minUnixSeconds)
+        public long GetLatestConversationMessageId(string conversationId)
+        {
+            if (string.IsNullOrWhiteSpace(conversationId)) return 0;
+            lock (_msgConnLock)
+            {
+                if (_disposed || _msgConn is null) return 0;
+                try
+                {
+                    using var cmd = _msgConn.CreateCommand();
+                    cmd.CommandText = "SELECT COALESCE(MAX(message_id), 0) FROM message_table WHERE conversation_id = @cid";
+                    cmd.Parameters.AddWithValue("@cid", conversationId);
+                    object? val = cmd.ExecuteScalar();
+                    return val is long l ? l : (val is int i ? i : 0);
+                }
+                catch
+                {
+                    return 0;
+                }
+            }
+        }
+
+        public bool HasRecentOutgoingMessageMatching(
+            string conversationId,
+            string expectedText,
+            long minUnixSeconds,
+            long minExclusiveMessageId = 0)
         {
             if (string.IsNullOrWhiteSpace(conversationId)) return false;
             string expectedNorm = NormalizeForMatch(expectedText);
@@ -677,14 +702,28 @@ namespace Client.Services.WeComDb
                 try
                 {
                     using var cmd = _msgConn.CreateCommand();
-                    cmd.CommandText = @"
+                    cmd.CommandText = minExclusiveMessageId > 0
+                        ? @"
+                    SELECT message_id, server_id, sequence, sender_id, conversation_id, content_type, send_time, content, extra_content
+                    FROM message_table
+                    WHERE conversation_id = @cid AND message_id > @minId
+                    ORDER BY message_id DESC
+                    LIMIT 15"
+                        : @"
                     SELECT message_id, server_id, sequence, sender_id, conversation_id, content_type, send_time, content, extra_content
                     FROM message_table
                     WHERE conversation_id = @cid AND send_time >= @minTs
                     ORDER BY message_id DESC
                     LIMIT 15";
                     cmd.Parameters.AddWithValue("@cid", conversationId);
-                    cmd.Parameters.AddWithValue("@minTs", minUnixSeconds);
+                    if (minExclusiveMessageId > 0)
+                    {
+                        cmd.Parameters.AddWithValue("@minId", minExclusiveMessageId);
+                    }
+                    else
+                    {
+                        cmd.Parameters.AddWithValue("@minTs", minUnixSeconds);
+                    }
                     using var r = cmd.ExecuteReader();
                     while (r.Read())
                     {

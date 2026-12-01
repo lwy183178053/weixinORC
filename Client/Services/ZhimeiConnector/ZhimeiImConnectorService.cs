@@ -2483,14 +2483,28 @@ namespace Client.Services.ZhimeiConnector
                     CallerTag = "IM-DOWN"
                 }, ct);
 
+                // Defense-in-depth receipt gate: NEVER emit message_connector_sent unless local DB/WAL confirmed the send!
+                if (result.Success && !result.VerifiedWal)
+                {
+                    string reason = string.IsNullOrWhiteSpace(result.Message)
+                        ? "未在本地聊天记录数据库中检测到该消息落库，已拒绝上报发送成功"
+                        : result.Message;
+                    AddLog("ERR", "DOWN", $"下行未通过本地DB确权 -> {result.ResolvedDisplayName}：{reason}");
+                    return (false, reason);
+                }
+
                 if (result.Success)
                 {
                     string modeTag = result.UsedNativeVoiceBubble
                         ? "原生绿色语音条"
                         : (isVoiceAudio ? "音频文件附件" : contentType);
-                    string walTag = result.VerifiedWal ? "WAL=已确权" : "WAL=已触发";
                     AddLog("OK", "DOWN",
-                        $"下行送达 [{modeTag}] -> {result.ResolvedDisplayName}（{result.ElapsedMs} ms，{walTag}）");
+                        $"下行送达 [{modeTag}] -> {result.ResolvedDisplayName}（{result.ElapsedMs} ms，本地DB已确权）");
+                }
+                else
+                {
+                    AddLog("ERR", "DOWN",
+                        $"下行失败 [{contentType}] -> {result.ResolvedDisplayName}（{result.ElapsedMs} ms）：{result.Message}");
                 }
 
                 return (result.Success, result.Success ? string.Empty : result.Message);

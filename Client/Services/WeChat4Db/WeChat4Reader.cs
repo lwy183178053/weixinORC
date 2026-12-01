@@ -1146,17 +1146,66 @@ namespace Client.Services.WeChat4Db
             return null;
         }
 
+        public readonly record struct WeChat4DeliveryWatermark(
+            bool DbReady,
+            int ShardIndex,
+            long MaxSortSeq,
+            long MaxLocalId);
+
+        /// <summary>
+        /// Snapshots the highest persisted message watermark (<c>ShardIndex</c>, <c>sort_seq</c>, <c>local_id</c>)
+        /// for <paramref name="sessionUsername"/> right before sending an outgoing message so post-send WAL
+        /// verification strictly accepts ONLY newly written rows (zero false positives from earlier identical messages!).
+        /// </summary>
+        public WeChat4DeliveryWatermark GetSessionDeliveryWatermark(string sessionUsername)
+        {
+            if (string.IsNullOrWhiteSpace(sessionUsername) || _msgDbs.Count == 0)
+            {
+                return new WeChat4DeliveryWatermark(DbReady: _msgDbs.Count > 0, ShardIndex: -1, MaxSortSeq: 0, MaxLocalId: 0);
+            }
+
+            string table = MsgTableFor(sessionUsername);
+            for (int shard = _msgDbs.Count - 1; shard >= 0; shard--)
+            {
+                var (_, conn, tables, _) = _msgDbs[shard];
+                if (!tables.Contains(table)) continue;
+                try
+                {
+                    var tableCols = ListColumns(conn, table);
+                    string selSort = tableCols.Contains("sort_seq") ? "\"sort_seq\"" : "0";
+                    string selLocal = tableCols.Contains("local_id") ? "\"local_id\"" : "rowid";
+                    string orderBy = tableCols.Contains("sort_seq")
+                        ? "ORDER BY sort_seq DESC, local_id DESC"
+                        : "ORDER BY local_id DESC";
+
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = $"SELECT {selSort}, {selLocal} FROM \"{table}\" {orderBy} LIMIT 1";
+                    using var r = cmd.ExecuteReader();
+                    if (r.Read())
+                    {
+                        long sortSeq = r.IsDBNull(0) ? 0 : r.GetInt64(0);
+                        long localId = r.IsDBNull(1) ? 0 : r.GetInt64(1);
+                        return new WeChat4DeliveryWatermark(DbReady: true, ShardIndex: shard, MaxSortSeq: sortSeq, MaxLocalId: localId);
+                    }
+                }
+                catch { }
+            }
+
+            return new WeChat4DeliveryWatermark(DbReady: true, ShardIndex: -1, MaxSortSeq: 0, MaxLocalId: 0);
+        }
+
         /// <summary>
         /// Checks the newest messages of a session across message shards to confirm whether an outgoing
         /// automated reply (text, image, voice, video, or file) actually persisted into WeChat's SQLite/WAL storage.
-        /// Pass <paramref name="expectedMediaBaseType"/> &gt; 0 (e.g. 3=image, 34=voice, 43=video, 49=file, or -1=any media)
-        /// when verifying standalone media/voice messages without text.
+        /// When <paramref name="watermark"/> is provided, strictly requires rows newer than the pre-send watermark
+        /// (<c>sort_seq</c> / <c>local_id</c> / newer shard) to eliminate false positives from earlier identical messages.
         /// </summary>
         public bool HasRecentOutgoingMessageMatching(
             string sessionUsername,
             string? expectedText,
             long minCreateTimeUnix,
-            int expectedMediaBaseType = 0)
+            int expectedMediaBaseType = 0,
+            WeChat4DeliveryWatermark? watermark = null)
         {
             if (string.IsNullOrWhiteSpace(sessionUsername)) return false;
             string expectedNorm = NormalizeMessageForDeliveryMatch(expectedText ?? string.Empty);
@@ -1169,6 +1218,11 @@ namespace Client.Services.WeChat4Db
 
             for (int shard = _msgDbs.Count - 1; shard >= 0; shard--)
             {
+                if (watermark is { DbReady: true, ShardIndex: >= 0 } wmFloor && shard < wmFloor.ShardIndex)
+                {
+                    break;
+                }
+
                 var (_, conn, tables, name2Id) = _msgDbs[shard];
                 if (!tables.Contains(table)) continue;
                 try
@@ -1182,13 +1236,42 @@ namespace Client.Services.WeChat4Db
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText =
                         $"SELECT {Sel("local_type", "1")}, {Sel("real_sender_id", "0")}, {Sel("create_time", "0")}, " +
-                        $"{Sel("message_content", "NULL")}, {Sel("compress_content", "NULL")} " +
+                        $"{Sel("message_content", "NULL")}, {Sel("compress_content", "NULL")}, " +
+                        $"{Sel("sort_seq", "0")}, {Sel("local_id", "rowid")} " +
                         $"FROM \"{table}\" {orderBy} LIMIT 15";
                     using var r = cmd.ExecuteReader();
                     while (r.Read())
                     {
                         long createTime = r.IsDBNull(2) ? 0 : r.GetInt64(2);
-                        if (createTime > 0 && createTime < minCreateTimeUnix) continue;
+                        long sortSeq = r.IsDBNull(5) ? 0 : r.GetInt64(5);
+                        long localId = r.IsDBNull(6) ? 0 : r.GetInt64(6);
+
+                        if (watermark is { DbReady: true } wm)
+                        {
+                            if (wm.ShardIndex >= 0 && shard == wm.ShardIndex)
+                            {
+                                if (wm.MaxSortSeq > 0 && sortSeq > 0)
+                                {
+                                    if (sortSeq <= wm.MaxSortSeq) continue;
+                                }
+                                else if (wm.MaxLocalId > 0 && localId > 0)
+                                {
+                                    if (localId <= wm.MaxLocalId) continue;
+                                }
+                                else if (createTime > 0 && createTime < minCreateTimeUnix)
+                                {
+                                    continue;
+                                }
+                            }
+                            else if (createTime > 0 && createTime < minCreateTimeUnix)
+                            {
+                                continue;
+                            }
+                        }
+                        else if (createTime > 0 && createTime < minCreateTimeUnix)
+                        {
+                            continue;
+                        }
 
                         long rawType = r.IsDBNull(0) ? 0 : r.GetInt64(0);
                         int baseType = NormalizeLocalType(rawType);

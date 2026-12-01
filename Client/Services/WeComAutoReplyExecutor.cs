@@ -362,7 +362,16 @@ namespace Client.Services
                 // Give WXWork 5.x rich-text editor enough settle time to focus & display caret before pasting
                 await Task.Delay(240 + slowPad, ct);
 
+                bool needWalVerify = autoSend && !string.IsNullOrWhiteSpace(verifyConversationId) && (!string.IsNullOrWhiteSpace(cleanText) || hasFiles);
+                long preSendMaxMsgId = 0;
+                long preSendDbGen = AppServices.WeComSync.CurrentMessageDbChangeGen;
+                if (needWalVerify)
+                {
+                    (_, preSendMaxMsgId, preSendDbGen) = await AppServices.WeComSync.CaptureDeliveryWatermarkAsync(verifyConversationId!, ct);
+                }
+
                 DateTimeOffset sentWindowStartUtc = DateTimeOffset.UtcNow;
+                byte[]? prePasteCleanInputStrip = null;
 
                 // Step 4A: Send image/audio/video/file attachments via CF_HDROP paste
                 if (hasFiles)
@@ -395,8 +404,33 @@ namespace Client.Services
                 // so the full message pastes atomically in one Ctrl+V with zero @-popup interference)
                 if (!string.IsNullOrWhiteSpace(cleanText))
                 {
-                    // Snapshot input box pixels right before pasting (<5ms) so we can verify text actually entered
-                    byte[]? beforeInputPixels = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
+                    // Pre-paste leftover guard: if unsent text is ALREADY sitting in WeCom's input box,
+                    // click Send ONCE to flush it cleanly before pasting the new message!
+                    if (autoSend && OcrRpaHelper.HasVisibleInkInInputBox(rawRect, inputY, scale, leftFraction: 0.28))
+                    {
+                        AppServices.Logs.Warn("WECOM-RPA", $"检测到企微「{cleanTitle}」输入框已有残留未发文字，先补点一次发送清空后再粘贴本次消息...");
+                        if (hasSendBtn) Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "清空残留文字点击企微发送", skipReactivate: true);
+                        else Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+
+                        var flushSw = Stopwatch.StartNew();
+                        while (flushSw.ElapsedMilliseconds < 320 + slowPad)
+                        {
+                            await Task.Delay(35, ct);
+                            if (!OcrRpaHelper.HasVisibleInkInInputBox(rawRect, inputY, scale, leftFraction: 0.28)) break;
+                        }
+                        await Task.Delay(110, ct);
+                        Win32WindowHelper.LeftClickAt(inputX, inputY, hwnd, "清空残留后重聚企微输入框", skipReactivate: true);
+                        await Task.Delay(120 + slowPad, ct);
+
+                        if (needWalVerify)
+                        {
+                            (_, preSendMaxMsgId, preSendDbGen) = await AppServices.WeComSync.CaptureDeliveryWatermarkAsync(verifyConversationId!, ct);
+                        }
+                        sentWindowStartUtc = DateTimeOffset.UtcNow;
+                    }
+
+                    // Snapshot clean input box pixels right before pasting (<5ms) so we can verify text actually entered
+                    prePasteCleanInputStrip = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
 
                     clipScope.MarkTouched();
                     if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
@@ -411,7 +445,7 @@ namespace Client.Services
                     // Dynamic paste guard: poll until WXWork renders the pasted text (typically 45~90ms instead of blind 320ms sleep);
                     // if unchanged within 360ms, re-focus input box and retry paste once!
                     bool pasteRendered = await OcrRpaHelper.WaitForInputStripChangeAsync(
-                        rawRect, inputY, scale, beforeInputPixels,
+                        rawRect, inputY, scale, prePasteCleanInputStrip,
                         leftFraction: 0.28, minDiffPixels: 12, maxWaitMs: 360 + slowPad, ct: ct);
                     if (!pasteRendered)
                     {
@@ -420,6 +454,7 @@ namespace Client.Services
                         Win32WindowHelper.LeftClickAt(retryX, inputY, hwnd, "重试聚焦企微输入框", skipReactivate: true);
                         await Task.Delay(200 + slowPad, ct);
                         byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
+                        prePasteCleanInputStrip = retryBefore ?? prePasteCleanInputStrip;
                         if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
                         {
                             await Task.Delay(60, ct);
@@ -436,6 +471,8 @@ namespace Client.Services
 
                     if (autoSend)
                     {
+                        preSendDbGen = AppServices.WeComSync.CurrentMessageDbChangeGen;
+                        sentWindowStartUtc = DateTimeOffset.UtcNow;
                         if (hasSendBtn)
                         {
                             Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "点击企微发送", skipReactivate: true);
@@ -454,22 +491,64 @@ namespace Client.Services
                     return (true, false, $"已打开企微群「{cleanTitle}」并粘贴至输入框（未自动发送，等待确认）。");
                 }
 
-                // Step 5: Post-send WAL confirmation in WeCom message.db (covers text AND standalone image/file!)
+                // Step 5: Unified event-driven local DB/WAL confirmation gate (wakes immediately on FileSystemWatcher
+                // message.db* change, retries Send ONCE if unsent text remains in input box, and fails honestly if unpersisted!)
                 bool walConfirmed = false;
-                if (!string.IsNullOrWhiteSpace(verifyConversationId) && (!string.IsNullOrWhiteSpace(cleanText) || hasFiles))
+                string walDetail = string.Empty;
+                if (needWalVerify)
                 {
-                    walConfirmed = await AppServices.WeComSync.VerifyOutgoingMessageDeliveredAsync(
-                        verifyConversationId,
+                    Func<Task<bool>>? tryResendIfStuckAsync = null;
+                    if (!string.IsNullOrWhiteSpace(cleanText))
+                    {
+                        tryResendIfStuckAsync = async () =>
+                        {
+                            if (!EnsureWeComWindowStillForeground(ref hwnd, ref rawRect, ref scale)) return false;
+                            bool stillHasUnsent = OcrRpaHelper.HasVisibleInkInInputBox(rawRect, inputY, scale, leftFraction: 0.28);
+                            if (!stillHasUnsent && prePasteCleanInputStrip is not null)
+                            {
+                                byte[]? curStrip = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: 0.28);
+                                if (curStrip is not null &&
+                                    OcrRpaHelper.CountDifferingPixels(prePasteCleanInputStrip, curStrip, threshold: 36, stopAt: 12) >= 12)
+                                {
+                                    stillHasUnsent = true;
+                                }
+                            }
+                            if (!stillHasUnsent) return false;
+
+                            AppServices.Logs.Warn("WECOM-RPA", $"首次发送后未检测到企微「{cleanTitle}」本地 DB 落库且输入框仍有未发文字，自动补点一次发送...");
+                            await Task.Delay(50, ct);
+                            if (hasSendBtn) Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "未落库补点企微发送", skipReactivate: true);
+                            else Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                            return true;
+                        };
+                    }
+
+                    var (okWal, _, detailWal) = await AppServices.WeComSync.VerifyOutgoingMessageDeliveredAsync(
+                        verifyConversationId!,
                         cleanText,
                         sentWindowStartUtc,
-                        ct);
+                        minExclusiveMessageId: preSendMaxMsgId,
+                        initialDbChangeGen: preSendDbGen,
+                        tryResendIfStuckAsync: tryResendIfStuckAsync,
+                        maxWaitMs: 5000 + slowPad * 4,
+                        ct: ct);
+                    walConfirmed = okWal;
+                    walDetail = detailWal;
+
+                    if (!walConfirmed)
+                    {
+                        sw.Stop();
+                        AppServices.Logs.Warn("WECOM-RPA",
+                            $"企微消息发送未通过本地聊天记录确权（目标=「{cleanTitle}」，耗时 {sw.ElapsedMilliseconds} ms）：{walDetail}");
+                        return (false, false, $"企微向「{cleanTitle}」发送未确权：{walDetail}");
+                    }
                 }
 
                 sw.Stop();
                 AppServices.Logs.Success("WECOM-RPA",
-                    $"企微消息发送完成（目标=「{cleanTitle}」，耗时 {sw.ElapsedMilliseconds} ms，WAL={(walConfirmed ? "已确权" : "已触发")}）。");
+                    $"企微消息发送完成（目标=「{cleanTitle}」，耗时 {sw.ElapsedMilliseconds} ms，WAL={(walConfirmed ? "本地DB已确权" : "免确权")}）。");
                 return (true, walConfirmed, walConfirmed
-                    ? $"已发送到「{cleanTitle}」（已落库确权）。"
+                    ? $"已发送到「{cleanTitle}」（{walDetail}）。"
                     : $"已发送到「{cleanTitle}」（{sw.ElapsedMilliseconds} ms）。");
             }
             catch (OperationCanceledException)

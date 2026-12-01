@@ -17,8 +17,12 @@ namespace Client.Services.WeChat4Db
     {
         private readonly SemaphoreSlim _syncGate = new(1, 1);
         private readonly object _watcherLock = new();
+        private readonly object _dbSignalLock = new();
         private readonly object _logLock = new();
         private readonly LinkedList<string> _recentActivityLogs = new();
+
+        private long _messageDbChangeGen;
+        private TaskCompletionSource<long> _messageDbChangedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private WeChat4Reader? _activeReader;
         private string? _activeDecryptedDir;
@@ -397,75 +401,220 @@ namespace Client.Services.WeChat4Db
         /// Post-send WAL verification: polls WeChat's local message shards for up to ~3 seconds to confirm
         /// that an outgoing text reply actually persisted into the target session's Msg_&lt;md5&gt; table.
         /// </summary>
-        public Task<(bool Confirmed, string Detail)> VerifyGroupOutgoingMessageDeliveredAsync(
-            string groupKey,
-            string expectedReplyText,
-            DateTimeOffset sentWindowStartUtc,
-            CancellationToken ct = default) =>
-            VerifyOutgoingMessageDeliveredAsync(groupKey, expectedReplyText, expectedMediaBaseType: 0, sentWindowStartUtc, ct);
+        public long CurrentMessageDbChangeGen => Interlocked.Read(ref _messageDbChangeGen);
+
+        private void SignalMessageDbChanged()
+        {
+            long nextGen = Interlocked.Increment(ref _messageDbChangeGen);
+            TaskCompletionSource<long> prev;
+            lock (_dbSignalLock)
+            {
+                prev = _messageDbChangedTcs;
+                _messageDbChangedTcs = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            prev.TrySetResult(nextGen);
+        }
+
+        private async Task<bool> WaitForMessageDbChangeAsync(long seenGen, int maxWaitMs, CancellationToken ct)
+        {
+            Task<long> waitTask;
+            lock (_dbSignalLock)
+            {
+                if (Interlocked.Read(ref _messageDbChangeGen) > seenGen)
+                {
+                    return true;
+                }
+                waitTask = _messageDbChangedTcs.Task;
+            }
+
+            if (maxWaitMs <= 0) return false;
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var delayTask = Task.Delay(maxWaitMs, delayCts.Token);
+            var winner = await Task.WhenAny(waitTask, delayTask);
+            if (winner == waitTask)
+            {
+                delayCts.Cancel();
+                return true;
+            }
+            ct.ThrowIfCancellationRequested();
+            return Interlocked.Read(ref _messageDbChangeGen) > seenGen;
+        }
 
         /// <summary>
-        /// Unified post-send WAL verification for WeChat 4.x text, image (3), native voice (34), video (43), and file (49).
+        /// Ensures the unified FileSystemWatcher is active and captures the target session's pre-send DB watermark
+        /// (<c>ShardIndex</c>, <c>sort_seq</c>, <c>local_id</c>) + current DB file-change generation right before sending.
         /// </summary>
-        public async Task<(bool Confirmed, string Detail)> VerifyOutgoingMessageDeliveredAsync(
+        public async Task<(WeChat4Reader.WeChat4DeliveryWatermark Watermark, long DbChangeGen)> CaptureDeliveryWatermarkAsync(
+            string sessionKey,
+            CancellationToken ct = default)
+        {
+            StartAutoSyncIfConfigured();
+            long gen = CurrentMessageDbChangeGen;
+            if (string.IsNullOrWhiteSpace(sessionKey))
+            {
+                return (new WeChat4Reader.WeChat4DeliveryWatermark(false, -1, 0, 0), gen);
+            }
+
+            bool acquired = false;
+            try
+            {
+                acquired = await _syncGate.WaitAsync(TimeSpan.FromSeconds(3), ct);
+                if (!acquired)
+                {
+                    return (new WeChat4Reader.WeChat4DeliveryWatermark(false, -1, 0, 0), CurrentMessageDbChangeGen);
+                }
+
+                var account = ResolveTargetAccount(AppServices.Settings.Current.WeChatSyncAccountDir);
+                if (account is null)
+                {
+                    return (new WeChat4Reader.WeChat4DeliveryWatermark(false, -1, 0, 0), CurrentMessageDbChangeGen);
+                }
+
+                var loaded = await LoadSnapshotUnlockedAsync(account, null, null, ct);
+                if (!loaded.Success || _activeReader is null)
+                {
+                    return (new WeChat4Reader.WeChat4DeliveryWatermark(false, -1, 0, 0), CurrentMessageDbChangeGen);
+                }
+
+                var wm = _activeReader.GetSessionDeliveryWatermark(sessionKey);
+                return (wm, CurrentMessageDbChangeGen);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch
+            {
+                return (new WeChat4Reader.WeChat4DeliveryWatermark(false, -1, 0, 0), CurrentMessageDbChangeGen);
+            }
+            finally
+            {
+                if (acquired) _syncGate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Unified event-driven post-send DB/WAL confirmation for WeChat 4.x text, image (3), native voice (34), video (43), and file (49).
+        /// Shares the exact same <see cref="FileSystemWatcher"/> pipeline as chat sync: wakes immediately when WeChat writes
+        /// <c>message_*.db-wal</c> (typically 80~220ms instead of blind 650ms+ sleeps), verifies strictly against
+        /// <paramref name="watermark"/>, invokes optional <paramref name="tryResendIfStuckAsync"/> once if unsent text remains
+        /// in the input box after ~700ms, and enforces a hard timeout so unpersisted sends never report fake success.
+        /// </summary>
+        public async Task<(bool Confirmed, bool DbReadable, string Detail)> VerifyOutgoingMessageDeliveredAsync(
             string sessionKey,
             string? expectedReplyText,
             int expectedMediaBaseType,
             DateTimeOffset sentWindowStartUtc,
+            WeChat4Reader.WeChat4DeliveryWatermark? watermark = null,
+            long initialDbChangeGen = 0,
+            Func<Task<bool>>? tryResendIfStuckAsync = null,
+            int maxWaitMs = 5000,
             CancellationToken ct = default)
         {
             bool hasText = !string.IsNullOrWhiteSpace(expectedReplyText);
             if (string.IsNullOrWhiteSpace(sessionKey) || (!hasText && expectedMediaBaseType == 0))
             {
-                return (false, "缺少会话标识或核验依据，无法进行落库确权");
+                return (false, false, "缺少会话标识或核验依据，无法进行本地聊天记录确权");
             }
 
-            long minUnix = Math.Max(0, sentWindowStartUtc.ToUnixTimeSeconds() - 15);
-            int[] delaysMs = [650, 1000, 1350];
+            StartAutoSyncIfConfigured();
+            long minUnix = Math.Max(0, sentWindowStartUtc.ToUnixTimeSeconds() - (watermark is { DbReady: true, ShardIndex: >= 0 } ? 3 : 5));
+            var sw = Stopwatch.StartNew();
+            long seenGen = initialDbChangeGen > 0 ? initialDbChangeGen : CurrentMessageDbChangeGen;
+            bool triedResend = false;
+            bool everReadable = watermark is { DbReady: true };
+            int deadlineMs = Math.Max(2000, maxWaitMs);
+            int checkIndex = 0;
 
-            for (int attempt = 0; attempt < delaysMs.Length; attempt++)
+            while (sw.ElapsedMilliseconds < deadlineMs)
             {
+                int remaining = deadlineMs - (int)sw.ElapsedMilliseconds;
+                if (remaining <= 40) break;
+
+                // Wait for FileSystemWatcher immediate DB-change edge (zero debounce!) with a lightweight fallback cap
+                int waitCap = Math.Min(remaining, checkIndex == 0 ? 700 : 900);
+                bool wokeByFsw;
                 try
                 {
-                    await Task.Delay(delaysMs[attempt], ct);
+                    wokeByFsw = await WaitForMessageDbChangeAsync(seenGen, waitCap, ct);
                 }
                 catch (OperationCanceledException)
                 {
-                    return (false, "落库确权已取消");
+                    return (false, everReadable, "本地聊天记录确权已取消");
                 }
+
+                if (wokeByFsw)
+                {
+                    // Tiny 65ms settle so SQLite finishes flushing the committed WAL frame before we copy/decrypt it
+                    try { await Task.Delay(65, ct); }
+                    catch (OperationCanceledException) { return (false, everReadable, "本地聊天记录确权已取消"); }
+                }
+
+                seenGen = CurrentMessageDbChangeGen;
+                checkIndex++;
 
                 bool acquired = false;
                 try
                 {
                     acquired = await _syncGate.WaitAsync(TimeSpan.FromSeconds(3), ct);
-                    if (!acquired) continue;
-
-                    var account = ResolveTargetAccount(AppServices.Settings.Current.WeChatSyncAccountDir);
-                    if (account is null) continue;
-
-                    var loaded = await LoadSnapshotUnlockedAsync(account, null, null, ct);
-                    if (!loaded.Success || _activeReader is null) continue;
-
-                    if (_activeReader.HasRecentOutgoingMessageMatching(sessionKey, expectedReplyText, minUnix, expectedMediaBaseType))
+                    if (acquired)
                     {
-                        return (true, $"已通过微信本地 WAL 落库确权（第 {attempt + 1} 次核验命中）");
+                        var account = ResolveTargetAccount(AppServices.Settings.Current.WeChatSyncAccountDir);
+                        if (account is not null)
+                        {
+                            var loaded = await LoadSnapshotUnlockedAsync(account, null, null, ct);
+                            if (loaded.Success && _activeReader is not null)
+                            {
+                                everReadable = true;
+                                if (_activeReader.HasRecentOutgoingMessageMatching(
+                                        sessionKey, expectedReplyText, minUnix, expectedMediaBaseType, watermark))
+                                {
+                                    string triggerSrc = wokeByFsw ? "文件监听即时唤醒" : "兜底复检";
+                                    return (true, true, $"已通过微信本地聊天记录 DB 确权（{triggerSrc}，第 {checkIndex} 次，耗时 {sw.ElapsedMilliseconds} ms）");
+                                }
+                            }
+                        }
                     }
                 }
                 catch (OperationCanceledException)
                 {
-                    return (false, "落库确权已取消");
+                    return (false, everReadable, "本地聊天记录确权已取消");
                 }
                 catch (Exception ex)
                 {
-                    AppServices.Logs.Warn("AUTO", $"发送落库确权第 {attempt + 1} 次检查异常：{ex.Message}");
+                    AppServices.Logs.Warn("AUTO", $"发送落库确权第 {checkIndex} 次检查异常：{ex.Message}");
                 }
                 finally
                 {
                     if (acquired) _syncGate.Release();
                 }
+
+                // Mid-wait recovery: if ~700ms passed with no DB write yet, let the executor inspect whether unsent text
+                // is still sitting in the input box and safely click Send ONCE (never re-pasting!).
+                if (!triedResend && tryResendIfStuckAsync is not null && sw.ElapsedMilliseconds >= 680)
+                {
+                    triedResend = true;
+                    try
+                    {
+                        bool resent = await tryResendIfStuckAsync();
+                        if (resent)
+                        {
+                            seenGen = CurrentMessageDbChangeGen;
+                            // Guarantee at least 3.2s remaining after the recovery Send click for WAL flush
+                            deadlineMs = Math.Max(deadlineMs, (int)sw.ElapsedMilliseconds + 3200);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return (false, everReadable, "本地聊天记录确权已取消");
+                    }
+                    catch (Exception ex)
+                    {
+                        AppServices.Logs.Warn("AUTO", $"补点发送检测异常：{ex.Message}");
+                    }
+                }
             }
 
-            return (false, "3 秒内未在微信本地 WAL 检测到已发出记录（可能卡在输入框或尚未送达，请留意微信窗口）");
+            return everReadable
+                ? (false, true, $"{sw.ElapsedMilliseconds} ms 内未在微信本地聊天记录 DB 中检测到本次发出的新消息（已判定发送失败，拒绝虚报成功）")
+                : (false, false, "当前无法读取微信本地聊天记录数据库，未能完成发送落库确权");
         }
 
         /// <summary>
@@ -1925,7 +2074,16 @@ namespace Client.Services.WeChat4Db
             string name = e.Name ?? string.Empty;
             if (!IsRelevantWeChatDbFile(name)) return;
             LastFileChangeAt = DateTimeOffset.Now;
-            ScheduleDebouncedTargetedSync($"检测到 {Path.GetFileName(name)} 更新");
+
+            // Unified signal: immediately wake any in-flight outbound delivery confirmation on message*.db / .db-wal writes
+            // (zero debounce!), while also scheduling the normal debounced chat-sync pass.
+            string fileName = Path.GetFileName(name);
+            if (fileName.StartsWith("message", StringComparison.OrdinalIgnoreCase))
+            {
+                SignalMessageDbChanged();
+            }
+
+            ScheduleDebouncedTargetedSync($"检测到 {fileName} 更新");
         }
 
         private static bool IsRelevantWeChatDbFile(string relativeOrFileName)

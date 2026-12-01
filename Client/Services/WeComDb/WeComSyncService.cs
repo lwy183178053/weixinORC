@@ -9,6 +9,9 @@ namespace Client.Services.WeComDb
     {
         private readonly SemaphoreSlim _gate = new(1, 1);
         private readonly object _watchLock = new();
+        private readonly object _dbSignalLock = new();
+        private long _messageDbChangeGen;
+        private TaskCompletionSource<long> _messageDbChangedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private WeComAccountDir? _activeAccount;
         private WeComReader? _activeReader;
@@ -359,40 +362,183 @@ namespace Client.Services.WeComDb
             }
         }
 
-        public async Task<bool> VerifyOutgoingMessageDeliveredAsync(
+        public long CurrentMessageDbChangeGen => Interlocked.Read(ref _messageDbChangeGen);
+
+        private void SignalMessageDbChanged()
+        {
+            long nextGen = Interlocked.Increment(ref _messageDbChangeGen);
+            TaskCompletionSource<long> prev;
+            lock (_dbSignalLock)
+            {
+                prev = _messageDbChangedTcs;
+                _messageDbChangedTcs = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            prev.TrySetResult(nextGen);
+        }
+
+        private async Task<bool> WaitForMessageDbChangeAsync(long seenGen, int maxWaitMs, CancellationToken ct)
+        {
+            Task<long> waitTask;
+            lock (_dbSignalLock)
+            {
+                if (Interlocked.Read(ref _messageDbChangeGen) > seenGen) return true;
+                waitTask = _messageDbChangedTcs.Task;
+            }
+
+            if (maxWaitMs <= 0) return false;
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var delayTask = Task.Delay(maxWaitMs, delayCts.Token);
+            var winner = await Task.WhenAny(waitTask, delayTask);
+            if (winner == waitTask)
+            {
+                delayCts.Cancel();
+                return true;
+            }
+            ct.ThrowIfCancellationRequested();
+            return Interlocked.Read(ref _messageDbChangeGen) > seenGen;
+        }
+
+        /// <summary>
+        /// Ensures WeCom FileSystemWatchers are active and captures the pre-send <c>MAX(message_id)</c> watermark
+        /// across loaded accounts for <paramref name="conversationId"/>.
+        /// </summary>
+        public async Task<(bool DbReady, long MaxMessageId, long DbChangeGen)> CaptureDeliveryWatermarkAsync(
+            string conversationId,
+            CancellationToken ct = default)
+        {
+            StartWatching();
+            long gen = CurrentMessageDbChangeGen;
+            if (string.IsNullOrWhiteSpace(conversationId)) return (false, 0, gen);
+
+            if (!await _gate.WaitAsync(TimeSpan.FromSeconds(3), ct)) return (false, 0, CurrentMessageDbChangeGen);
+            try
+            {
+                await RefreshUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
+                await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
+                long maxId = 0;
+                bool anyReady = false;
+                foreach (var snap in LoadedAccounts)
+                {
+                    anyReady = true;
+                    long id = snap.Reader.GetLatestConversationMessageId(conversationId);
+                    if (id > maxId) maxId = id;
+                }
+                return (anyReady, maxId, CurrentMessageDbChangeGen);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch
+            {
+                return (false, 0, CurrentMessageDbChangeGen);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Unified event-driven post-send DB confirmation for WeCom: wakes immediately when <c>FileSystemWatcher</c>
+        /// detects <c>message.db*</c> modification, verifies strictly against <paramref name="minExclusiveMessageId"/>,
+        /// optionally invokes <paramref name="tryResendIfStuckAsync"/> if unsent text remains in the input box,
+        /// and enforces a hard timeout so unpersisted sends never report fake success.
+        /// </summary>
+        public async Task<(bool Confirmed, bool DbReadable, string Detail)> VerifyOutgoingMessageDeliveredAsync(
             string conversationId,
             string expectedText,
             DateTimeOffset sentWindowStartUtc,
+            long minExclusiveMessageId = 0,
+            long initialDbChangeGen = 0,
+            Func<Task<bool>>? tryResendIfStuckAsync = null,
+            int maxWaitMs = 5000,
             CancellationToken ct = default)
         {
-            if (string.IsNullOrWhiteSpace(conversationId)) return false;
-            long minUnix = Math.Max(0, sentWindowStartUtc.ToUnixTimeSeconds() - 15);
-            int[] delaysMs = [650, 1000, 1350];
-
-            for (int i = 0; i < delaysMs.Length; i++)
+            if (string.IsNullOrWhiteSpace(conversationId))
             {
-                try { await Task.Delay(delaysMs[i], ct); }
-                catch (OperationCanceledException) { return false; }
+                return (false, false, "缺少企微会话标识，无法进行本地聊天记录确权");
+            }
 
-                if (!await _gate.WaitAsync(TimeSpan.FromSeconds(3), ct)) continue;
+            StartWatching();
+            long minUnix = Math.Max(0, sentWindowStartUtc.ToUnixTimeSeconds() - (minExclusiveMessageId > 0 ? 3 : 5));
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long seenGen = initialDbChangeGen > 0 ? initialDbChangeGen : CurrentMessageDbChangeGen;
+            bool triedResend = false;
+            bool everReadable = minExclusiveMessageId > 0 || LoadedAccounts.Count > 0;
+            int deadlineMs = Math.Max(2000, maxWaitMs);
+            int checkIndex = 0;
+
+            while (sw.ElapsedMilliseconds < deadlineMs)
+            {
+                int remaining = deadlineMs - (int)sw.ElapsedMilliseconds;
+                if (remaining <= 40) break;
+
+                int waitCap = Math.Min(remaining, checkIndex == 0 ? 700 : 900);
+                bool wokeByFsw;
                 try
                 {
-                    await RefreshUnlockedAsync(forceRefresh: true, emitEvents: false, ct);
-                    await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
-                    foreach (var snap in LoadedAccounts)
+                    wokeByFsw = await WaitForMessageDbChangeAsync(seenGen, waitCap, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return (false, everReadable, "企微本地聊天记录确权已取消");
+                }
+
+                if (wokeByFsw)
+                {
+                    try { await Task.Delay(65, ct); }
+                    catch (OperationCanceledException) { return (false, everReadable, "企微本地聊天记录确权已取消"); }
+                }
+
+                seenGen = CurrentMessageDbChangeGen;
+                checkIndex++;
+
+                if (await _gate.WaitAsync(TimeSpan.FromSeconds(3), ct))
+                {
+                    try
                     {
-                        if (snap.Reader.HasRecentOutgoingMessageMatching(conversationId, expectedText, minUnix))
+                        await RefreshUnlockedAsync(forceRefresh: true, emitEvents: false, ct);
+                        await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
+                        foreach (var snap in LoadedAccounts)
                         {
-                            return true;
+                            everReadable = true;
+                            if (snap.Reader.HasRecentOutgoingMessageMatching(conversationId, expectedText, minUnix, minExclusiveMessageId))
+                            {
+                                string triggerSrc = wokeByFsw ? "文件监听即时唤醒" : "兜底复检";
+                                return (true, true, $"已通过企微本地聊天记录 DB 确权（{triggerSrc}，第 {checkIndex} 次，耗时 {sw.ElapsedMilliseconds} ms）");
+                            }
                         }
                     }
+                    finally
+                    {
+                        _gate.Release();
+                    }
                 }
-                finally
+
+                if (!triedResend && tryResendIfStuckAsync is not null && sw.ElapsedMilliseconds >= 680)
                 {
-                    _gate.Release();
+                    triedResend = true;
+                    try
+                    {
+                        bool resent = await tryResendIfStuckAsync();
+                        if (resent)
+                        {
+                            seenGen = CurrentMessageDbChangeGen;
+                            deadlineMs = Math.Max(deadlineMs, (int)sw.ElapsedMilliseconds + 3200);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return (false, everReadable, "企微本地聊天记录确权已取消");
+                    }
+                    catch (Exception ex)
+                    {
+                        AppServices.Logs.Warn("WECOM-RPA", $"企微补点发送检测异常：{ex.Message}");
+                    }
                 }
             }
-            return false;
+
+            return everReadable
+                ? (false, true, $"{sw.ElapsedMilliseconds} ms 内未在企微本地聊天记录 DB 中检测到本次发出的新消息（已判定发送失败，拒绝虚报成功）")
+                : (false, false, "当前无法读取企微本地聊天记录数据库，未能完成发送落库确权");
         }
 
         public void StartWatching()
@@ -578,6 +724,13 @@ namespace Client.Services.WeComDb
                 !name.StartsWith("user.db", StringComparison.Ordinal))
             {
                 return;
+            }
+
+            // Unified signal: immediately wake any in-flight outbound delivery confirmation on message.db* writes
+            // (zero debounce!), while also scheduling the normal debounced chat-sync pass.
+            if (name.StartsWith("message.db", StringComparison.Ordinal))
+            {
+                SignalMessageDbChanged();
             }
 
             CancellationToken token;

@@ -129,3 +129,146 @@ func TestPendingDownlinkOutboxQueueAndExpiry(t *testing.T) {
 		t.Fatalf("expected queue empty after drain, got %d", st.PendingDownlinkCount(store.DefaultWeChatLicense))
 	}
 }
+
+func TestAutoRetryReceiptStateMachineAndStaleIgnore(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	app := New(":18080", st)
+	sess := &model.LiveSession{
+		ConnectorID:     "conn_retry_1",
+		PersonalLicense: store.DefaultWeChatLicense,
+		ThirdAccountID:  1001,
+		Platform:        "wechat",
+		WeChatReady:     false, // keep offline/unready so timer falls into queued instead of real WS write
+	}
+	st.RegisterSession(sess)
+
+	// Record an in-flight pending downlink with MaxRetries=2
+	st.RecordMessage(model.MessageRecord{
+		ID:               "dl_auto_1",
+		Direction:        "downlink",
+		Platform:         "wechat",
+		PersonalLicense:  store.DefaultWeChatLicense,
+		ThirdAccountID:   1001,
+		ExternalID:       "wxid_c1",
+		TargetType:       "person",
+		ContentType:      "text",
+		Content:          "测试自动重试",
+		Status:           "pending",
+		MaxRetries:       2,
+		ActiveDispatchID: "dl_auto_1",
+		DispatchedAt:     time.Now().UnixMilli(),
+	}, "INFO", "DOWNLINK", "")
+
+	// 1. Transient failure -> enters status="retrying" with RetryCount=1 (not hard failed!)
+	app.HandleDownlinkReceipt(sess, "dl_auto_1", "failed", "本地DB未确权")
+	rec, ok := st.FindMessageByID("dl_auto_1")
+	if !ok || rec.Status != "retrying" || rec.RetryCount != 1 {
+		t.Fatalf("expected status=retrying retry=1, got status=%q retry=%d", rec.Status, rec.RetryCount)
+	}
+
+	// 2. Simulate new dispatch attempt wire ID + stale receipt from older wire ID -> stale must be ignored!
+	st.MarkDownlinkDispatched("dl_auto_1", "dl_auto_1_r1", 1, 2)
+	app.HandleDownlinkReceipt(sess, "dl_auto_1", "failed", "旧回执")
+	rec2, _ := st.FindMessageByID("dl_auto_1")
+	if rec2.Status != "pending" || rec2.ActiveDispatchID != "dl_auto_1_r1" {
+		t.Fatalf("expected stale receipt ignored, got status=%q active=%q", rec2.Status, rec2.ActiveDispatchID)
+	}
+
+	// 3. Matching success receipt for current wire ID -> status="sent" in place!
+	app.HandleDownlinkReceipt(sess, "dl_auto_1_r1", "sent", "")
+	rec3, _ := st.FindMessageByID("dl_auto_1")
+	if rec3.Status != "sent" || rec3.ErrorMessage != "" {
+		t.Fatalf("expected status=sent error='', got status=%q err=%q", rec3.Status, rec3.ErrorMessage)
+	}
+
+	// 4. Non-retryable error goes straight to status="failed"
+	st.RecordMessage(model.MessageRecord{
+		ID:               "dl_hard_1",
+		Direction:        "downlink",
+		Platform:         "wechat",
+		PersonalLicense:  store.DefaultWeChatLicense,
+		ExternalID:       "wxid_bad",
+		TargetType:       "person",
+		ContentType:      "text",
+		Content:          "hello",
+		Status:           "pending",
+		MaxRetries:       2,
+		ActiveDispatchID: "dl_hard_1",
+	}, "INFO", "DOWNLINK", "")
+	app.HandleDownlinkReceipt(sess, "dl_hard_1", "failed", "找不到联系人")
+	recHard, _ := st.FindMessageByID("dl_hard_1")
+	if recHard.Status != "failed" || recHard.RetryCount != 0 {
+		t.Fatalf("expected non-retryable error to fail immediately, got status=%q retry=%d", recHard.Status, recHard.RetryCount)
+	}
+}
+
+func TestHandleAdminProfileContactAndGroup(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	app := New(":18080", st)
+	h := app.Handler()
+
+	st.RegisterSession(&model.LiveSession{
+		ConnectorID:     "conn_prof_1",
+		PersonalLicense: store.DefaultWeChatLicense,
+		ThirdAccountID:  1001,
+		Platform:        "wechat",
+		UserID:          "wxid_self",
+		DisplayName:     "Apple",
+		WeChatReady:     true,
+	})
+	st.UpsertContact(&model.ContactRecord{
+		Key:            "wechat|1001|wxid_ldk",
+		Platform:       "wechat",
+		ThirdAccountID: 1001,
+		ExternalID:     "wxid_ldk",
+		Name:           "世味煮成茶",
+		RemarkName:     "大数据25 刘德康",
+		WeChat:         "ldk13562865798",
+		Gender:         1,
+		AdditionalInfo: map[string]any{"region": "Shandong Taian", "signature": "热爱代码"},
+	})
+	st.UpsertGroupsBatch("wechat", 1001, []store.GroupBatchInput{{
+		ExternalID:    "12345@chatroom",
+		Name:          "测试用群",
+		MemberCount:   2,
+		MyNickname:    "Apple",
+		Announcement:  "欢迎大家",
+		GroupCategory: "wechat_group",
+	}})
+	st.UpsertGroup("wechat", 1001, "12345@chatroom", "", "", 2, 0, "", []map[string]any{
+		{"external_id": "wxid_ldk", "display_name": "大数据25 刘德康"},
+		{"external_id": "wxid_stranger", "display_name": "return", "name": "return", "region": "Shanghai"},
+	})
+
+	// 1. Group profile enriches member from contacts
+	rrG := httptest.NewRecorder()
+	h.ServeHTTP(rrG, httptest.NewRequest(http.MethodGet, "/admin/api/profile?personal_license="+store.DefaultWeChatLicense+"&target_type=group&external_id=12345@chatroom", nil))
+	var grpResp map[string]any
+	_ = json.Unmarshal(rrG.Body.Bytes(), &grpResp)
+	if rrG.Code != http.StatusOK || grpResp["my_nickname"] != "Apple" || grpResp["announcement"] != "欢迎大家" {
+		t.Fatalf("unexpected group profile response: %d %s", rrG.Code, rrG.Body.String())
+	}
+	members, _ := grpResp["members"].([]any)
+	if len(members) != 2 {
+		t.Fatalf("expected 2 enriched members, got %d", len(members))
+	}
+	m0 := members[0].(map[string]any)
+	if m0["wechat"] != "ldk13562865798" || m0["region"] != "Shandong Taian" {
+		t.Fatalf("expected member 0 enriched from contacts, got %+v", m0)
+	}
+
+	// 2. Non-friend member personal profile falls back cleanly to group roster
+	rrP := httptest.NewRecorder()
+	h.ServeHTTP(rrP, httptest.NewRequest(http.MethodGet, "/admin/api/profile?personal_license="+store.DefaultWeChatLicense+"&target_type=person&external_id=wxid_stranger", nil))
+	var pResp map[string]any
+	_ = json.Unmarshal(rrP.Body.Bytes(), &pResp)
+	if rrP.Code != http.StatusOK || pResp["display_name"] != "return" || pResp["found"] != true {
+		t.Fatalf("unexpected non-friend member profile response: %d %s", rrP.Code, rrP.Body.String())
+	}
+}

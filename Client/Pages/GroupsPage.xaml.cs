@@ -902,7 +902,6 @@ namespace Client.Pages
                 AddRow("地区", m.Region);
                 AddRow("电话", m.Phone);
                 AddRow("个性签名", m.Signature);
-                AddRow("备注", m.Note);
 
                 var dlg = new ContentDialog
                 {

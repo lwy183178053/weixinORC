@@ -95,11 +95,17 @@ type MessageRecord struct {
 	SenderExternalID  string         `json:"sender_external_id,omitempty"`
 	ContactName       string         `json:"contact_name,omitempty"`
 	AtList            []string       `json:"at_list,omitempty"`
-	Status            string         `json:"status"` // "received" | "queued" | "pending" | "sent" | "failed"
+	Status            string         `json:"status"` // "received" | "queued" | "pending" | "retrying" | "sent" | "failed"
 	ErrorMessage      string         `json:"error_message,omitempty"`
+	RetryCount        int            `json:"retry_count,omitempty"`
+	MaxRetries        int            `json:"max_retries,omitempty"`
+	NextRetryAt       int64          `json:"next_retry_at,omitempty"`
+	UpdatedAt         string         `json:"updated_at,omitempty"`
 	Transcript        string         `json:"transcript,omitempty"` // Voice-to-text transcript or Vision image summary
 	Recalled          bool           `json:"recalled,omitempty"`
 	Timestamp         string         `json:"timestamp"`
+	ActiveDispatchID  string         `json:"-"` // Latest wire message_id sent to client (allows fresh ID on retry while updating same bubble)
+	DispatchedAt      int64          `json:"-"` // UnixMilli when pending delivery started (for receipt timeout watchdog)
 }
 
 // PendingDownlink holds an automated downlink message queued while the target connector
@@ -115,6 +121,8 @@ type PendingDownlink struct {
 	Content           string
 	ContentAttributes map[string]any
 	AtList            []string
+	RetryCount        int
+	MaxRetries        int
 	QueuedAt          time.Time
 }
 
@@ -144,6 +152,9 @@ type GroupRecord struct {
 	Name               string           `json:"name"`
 	AvatarURL          string           `json:"avatar_url"`
 	MemberCount        int              `json:"member_count"`
+	MyNickname         string           `json:"my_nickname,omitempty"`
+	Announcement       string           `json:"announcement,omitempty"`
+	GroupCategory      string           `json:"group_category,omitempty"`
 	LastActiveTs       int64            `json:"last_active_ts"`
 	LastMessageSummary string           `json:"last_message_summary,omitempty"`
 	Members            []map[string]any `json:"members,omitempty"`

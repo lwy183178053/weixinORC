@@ -282,7 +282,7 @@ func (app *App) handleIncomingWSFrame(sess *model.LiveSession, raw string) {
 			status = "failed"
 		}
 		errMsg := strVal(env.Data["error_message"])
-		app.store.UpdateDownlinkStatus(origID, sess.Platform, status, errMsg)
+		app.HandleDownlinkReceipt(sess, origID, status, errMsg)
 
 	case "status_update":
 		app.store.AddEvent("INFO", "STATUS", sess.Platform,
@@ -319,6 +319,9 @@ func (app *App) handlePlatformEvent(sess *model.LiveSession, evType string, extr
 				Name:               store.FirstNonEmpty(strVal(it["name"]), strVal(it["group_name"])),
 				AvatarURL:          strVal(it["avatar_url"]),
 				MemberCount:        intVal(it["member_count"]),
+				MyNickname:         strVal(it["my_nickname"]),
+				Announcement:       strVal(it["announcement"]),
+				GroupCategory:      strVal(it["group_category"]),
 				LastActiveTs:       int64Val(it["last_active_ts"]),
 				LastMessageSummary: strVal(it["last_message_summary"]),
 			})
@@ -335,6 +338,21 @@ func (app *App) handlePlatformEvent(sess *model.LiveSession, evType string, extr
 			if extID == "" {
 				continue
 			}
+			addInfo := map[string]any{}
+			for _, k := range []string{"region", "signature", "tags", "company", "owner_corp", "email", "contact_category", "added_date"} {
+				if v := strVal(it[k]); v != "" {
+					addInfo[k] = v
+				}
+			}
+			if b, ok := it["is_external"].(bool); ok {
+				addInfo["is_external"] = b
+			}
+			if b, ok := it["is_wecom_contact"].(bool); ok {
+				addInfo["is_wecom_contact"] = b
+			}
+			if len(addInfo) == 0 {
+				addInfo = nil
+			}
 			batch = append(batch, &model.ContactRecord{
 				Key:                fmt.Sprintf("%s|%d|%s", sess.Platform, sess.ThirdAccountID, extID),
 				Platform:           sess.Platform,
@@ -349,6 +367,7 @@ func (app *App) handlePlatformEvent(sess *model.LiveSession, evType string, extr
 				Gender:             intVal(it["gender"]),
 				LastActiveTs:       int64Val(it["last_active_ts"]),
 				LastMessageSummary: strVal(it["last_message_summary"]),
+				AdditionalInfo:     addInfo,
 				UpdatedAt:          nowIso,
 			})
 		}
@@ -375,12 +394,15 @@ func (app *App) handlePlatformEvent(sess *model.LiveSession, evType string, extr
 	case "group_info_result":
 		gid := strVal(extra["group_external_id"])
 		if item, ok := extra["item"].(map[string]any); ok && gid != "" {
-			app.store.UpsertGroup(sess.Platform, sess.ThirdAccountID, gid,
+			app.store.UpsertGroupMeta(sess.Platform, sess.ThirdAccountID, gid,
 				store.FirstNonEmpty(strVal(item["name"]), strVal(item["group_name"])),
 				strVal(item["avatar_url"]),
 				intVal(item["member_count"]),
 				int64Val(item["last_active_ts"]),
-				strVal(item["last_message_summary"]), nil)
+				strVal(item["last_message_summary"]),
+				strVal(item["my_nickname"]),
+				strVal(item["announcement"]),
+				strVal(item["group_category"]))
 		}
 		app.store.AddEvent("OK", "EVENT", sess.Platform, fmt.Sprintf("获取群详情完成：%s", gid), "")
 
@@ -465,20 +487,12 @@ func (app *App) handleAdminResendDownlink(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	newMsgID, err := app.DispatchDownlink(agent.DownlinkRequest{
-		PersonalLicense:   orig.PersonalLicense,
-		ExternalID:        orig.ExternalID,
-		TargetType:        orig.TargetType,
-		ContentType:       orig.ContentType,
-		Content:           orig.Content,
-		ContentAttributes: orig.ContentAttributes,
-		AtList:            orig.AtList,
-	})
+	dispatchID, err := app.ResendDownlinkInPlace(orig)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message_id": newMsgID})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message_id": orig.ID, "dispatch_id": dispatchID})
 }
 
 // POST /admin/api/command

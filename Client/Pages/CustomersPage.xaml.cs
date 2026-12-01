@@ -712,7 +712,6 @@ namespace Client.Pages
             SendVoiceButton.IsEnabled = hasCustomer;
             OpenCustomerInWeChatButton.IsEnabled = hasCustomer;
             SearchMessagesButton.IsEnabled = hasCustomer;
-            EditProfileButton.IsEnabled = hasCustomer;
             DeleteCustomerButton.IsEnabled = hasCustomer;
             EmptyProfileHint.Visibility = hasCustomer ? Visibility.Collapsed : Visibility.Visible;
             ProfileTabContainer.Visibility = hasCustomer ? Visibility.Visible : Visibility.Collapsed;
@@ -767,38 +766,14 @@ namespace Client.Pages
                 ProfileGenderBadge.Visibility = Visibility.Collapsed;
             }
 
-            // Follow status pill in header
-            if (!string.IsNullOrWhiteSpace(c.FollowStatus))
-            {
-                ProfileStatusPillText.Text = c.FollowStatus;
-                ProfileStatusPill.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                ProfileStatusPill.Visibility = Visibility.Collapsed;
-            }
-
             ViewRemarkText.Text = string.IsNullOrWhiteSpace(c.WechatRemark) ? "-" : c.WechatRemark;
             ViewNicknameText.Text = string.IsNullOrWhiteSpace(c.WechatName) ? "-" : c.WechatName;
             ViewGenderText.Text = string.IsNullOrWhiteSpace(c.Gender) ? "未知" : c.Gender;
             ViewPhoneText.Text = string.IsNullOrWhiteSpace(c.Phone) ? "-" : c.Phone;
             ViewSignatureText.Text = string.IsNullOrWhiteSpace(c.Signature) ? "-" : c.Signature;
-            ViewAddedDateText.Text = string.IsNullOrWhiteSpace(c.AddedDate) ? "-" : c.AddedDate;
-
-            ViewFollowStatusText.Text = string.IsNullOrWhiteSpace(c.FollowStatus) ? "未设置" : c.FollowStatus;
             ViewTagsText.Text = string.IsNullOrWhiteSpace(c.Tags) ? "-" : c.Tags;
             ViewDescriptionText.Text = string.IsNullOrWhiteSpace(c.Description) ? "-" : c.Description;
-
-            if (string.IsNullOrWhiteSpace(c.Note))
-            {
-                ViewEmployeeNoteText.Text = "暂无员工备注，点击上方编辑图标即可补充客户意向与跟进内容。";
-                ViewEmployeeNoteText.Foreground = (Brush)Application.Current.Resources["TextMutedBrush"];
-            }
-            else
-            {
-                ViewEmployeeNoteText.Text = c.Note;
-                ViewEmployeeNoteText.Foreground = (Brush)Application.Current.Resources["TextPrimaryBrush"];
-            }
+            ViewAddedDateText.Text = string.IsNullOrWhiteSpace(c.AddedDate) ? "-" : c.AddedDate;
         }
 
         private void ApplyProfileAvatarVisual(CustomerDto c)
@@ -808,14 +783,12 @@ namespace Client.Pages
                 ProfileAvatarImage.Source = c.AvatarImage;
                 ProfileAvatarImage.Visibility = Visibility.Visible;
                 ProfileAvatarText.Visibility = Visibility.Collapsed;
-                ClearAvatarMenuItem.IsEnabled = true;
             }
             else
             {
                 ProfileAvatarImage.Source = null;
                 ProfileAvatarImage.Visibility = Visibility.Collapsed;
                 ProfileAvatarText.Visibility = Visibility.Visible;
-                ClearAvatarMenuItem.IsEnabled = !string.IsNullOrWhiteSpace(c.AvatarUrl);
             }
         }
 
@@ -851,35 +824,6 @@ namespace Client.Pages
             catch (Exception ex)
             {
                 AppServices.Logs.Warn("UI", $"加载当前客户头像异常：{ex.Message}");
-            }
-        }
-
-        private async void EditProfileButton_Click(object sender, RoutedEventArgs e)
-        {
-            var target = _selectedCustomer;
-            if (target is null || !AppServices.TryBeginModalDialog()) return;
-
-            try
-            {
-                var dialog = new EditCustomerDialog(target)
-                {
-                    XamlRoot = XamlRoot
-                };
-                await dialog.ShowAsync();
-
-                if (dialog.SavedCustomer is { } saved)
-                {
-                    await LoadCustomersAsync(saved.Id);
-                    ShowProfileStatus("✓ 客户资料与员工备注已保存。");
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowProfileStatus($"打开编辑弹窗失败：{ex.Message}", isError: true);
-            }
-            finally
-            {
-                AppServices.EndModalDialog();
             }
         }
 
@@ -1686,105 +1630,6 @@ namespace Client.Pages
                 {
                     ComposerHintText.Text = string.Empty;
                 }
-            }
-        }
-
-        // ---- Avatar Management (Clipboard Paste / Local File / Clear) ----
-
-        private async void PasteAvatar_Click(object sender, RoutedEventArgs e)
-        {
-            if (_selectedCustomer is null) return;
-            var target = _selectedCustomer;
-            try
-            {
-                var (bmp, _) = await OcrService.TryLoadImageFromClipboardAsync();
-                if (bmp is null)
-                {
-                    ShowProfileStatus("剪贴板中没有图片，请先截图或复制头像后再粘贴。", isError: true);
-                    return;
-                }
-                using (bmp)
-                {
-                    byte[] pngBytes = await AvatarImageService.EncodeSquarePngAsync(bmp, 256);
-                    await SaveCustomerAvatarBytesAsync(target, pngBytes, "已从剪贴板保存头像。");
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowProfileStatus($"粘贴头像失败：{ex.Message}", isError: true);
-            }
-        }
-
-        private async void UploadAvatar_Click(object sender, RoutedEventArgs e)
-        {
-            if (_selectedCustomer is null) return;
-            var target = _selectedCustomer;
-            string? filePath = Win32WindowHelper.PickImageFilePath(AppServices.MainWindowHandle);
-            if (string.IsNullOrWhiteSpace(filePath)) return;
-
-            try
-            {
-                using var bmp = await Task.Run(() => OcrService.LoadImageFileFromPathAsync(filePath));
-                byte[] pngBytes = await AvatarImageService.EncodeSquarePngAsync(bmp, 256);
-                await SaveCustomerAvatarBytesAsync(target, pngBytes, "已上传并保存客户头像。");
-            }
-            catch (Exception ex)
-            {
-                ShowProfileStatus($"上传头像失败：{ex.Message}", isError: true);
-            }
-        }
-
-        private async void ClearAvatar_Click(object sender, RoutedEventArgs e)
-        {
-            var target = _selectedCustomer;
-            if (target is null) return;
-            try
-            {
-                string oldUrl = target.AvatarUrl;
-                var res = await AppServices.Backend.DeleteCustomerAvatarAsync(target.Id, oldUrl);
-                if (res.IsSuccess)
-                {
-                    target.AvatarUrl = string.Empty;
-                    target.AvatarImage = null;
-                    NotifyCustomerRowAvatarUpdated(target.Id);
-                    if (_selectedCustomer?.Id == target.Id)
-                    {
-                        ApplyProfileAvatarVisual(target);
-                        ApplyCustomerAvatarToCurrentBubbles(null);
-                    }
-                    ShowProfileStatus("已清除客户头像。");
-                }
-                else
-                {
-                    ShowProfileStatus($"清除头像失败：{res.ErrorMessage}", isError: true);
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowProfileStatus($"清除头像异常：{ex.Message}", isError: true);
-            }
-        }
-
-        private async Task SaveCustomerAvatarBytesAsync(CustomerDto target, byte[] pngBytes, string successMsg)
-        {
-            ShowProfileStatus("正在保存头像...");
-            var res = await AppServices.Backend.UploadCustomerAvatarAsync(target.Id, pngBytes);
-            if (res.IsSuccess && res.Data is not null)
-            {
-                target.AvatarUrl = res.Data.AvatarUrl;
-                var img = await AvatarImageService.BytesToBitmapImageAsync(pngBytes);
-                target.AvatarImage = img;
-                NotifyCustomerRowAvatarUpdated(target.Id);
-                if (_selectedCustomer?.Id == target.Id)
-                {
-                    ApplyProfileAvatarVisual(target);
-                    ApplyCustomerAvatarToCurrentBubbles(img);
-                }
-                ShowProfileStatus($"✓ {successMsg}");
-            }
-            else
-            {
-                ShowProfileStatus($"保存头像失败：{res.ErrorMessage}", isError: true);
             }
         }
 

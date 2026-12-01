@@ -60,6 +60,9 @@ type GroupBatchInput struct {
 	Name               string
 	AvatarURL          string
 	MemberCount        int
+	MyNickname         string
+	Announcement       string
+	GroupCategory      string
 	LastActiveTs       int64
 	LastMessageSummary string
 }
@@ -861,13 +864,120 @@ func (s *Store) UpdateDownlinkRecordStatus(origID, status, errMsg string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.messages {
-		if s.messages[i].ID == id && s.messages[i].Direction == "downlink" {
+		if s.messages[i].Direction == "downlink" && (s.messages[i].ID == id || s.messages[i].ActiveDispatchID == id) {
 			s.messages[i].Status = status
 			s.messages[i].ErrorMessage = errMsg
+			if status != "retrying" {
+				s.messages[i].NextRetryAt = 0
+			}
+			if status != "pending" {
+				s.messages[i].DispatchedAt = 0
+			}
+			s.messages[i].UpdatedAt = NowISO()
 			s.dirVersion++
 			break
 		}
 	}
+}
+
+// MarkDownlinkDispatched updates an existing downlink bubble in place when a queued/retrying/manual retry is sent on wire.
+func (s *Store) MarkDownlinkDispatched(msgID, dispatchID string, retryCount, maxRetries int) bool {
+	id := strings.TrimSpace(msgID)
+	if id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		if s.messages[i].Direction == "downlink" && s.messages[i].ID == id {
+			s.messages[i].Status = "pending"
+			s.messages[i].ErrorMessage = ""
+			s.messages[i].ActiveDispatchID = dispatchID
+			s.messages[i].DispatchedAt = time.Now().UnixMilli()
+			s.messages[i].NextRetryAt = 0
+			s.messages[i].RetryCount = retryCount
+			if maxRetries > 0 {
+				s.messages[i].MaxRetries = maxRetries
+			}
+			s.messages[i].UpdatedAt = NowISO()
+			s.dirVersion++
+			return true
+		}
+	}
+	return false
+}
+
+// MarkDownlinkRetrying moves a downlink into auto-retry backoff state in place so the UI shows countdown/attempt progress.
+func (s *Store) MarkDownlinkRetrying(msgID string, retryCount int, errMsg string, nextRetryAt int64) bool {
+	id := strings.TrimSpace(msgID)
+	if id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		if s.messages[i].Direction == "downlink" && s.messages[i].ID == id {
+			s.messages[i].Status = "retrying"
+			s.messages[i].RetryCount = retryCount
+			s.messages[i].ErrorMessage = errMsg
+			s.messages[i].NextRetryAt = nextRetryAt
+			s.messages[i].DispatchedAt = 0
+			s.messages[i].UpdatedAt = NowISO()
+			s.dirVersion++
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveDownlinkReceipt matches a client delivery receipt (dispatchID) back to its canonical downlink MessageRecord.
+// If the receipt belongs to an older superseded retry attempt, stale=true is returned so it is safely ignored.
+func (s *Store) ResolveDownlinkReceipt(dispatchID, platform, status, errMsg string) (rec model.MessageRecord, matched bool, stale bool) {
+	id := strings.TrimSpace(dispatchID)
+	if id == "" {
+		return model.MessageRecord{}, false, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		m := &s.messages[i]
+		if m.Direction != "downlink" {
+			continue
+		}
+		isMatch := m.ActiveDispatchID == id || m.ID == id
+		if !isMatch {
+			continue
+		}
+		// Ignore stale receipts from earlier attempts after a newer retry was already dispatched
+		if m.ActiveDispatchID != "" && m.ActiveDispatchID != id {
+			return *m, true, true
+		}
+		if status == "sent" {
+			m.Status = "sent"
+			m.ErrorMessage = ""
+			m.NextRetryAt = 0
+			m.DispatchedAt = 0
+			m.UpdatedAt = NowISO()
+			s.dirVersion++
+			s.addEventLocked("OK", "RECEIPT", platform, fmt.Sprintf("下行消息发送成功：%s", m.ID), "")
+		}
+		return *m, true, false
+	}
+	return model.MessageRecord{}, false, false
+}
+
+// FindTimedOutPendingDownlinks returns pending downlinks whose client receipt has exceeded timeout.
+func (s *Store) FindTimedOutPendingDownlinks(timeout time.Duration) []model.MessageRecord {
+	cutoff := time.Now().Add(-timeout).UnixMilli()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []model.MessageRecord
+	for _, m := range s.messages {
+		if m.Direction == "downlink" && m.Status == "pending" && m.DispatchedAt > 0 && m.DispatchedAt <= cutoff {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func (s *Store) TouchHeartbeat(sess *model.LiveSession) {
@@ -893,14 +1003,22 @@ func (s *Store) UpdateDownlinkStatus(origID, platform, status, errMsg string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.messages {
-		if s.messages[i].ID == origID && s.messages[i].Direction == "downlink" {
+		if s.messages[i].Direction == "downlink" && (s.messages[i].ID == origID || s.messages[i].ActiveDispatchID == origID) {
 			s.messages[i].Status = status
 			s.messages[i].ErrorMessage = errMsg
+			if status != "retrying" {
+				s.messages[i].NextRetryAt = 0
+			}
+			if status != "pending" {
+				s.messages[i].DispatchedAt = 0
+			}
+			s.messages[i].UpdatedAt = NowISO()
+			s.dirVersion++
 			break
 		}
 	}
 	lvl := "OK"
-	summary := fmt.Sprintf("下行消息回执成功：%s", origID)
+	summary := fmt.Sprintf("下行消息发送成功：%s", origID)
 	if status == "failed" {
 		lvl = "ERR"
 		summary = fmt.Sprintf("下行消息发送失败：%s（%s）", origID, errMsg)
@@ -1087,17 +1205,38 @@ func (s *Store) upsertContactLocked(c *model.ContactRecord) {
 		if c.RemarkName == "" {
 			c.RemarkName = old.RemarkName
 		}
+		if c.Notes == "" {
+			c.Notes = old.Notes
+		}
 		if c.Phone == "" {
 			c.Phone = old.Phone
 		}
 		if c.WeChat == "" {
 			c.WeChat = old.WeChat
 		}
+		if c.Gender == 0 {
+			c.Gender = old.Gender
+		}
 		if old.LastActiveTs > c.LastActiveTs {
 			c.LastActiveTs = old.LastActiveTs
 		}
 		if c.LastMessageSummary == "" {
 			c.LastMessageSummary = old.LastMessageSummary
+		}
+		if len(old.AdditionalInfo) > 0 || len(c.AdditionalInfo) > 0 {
+			merged := make(map[string]any, len(old.AdditionalInfo)+len(c.AdditionalInfo))
+			for k, v := range old.AdditionalInfo {
+				merged[k] = v
+			}
+			for k, v := range c.AdditionalInfo {
+				if sv, ok := v.(string); ok && strings.TrimSpace(sv) == "" {
+					if _, hasOld := merged[k]; hasOld {
+						continue
+					}
+				}
+				merged[k] = v
+			}
+			c.AdditionalInfo = merged
 		}
 	}
 	s.contacts[c.Key] = c
@@ -1157,7 +1296,7 @@ func (s *Store) UpdateSessionProfile(sess *model.LiveSession, nick, avatar strin
 	s.addEventLocked("OK", "EVENT", sess.Platform, "账号资料同步完成", sess.DisplayName)
 }
 
-func (s *Store) upsertGroupLocked(platform string, thirdAccountID int, gid, name, avatarURL string, memberCount int, lastActiveTs int64, lastSummary string, members []map[string]any) {
+func (s *Store) upsertGroupLocked(platform string, thirdAccountID int, gid, name, avatarURL string, memberCount int, lastActiveTs int64, lastSummary string, members []map[string]any, myNickname, announcement, groupCategory string) {
 	key := fmt.Sprintf("%s|%d|%s", platform, thirdAccountID, gid)
 	g, exists := s.groups[key]
 	if !exists {
@@ -1173,6 +1312,15 @@ func (s *Store) upsertGroupLocked(platform string, thirdAccountID int, gid, name
 	g.AvatarURL = mergeAvatarURL(g.AvatarURL, avatarURL)
 	if memberCount > 0 {
 		g.MemberCount = memberCount
+	}
+	if strings.TrimSpace(myNickname) != "" {
+		g.MyNickname = strings.TrimSpace(myNickname)
+	}
+	if strings.TrimSpace(announcement) != "" {
+		g.Announcement = strings.TrimSpace(announcement)
+	}
+	if strings.TrimSpace(groupCategory) != "" {
+		g.GroupCategory = strings.TrimSpace(groupCategory)
 	}
 	if lastActiveTs > g.LastActiveTs {
 		g.LastActiveTs = lastActiveTs
@@ -1191,7 +1339,14 @@ func (s *Store) upsertGroupLocked(platform string, thirdAccountID int, gid, name
 
 func (s *Store) UpsertGroup(platform string, thirdAccountID int, gid, name, avatarURL string, memberCount int, lastActiveTs int64, lastSummary string, members []map[string]any) {
 	s.mu.Lock()
-	s.upsertGroupLocked(platform, thirdAccountID, gid, name, avatarURL, memberCount, lastActiveTs, lastSummary, members)
+	s.upsertGroupLocked(platform, thirdAccountID, gid, name, avatarURL, memberCount, lastActiveTs, lastSummary, members, "", "", "")
+	s.dirVersion++
+	s.mu.Unlock()
+}
+
+func (s *Store) UpsertGroupMeta(platform string, thirdAccountID int, gid, name, avatarURL string, memberCount int, lastActiveTs int64, lastSummary, myNickname, announcement, groupCategory string) {
+	s.mu.Lock()
+	s.upsertGroupLocked(platform, thirdAccountID, gid, name, avatarURL, memberCount, lastActiveTs, lastSummary, nil, myNickname, announcement, groupCategory)
 	s.dirVersion++
 	s.mu.Unlock()
 }
@@ -1205,7 +1360,7 @@ func (s *Store) UpsertGroupsBatch(platform string, thirdAccountID int, items []G
 		if strings.TrimSpace(it.ExternalID) == "" {
 			continue
 		}
-		s.upsertGroupLocked(platform, thirdAccountID, strings.TrimSpace(it.ExternalID), it.Name, it.AvatarURL, it.MemberCount, it.LastActiveTs, it.LastMessageSummary, nil)
+		s.upsertGroupLocked(platform, thirdAccountID, strings.TrimSpace(it.ExternalID), it.Name, it.AvatarURL, it.MemberCount, it.LastActiveTs, it.LastMessageSummary, nil, it.MyNickname, it.Announcement, it.GroupCategory)
 	}
 	s.dirVersion++
 	s.mu.Unlock()
@@ -1259,9 +1414,224 @@ func (s *Store) GetGroupMembers(personalLicense, externalID string) ([]map[strin
 	}
 	key := fmt.Sprintf("%s|%d|%s", platform, acctID, strings.TrimSpace(externalID))
 	if g, ok := s.groups[key]; ok {
-		return g.Members, g.MemberCount
+		return s.enrichGroupMembersLocked(platform, acctID, g.Members), g.MemberCount
 	}
 	return nil, 0
+}
+
+func (s *Store) enrichGroupMembersLocked(platform string, acctID int, raw []map[string]any) []map[string]any {
+	if len(raw) == 0 {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, len(raw))
+	for _, m := range raw {
+		cp := make(map[string]any, len(m)+6)
+		for k, v := range m {
+			cp[k] = v
+		}
+		mid := FirstNonEmpty(strFromMap(cp, "external_id"), strFromMap(cp, "wx_id"), strFromMap(cp, "user_id"))
+		if mid != "" {
+			ck := fmt.Sprintf("%s|%d|%s", platform, acctID, mid)
+			if c, ok := s.contacts[ck]; ok && c != nil {
+				if strFromMap(cp, "avatar_url") == "" && c.AvatarURL != "" {
+					cp["avatar_url"] = c.AvatarURL
+				}
+				if strFromMap(cp, "wechat") == "" && c.WeChat != "" {
+					cp["wechat"] = c.WeChat
+				}
+				if strFromMap(cp, "remark") == "" && c.RemarkName != "" {
+					cp["remark"] = c.RemarkName
+				}
+				if strFromMap(cp, "name") == "" && c.Name != "" {
+					cp["name"] = c.Name
+				}
+				if strFromMap(cp, "phone") == "" && c.Phone != "" {
+					cp["phone"] = c.Phone
+				}
+				if strFromMap(cp, "region") == "" && c.AdditionalInfo != nil {
+					if r := strFromMap(c.AdditionalInfo, "region"); r != "" {
+						cp["region"] = r
+					}
+				}
+				if strFromMap(cp, "signature") == "" && c.AdditionalInfo != nil {
+					if sig := strFromMap(c.AdditionalInfo, "signature"); sig != "" {
+						cp["signature"] = sig
+					}
+				}
+				if _, hasGender := cp["gender"]; !hasGender && c.Gender > 0 {
+					cp["gender"] = c.Gender
+				}
+				if _, hasFriend := cp["is_friend"]; !hasFriend {
+					cp["is_friend"] = true
+				}
+			}
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+// GetProfileDetail returns a rich read-only profile snapshot for either a personal contact or a group chat
+// (including cross-referenced contact metadata for group members and non-friend fallback from group rosters).
+func (s *Store) GetProfileDetail(personalLicense, targetType, externalID string) map[string]any {
+	extID := strings.TrimSpace(externalID)
+	ttype := strings.ToLower(strings.TrimSpace(targetType))
+	if ttype != "group" {
+		ttype = "person"
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	platform, acctID := s.resolveAccountScopeLocked(personalLicense)
+	if platform == "" || acctID <= 0 || extID == "" {
+		return map[string]any{"success": false, "message": "未找到对应的账号或目标资料"}
+	}
+
+	var selfUserID, selfDisplayName string
+	if sess, ok := s.sessions[strings.TrimSpace(personalLicense)]; ok && sess != nil {
+		selfUserID = sess.UserID
+		selfDisplayName = sess.DisplayName
+	}
+
+	if ttype == "group" {
+		key := fmt.Sprintf("%s|%d|%s", platform, acctID, extID)
+		g, ok := s.groups[key]
+		if !ok || g == nil {
+			return map[string]any{
+				"success":        true,
+				"found":          false,
+				"target_type":    "group",
+				"platform":       platform,
+				"external_id":    extID,
+				"name":           extID,
+				"member_count":   0,
+				"my_nickname":    selfDisplayName,
+				"members":        []map[string]any{},
+				"self_user_id":   selfUserID,
+			}
+		}
+		members := s.enrichGroupMembersLocked(platform, acctID, g.Members)
+		myNick := strings.TrimSpace(g.MyNickname)
+		if myNick == "" && selfUserID != "" {
+			for _, m := range members {
+				mid := FirstNonEmpty(strFromMap(m, "external_id"), strFromMap(m, "wx_id"), strFromMap(m, "user_id"))
+				if strings.EqualFold(mid, selfUserID) {
+					myNick = FirstNonEmpty(strFromMap(m, "group_nickname"), strFromMap(m, "display_name"), strFromMap(m, "name"))
+					break
+				}
+			}
+		}
+		if myNick == "" {
+			myNick = selfDisplayName
+		}
+		memberCnt := g.MemberCount
+		if len(members) > memberCnt {
+			memberCnt = len(members)
+		}
+		return map[string]any{
+			"success":        true,
+			"found":          true,
+			"target_type":    "group",
+			"platform":       g.Platform,
+			"external_id":    g.ExternalID,
+			"name":           FirstNonEmpty(g.Name, g.ExternalID),
+			"avatar_url":     g.AvatarURL,
+			"member_count":   memberCnt,
+			"my_nickname":    myNick,
+			"announcement":   g.Announcement,
+			"group_category": g.GroupCategory,
+			"members":        members,
+			"self_user_id":   selfUserID,
+			"updated_at":     g.UpdatedAt,
+		}
+	}
+
+	// Personal contact profile (direct synced contact -> fallback to group roster member)
+	ck := fmt.Sprintf("%s|%d|%s", platform, acctID, extID)
+	if c, ok := s.contacts[ck]; ok && c != nil {
+		addCopy := make(map[string]any, len(c.AdditionalInfo))
+		for k, v := range c.AdditionalInfo {
+			addCopy[k] = v
+		}
+		return map[string]any{
+			"success":         true,
+			"found":           true,
+			"is_friend":       true,
+			"target_type":     "person",
+			"platform":        c.Platform,
+			"external_id":     c.ExternalID,
+			"name":            c.Name,
+			"remark_name":     c.RemarkName,
+			"display_name":    FirstNonEmpty(c.RemarkName, c.Name, c.WeChat, c.ExternalID),
+			"avatar_url":      c.AvatarURL,
+			"wechat":          c.WeChat,
+			"phone":           c.Phone,
+			"gender":          c.Gender,
+			"notes":           c.Notes,
+			"additional_info": addCopy,
+			"updated_at":      c.UpdatedAt,
+		}
+	}
+
+	// Fallback: search synced group rosters (e.g. clicking a non-friend group member!)
+	for _, g := range s.groups {
+		if g.Platform != platform || g.ThirdAccountID != acctID {
+			continue
+		}
+		for _, m := range g.Members {
+			mid := FirstNonEmpty(strFromMap(m, "external_id"), strFromMap(m, "wx_id"), strFromMap(m, "user_id"))
+			if !strings.EqualFold(mid, extID) {
+				continue
+			}
+			add := map[string]any{}
+			if r := strFromMap(m, "region"); r != "" {
+				add["region"] = r
+			}
+			if sig := strFromMap(m, "signature"); sig != "" {
+				add["signature"] = sig
+			}
+			if gn := strFromMap(m, "group_nickname"); gn != "" {
+				add["group_nickname"] = gn
+			}
+			if role := strFromMap(m, "role"); role != "" {
+				add["role"] = role
+			}
+			gender := 0
+			if gs := strFromMap(m, "gender"); gs == "男" {
+				gender = 1
+			} else if gs == "女" {
+				gender = 2
+			}
+			return map[string]any{
+				"success":         true,
+				"found":           true,
+				"is_friend":       false,
+				"target_type":     "person",
+				"platform":        platform,
+				"external_id":     extID,
+				"name":            strFromMap(m, "name"),
+				"remark_name":     strFromMap(m, "remark"),
+				"display_name":    FirstNonEmpty(strFromMap(m, "display_name"), strFromMap(m, "group_nickname"), strFromMap(m, "remark"), strFromMap(m, "name"), extID),
+				"avatar_url":      strFromMap(m, "avatar_url"),
+				"wechat":          strFromMap(m, "wechat"),
+				"phone":           strFromMap(m, "phone"),
+				"gender":          gender,
+				"notes":           "",
+				"additional_info": add,
+			}
+		}
+	}
+
+	return map[string]any{
+		"success":     true,
+		"found":       false,
+		"is_friend":   false,
+		"target_type": "person",
+		"platform":    platform,
+		"external_id": extID,
+		"display_name": extID,
+	}
 }
 
 func (s *Store) resolveAccountScopeLocked(personalLicense string) (string, int) {

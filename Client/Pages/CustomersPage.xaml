@@ -876,79 +876,39 @@
                         <FontIcon FontSize="20" Foreground="{StaticResource BrandPrimaryBrush}" Glyph="&#xE77B;" />
                     </Border>
                     <TextBlock HorizontalAlignment="Center" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Text="未选择客户" />
-                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择客户查看基础资料与跟进备注" TextAlignment="Center" TextWrapping="Wrap" />
+                    <TextBlock HorizontalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="从左侧选择客户查看基础资料" TextAlignment="Center" TextWrapping="Wrap" />
                 </StackPanel>
 
-                <!-- TAB 1: 基本资料 (Clean view card; edit opens modal dialog) -->
+                <!-- TAB 1: 基本资料 (Read-only synced WeChat profile card) -->
                 <Grid x:Name="ProfileTabContainer" Grid.Row="1" Visibility="Collapsed">
                     <ScrollViewer x:Name="ProfileContentScroll" Padding="16,14">
                     <StackPanel Spacing="14">
-                        <!-- Top Avatar & Name Identity (Avatar supports 1-click screen capture / paste / upload) -->
+                        <!-- Top Avatar & Name Identity -->
                         <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="58" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
 
-                            <Button
+                            <Border
                                 Grid.Column="0"
-                                Width="58"
-                                Height="58"
-                                Padding="0"
-                                Background="Transparent"
-                                BorderThickness="0"
-                                CornerRadius="11"
-                                ToolTipService.ToolTip="点击拾取/更换客户头像">
-                                <Button.Flyout>
-                                    <MenuFlyout Placement="BottomEdgeAlignedLeft">
-                                        <MenuFlyoutItem Click="PasteAvatar_Click" Text="从剪贴板粘贴头像">
-                                            <MenuFlyoutItem.Icon>
-                                                <FontIcon Glyph="&#xE77F;" />
-                                            </MenuFlyoutItem.Icon>
-                                        </MenuFlyoutItem>
-                                        <MenuFlyoutItem Click="UploadAvatar_Click" Text="从本地选择图片">
-                                            <MenuFlyoutItem.Icon>
-                                                <FontIcon Glyph="&#xE8B9;" />
-                                            </MenuFlyoutItem.Icon>
-                                        </MenuFlyoutItem>
-                                        <MenuFlyoutSeparator />
-                                        <MenuFlyoutItem x:Name="ClearAvatarMenuItem" Click="ClearAvatar_Click" Text="清除当前头像">
-                                            <MenuFlyoutItem.Icon>
-                                                <FontIcon Glyph="&#xE74D;" />
-                                            </MenuFlyoutItem.Icon>
-                                        </MenuFlyoutItem>
-                                    </MenuFlyout>
-                                </Button.Flyout>
-                                <Grid Width="56" Height="56">
-                                    <Border Background="{StaticResource BrandSoftBgBrush}" BorderBrush="{StaticResource BrandSoftBorderBrush}" BorderThickness="1" CornerRadius="10">
-                                        <Grid>
-                                            <TextBlock x:Name="ProfileAvatarText" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="20" FontWeight="Bold" Foreground="{StaticResource BrandPrimaryBrush}" Text="客" />
-                                            <Image x:Name="ProfileAvatarImage" Stretch="UniformToFill" Visibility="Collapsed" />
-                                        </Grid>
-                                    </Border>
-                                    <!-- Subtle camera capture indicator badge -->
-                                    <Border
-                                        Width="20"
-                                        Height="20"
-                                        HorizontalAlignment="Right"
-                                        VerticalAlignment="Bottom"
-                                        Background="{StaticResource BrandPrimaryBrush}"
-                                        BorderBrush="{StaticResource AppSurfaceBrush}"
-                                        BorderThickness="1.5"
-                                        CornerRadius="10">
-                                        <FontIcon FontSize="9.5" Foreground="#FFFFFF" Glyph="&#xE722;" />
-                                    </Border>
+                                Width="56"
+                                Height="56"
+                                Background="{StaticResource BrandSoftBgBrush}"
+                                BorderBrush="{StaticResource BrandSoftBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10">
+                                <Grid>
+                                    <TextBlock x:Name="ProfileAvatarText" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="20" FontWeight="Bold" Foreground="{StaticResource BrandPrimaryBrush}" Text="客" />
+                                    <Image x:Name="ProfileAvatarImage" Stretch="UniformToFill" Visibility="Collapsed" />
                                 </Grid>
-                            </Button>
+                            </Border>
 
                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
                                 <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                     <TextBlock x:Name="ProfileHeaderNameText" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" TextTrimming="CharacterEllipsis" />
                                     <Border x:Name="ProfileGenderBadge" Padding="6,1" Background="{StaticResource GenderMaleBgBrush}" CornerRadius="8" Visibility="Collapsed">
                                         <TextBlock x:Name="ProfileGenderBadgeText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource GenderMaleTextBrush}" Text="♂ 男" />
-                                    </Border>
-                                    <Border x:Name="ProfileStatusPill" Padding="6,1" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="8" Visibility="Collapsed">
-                                        <TextBlock x:Name="ProfileStatusPillText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="跟进中" />
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="ProfileHeaderAccountText" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Text="微信号：-" TextTrimming="CharacterEllipsis" />
@@ -958,39 +918,27 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock x:Name="ProfileHeaderRegionText" Grid.Column="0" VerticalAlignment="Center" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="地区：-" TextTrimming="CharacterEllipsis" />
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Bottom" Orientation="Horizontal" Spacing="5">
-                                        <Button
-                                            x:Name="EditProfileButton"
-                                            Width="26"
-                                            Height="26"
-                                            Padding="0"
-                                            Click="EditProfileButton_Click"
-                                            CornerRadius="6"
-                                            IsEnabled="False"
-                                            Style="{StaticResource SecondaryOutlineButtonStyle}"
-                                            ToolTipService.ToolTip="编辑客户资料与备注">
-                                            <FontIcon FontSize="11.5" Glyph="&#xE70F;" />
-                                        </Button>
-                                        <Button
-                                            x:Name="DeleteCustomerButton"
-                                            Width="26"
-                                            Height="26"
-                                            Padding="0"
-                                            Click="DeleteCustomerButton_Click"
-                                            CornerRadius="6"
-                                            IsEnabled="False"
-                                            Style="{StaticResource DangerOutlineButtonStyle}"
-                                            ToolTipService.ToolTip="删除客户">
-                                            <FontIcon FontSize="11.5" Glyph="&#xE74D;" />
-                                        </Button>
-                                    </StackPanel>
+                                    <Button
+                                        x:Name="DeleteCustomerButton"
+                                        Grid.Column="1"
+                                        Width="26"
+                                        Height="26"
+                                        Padding="0"
+                                        VerticalAlignment="Bottom"
+                                        Click="DeleteCustomerButton_Click"
+                                        CornerRadius="6"
+                                        IsEnabled="False"
+                                        Style="{StaticResource DangerOutlineButtonStyle}"
+                                        ToolTipService.ToolTip="删除客户">
+                                        <FontIcon FontSize="11.5" Glyph="&#xE74D;" />
+                                    </Button>
                                 </Grid>
                             </StackPanel>
                         </Grid>
 
                         <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
 
-                        <!-- VIEW MODE: Complete WeChat & CRM Profile Card -->
+                        <!-- VIEW MODE: Read-Only Synced WeChat Profile Card -->
                         <StackPanel x:Name="ProfileViewModePanel" Spacing="11">
                             <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Text="微信基础资料" />
 
@@ -1044,28 +992,7 @@
                                     <ColumnDefinition Width="64" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="添加时间" />
-                                <TextBlock x:Name="ViewAddedDateText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
-                            </Grid>
-
-                            <Border Height="1" Margin="0,3" Background="{StaticResource AppBorderSubtleBrush}" />
-                            <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" Text="客户画像与跟进" />
-
-                            <Grid ColumnSpacing="10">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="64" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="跟进状态" />
-                                <TextBlock x:Name="ViewFollowStatusText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
-                            </Grid>
-
-                            <Grid ColumnSpacing="10">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="64" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="客户标签" />
+                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="微信标签" />
                                 <TextBlock x:Name="ViewTagsText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="-" TextWrapping="Wrap" />
                             </Grid>
 
@@ -1078,22 +1005,14 @@
                                 <TextBlock x:Name="ViewDescriptionText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" IsTextSelectionEnabled="True" Text="-" TextWrapping="Wrap" />
                             </Grid>
 
-                            <Border Height="1" Margin="0,3" Background="{StaticResource AppBorderSubtleBrush}" />
-
-                            <!-- Dedicated Bottom Employee Follow-up Notes Card (Read Mode) -->
-                            <Border Padding="14" Background="{StaticResource BrandCardTintBrush}" BorderBrush="{StaticResource BrandSoftBorderBrush}" BorderThickness="1" CornerRadius="10">
-                                <StackPanel Spacing="8">
-                                    <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="员工跟进备注" />
-                                    <TextBlock
-                                        x:Name="ViewEmployeeNoteText"
-                                        FontSize="13"
-                                        Foreground="{StaticResource TextSecondaryBrush}"
-                                        IsTextSelectionEnabled="True"
-                                        LineHeight="20"
-                                        Text="暂无备注"
-                                        TextWrapping="Wrap" />
-                                </StackPanel>
-                            </Border>
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="64" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" FontSize="12.5" Foreground="{StaticResource TextMutedBrush}" Text="添加时间" />
+                                <TextBlock x:Name="ViewAddedDateText" Grid.Column="1" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
+                            </Grid>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>

@@ -1250,6 +1250,8 @@ namespace Client.Services.ZhimeiConnector
                         w.WriteString("name", g.GroupName);
                         w.WriteString("avatar_url", av);
                         w.WriteNumber("member_count", g.MemberCount);
+                        if (!string.IsNullOrWhiteSpace(g.MyNickname)) w.WriteString("my_nickname", g.MyNickname);
+                        if (!string.IsNullOrWhiteSpace(g.Announcement)) w.WriteString("announcement", g.Announcement);
                         w.WriteNumber("last_active_ts", g.LastMessageTime);
                         if (!string.IsNullOrWhiteSpace(g.LastMessageSummary)) w.WriteString("last_message_summary", g.LastMessageSummary);
                         w.WriteString("group_category", g.GroupCategory);
@@ -1323,6 +1325,7 @@ namespace Client.Services.ZhimeiConnector
                         w.WriteStartObject();
                         w.WriteString("external_id", g.Username);
                         w.WriteString("name", g.GroupName);
+                        w.WriteString("my_nickname", g.MyNickname);
                         w.WriteString("announcement", g.Announcement);
                         w.WriteNumber("member_count", g.MemberCount);
                         w.WriteString("group_category", g.GroupCategory);
@@ -1404,6 +1407,9 @@ namespace Client.Services.ZhimeiConnector
                             w.WriteString("group_nickname", m.GroupNickname);
                             w.WriteString("name", m.NickName);
                             w.WriteString("remark", m.Remark);
+                            w.WriteString("gender", m.Gender);
+                            w.WriteString("region", m.Region);
+                            w.WriteString("signature", m.Signature);
                             w.WriteString("avatar_url", m.AvatarUrl);
                             w.WriteBoolean("is_friend", m.IsFriend);
                             w.WriteBoolean("is_wecom_contact", m.IsWeComContact);
@@ -1603,7 +1609,9 @@ namespace Client.Services.ZhimeiConnector
                         w.WriteString("contact_category", f.ContactCategory);
                         w.WriteBoolean("is_wecom_contact", f.IsWeComContact);
                         w.WriteString("region", f.Region);
+                        w.WriteString("signature", f.Signature);
                         w.WriteString("tags", f.Tags);
+                        if (!string.IsNullOrWhiteSpace(f.AddedDate)) w.WriteString("added_date", f.AddedDate);
                         w.WriteEndObject();
                     }
                     w.WriteEndArray();
@@ -1682,7 +1690,9 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteString("contact_category", f.ContactCategory);
                     w.WriteBoolean("is_wecom_contact", f.IsWeComContact);
                     w.WriteString("region", f.Region);
+                    w.WriteString("signature", f.Signature);
                     w.WriteString("tags", f.Tags);
+                    if (!string.IsNullOrWhiteSpace(f.AddedDate)) w.WriteString("added_date", f.AddedDate);
                     w.WriteNumber("last_active_ts", f.LastMessageTime);
                     if (!string.IsNullOrWhiteSpace(f.LastMessageSummary)) w.WriteString("last_message_summary", f.LastMessageSummary);
                     w.WriteEndObject();

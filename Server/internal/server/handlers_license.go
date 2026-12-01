@@ -220,6 +220,16 @@ func (app *App) handleAdminGroupMembers(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// GET /admin/api/profile?personal_license=...&target_type=person|group&external_id=...
+func (app *App) handleAdminProfile(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	lic := strings.TrimSpace(q.Get("personal_license"))
+	ttype := strings.TrimSpace(q.Get("target_type"))
+	extID := strings.TrimSpace(q.Get("external_id"))
+	detail := app.store.GetProfileDetail(lic, ttype, extID)
+	writeJSON(w, http.StatusOK, detail)
+}
+
 func (app *App) handleAdminRestoreDefaults(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})

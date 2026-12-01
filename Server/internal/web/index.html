@@ -164,9 +164,44 @@
   .bubble-row.out .bubble a { color: #e0e7ff; }
   .bubble img.msg-img { display: block; max-width: 240px; max-height: 220px; border-radius: 8px; cursor: pointer; }
   .bubble audio { height: 32px; max-width: 240px; display: block; }
-  .bubble-status { font-size: 11px; margin-top: 3px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
-  .bubble-status.ok { color: var(--green); }
+  .bubble-status { font-size: 11px; margin-top: 3px; color: var(--muted); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .bubble-status.ok { color: var(--green); font-weight: 500; }
+  .bubble-status.sending { color: var(--accent); }
+  .bubble-status.warn { color: #b45309; }
   .bubble-status.err { color: var(--red); }
+  .spin-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); display: inline-block; flex-shrink: 0; animation: pulse 1s ease-in-out infinite; }
+  .spin-dot.amber { background: var(--amber); }
+  .retry-btn { display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 7px; border-radius: 5px; border: 1px solid #fecaca; background: #fff; color: #dc2626; font-size: 11px; font-weight: 500; cursor: pointer; transition: all .12s; }
+  .retry-btn:hover:not(:disabled) { background: var(--red-soft); border-color: #f87171; }
+  .retry-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+  /* Right Profile / Group Info Drawer (Client Parity) */
+  .info-pane { width: 294px; flex-shrink: 0; background: var(--surface); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+  .info-pane.collapsed { display: none; }
+  .info-hdr { height: 54px; flex-shrink: 0; padding: 0 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .info-scroll { flex: 1; overflow-y: auto; padding: 14px 15px 20px; display: flex; flex-direction: column; gap: 13px; }
+  .info-ident { display: flex; align-items: center; gap: 11px; }
+  .info-ident-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .info-ident-name { font-size: 14.5px; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .info-ident-sub { font-size: 11.5px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .info-ident-muted { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .info-div { height: 1px; background: var(--border-light); flex-shrink: 0; }
+  .info-sec-title { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+  .info-kv { display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 8px 10px; align-items: start; font-size: 12.5px; }
+  .info-k { color: var(--muted); font-size: 12px; }
+  .info-v { color: var(--ink); word-break: break-word; line-height: 1.45; }
+  .info-notice { padding: 9px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border-light); font-size: 12px; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+  .member-filter-row { display: flex; align-items: center; gap: 8px; }
+  .member-filter-input { flex: 1; min-width: 0; height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); font-size: 11.5px; outline: none; }
+  .member-filter-input:focus { background: var(--surface); border-color: var(--accent); }
+  .member-list { display: flex; flex-direction: column; gap: 6px; }
+  .member-card { display: flex; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border-light); cursor: pointer; transition: all .12s; }
+  .member-card:hover { background: var(--accent-soft); border-color: #c7d2fe; }
+  .member-card-meta { flex: 1; min-width: 0; }
+  .member-card-top { display: flex; align-items: center; gap: 5px; }
+  .member-card-name { font-size: 12.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .member-card-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
+  .av-xl { width: 52px; height: 52px; font-size: 18px; border-radius: 11px; }
 
   .stream-row { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; cursor: pointer; transition: border-color .12s; }
   .stream-row:hover { border-color: #c7d2fe; }
@@ -414,6 +449,19 @@
             </div>
           </div>
         </section>
+
+        <!-- Right Info Drawer: Personal & Group Profile (Client Parity) -->
+        <aside class="info-pane" id="info-pane">
+          <div class="info-hdr" id="info-hdr">
+            <div class="row-inline" style="gap:6px;min-width:0;">
+              <span id="info-hdr-title" style="font-weight:600;font-size:13.5px;color:var(--ink);">基本资料</span>
+            </div>
+            <div class="row-inline" id="info-hdr-actions" style="gap:4px;"></div>
+          </div>
+          <div class="info-scroll" id="info-body">
+            <div class="empty" style="margin:auto;">选择左侧联系人或群聊<br/>查看个人或群组资料</div>
+          </div>
+        </aside>
       </div>
     </section>
 
@@ -938,6 +986,14 @@ let avatarRequestedAt = new Map(); // key -> timestamp ms
 let lastChatRenderSig = '';
 let lastSessRenderSig = '';
 
+let infoPaneOpen = window.innerWidth >= 1120;
+let infoProfile = null; // Latest /admin/api/profile response for selectedTarget
+let infoInspectMember = null; // { external_id, fallback } when clicking a group member
+let infoMemberProfile = null; // Loaded /admin/api/profile for inspected group member
+let infoMemberQuery = '';
+let infoLoadSeq = 0;
+let fastPollTimer = null;
+
 let selectedOrgLicense = '';
 let licFilter = 'all';
 let agentFormHydrated = false;
@@ -1068,9 +1124,27 @@ async function pollSummary() {
     if (selectedSessionKey && (data.dir_version !== prevVer || dirItems.length === 0)) {
       lastDirVersion = data.dir_version;
       await fetchDirectory();
+      if (selectedTarget && infoPaneOpen && !globalStreamMode) {
+        loadInfoProfile(false);
+      }
     }
     renderChatArea();
+    syncFastPollState();
   } catch {}
+}
+
+function syncFastPollState() {
+  const hasInFlight = (summary.messages || []).some(m =>
+    m.direction === 'downlink' && (m.status === 'pending' || m.status === 'retrying' || m.status === 'queued')
+  );
+  if (hasInFlight && !fastPollTimer) {
+    fastPollTimer = setInterval(() => {
+      if (activeView === 'chat') pollSummary();
+    }, 550);
+  } else if (!hasInFlight && fastPollTimer) {
+    clearInterval(fastPollTimer);
+    fastPollTimer = null;
+  }
 }
 
 async function refreshOverview(forceHydrateAgent = false) {
@@ -1145,6 +1219,10 @@ async function selectSession(licKey) {
   if (selectedSessionKey === licKey) return;
   selectedSessionKey = licKey;
   selectedTarget = null;
+  infoProfile = null;
+  infoInspectMember = null;
+  infoMemberProfile = null;
+  infoMemberQuery = '';
   selectedAtIds.clear();
   dirLimit = 80;
   lastSessRenderSig = '';
@@ -1153,6 +1231,7 @@ async function selectSession(licKey) {
   await fetchDirectory();
   renderChatHeader();
   renderChatArea(true);
+  renderInfoPane();
 }
 
 function onDirSearchInput() {
@@ -1275,10 +1354,14 @@ async function selectDirItem(idx) {
   globalStreamMode = false;
   document.getElementById('btn-toggle-stream').classList.remove('btn-primary');
   selectedTarget = { ...it };
+  infoInspectMember = null;
+  infoMemberProfile = null;
+  infoMemberQuery = '';
   selectedAtIds.clear();
   renderDirectoryList();
   renderChatHeader();
   renderChatArea(true);
+  renderInfoPane();
 
   if (!it.avatar_url && selectedSessionKey) {
     api('/admin/api/command', {
@@ -1294,6 +1377,7 @@ async function selectDirItem(idx) {
   } else {
     renderAtBar();
   }
+  loadInfoProfile(false);
   document.getElementById('comp-text').focus();
 }
 
@@ -1316,11 +1400,15 @@ function confirmManualTarget() {
     member_count: 0,
     platform: sess ? sess.platform : 'wechat'
   };
+  infoInspectMember = null;
+  infoMemberProfile = null;
+  infoMemberQuery = '';
   selectedAtIds.clear();
   renderDirectoryList();
   renderChatHeader();
   renderAtBar();
   renderChatArea(true);
+  loadInfoProfile(false);
 }
 
 function toggleGlobalStream() {
@@ -1329,6 +1417,7 @@ function toggleGlobalStream() {
   renderDirectoryList();
   renderChatHeader();
   renderChatArea(true);
+  renderInfoPane();
 }
 
 async function triggerSyncAll() {
@@ -1373,7 +1462,371 @@ function renderChatHeader() {
   if (isGrp) {
     actHtml = `<button class="btn btn-ghost btn-sm" onclick="loadGroupMembers(selectedTarget.external_id, true)">拉取群成员</button>` + actHtml;
   }
+  actHtml += `<button class="btn btn-sm${infoPaneOpen ? ' btn-primary' : ''}" id="btn-toggle-info" onclick="toggleInfoPane()">资料</button>`;
   acts.innerHTML = actHtml;
+}
+
+function toggleInfoPane() {
+  infoPaneOpen = !infoPaneOpen;
+  renderChatHeader();
+  renderInfoPane();
+  if (infoPaneOpen && selectedTarget && !globalStreamMode) {
+    loadInfoProfile(false);
+  }
+}
+
+async function loadInfoProfile(forceRefreshClient = false) {
+  if (!selectedSessionKey || !selectedTarget || globalStreamMode) {
+    infoProfile = null;
+    renderInfoPane();
+    return;
+  }
+  const seq = ++infoLoadSeq;
+  const targetExt = selectedTarget.external_id;
+  const targetType = selectedTarget.target_type || 'person';
+  try {
+    const qs = new URLSearchParams({
+      personal_license: selectedSessionKey,
+      target_type: targetType,
+      external_id: targetExt
+    });
+    const res = await api('/admin/api/profile?' + qs.toString());
+    if (seq !== infoLoadSeq) return;
+    if (res && res.success) {
+      infoProfile = res;
+      if (targetType === 'group' && Array.isArray(res.members) && res.members.length > 0) {
+        groupMembersCache[selectedSessionKey + '|' + targetExt] = res.members;
+        renderAtBar();
+        requestMissingMemberAvatars(res.members);
+      }
+      renderInfoPane();
+    }
+  } catch {}
+
+  if (forceRefreshClient && targetType === 'group') {
+    await Promise.all([
+      api('/admin/api/command', { personal_license: selectedSessionKey, command: 'sync_group_info', group_external_id: targetExt, quiet: true }).catch(() => {}),
+      api('/admin/api/command', { personal_license: selectedSessionKey, command: 'sync_group_members', group_external_id: targetExt, quiet: true }).catch(() => {})
+    ]);
+    toast('已请求刷新群资料与成员');
+    setTimeout(() => {
+      if (selectedTarget && selectedTarget.external_id === targetExt) loadInfoProfile(false);
+    }, 950);
+  } else if (forceRefreshClient && targetType === 'person') {
+    await api('/admin/api/command', { personal_license: selectedSessionKey, command: 'sync_avatar', external_id: targetExt, target_type: 'person', quiet: true }).catch(() => {});
+    toast('已请求刷新联系人头像');
+    setTimeout(() => {
+      if (selectedTarget && selectedTarget.external_id === targetExt) loadInfoProfile(false);
+    }, 900);
+  }
+}
+
+function requestMissingMemberAvatars(members) {
+  if (!selectedSessionKey || !Array.isArray(members) || members.length === 0) return;
+  const now = Date.now();
+  const missing = [];
+  for (const m of members.slice(0, 24)) {
+    const mid = m.external_id || m.wx_id || m.user_id || '';
+    if (!mid || m.avatar_url) continue;
+    const k = `${selectedSessionKey}|person|${mid}`;
+    const last = avatarRequestedAt.get(k) || 0;
+    if (now - last < 60000) continue;
+    avatarRequestedAt.set(k, now);
+    missing.push({ external_id: mid, target_type: 'person' });
+    if (missing.length >= 12) break;
+  }
+  if (missing.length > 0) {
+    api('/admin/api/command', {
+      personal_license: selectedSessionKey,
+      command: 'sync_avatars',
+      items: missing,
+      quiet: true
+    }).catch(() => {});
+  }
+}
+
+async function openMemberProfile(memberExtId) {
+  if (!memberExtId || !selectedSessionKey) return;
+  const members = (infoProfile && infoProfile.members) || groupMembersCache[selectedSessionKey + '|' + (selectedTarget?.external_id || '')] || [];
+  const fallback = members.find(m => (m.external_id || m.wx_id || m.user_id) === memberExtId) || { external_id: memberExtId };
+  infoInspectMember = { external_id: memberExtId, fallback };
+  infoMemberProfile = null;
+  renderInfoPane();
+  try {
+    const qs = new URLSearchParams({
+      personal_license: selectedSessionKey,
+      target_type: 'person',
+      external_id: memberExtId
+    });
+    const res = await api('/admin/api/profile?' + qs.toString());
+    if (infoInspectMember && infoInspectMember.external_id === memberExtId && res && res.success) {
+      infoMemberProfile = res;
+      renderInfoPane();
+    }
+  } catch {}
+}
+
+function backToGroupProfile() {
+  infoInspectMember = null;
+  infoMemberProfile = null;
+  renderInfoPane();
+}
+
+function startChatWithMember(extId, displayName, avatarUrl, platform) {
+  if (!extId) return;
+  const found = dirItems.find(x => x.target_type === 'person' && x.external_id.toLowerCase() === extId.toLowerCase());
+  globalStreamMode = false;
+  document.getElementById('btn-toggle-stream').classList.remove('btn-primary');
+  selectedTarget = found ? { ...found } : {
+    external_id: extId,
+    target_type: 'person',
+    display_name: displayName || extId,
+    avatar_url: avatarUrl || '',
+    member_count: 0,
+    platform: platform || (getActiveSession()?.platform || 'wechat')
+  };
+  infoInspectMember = null;
+  infoMemberProfile = null;
+  infoMemberQuery = '';
+  selectedAtIds.clear();
+  renderDirectoryList();
+  renderChatHeader();
+  renderAtBar();
+  renderChatArea(true);
+  loadInfoProfile(false);
+}
+
+function onMemberFilterInput(val) {
+  infoMemberQuery = (val || '').trim();
+  renderInfoMembersOnly();
+}
+
+function formatGenderLabel(g) {
+  if (g === 1 || g === '1' || g === '男') return { text: '♂ 男', plain: '男', cls: 'wc' };
+  if (g === 2 || g === '2' || g === '女') return { text: '♀ 女', plain: '女', cls: 'red' };
+  return { text: '', plain: '未知', cls: '' };
+}
+
+function formatCategoryLabel(cat, platform) {
+  const map = {
+    wechat_friend: '微信好友',
+    wecom_contact: '企微联系人',
+    wechat_group: '微信群',
+    wechat_group_with_wecom: '含企微成员群',
+    wecom_external_group: '企微外部群',
+    external_contact: '外部客户',
+    colleague: '企业同事'
+  };
+  return map[cat] || (platform === 'wechat_work' ? '企业微信' : '个人微信');
+}
+
+function buildMemberSubtitle(m) {
+  const parts = [];
+  const disp = m.display_name || m.group_nickname || m.remark || m.name || m.external_id || '';
+  if (m.name && m.name !== disp) parts.push(`昵称:${m.name}`);
+  if (m.wechat) parts.push(m.wechat);
+  if (m.region) parts.push(m.region);
+  return parts.length > 0 ? parts.join(' · ') : (m.role || '群成员');
+}
+
+function renderPersonProfileHtml(p, fallbackTarget) {
+  const src = p || {};
+  const fb = fallbackTarget || {};
+  const add = src.additional_info || {};
+  const extId = src.external_id || fb.external_id || fb.wx_id || fb.user_id || '';
+  const platform = src.platform || fb.platform || (getActiveSession()?.platform || 'wechat');
+  const isWeCom = platform === 'wechat_work';
+  const name = src.name || fb.name || '';
+  const remark = src.remark_name || fb.remark || '';
+  const groupNick = add.group_nickname || fb.group_nickname || '';
+  const displayName = src.display_name || remark || groupNick || name || fb.display_name || extId;
+  const avatarUrl = src.avatar_url || fb.avatar_url || '';
+  const wechat = src.wechat || fb.wechat || '';
+  const phone = src.phone || fb.phone || '';
+  const region = add.region || fb.region || '';
+  const signature = add.signature || fb.signature || '';
+  const tags = add.tags || '';
+  const company = add.company || '';
+  const ownerCorp = add.owner_corp || '';
+  const email = add.email || '';
+  const notes = src.notes || '';
+  const addedDate = add.added_date || '';
+  const gender = formatGenderLabel(src.gender ?? fb.gender);
+  const catLbl = formatCategoryLabel(add.contact_category, platform);
+
+  const rows = [];
+  if (isWeCom) {
+    rows.push(['归属企业', ownerCorp || '-']);
+    rows.push(['备注姓名', remark || '-']);
+    rows.push(['姓名', name || '-']);
+    rows.push(['账号', wechat || '-']);
+    rows.push(['企微 ID', extId ? `<span class="mono" style="font-size:11.5px;cursor:pointer;" title="点击复制" onclick="copyText('${esc(extId)}','已复制 ID')">${esc(extId)}</span>` : '-', true]);
+    rows.push(['性别', gender.plain]);
+    if (company) rows.push(['企业/公司', company]);
+    rows.push(['手机邮箱', [phone, email].filter(Boolean).join(' / ') || '-']);
+    rows.push(['客户描述', notes || '-']);
+  } else {
+    rows.push(['微信备注', remark || '-']);
+    rows.push(['微信昵称', name || '-']);
+    if (groupNick && groupNick !== name) rows.push(['群内昵称', groupNick]);
+    rows.push(['微信号', wechat || '-']);
+    rows.push(['微信 ID', extId ? `<span class="mono" style="font-size:11.5px;cursor:pointer;" title="点击复制" onclick="copyText('${esc(extId)}','已复制微信 ID')">${esc(extId)}</span>` : '-', true]);
+    rows.push(['性别', gender.plain]);
+    rows.push(['地区', region || '-']);
+    rows.push(['电话', phone || '-']);
+    rows.push(['个性签名', signature || '-']);
+    if (tags) rows.push(['微信标签', tags]);
+    if (notes) rows.push(['客户描述', notes]);
+    if (addedDate) rows.push(['添加时间', addedDate]);
+  }
+
+  return `
+    <div class="info-ident">
+      ${renderAvatar(avatarUrl, displayName, 'av-xl', false)}
+      <div class="info-ident-meta">
+        <div class="row-inline" style="gap:5px;flex-wrap:nowrap;">
+          <span class="info-ident-name" title="${esc(displayName)}">${esc(displayName)}</span>
+          ${gender.text ? `<span class="tag ${gender.cls}">${esc(gender.text)}</span>` : ''}
+        </div>
+        <div class="info-ident-sub">${isWeCom ? '账号' : '微信号'}：${esc(wechat || '-')}</div>
+        <div class="row-inline" style="gap:5px;margin-top:2px;">
+          ${platTag(platform)}
+          <span class="tag">${esc(catLbl)}</span>
+          ${region ? `<span class="info-ident-muted">${esc(region)}</span>` : ''}
+        </div>
+      </div>
+    </div>
+    <div class="info-div"></div>
+    <div class="info-sec-title">${isWeCom ? '企微基础资料' : '微信基础资料'}</div>
+    <div class="info-kv">
+      ${rows.map(([k, v, raw]) => `<div class="info-k">${esc(k)}</div><div class="info-v">${raw ? v : esc(v)}</div>`).join('')}
+    </div>`;
+}
+
+function renderInfoMembersOnly() {
+  const listEl = document.getElementById('info-member-list');
+  const countEl = document.getElementById('info-member-count');
+  if (!listEl || !infoProfile) return;
+  const members = Array.isArray(infoProfile.members) ? infoProfile.members : [];
+  const q = infoMemberQuery.toLowerCase();
+  const filtered = q
+    ? members.filter(m => {
+        const hay = [m.display_name, m.group_nickname, m.name, m.remark, m.wechat, m.region, m.external_id, m.wx_id, m.user_id]
+          .filter(Boolean).join(' ').toLowerCase();
+        return hay.includes(q);
+      })
+    : members;
+  if (countEl) {
+    countEl.textContent = q ? `群成员 (${filtered.length}/${members.length})` : `群成员 (${members.length})`;
+  }
+  if (members.length === 0) {
+    listEl.innerHTML = `<div class="empty" style="padding:18px 8px;">暂未同步群成员<br/><button class="btn btn-sm" style="margin-top:8px;" onclick="loadInfoProfile(true)">拉取群成员</button></div>`;
+    return;
+  }
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="empty" style="padding:16px 8px;">未找到匹配「${esc(infoMemberQuery)}」的成员</div>`;
+    return;
+  }
+  const selfUid = (infoProfile.self_user_id || '').toLowerCase();
+  listEl.innerHTML = filtered.map(m => {
+    const mid = m.external_id || m.wx_id || m.user_id || '';
+    const name = m.display_name || m.group_nickname || m.remark || m.name || mid;
+    const sub = buildMemberSubtitle(m);
+    const isSelf = selfUid && mid.toLowerCase() === selfUid;
+    const roleTag = isSelf
+      ? '<span class="tag green">本人</span>'
+      : (m.role && m.role !== '群成员' ? `<span class="tag indigo">${esc(m.role)}</span>` : '');
+    return `<div class="member-card" data-mid="${esc(mid)}" onclick="openMemberProfile(this.dataset.mid)" title="点击查看成员个人档案">
+      ${renderAvatar(m.avatar_url || '', name, 'av-md', false)}
+      <div class="member-card-meta">
+        <div class="member-card-top">
+          <span class="member-card-name">${esc(name)}</span>
+          ${roleTag}
+        </div>
+        <div class="member-card-sub">${esc(sub)}</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function renderInfoPane() {
+  const pane = document.getElementById('info-pane');
+  const titleEl = document.getElementById('info-hdr-title');
+  const actsEl = document.getElementById('info-hdr-actions');
+  const bodyEl = document.getElementById('info-body');
+  if (!pane) return;
+
+  const shouldShow = infoPaneOpen && !globalStreamMode && !!selectedTarget;
+  pane.classList.toggle('collapsed', !shouldShow);
+  if (!shouldShow) return;
+
+  // Sub-view: inspecting a specific group member's personal profile
+  if (infoInspectMember) {
+    titleEl.innerHTML = `<button class="btn btn-ghost btn-xs" style="padding:0 6px;" onclick="backToGroupProfile()">← 返回群资料</button>`;
+    const mp = infoMemberProfile;
+    const fb = infoInspectMember.fallback || {};
+    const extId = infoInspectMember.external_id;
+    const disp = (mp && mp.display_name) || fb.display_name || fb.group_nickname || fb.remark || fb.name || extId;
+    const av = (mp && mp.avatar_url) || fb.avatar_url || '';
+    const plat = (mp && mp.platform) || (selectedTarget?.platform || 'wechat');
+    actsEl.innerHTML = `<button class="btn btn-xs" onclick="startChatWithMember('${esc(extId)}','${esc(disp)}','${esc(av)}','${esc(plat)}')">私聊</button>`;
+    bodyEl.innerHTML = renderPersonProfileHtml(mp, fb);
+    return;
+  }
+
+  const isGrp = selectedTarget.target_type === 'group';
+  if (isGrp) {
+    titleEl.textContent = '群组资料';
+    actsEl.innerHTML = `<button class="btn btn-ghost btn-xs" onclick="loadInfoProfile(true)">刷新</button>`;
+    const g = (infoProfile && infoProfile.target_type === 'group' && infoProfile.external_id === selectedTarget.external_id)
+      ? infoProfile
+      : {
+          external_id: selectedTarget.external_id,
+          name: selectedTarget.display_name,
+          avatar_url: selectedTarget.avatar_url,
+          member_count: selectedTarget.member_count || 0,
+          my_nickname: getActiveSession()?.display_name || '',
+          platform: selectedTarget.platform,
+          members: groupMembersCache[selectedSessionKey + '|' + selectedTarget.external_id] || []
+        };
+    const memberCnt = Math.max(g.member_count || 0, (g.members || []).length);
+    const catLbl = formatCategoryLabel(g.group_category, g.platform);
+    const noticeHtml = g.announcement
+      ? `<div class="info-sec-title">群公告</div><div class="info-notice">${esc(g.announcement)}</div>`
+      : '';
+    bodyEl.innerHTML = `
+      <div class="info-ident">
+        ${renderAvatar(g.avatar_url || selectedTarget.avatar_url, g.name || selectedTarget.display_name, 'av-xl', true)}
+        <div class="info-ident-meta">
+          <div class="info-ident-name" title="${esc(g.name || selectedTarget.display_name)}">${esc(g.name || selectedTarget.display_name)}</div>
+          <div class="info-ident-sub">成员人数：${memberCnt > 0 ? memberCnt + ' 人' : '-'}</div>
+          <div class="info-ident-muted">我在本群：${esc(g.my_nickname || '-')}</div>
+        </div>
+      </div>
+      <div class="row-inline" style="gap:6px;">
+        ${platTag(g.platform || selectedTarget.platform)}
+        <span class="tag">${esc(catLbl)}</span>
+        <span class="mono" style="font-size:11px;color:var(--muted);cursor:pointer;overflow:hidden;text-overflow:ellipsis;" title="点击复制群 ID" onclick="copyText('${esc(selectedTarget.external_id)}','已复制群 ID')">${esc(selectedTarget.external_id)}</span>
+      </div>
+      ${noticeHtml}
+      <div class="info-div"></div>
+      <div class="member-filter-row">
+        <span class="info-sec-title" id="info-member-count" style="white-space:nowrap;">群成员 (${(g.members || []).length})</span>
+        <input class="member-filter-input" id="info-member-search" placeholder="筛选 / 点击查看档案" value="${esc(infoMemberQuery)}" oninput="onMemberFilterInput(this.value)" />
+      </div>
+      <div class="member-list" id="info-member-list"></div>`;
+    if (!infoProfile || infoProfile.external_id !== selectedTarget.external_id) {
+      infoProfile = g;
+    }
+    renderInfoMembersOnly();
+  } else {
+    titleEl.textContent = '个人资料';
+    actsEl.innerHTML = `<button class="btn btn-ghost btn-xs" onclick="loadInfoProfile(true)">刷新</button>`;
+    const p = (infoProfile && infoProfile.target_type === 'person' && infoProfile.external_id === selectedTarget.external_id)
+      ? infoProfile
+      : null;
+    bodyEl.innerHTML = renderPersonProfileHtml(p, selectedTarget);
+  }
 }
 
 async function refreshCurrentAvatar() {
@@ -1412,6 +1865,9 @@ async function loadGroupMembers(extId, requestFromClient) {
         if (res.success && Array.isArray(res.items)) {
           groupMembersCache[cacheKey] = res.items;
           renderAtBar();
+          if (selectedTarget && selectedTarget.external_id === extId && infoPaneOpen) {
+            loadInfoProfile(false);
+          }
         }
       } catch {}
     }, 900);
@@ -1500,12 +1956,42 @@ function renderMessageBodyWithRecall(m) {
   return inner;
 }
 
+function renderStreamStatusTag(m) {
+  if (m.direction !== 'downlink') return '';
+  if (m.status === 'sent') return `<span class="tag green">发送成功</span>`;
+  if (m.status === 'failed') return `<span class="tag red">发送失败</span><button class="retry-btn" onclick="event.stopPropagation();resendFailedMessage('${esc(m.id)}',this)">重试</button>`;
+  if (m.status === 'retrying') return `<span class="tag amber">重试中 (${m.retry_count || 1}/${m.max_retries || 2})</span><button class="retry-btn" onclick="event.stopPropagation();resendFailedMessage('${esc(m.id)}',this)">立即重试</button>`;
+  if (m.status === 'queued') return `<span class="tag amber">排队补发中</span>`;
+  return `<span class="tag indigo">正在发送</span>`;
+}
+
+function renderBubbleDownlinkStatus(m) {
+  if (m.status === 'sent') {
+    const retryNote = m.retry_count > 0 ? `（重试第 ${m.retry_count} 次成功）` : '';
+    return `<div class="bubble-status ok">✓ 发送成功${retryNote}</div>`;
+  }
+  if (m.status === 'retrying') {
+    const maxR = m.max_retries || 2;
+    const curR = m.retry_count || 1;
+    const prevErr = m.error_message ? `（${esc(m.error_message)}）` : '';
+    return `<div class="bubble-status warn"><span class="spin-dot amber"></span>自动重试中 ${curR}/${maxR}${prevErr} <button class="retry-btn" onclick="resendFailedMessage('${esc(m.id)}',this)">立即重试</button></div>`;
+  }
+  if (m.status === 'queued') {
+    return `<div class="bubble-status warn"><span class="spin-dot amber"></span>等待客户端就绪自动补发（${esc(m.error_message || '暂未就绪')}）…</div>`;
+  }
+  if (m.status === 'failed') {
+    return `<div class="bubble-status err">✕ 发送失败：${esc(m.error_message || '发送异常')} <button class="retry-btn" onclick="resendFailedMessage('${esc(m.id)}',this)">重试</button></div>`;
+  }
+  const attemptNote = m.retry_count > 0 ? `（第 ${m.retry_count}/${m.max_retries || 2} 次重试）` : '';
+  return `<div class="bubble-status sending"><span class="spin-dot"></span>正在发送${attemptNote}…</div>`;
+}
+
 function renderChatArea(force = false) {
   const allMsgs = summary.messages || [];
   const el = document.getElementById('chat-body');
 
   if (globalStreamMode) {
-    const sig = 'STREAM|' + allMsgs.map(m => m.id + ':' + m.status + ':' + (m.recalled ? 'R' : '') + ':' + (m.transcript || '').length).join(',');
+    const sig = 'STREAM|' + allMsgs.map(m => `${m.id}:${m.status}:${m.retry_count || 0}:${m.error_message || ''}:${m.recalled ? 'R' : ''}:${(m.transcript || '').length}`).join(',');
     if (!force && sig === lastChatRenderSig) return;
     lastChatRenderSig = sig;
     if (allMsgs.length === 0) {
@@ -1518,11 +2004,7 @@ function renderChatArea(force = false) {
         ? '<span class="tag green">下行</span>'
         : (isSelfUplink ? '<span class="tag">本人发出</span>' : '<span class="tag indigo">上行</span>');
       const recallTag = m.recalled ? '<span class="tag">已撤回</span>' : '';
-      const st = m.status === 'failed'
-        ? `<span class="tag red">失败</span>${m.direction === 'downlink' ? `<button class="btn btn-ghost btn-xs" style="height:20px;padding:0 6px;font-size:11px;" onclick="event.stopPropagation();resendFailedMessage('${esc(m.id)}',this)">重试发送</button>` : ''}`
-        : (m.status === 'queued'
-          ? `<span class="tag amber">待补发</span>`
-          : (m.status === 'pending' ? `<span class="tag amber">发送中</span>` : ''));
+      const st = renderStreamStatusTag(m);
       return `<div class="stream-row" onclick="jumpFromStream(${i})">
         <div class="row-inline" style="justify-content:space-between;margin-bottom:4px;">
           <div class="row-inline" style="gap:6px;">
@@ -1553,7 +2035,7 @@ function renderChatArea(force = false) {
     String(m.external_id || '').toLowerCase() === String(selectedTarget.external_id || '').toLowerCase()
   ).slice().reverse();
 
-  const sig = 'CHAT|' + selectedTarget.external_id + '|' + list.map(m => m.id + ':' + m.status + ':' + (m.recalled ? 'R' : '') + ':' + (m.transcript || '').length).join(',');
+  const sig = 'CHAT|' + selectedTarget.external_id + '|' + list.map(m => `${m.id}:${m.status}:${m.retry_count || 0}:${m.error_message || ''}:${m.recalled ? 'R' : ''}:${(m.transcript || '').length}`).join(',');
   if (!force && sig === lastChatRenderSig) return;
   lastChatRenderSig = sig;
 
@@ -1572,10 +2054,7 @@ function renderChatArea(force = false) {
     if (isSelfUplink) {
       stHtml = '<div class="bubble-status">微信本人发出</div>';
     } else if (m.direction === 'downlink') {
-      if (m.status === 'sent') stHtml = '<div class="bubble-status ok">已送达</div>';
-      else if (m.status === 'queued') stHtml = `<div class="bubble-status">等待客户端就绪自动补发（${esc(m.error_message || '暂离线/未就绪')}）…</div>`;
-      else if (m.status === 'failed') stHtml = `<div class="bubble-status err">失败：${esc(m.error_message || '发送异常')} <button class="btn btn-ghost btn-xs" style="margin-left:6px;height:20px;padding:0 6px;font-size:11px;" onclick="resendFailedMessage('${esc(m.id)}',this)">重试发送</button></div>`;
-      else stHtml = '<div class="bubble-status">发送中…</div>';
+      stHtml = renderBubbleDownlinkStatus(m);
     }
     return `<div class="bubble-row ${isOut ? 'out' : 'in'}">
       <div class="bubble-meta">${sender ? `<span>${esc(sender)}</span>` : ''}${atTxt}<span>${esc(timeStr)}</span></div>
@@ -1588,19 +2067,19 @@ function renderChatArea(force = false) {
 
 async function resendFailedMessage(msgId, btn) {
   if (!msgId) return;
-  if (btn) { btn.disabled = true; btn.textContent = '重发中…'; }
+  if (btn) { btn.disabled = true; btn.textContent = '重试中…'; }
   try {
     const res = await api('/admin/api/resend', { message_id: msgId });
     if (res.success) {
-      toast('已重新下发至客户端');
-      await refreshSummary();
+      toast('已重新下发，正在发送…');
+      await pollSummary();
     } else {
-      toast(res.message || '重发失败', true);
-      if (btn) { btn.disabled = false; btn.textContent = '重试发送'; }
+      toast(res.message || '重试失败', true);
+      if (btn) { btn.disabled = false; btn.textContent = '重试'; }
     }
   } catch (e) {
-    toast('重发异常：' + e.message, true);
-    if (btn) { btn.disabled = false; btn.textContent = '重试发送'; }
+    toast('重试异常：' + e.message, true);
+    if (btn) { btn.disabled = false; btn.textContent = '重试'; }
   }
 }
 
@@ -1623,11 +2102,15 @@ function jumpFromStream(idx) {
     member_count: 0,
     platform: m.platform
   };
+  infoInspectMember = null;
+  infoMemberProfile = null;
+  infoMemberQuery = '';
   selectedAtIds.clear();
   renderDirectoryList();
   renderChatHeader();
   renderAtBar();
   renderChatArea(true);
+  loadInfoProfile(false);
 }
 
 // ==================== Composer: Text / Media / Mic ====================
@@ -2756,6 +3239,7 @@ async function clearAllLogs() {
 
 // ==================== Boot ====================
 (async function boot() {
+  renderInfoPane();
   await Promise.all([pollSummary(), refreshOverview(), loadWindowsVoices()]);
   setInterval(pollSummary, 2000);
   setInterval(() => { if (activeView === 'logs' || activeView === 'licenses') refreshOverview(); }, 4500);

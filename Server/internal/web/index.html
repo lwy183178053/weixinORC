@@ -192,8 +192,17 @@
   .tool-select { height: 24px; max-width: 170px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--ink-2); font-size: 11.5px; outline: none; cursor: pointer; }
   .tool-select:focus { border-color: var(--accent); }
   .mic-meter { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 99px; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; font-size: 11.5px; font-variant-numeric: tabular-nums; }
-  .mic-meter-track { width: 46px; height: 6px; border-radius: 99px; background: #fee2e2; overflow: hidden; }
-  .mic-meter-fill { width: 0%; height: 100%; border-radius: 99px; background: #16a34a; transition: width .06s linear; }
+  .mic-live-panel { display: none; align-items: center; gap: 10px; padding: 8px 12px; margin-bottom: 6px; border-radius: 10px; background: linear-gradient(90deg, #fff5f5 0%, #fef2f2 45%, #f8fafc 100%); border: 1px solid #fecaca; box-shadow: 0 2px 8px rgba(239,68,68,0.08); }
+  .mic-live-panel.open { display: flex; }
+  .mic-rec-dot { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; flex-shrink: 0; animation: micPulse 1.1s ease-in-out infinite; }
+  @keyframes micPulse { 0%,100% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 0 rgba(239,68,68,0.45); } 50% { opacity: .65; transform: scale(1.15); box-shadow: 0 0 0 6px rgba(239,68,68,0); } }
+  .mic-wave-wrap { flex: 1; min-width: 140px; display: flex; flex-direction: column; gap: 4px; }
+  .mic-wave-canvas { width: 100%; height: 34px; display: block; border-radius: 6px; background: rgba(255,255,255,0.85); border: 1px solid rgba(226,232,240,0.9); }
+  .mic-vu-track { position: relative; width: 100%; height: 5px; border-radius: 99px; background: #e2e8f0; overflow: hidden; }
+  .mic-vu-fill { width: 0%; height: 100%; border-radius: 99px; background: linear-gradient(90deg, #10b981 0%, #22c55e 55%, #f59e0b 82%, #ef4444 100%); transition: width .04s linear; }
+  .mic-vu-peak { position: absolute; top: 0; bottom: 0; width: 2px; left: 0%; background: #0f172a; opacity: .75; transition: left .06s linear; }
+  .mic-db-pill { min-width: 78px; text-align: right; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; color: #334155; }
+  .mic-dev-name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
 
   .comp-row { display: flex; align-items: flex-end; gap: 8px; }
   .comp-input { flex: 1; min-height: 38px; max-height: 110px; padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); outline: none; resize: none; line-height: 1.45; }
@@ -367,13 +376,31 @@
           <div class="composer" id="composer">
             <div class="at-bar" id="at-bar"></div>
             <div class="staged-bar" id="staged-bar"></div>
+            <div class="mic-live-panel" id="mic-live-panel">
+              <span class="mic-rec-dot"></span>
+              <div style="display:flex;flex-direction:column;gap:1px;flex-shrink:0;">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span style="font-size:12px;font-weight:600;color:#b91c1c;">录音中</span>
+                  <span class="mono" id="mic-timer" style="font-size:12px;font-weight:600;color:#991b1b;">00:00.0</span>
+                </div>
+                <span class="mic-dev-name" id="mic-dev-label" title="">麦克风</span>
+              </div>
+              <div class="mic-wave-wrap">
+                <canvas class="mic-wave-canvas" id="mic-wave-canvas" width="320" height="34"></canvas>
+                <div class="mic-vu-track">
+                  <div class="mic-vu-fill" id="mic-level-fill"></div>
+                  <div class="mic-vu-peak" id="mic-level-peak"></div>
+                </div>
+              </div>
+              <div class="mic-db-pill" id="mic-db-label">静音</div>
+              <button class="btn btn-sm" style="background:#ef4444;color:#fff;border-color:#ef4444;flex-shrink:0;" onclick="toggleMic()">完成</button>
+            </div>
             <div class="comp-tools">
               <div class="comp-tools-l">
                 <button class="tool-btn" onclick="document.getElementById('up-img').click()">图片</button>
                 <button class="tool-btn" onclick="document.getElementById('up-audio').click()">语音</button>
                 <button class="tool-btn" id="btn-mic" onclick="toggleMic()">录音</button>
                 <select class="tool-select" id="mic-select" title="选择录音麦克风" style="display:none;" onchange="onMicDeviceChanged()"></select>
-                <span class="mic-meter" id="mic-meter" style="display:none;"><span id="mic-timer">00:00</span><span class="mic-meter-track"><span class="mic-meter-fill" id="mic-level-fill"></span></span></span>
                 <button class="tool-btn" onclick="document.getElementById('up-file').click()">文件</button>
                 <span class="tool-sep"></span>
                 <button class="tool-btn" onclick="stageSample('image')">示例图</button>
@@ -1424,23 +1451,40 @@ function toggleAt(id) {
 
 function renderMessageContent(m) {
   const transcript = (m.transcript || '').trim();
+  const qm = m.content_attributes && m.content_attributes.quoted_message;
+  let quoteHtml = '';
+  if (qm && (qm.content || qm.media_url)) {
+    const qWho = qm.sender_name ? `${esc(qm.sender_name)}：` : '';
+    let qBody = esc(qm.content || '');
+    if (qm.content_type === 'image' && qm.media_url) {
+      qBody = `<a href="${esc(qm.media_url)}" target="_blank"><img src="${esc(qm.media_url)}" style="max-height:56px;border-radius:5px;vertical-align:middle;margin-top:3px;display:block;" /></a>`;
+    } else if (qm.content_type === 'audio' && qm.media_url) {
+      qBody = `<audio controls src="${esc(qm.media_url)}" style="height:26px;max-width:200px;display:block;margin-top:3px;"></audio>`;
+    }
+    quoteHtml = `<div style="margin-bottom:6px;padding:4px 8px;border-left:3px solid rgba(16,185,129,0.55);background:rgba(0,0,0,0.045);border-radius:4px;font-size:11.5px;color:var(--muted);line-height:1.4;">↩ 引用 ${qWho}${qBody}</div>`;
+  }
   if (m.content_type === 'image' && /^https?:\/\//i.test(m.content || '')) {
     const cap = transcript
       ? `<div style="margin-top:6px;padding:4px 8px;border-radius:6px;background:rgba(0,0,0,0.045);font-size:11.5px;color:var(--ink-2);line-height:1.45;white-space:pre-wrap;">🖼️ 识图：${esc(transcript)}</div>`
       : '';
-    return `<a href="${esc(m.content)}" target="_blank"><img class="msg-img" src="${esc(m.content)}" /></a>${cap}`;
+    return `${quoteHtml}<a href="${esc(m.content)}" target="_blank"><img class="msg-img" src="${esc(m.content)}" /></a>${cap}`;
   }
   if (m.content_type === 'audio' && /^https?:\/\//i.test(m.content || '')) {
     const cap = transcript
       ? `<div style="margin-top:5px;padding:4px 8px;border-radius:6px;background:rgba(0,0,0,0.045);font-size:11.5px;color:var(--ink-2);line-height:1.45;white-space:pre-wrap;">📝 转文字：${esc(transcript)}</div>`
       : '';
-    return `<audio controls src="${esc(m.content)}"></audio>${cap}`;
+    return `${quoteHtml}<audio controls src="${esc(m.content)}"></audio>${cap}`;
   }
   if (m.content_type === 'file' && /^https?:\/\//i.test(m.content || '')) {
     const fn = (m.content_attributes && m.content_attributes.original_filename) || m.content.split('/').pop() || '文件';
-    return `<a href="${esc(m.content)}" target="_blank" style="text-decoration:underline;">📎 ${esc(fn)}</a>`;
+    return `${quoteHtml}<a href="${esc(m.content)}" target="_blank" style="text-decoration:underline;">📎 ${esc(fn)}</a>`;
   }
-  return esc(m.content || '');
+  let bodyTxt = m.content || '';
+  if (quoteHtml) {
+    const qIdx = bodyTxt.indexOf('\n「引用 ');
+    if (qIdx >= 0) bodyTxt = bodyTxt.slice(0, qIdx);
+  }
+  return `${quoteHtml}${esc(bodyTxt)}`;
 }
 
 function renderChatArea(force = false) {
@@ -1739,36 +1783,147 @@ async function openBestMicStream() {
 
 function stopRecMeter() {
   if (recMeterRaf) { cancelAnimationFrame(recMeterRaf); recMeterRaf = 0; }
-  const meter = document.getElementById('mic-meter');
+  const panel = document.getElementById('mic-live-panel');
   const fill = document.getElementById('mic-level-fill');
-  if (meter) meter.style.display = 'none';
+  const peakEl = document.getElementById('mic-level-peak');
+  const dbEl = document.getElementById('mic-db-label');
+  if (panel) panel.classList.remove('open');
   if (fill) fill.style.width = '0%';
+  if (peakEl) peakEl.style.left = '0%';
+  if (dbEl) { dbEl.textContent = '静音'; dbEl.style.color = '#64748b'; }
 }
 
 function startRecMeter() {
-  const meter = document.getElementById('mic-meter');
+  const panel = document.getElementById('mic-live-panel');
   const timerEl = document.getElementById('mic-timer');
+  const devEl = document.getElementById('mic-dev-label');
   const fill = document.getElementById('mic-level-fill');
-  if (meter) meter.style.display = 'inline-flex';
+  const peakEl = document.getElementById('mic-level-peak');
+  const dbEl = document.getElementById('mic-db-label');
+  const canvas = document.getElementById('mic-wave-canvas');
+  const ctx2d = canvas ? canvas.getContext('2d') : null;
+
+  if (panel) panel.classList.add('open');
+  if (devEl) {
+    devEl.textContent = recActiveMicLabel || '默认麦克风';
+    devEl.title = recActiveMicLabel || '默认麦克风';
+  }
+
   const timeBuf = recAnalyser ? new Float32Array(recAnalyser.fftSize) : null;
+  const BAR_COUNT = 36;
+  const history = new Array(BAR_COUNT).fill(0.04);
+  let smoothLevel = 0;
+  let peakHold = 0;
+  let lastBarPush = 0;
 
-  function tick() {
+  function drawWaveBars() {
+    if (!canvas || !ctx2d) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cssW = Math.max(140, Math.round(canvas.clientWidth || 320));
+    const cssH = 34;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    ctx2d.save();
+    ctx2d.scale(dpr, dpr);
+    ctx2d.clearRect(0, 0, cssW, cssH);
+
+    // Subtle center baseline
+    ctx2d.fillStyle = 'rgba(148,163,184,0.22)';
+    ctx2d.fillRect(4, cssH / 2 - 0.5, cssW - 8, 1);
+
+    const padX = 6;
+    const usableW = cssW - padX * 2;
+    const step = usableW / BAR_COUNT;
+    const barW = Math.max(2.5, step * 0.58);
+
+    for (let i = 0; i < BAR_COUNT; i++) {
+      const v = Math.max(0.05, Math.min(1, history[i]));
+      const barH = Math.max(3, v * (cssH - 6));
+      const x = padX + i * step + (step - barW) * 0.5;
+      const y = (cssH - barH) * 0.5;
+
+      // Dynamic loudness color gradient: muted -> emerald -> amber -> coral red
+      if (v < 0.12) ctx2d.fillStyle = '#94a3b8';
+      else if (v < 0.62) ctx2d.fillStyle = '#10b981';
+      else if (v < 0.84) ctx2d.fillStyle = '#f59e0b';
+      else ctx2d.fillStyle = '#ef4444';
+
+      const r = Math.min(barW / 2, barH / 2);
+      ctx2d.beginPath();
+      ctx2d.moveTo(x + r, y);
+      ctx2d.lineTo(x + barW - r, y);
+      ctx2d.quadraticCurveTo(x + barW, y, x + barW, y + r);
+      ctx2d.lineTo(x + barW, y + barH - r);
+      ctx2d.quadraticCurveTo(x + barW, y + barH, x + barW - r, y + barH);
+      ctx2d.lineTo(x + r, y + barH);
+      ctx2d.quadraticCurveTo(x, y + barH, x, y + barH - r);
+      ctx2d.lineTo(x, y + r);
+      ctx2d.quadraticCurveTo(x, y, x + r, y);
+      ctx2d.closePath();
+      ctx2d.fill();
+    }
+    ctx2d.restore();
+  }
+
+  function tick(nowTs) {
     if (!isRecording) return;
-    const sec = Math.max(0, Math.floor((Date.now() - recStartedAt) / 1000));
-    const mm = String(Math.floor(sec / 60)).padStart(2, '0');
-    const ss = String(sec % 60).padStart(2, '0');
-    if (timerEl) timerEl.textContent = `${mm}:${ss}`;
+    const elapsedMs = Math.max(0, Date.now() - recStartedAt);
+    const totalSec = Math.floor(elapsedMs / 1000);
+    const tenths = Math.floor((elapsedMs % 1000) / 100);
+    const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+    const ss = String(totalSec % 60).padStart(2, '0');
+    if (timerEl) timerEl.textContent = `${mm}:${ss}.${tenths}`;
 
-    if (recAnalyser && timeBuf && fill) {
+    if (recAnalyser && timeBuf) {
       recAnalyser.getFloatTimeDomainData(timeBuf);
       let peak = 0;
+      let sumSq = 0;
       for (let i = 0; i < timeBuf.length; i++) {
-        const a = Math.abs(timeBuf[i]);
+        const s = timeBuf[i];
+        const a = Math.abs(s);
         if (a > peak) peak = a;
+        sumSq += s * s;
       }
+      const rms = Math.sqrt(sumSq / timeBuf.length);
       if (peak > recMaxLiveLevel) recMaxLiveLevel = peak;
-      const pct = Math.min(100, Math.round(Math.pow(Math.min(1, peak * 3.2), 0.7) * 100));
-      fill.style.width = pct + '%';
+
+      // Perceptually scaled loudness [0..1] combining RMS body + peak transients
+      const rawNorm = Math.min(1, Math.pow(Math.min(1, rms * 4.8 + peak * 0.65), 0.65));
+      smoothLevel = rawNorm > smoothLevel
+        ? smoothLevel * 0.42 + rawNorm * 0.58
+        : smoothLevel * 0.80 + rawNorm * 0.20;
+      peakHold = Math.max(smoothLevel, peakHold - 0.012);
+
+      const pct = Math.min(100, Math.round(smoothLevel * 100));
+      const peakPct = Math.min(99, Math.round(peakHold * 100));
+      if (fill) fill.style.width = pct + '%';
+      if (peakEl) peakEl.style.left = peakPct + '%';
+
+      const db = rms > 1e-5 ? Math.max(-60, Math.round(20 * Math.log10(rms))) : -60;
+      if (dbEl) {
+        if (rms < 0.002) {
+          dbEl.textContent = '静音';
+          dbEl.style.color = '#94a3b8';
+        } else if (db >= -8) {
+          dbEl.textContent = `${db} dB · 响亮`;
+          dbEl.style.color = '#dc2626';
+        } else if (db >= -20) {
+          dbEl.textContent = `${db} dB · 清晰`;
+          dbEl.style.color = '#059669';
+        } else {
+          dbEl.textContent = `${db} dB · 轻声`;
+          dbEl.style.color = '#d97706';
+        }
+      }
+
+      if (!lastBarPush || nowTs - lastBarPush >= 48) {
+        lastBarPush = nowTs;
+        history.shift();
+        history.push(Math.max(0.05, smoothLevel));
+      }
+      drawWaveBars();
     }
     recMeterRaf = requestAnimationFrame(tick);
   }

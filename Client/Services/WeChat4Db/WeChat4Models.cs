@@ -395,6 +395,8 @@ namespace Client.Services.WeChat4Db
         public bool IsSystemEvent { get; init; }
         public string ReferencedServerId { get; init; } = string.Empty;
         public int ReferencedMsgType { get; init; }
+        public string ReferencedSenderName { get; init; } = string.Empty;
+        public string ReferencedContent { get; init; } = string.Empty;
         public List<string> JoinedMembers { get; init; } = [];
         public string Content { get; init; } = string.Empty;
         public List<string> MediaHints { get; init; } = [];

@@ -174,6 +174,14 @@ func (app *App) handleIncomingWSFrame(sess *model.LiveSession, raw string) {
 		if ca, ok := env.Data["content_attributes"].(map[string]any); ok {
 			attrs = ca
 		}
+		if ex, ok := env.Data["extra"].(map[string]any); ok {
+			if qm, ok := ex["quoted_message"].(map[string]any); ok && len(qm) > 0 {
+				if attrs == nil {
+					attrs = make(map[string]any)
+				}
+				attrs["quoted_message"] = qm
+			}
+		}
 		atList := strSlice(env.Data["at_list"])
 
 		rec := model.MessageRecord{

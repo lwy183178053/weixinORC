@@ -1245,7 +1245,9 @@ namespace Client.Services
             bool verifyTitle,
             int detectedDividerX,
             int slowPad,
-            CancellationToken ct)
+            CancellationToken ct,
+            int maxPasses = 2,
+            double minMatchScore = 0.74)
         {
             try
             {
@@ -1273,7 +1275,19 @@ namespace Client.Services
                     Bottom = cropTop + cropH
                 };
 
-                for (int pass = 0; pass < 2; pass++)
+                // Right-pane header rect for fast dynamic visual-change wait after clicking a session row
+                int hdrLeft = Math.Min(visRect.Right - 80, maxRight + 12);
+                int hdrH = Math.Clamp((int)Math.Round(visRect.Height * 0.12), 54, 130);
+                var rightHeaderRect = new Win32WindowHelper.RECT
+                {
+                    Left = hdrLeft,
+                    Top = visRect.Top,
+                    Right = visRect.Right,
+                    Bottom = Math.Min(visRect.Bottom, visRect.Top + hdrH)
+                };
+
+                int totalPasses = Math.Clamp(maxPasses, 1, 2);
+                for (int pass = 0; pass < totalPasses; pass++)
                 {
                     if (Win32WindowHelper.IsEscapePressed()) return (false, string.Empty);
 
@@ -1312,21 +1326,27 @@ namespace Client.Services
                         }
                     }
 
-                    if (bestRow is { } hit && bestScore >= 0.74)
+                    if (bestRow is { } hit && bestScore >= minMatchScore)
                     {
                         OcrVisualOverlay.ShowOcrResult(
-                            cropRect, ocr, "左侧会话列表兜底定位",
+                            cropRect, ocr, totalPasses == 1 ? "左侧最近会话直点快切" : "左侧会话列表兜底定位",
                             verdictText: $"✓ 命中：{hit.Text}",
                             tone: OcrVisualTone.Success,
                             matchedBounds: hit.Bounds,
                             matchedTag: "会话命中");
                         var (cx, cy) = OcrRpaHelper.ImageCenterToScreen(cropRect, ocr, hit.Bounds);
                         AppServices.Logs.Info("AUTO",
-                            $"左侧会话列表兜底命中「{hit.Text}」(匹配分={bestScore:F2}) -> 点击 ({cx},{cy})");
-                        Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"点击会话列表{(isGroup ? "群" : "私聊")}「{targetGroupName}」", skipReactivate: true);
-                        await Task.Delay(320 + slowPad, ct);
+                            $"左侧会话列表{(totalPasses == 1 ? "直点快切" : "兜底")}命中「{hit.Text}」(匹配分={bestScore:F2}) -> 点击 ({cx},{cy})");
 
-                        var verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "会话列表兜底核验标题", ct);
+                        byte[]? beforeHdrBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                            rightHeaderRect.Left, rightHeaderRect.Top, rightHeaderRect.Width, rightHeaderRect.Height);
+
+                        Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"点击会话列表{(isGroup ? "群" : "私聊")}「{targetGroupName}」", skipReactivate: true);
+                        _ = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                            rightHeaderRect, beforeHdrBgra,
+                            minDiffPixels: 24, maxWaitMs: 360 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
+
+                        var verifyTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "会话列表点击后核验标题", ct);
                         if (verifyTop is not null)
                         {
                             var (okTitle, header, hdrBounds) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
@@ -1334,7 +1354,7 @@ namespace Client.Services
                             if (okTitle || !verifyTitle)
                             {
                                 ShowTopBarVerdict(
-                                    verifyTop, "会话列表兜底核验标题",
+                                    verifyTop, "会话列表点击后核验标题",
                                     verdictText: $"✓ 标题核验通过：{header}",
                                     tone: OcrVisualTone.Success,
                                     matchedBounds: hdrBounds,
@@ -1347,7 +1367,7 @@ namespace Client.Services
                         }
                     }
 
-                    if (pass == 0)
+                    if (pass == 0 && totalPasses > 1)
                     {
                         // Scroll the left session list down slightly and check once more
                         Win32WindowHelper.ScrollWheelAt(cropLeft + cropW / 2, cropTop + cropH / 2, -4);

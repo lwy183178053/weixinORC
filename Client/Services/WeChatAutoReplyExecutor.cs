@@ -62,7 +62,8 @@ namespace Client.Services
         public async Task<PreparedGroupSession> PrepareGroupChatAsync(
             string groupName,
             AppSettingsData config,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            string? verifySessionKey = null)
         {
             var sw = Stopwatch.StartNew();
             string cleanGroup = (groupName ?? string.Empty).Trim();
@@ -155,13 +156,29 @@ namespace Client.Services
                 (topBar, searchX, searchY, searchBottomScreenY) = await EnsureCleanTopBarAndSearchBoxAsync(
                     hwnd, rawRect, scale, topBar, slowPad, ct);
 
+                // Step 2.5 (Zero-Search Fast-Path): When SessionTable shows this group is already in the top ~7 active
+                // left-sidebar sessions (with no colliding names), scan the visible left list ONCE and click directly!
+                bool switchedOk = false;
+                string lastHeaderSeen = detectedHeader;
+                if (AppServices.WeChat4Sync.IsSessionInTopVisibleList(verifySessionKey, cleanGroup, isGroup: true, topN: 7))
+                {
+                    var (directOk, directHeader) = await TryLocateGroupInSessionListAsync(
+                        hwnd, rawRect, cleanGroup, isGroup: true, verifyTitle: true, topBar.DividerX, slowPad, ct,
+                        maxPasses: 1, minMatchScore: 0.84);
+                    if (directOk)
+                    {
+                        switchedOk = true;
+                        detectedHeader = directHeader;
+                        AppServices.Logs.Success("AUTO",
+                            $"免搜索直达：目标群「{cleanGroup}」位于最近活跃会话前排，已通过左侧列表直点切入「{detectedHeader}」。");
+                    }
+                }
+
                 // Step 3: Search group -> confirm floating dropdown rendered -> click with up to 3 retry rounds
                 // Round 1 uses exact group name; if group name has weird spaces/emojis/brackets, later rounds try
                 // clean normalized/segment keywords (strict full-title verification still guards every match!).
                 const int maxSwitchRounds = 3;
                 var groupFallbackQueries = OcrTextMatcher.BuildSearchFallbackKeywords(cleanGroup);
-                string lastHeaderSeen = detectedHeader;
-                bool switchedOk = false;
 
                 (int Dx, int Dy)[] clickOffsets =
                 [
@@ -170,7 +187,7 @@ namespace Client.Services
                     (24, 2)
                 ];
 
-                for (int round = 1; round <= maxSwitchRounds; round++)
+                for (int round = 1; !switchedOk && round <= maxSwitchRounds; round++)
                 {
                     if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
 
@@ -455,7 +472,7 @@ namespace Client.Services
 
                     if (session is null)
                     {
-                        session = await PrepareGroupChatAsync(cleanTarget, config, ct);
+                        session = await PrepareGroupChatAsync(cleanTarget, config, ct, verifySessionKey);
                         if (session.WasCancelledByEsc)
                         {
                             sw.Stop();
@@ -476,7 +493,7 @@ namespace Client.Services
                 else
                 {
                     var (openOk, openMsg, hwnd, rawRect, scale) = await OpenPrivateChatCoreAsync(
-                        cleanKey, cleanTarget, fallbackSearchKey, slowPad, ct);
+                        cleanKey, cleanTarget, fallbackSearchKey, slowPad, ct, verifySessionKey);
                     if (!openOk) return Fail(openMsg, sw);
 
                     var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(hwnd, rawRect, scale, ct);
@@ -862,7 +879,8 @@ namespace Client.Services
             string cleanTitle,
             string? fallbackSearchKey,
             int slowPad,
-            CancellationToken ct)
+            CancellationToken ct,
+            string? verifySessionKey = null)
         {
             var cfg = AppServices.Settings.Current;
             if (!AppServices.Ocr.RapidEngine.IsAvailable)
@@ -902,6 +920,21 @@ namespace Client.Services
                 int searchX, searchY, searchBottomY;
                 (topBar, searchX, searchY, searchBottomY) = await EnsureCleanTopBarAndSearchBoxAsync(
                     hwnd, rawRect, scale, topBar, slowPad, ct);
+
+                // Zero-Search Fast-Path: when SessionTable confirms this private contact is already in the top ~7 active
+                // left-sidebar rows (with no colliding titles), scan the visible left list ONCE and click directly!
+                if (AppServices.WeChat4Sync.IsSessionInTopVisibleList(verifySessionKey, cleanTitle, isGroup: false, topN: 7))
+                {
+                    var (directOk, directHeader) = await TryLocateGroupInSessionListAsync(
+                        hwnd, rawRect, cleanTitle, isGroup: false, verifyTitle: true, topBar.DividerX, slowPad, ct,
+                        maxPasses: 1, minMatchScore: 0.84);
+                    if (directOk)
+                    {
+                        AppServices.Logs.Success("AUTO",
+                            $"免搜索直达：目标好友「{cleanTitle}」位于最近活跃会话前排，已通过左侧列表直点切入「{directHeader}」。");
+                        return (true, $"已在微信中打开「{directHeader}」。", hwnd, rawRect, scale);
+                    }
+                }
 
                 var keysToTry = new List<string>(4);
                 void AddUniqueKey(string? k)

@@ -215,9 +215,13 @@ func TestVisionSTTContextAndGroupVoiceSplitDelivery(t *testing.T) {
 			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"一张活动海报，写着周六上午十点签到。"}}]}`))
 			return
 		}
-		// Main chat LLM must receive BOTH the voice transcript AND the vision description + current sender context!
+		// Main chat LLM must receive full context (either bare-@ voice+image+sender OR quoted-image+sender!)
 		s := string(rawBody)
-		if !strings.Contains(s, "请问明天的活动几点开始") || !strings.Contains(s, "周六上午十点签到") || !strings.Contains(s, "当前提问者") {
+		if strings.Contains(s, "直接引用了「张经理」") {
+			if !strings.Contains(s, "周六上午十点签到") {
+				t.Errorf("expected quoted historical image vision summary in LLM prompt, got: %s", s)
+			}
+		} else if !strings.Contains(s, "请问明天的活动几点开始") || !strings.Contains(s, "周六上午十点签到") || !strings.Contains(s, "当前提问者") {
 			t.Errorf("expected full voice+image+sender context in LLM prompt, got: %s", s)
 		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"活动是周六上午十点开始签到哦～"}}]}`))
@@ -302,5 +306,29 @@ func TestVisionSTTContextAndGroupVoiceSplitDelivery(t *testing.T) {
 	}
 	if len(sentOrder) != 2 || sentOrder[0].ContentType != "audio" || sentOrder[1].ContentType != "text" || len(sentOrder[1].AtList) != 1 || sentOrder[1].AtList[0] != "wxid_apple" {
 		t.Fatalf("expected [audio, text+@wxid_apple], got: %+v", sentOrder)
+	}
+
+	// 4. Verify quoted historical image (<refermsg> media_url) is automatically routed to Vision even with empty History!
+	quotedPlan := svc.RunPlan(context.Background(), PlanRequest{
+		Platform:         "wechat",
+		TargetType:       "group",
+		ExternalID:       "123@chatroom",
+		GroupName:        "测试群",
+		SenderName:       "Apple",
+		SenderExternalID: "wxid_apple",
+		TriggerMessageID: "m_quote_1",
+		TriggerType:      "text",
+		TriggerMessage:   "这张图里写的几点开始？",
+		TriggerQuoted: &QuotedMessageInfo{
+			ServerID:    "svr_old_img_1",
+			SenderName:  "张经理",
+			ContentType: "image",
+			Content:     "[图片]",
+			MediaURL:    "http://127.0.0.1:18080/files/" + imgName,
+		},
+		History: nil,
+	})
+	if !quotedPlan.Success || !strings.Contains(quotedPlan.ReplyText, "十点") {
+		t.Fatalf("quoted historical image RunPlan failed: %+v", quotedPlan)
 	}
 }

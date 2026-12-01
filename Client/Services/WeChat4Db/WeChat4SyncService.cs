@@ -102,6 +102,9 @@ namespace Client.Services.WeChat4Db
         public string GetSessionDraft(string? ownerWxid, string? sessionKey) =>
             GetSessionState(ownerWxid, sessionKey)?.Draft ?? string.Empty;
 
+        public bool IsSessionInTopVisibleList(string? sessionKey, string? expectedTitle, bool isGroup, int topN = 7) =>
+            _activeReader?.IsSessionInTopVisibleList(sessionKey, expectedTitle, isGroup, topN) ?? false;
+
         public bool TryGetCachedGroupTarget(string? username, out CachedWeChatGroupTarget? target)
         {
             target = null;

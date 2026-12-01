@@ -2156,6 +2156,73 @@ namespace Client.Services.ZhimeiConnector
                 }
             }
 
+            // Resolve structured quoted/referenced message (<refermsg>) — including uploading the referenced historical
+            // image or voice WAV when a customer quotes an older media message so the backend Agent can see/hear it!
+            bool hasQuote = m.Kind == "quote" || !string.IsNullOrWhiteSpace(m.ReferencedServerId);
+            string quotedServerId = m.ReferencedServerId ?? string.Empty;
+            string quotedSenderName = m.ReferencedSenderName ?? string.Empty;
+            string quotedSenderExtId = string.Empty;
+            string quotedContentType = "text";
+            string quotedContent = m.ReferencedContent ?? string.Empty;
+            string quotedMediaUrl = string.Empty;
+
+            if (hasQuote)
+            {
+                WeChat4Message? refMsg = !string.IsNullOrWhiteSpace(quotedServerId)
+                    ? await Task.Run(() => reader.FindMessageByServerId(sessionKey, quotedServerId), ct)
+                    : null;
+
+                if (refMsg is not null)
+                {
+                    if (string.IsNullOrWhiteSpace(quotedSenderName)) quotedSenderName = refMsg.SenderName;
+                    quotedSenderExtId = refMsg.SenderWxid;
+                    quotedContentType = MapWeChatKindToProtocolType(refMsg.Kind);
+                    if (quotedContentType == "text" && !string.IsNullOrWhiteSpace(refMsg.Content))
+                    {
+                        quotedContent = refMsg.Content.Length > 500 ? refMsg.Content[..500] + "..." : refMsg.Content;
+                    }
+                    else if (string.IsNullOrWhiteSpace(quotedContent))
+                    {
+                        quotedContent = refMsg.Content;
+                    }
+
+                    if (!m.IsOutgoing)
+                    {
+                        if (quotedContentType == "image")
+                        {
+                            byte[]? qBytes = await reader.TryResolveMessageImageBytesAsync(sessionKey, refMsg, ct);
+                            if (qBytes is { Length: > 0 })
+                            {
+                                string mime = ZhimeiImProtocol.GuessMimeType(null, qBytes);
+                                string ext = ZhimeiImProtocol.GuessExtensionFromMime(mime, "image");
+                                var qUp = await UploadFileBytesAsync(qBytes, $"quote_{refMsg.LocalId}{ext}", mime, ct);
+                                if (qUp.Success) quotedMediaUrl = qUp.FileUrl;
+                            }
+                        }
+                        else if (quotedContentType == "audio")
+                        {
+                            byte[]? qWav = reader.TryResolveVoiceWavBytes(sessionKey, refMsg);
+                            if (qWav is { Length: > 0 })
+                            {
+                                var qUp = await UploadFileBytesAsync(qWav, $"quote_{refMsg.LocalId}.wav", "audio/wav", ct);
+                                if (qUp.Success) quotedMediaUrl = qUp.FileUrl;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    quotedContentType = m.ReferencedMsgType switch
+                    {
+                        3 => "image",
+                        34 => "audio",
+                        43 or 62 => "video",
+                        49 => "file",
+                        _ => "text"
+                    };
+                }
+            }
+
             Action<Utf8JsonWriter>? writeContact = isGroup ? null : BuildLocalContactInfoWriter("wechat", sessionKey);
             byte[] frame = ZhimeiImProtocol.BuildUpstreamMessage(
                 externalId: sessionKey,
@@ -2177,6 +2244,18 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteStartObject();
                     w.WriteBoolean("is_wecom_group", WeChat4Reader.IsWeComGroupUsername(sessionKey));
                     w.WriteString("sender_name", m.SenderName);
+                    if (hasQuote && (!string.IsNullOrWhiteSpace(quotedContent) || !string.IsNullOrWhiteSpace(quotedMediaUrl) || !string.IsNullOrWhiteSpace(quotedServerId)))
+                    {
+                        w.WritePropertyName("quoted_message");
+                        w.WriteStartObject();
+                        if (!string.IsNullOrWhiteSpace(quotedServerId)) w.WriteString("server_id", quotedServerId);
+                        if (!string.IsNullOrWhiteSpace(quotedSenderName)) w.WriteString("sender_name", quotedSenderName);
+                        if (!string.IsNullOrWhiteSpace(quotedSenderExtId)) w.WriteString("sender_external_id", quotedSenderExtId);
+                        w.WriteString("content_type", quotedContentType);
+                        if (!string.IsNullOrWhiteSpace(quotedContent)) w.WriteString("content", quotedContent);
+                        if (!string.IsNullOrWhiteSpace(quotedMediaUrl)) w.WriteString("media_url", quotedMediaUrl);
+                        w.WriteEndObject();
+                    }
                     w.WriteEndObject();
                 },
                 connectorId: ConnectorId,

@@ -966,6 +966,12 @@ namespace Client.Services.WeChat4Db
                         }
 
                         var (kind, text, refSvrId, refMsgType) = DescribeMessage(baseType, rawType, body, packedInfo);
+                        string refSenderName = string.Empty;
+                        string refFullContent = string.Empty;
+                        if (kind == "quote")
+                        {
+                            TryExtractReferMsgMeta(body, out refSenderName, out refFullContent);
+                        }
                         bool isSystemEvent = false;
                         List<string> joinedMembers = [];
                         if (baseType is 10000 or 10002 || kind == "system")
@@ -1037,6 +1043,8 @@ namespace Client.Services.WeChat4Db
                             IsSystemEvent = isSystemEvent,
                             ReferencedServerId = refSvrId,
                             ReferencedMsgType = refMsgType,
+                            ReferencedSenderName = refSenderName,
+                            ReferencedContent = refFullContent,
                             JoinedMembers = joinedMembers,
                             Content = text,
                             MediaHints = hints,
@@ -1117,6 +1125,12 @@ namespace Client.Services.WeChat4Db
                     }
 
                     var (kind, text, refSvr, refType) = DescribeMessage(baseType, rawType, body, packedInfo);
+                    string refSender = string.Empty;
+                    string refBody = string.Empty;
+                    if (kind == "quote")
+                    {
+                        TryExtractReferMsgMeta(body, out refSender, out refBody);
+                    }
                     var hints = kind is "image" or "emoji" or "video" ? ExtractMediaHints(body, packedInfo) : [];
                     if (kind is "image" or "emoji" or "video")
                     {
@@ -1136,6 +1150,8 @@ namespace Client.Services.WeChat4Db
                         IsOutgoing = !string.IsNullOrEmpty(sender) && !string.IsNullOrEmpty(SelfWxid) && sender.Equals(SelfWxid, StringComparison.OrdinalIgnoreCase),
                         ReferencedServerId = refSvr,
                         ReferencedMsgType = refType,
+                        ReferencedSenderName = refSender,
+                        ReferencedContent = refBody,
                         Content = WeChat4EmojiMap.FormatWeChatFaces(text),
                         MediaHints = hints,
                         CreateTime = createTime
@@ -1192,6 +1208,100 @@ namespace Client.Services.WeChat4Db
             }
 
             return new WeChat4DeliveryWatermark(DbReady: true, ShardIndex: -1, MaxSortSeq: 0, MaxLocalId: 0);
+        }
+
+        private static readonly HashSet<string> FoldedOrNonRowSessionIds = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "fmessage", "tmessage", "qmessage", "floatbottle", "medianote", "newsapp",
+            "weibo", "qqmail", "brandsessionholder", "brandservice", "notifymessage",
+            "weixin", "mphelper", "qqsync", "feedsapp", "masssendapp", "shakeapp", "lbsapp"
+        };
+
+        /// <summary>
+        /// Uses WeChat 4.x's live <c>SessionTable</c> ordering (<c>IsPinned DESC, SortTimestamp DESC</c>) to determine
+        /// whether the target conversation is likely sitting in the top <paramref name="topN"/> visible rows of the
+        /// left sidebar — AND verifies no other top session shares an ambiguous colliding display title.
+        /// Enables direct 1-click left-list switching (skipping the entire search bar + dropdown roundtrip!).
+        /// </summary>
+        public bool IsSessionInTopVisibleList(string? sessionKey, string? expectedTitle, bool isGroup, int topN = 7)
+        {
+            if (SessionStates.Count == 0) return false;
+            string cleanKey = (sessionKey ?? string.Empty).Trim();
+            string cleanTitle = (expectedTitle ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(cleanKey) && string.IsNullOrEmpty(cleanTitle)) return false;
+
+            var ordered = SessionStates.Values
+                .Where(s =>
+                    !s.IsHidden &&
+                    !string.IsNullOrWhiteSpace(s.Username) &&
+                    !s.Username.StartsWith("gh_", StringComparison.OrdinalIgnoreCase) &&
+                    !FoldedOrNonRowSessionIds.Contains(s.Username))
+                .OrderByDescending(s => s.IsPinned)
+                .ThenByDescending(s => s.SortTimestamp > 0 ? s.SortTimestamp : s.LastTimestamp)
+                .ThenByDescending(s => s.LastTimestamp)
+                .Take(Math.Max(topN + 4, 12))
+                .ToList();
+
+            if (ordered.Count == 0) return false;
+
+            string ResolveVisibleTitle(string username)
+            {
+                if (IsGroupUsername(username))
+                {
+                    var g = Groups.FirstOrDefault(x => string.Equals(x.Username, username, StringComparison.OrdinalIgnoreCase));
+                    return g?.GroupName ?? string.Empty;
+                }
+                var f = Friends.FirstOrDefault(x => string.Equals(x.Username, username, StringComparison.OrdinalIgnoreCase));
+                return f is not null
+                    ? (!string.IsNullOrWhiteSpace(f.Remark) ? f.Remark : f.NickName)
+                    : string.Empty;
+            }
+
+            int matchedRank = -1;
+            string matchedUsername = string.Empty;
+            for (int i = 0; i < Math.Min(topN, ordered.Count); i++)
+            {
+                string u = ordered[i].Username;
+                if (!string.IsNullOrEmpty(cleanKey) && string.Equals(u, cleanKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedRank = i;
+                    matchedUsername = u;
+                    break;
+                }
+                if (string.IsNullOrEmpty(cleanKey) && !string.IsNullOrEmpty(cleanTitle))
+                {
+                    bool rowIsGroup = IsGroupUsername(u);
+                    if (rowIsGroup != isGroup) continue;
+                    string rowTitle = ResolveVisibleTitle(u);
+                    if (!string.IsNullOrWhiteSpace(rowTitle) &&
+                        OcrTextMatcher.ComputeStrictChatTitleSimilarity(cleanTitle, rowTitle) >= 0.88)
+                    {
+                        matchedRank = i;
+                        matchedUsername = u;
+                        break;
+                    }
+                }
+            }
+
+            if (matchedRank < 0) return false;
+
+            // Ambiguity guard: if another visible top session has a near-identical title, fall back to search bar
+            string compareTitle = !string.IsNullOrWhiteSpace(cleanTitle) ? cleanTitle : ResolveVisibleTitle(matchedUsername);
+            if (!string.IsNullOrWhiteSpace(compareTitle))
+            {
+                foreach (var other in ordered)
+                {
+                    if (string.Equals(other.Username, matchedUsername, StringComparison.OrdinalIgnoreCase)) continue;
+                    string otherTitle = ResolveVisibleTitle(other.Username);
+                    if (!string.IsNullOrWhiteSpace(otherTitle) &&
+                        OcrTextMatcher.ComputeStrictChatTitleSimilarity(compareTitle, otherTitle) >= 0.80)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -2504,6 +2614,48 @@ namespace Client.Services.WeChat4Db
 
         private static XElement? FindXmlElement(XElement? root, string localName) =>
             root?.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals(localName, StringComparison.OrdinalIgnoreCase));
+
+        private static void TryExtractReferMsgMeta(string rawBody, out string senderName, out string fullContent)
+        {
+            senderName = string.Empty;
+            fullContent = string.Empty;
+            var root = ParseXmlSafe(rawBody);
+            if (root is null) return;
+            var appmsg = root.Name.LocalName.Equals("appmsg", StringComparison.OrdinalIgnoreCase)
+                ? root
+                : FindXmlElement(root, "appmsg") ?? root;
+            var refer = FindXmlElement(appmsg, "refermsg");
+            if (refer is null) return;
+
+            senderName = XmlText(refer, "displayname").Trim();
+            string rawRef = XmlText(refer, "content");
+            _ = int.TryParse(XmlText(refer, "type"), out int refMsgType);
+            if (refMsgType == 3)
+            {
+                fullContent = "[图片]";
+                return;
+            }
+            if (rawRef.TrimStart().StartsWith('<'))
+            {
+                var refXml = ParseXmlSafe(rawRef);
+                string t = XmlText(refXml, "title").Trim();
+                fullContent = !string.IsNullOrWhiteSpace(t)
+                    ? t
+                    : refMsgType switch
+                    {
+                        3 => "[图片]",
+                        34 => "[语音]",
+                        43 or 62 => "[视频]",
+                        47 => "[动画表情]",
+                        _ => "[媒体消息]"
+                    };
+            }
+            else
+            {
+                fullContent = WeChat4EmojiMap.FormatWeChatFaces(rawRef.Trim());
+            }
+            if (fullContent.Length > 500) fullContent = fullContent[..500] + "...";
+        }
 
         private static string XmlText(XElement? root, string localName)
         {

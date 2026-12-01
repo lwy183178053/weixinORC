@@ -44,6 +44,18 @@ type MediaSaver func(origName string, data []byte) (*model.UploadedFileRecord, e
 // DownlinkSender sends a downlink message to a live connector over WebSocket.
 type DownlinkSender func(req DownlinkRequest) (string, error)
 
+// QuotedMessageInfo holds structured metadata for a WeChat/WeCom quoted reply (<refermsg>),
+// including optional uploaded media_url when the user quoted an older image or voice message.
+type QuotedMessageInfo struct {
+	ServerID         string `json:"server_id,omitempty"`
+	SenderName       string `json:"sender_name,omitempty"`
+	SenderExternalID string `json:"sender_external_id,omitempty"`
+	ContentType      string `json:"content_type,omitempty"` // text | image | audio | video | file
+	Content          string `json:"content,omitempty"`
+	MediaURL         string `json:"media_url,omitempty"`
+	Transcript       string `json:"transcript,omitempty"`
+}
+
 // PlanRequest is the normalized input to the backend Agent orchestrator.
 type PlanRequest struct {
 	Platform          string
@@ -59,6 +71,7 @@ type PlanRequest struct {
 	TriggerMessage    string
 	TriggerMediaURL   string
 	TriggerTranscript string
+	TriggerQuoted     *QuotedMessageInfo
 	History           []model.MessageRecord
 }
 
@@ -346,6 +359,38 @@ func (s *Service) runAutoReplyFlow(sess *model.LiveSession, msg model.MessageRec
 	triggerText := stripLeadingMention(msg.Content)
 	triggerMediaURL := ""
 	triggerTranscript := strings.TrimSpace(msg.Transcript)
+	triggerQuoted := extractQuotedMessage(msg)
+
+	// If this is a quoted reply (<refermsg>) with structured quoted_message metadata:
+	// - Strip the redundant trailing "\n「引用 ...」" display line from triggerText so the model sees the clean reply + structured quote block
+	// - Reuse or run STT on a quoted historical voice message!
+	if triggerQuoted != nil {
+		if idx := strings.Index(triggerText, "\n「引用 "); idx >= 0 {
+			triggerText = strings.TrimSpace(triggerText[:idx])
+		}
+		if triggerQuoted.ContentType == "audio" && strings.TrimSpace(triggerQuoted.MediaURL) != "" {
+			// Check if already transcribed in conversation history
+			if triggerQuoted.Transcript == "" {
+				for i := len(history) - 1; i >= 0; i-- {
+					hm := history[i]
+					if strings.EqualFold(hm.ContentType, "audio") &&
+						strings.TrimSpace(hm.Transcript) != "" &&
+						(strings.TrimSpace(hm.Content) == triggerQuoted.MediaURL ||
+							(triggerQuoted.ServerID != "" && strings.Contains(hm.ID, triggerQuoted.ServerID))) {
+						triggerQuoted.Transcript = strings.TrimSpace(hm.Transcript)
+						break
+					}
+				}
+			}
+			if triggerQuoted.Transcript == "" && cfg.SttEnabled {
+				if txt, engine, err := s.TranscribeAudio(ctx, cfg, triggerQuoted.MediaURL); err == nil && txt != "" {
+					triggerQuoted.Transcript = txt
+					s.store.AddEvent("OK", "AGENT_STT", sess.Platform,
+						fmt.Sprintf("引用语音转文字（%s）：%s", engine, truncateRunes(txt, 48)), msg.ID)
+				}
+			}
+		}
+	}
 
 	if ct == "audio" {
 		triggerMediaURL = strings.TrimSpace(msg.Content)
@@ -407,6 +452,7 @@ func (s *Service) runAutoReplyFlow(sess *model.LiveSession, msg model.MessageRec
 		TriggerMessage:    triggerText,
 		TriggerMediaURL:   triggerMediaURL,
 		TriggerTranscript: triggerTranscript,
+		TriggerQuoted:     triggerQuoted,
 		History:           history,
 	})
 
@@ -556,6 +602,18 @@ func collectRecentRelevantImages(req PlanRequest) []model.MessageRecord {
 		picked = append(picked, m)
 	}
 
+	// Priority 0: Directly quoted historical image (<refermsg> media_url) ALWAYS comes first,
+	// even if the quoted image was sent hours/days ago beyond the recent history window!
+	if req.TriggerQuoted != nil &&
+		strings.EqualFold(req.TriggerQuoted.ContentType, "image") &&
+		strings.TrimSpace(req.TriggerQuoted.MediaURL) != "" {
+		addIfNew(model.MessageRecord{
+			ID:         req.TriggerQuoted.ServerID,
+			Content:    req.TriggerQuoted.MediaURL,
+			Transcript: req.TriggerQuoted.Transcript,
+		})
+	}
+
 	if req.TriggerType == "image" && strings.TrimSpace(req.TriggerMediaURL) != "" {
 		addIfNew(model.MessageRecord{
 			ID:         req.TriggerMessageID,
@@ -616,8 +674,11 @@ func (s *Service) RunPlan(ctx context.Context, req PlanRequest) PlanResult {
 	question := strings.TrimSpace(req.TriggerMessage)
 	isBareAtTrigger := false
 	if question == "" {
-		// Support bare "@机器人" in group chats right after the user sent a voice/image/question!
-		if len(req.History) > 0 {
+		if req.TriggerQuoted != nil {
+			isBareAtTrigger = true
+			question = "对方直接引用了上方历史消息并 @ 了你（没有附加额外文字），请直接针对被引用的消息内容给出完整、准确的中文回复。"
+		} else if len(req.History) > 0 {
+			// Support bare "@机器人" in group chats right after the user sent a voice/image/question!
 			isBareAtTrigger = true
 			question = "对方刚 @ 了你（没有附加额外文字），请仔细阅读上方【当前提问者最近发言】与对话上下文，直接针对对方刚才发来的语音、图片或问题给出完整回复。"
 		} else {
@@ -672,6 +733,15 @@ func (s *Service) RunPlan(ctx context.Context, req PlanRequest) PlanResult {
 	)
 	if req.TriggerType == "audio" && strings.TrimSpace(req.TriggerTranscript) != "" {
 		preToolsUsed = append(preToolsUsed, "语音转文字:"+truncateRunes(req.TriggerTranscript, 18))
+	}
+	if req.TriggerQuoted != nil {
+		qTag := "引用上下文"
+		if req.TriggerQuoted.ContentType == "audio" && strings.TrimSpace(req.TriggerQuoted.Transcript) != "" {
+			qTag = "引用语音转文字:" + truncateRunes(req.TriggerQuoted.Transcript, 16)
+		} else if req.TriggerQuoted.ContentType == "image" && strings.TrimSpace(req.TriggerQuoted.MediaURL) != "" {
+			qTag = "引用图片"
+		}
+		preToolsUsed = append(preToolsUsed, qTag)
 	}
 
 	relevantImages := collectRecentRelevantImages(req)
@@ -731,6 +801,11 @@ func (s *Service) RunPlan(ctx context.Context, req PlanRequest) PlanResult {
 			userSB.WriteString(fmt.Sprintf("对方「%s」发来了一张图片。\n", who))
 		default:
 			userSB.WriteString(fmt.Sprintf("对方「%s」发来消息：\n%s\n", who, question))
+		}
+		if req.TriggerQuoted != nil {
+			qWho := store.FirstNonEmpty(req.TriggerQuoted.SenderName, "原发言人")
+			qBody := formatQuotedBody(req.TriggerQuoted)
+			userSB.WriteString(fmt.Sprintf("\n【本条消息直接引用了「%s」的历史消息】\n%s\n", qWho, qBody))
 		}
 		if len(imageDescBlocks) > 0 {
 			userSB.WriteString("\n【视觉模型识别到的图片内容】\n")
@@ -972,7 +1047,9 @@ func buildAgentSystemPrompt(
 		sb.WriteString("3. 如涉及日期星期推算，可调用 get_current_time 获取精准时间。\n")
 	}
 	if isGroup {
-		sb.WriteString("4. 在群聊中对方可能先发了语音/图片/文字，随后再单独 @ 你：请务必结合下方【完整对话上下文】和【当前提问者最近发言】连贯理解对方刚才问了什么，不要遗漏前文。\n")
+		sb.WriteString("4. 在群聊中对方可能先发了语音/图片/文字，随后再单独 @ 你，或使用微信「引用回复」指向某条历史消息：请务必结合【本条消息直接引用的历史消息】、【当前提问者最近发言】与【完整对话上下文】精准承接，不要答非所问。\n")
+	} else if req.TriggerQuoted != nil {
+		sb.WriteString("4. 对方使用了微信「引用回复」指向某条历史消息，请重点围绕被引用的历史消息内容作答。\n")
 	}
 
 	if forceVoice {
@@ -1170,6 +1247,65 @@ func buildMediaSummary(text, imgURL, audioURL string) string {
 		return "-"
 	}
 	return strings.Join(parts, " + ")
+}
+
+func extractQuotedMessage(m model.MessageRecord) *QuotedMessageInfo {
+	if m.ContentAttributes == nil {
+		return nil
+	}
+	raw, ok := m.ContentAttributes["quoted_message"].(map[string]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	getStr := func(k string) string {
+		if v, ok := raw[k].(string); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	q := &QuotedMessageInfo{
+		ServerID:         getStr("server_id"),
+		SenderName:       getStr("sender_name"),
+		SenderExternalID: getStr("sender_external_id"),
+		ContentType:      strings.ToLower(getStr("content_type")),
+		Content:          getStr("content"),
+		MediaURL:         getStr("media_url"),
+		Transcript:       getStr("transcript"),
+	}
+	if q.ContentType == "" {
+		q.ContentType = "text"
+	}
+	if q.Content == "" && q.MediaURL == "" && q.ServerID == "" {
+		return nil
+	}
+	return q
+}
+
+func formatQuotedBody(q *QuotedMessageInfo) string {
+	if q == nil {
+		return ""
+	}
+	switch q.ContentType {
+	case "audio":
+		if strings.TrimSpace(q.Transcript) != "" {
+			return "[引用语音 转文字] " + truncateRunes(q.Transcript, 300)
+		}
+		return "[引用语音消息]"
+	case "image":
+		if strings.TrimSpace(q.Transcript) != "" {
+			return "[引用图片 识别内容] " + truncateRunes(q.Transcript, 300)
+		}
+		if strings.TrimSpace(q.MediaURL) != "" {
+			return "[引用图片（已附带原图供视觉识别）]"
+		}
+		return "[引用图片]"
+	case "video":
+		return "[引用视频消息]"
+	case "file":
+		return "[引用文件] " + truncateRunes(q.Content, 160)
+	default:
+		return truncateRunes(q.Content, 360)
+	}
 }
 
 func isBotMessage(m model.MessageRecord) bool {

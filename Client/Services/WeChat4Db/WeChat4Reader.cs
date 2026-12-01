@@ -1638,8 +1638,8 @@ namespace Client.Services.WeChat4Db
                         string actualNorm = NormalizeMessageForDeliveryMatch(body);
                         if (actualNorm.Length == 0) continue;
                         if (actualNorm == expectedNorm ||
-                            actualNorm.Contains(probe, StringComparison.OrdinalIgnoreCase) ||
-                            expectedNorm.Contains(actualNorm, StringComparison.OrdinalIgnoreCase) && actualNorm.Length >= Math.Min(12, expectedNorm.Length))
+                            (probe.Length >= 5 && actualNorm.Contains(probe, StringComparison.OrdinalIgnoreCase)) ||
+                            (expectedNorm.Length >= 8 && expectedNorm.Contains(actualNorm, StringComparison.OrdinalIgnoreCase) && actualNorm.Length >= Math.Min(12, expectedNorm.Length)))
                         {
                             return true;
                         }

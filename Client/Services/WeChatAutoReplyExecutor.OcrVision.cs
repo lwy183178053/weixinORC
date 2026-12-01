@@ -1228,9 +1228,10 @@ namespace Client.Services
                         matchedTag: "发送按钮");
                     var (sendX, sendY) = OcrRpaHelper.ImageCenterToScreen(sendRect, sendOcr, sendBtnLine.Bounds);
 
-                    // Measured WeChat 4.x composer geometry: top border sits at ~83.5%-84.3% height, toolbar/Send row
-                    // sits at ~95.9% height, so text input sweet spot is squarely at sendY - 48*effectiveScale (~89.2% height).
-                    // Standalone pop-out chat windows have NO left sidebar, so inputX spans the full window width (~40%).
+                    // Measured WeChat 4.x composer geometry:
+                    // - Main window: top border ~83.5%-84.3%, Send row ~95.9% -> sweet spot sendY - 48*scale (~89.2% H).
+                    // - Standalone window: taller composer (top border ~75%, line 1 text at ~77%-81%, Send row ~95.5%)
+                    //   -> place inputY near ~81.5% H so both click and paste-verification strip always cover line 1!
                     int inputX = isStandalone
                         ? (int)Math.Round(Math.Clamp(
                             visRect.Left + visRect.Width * 0.40,
@@ -1240,9 +1241,12 @@ namespace Client.Services
                             visRect.Left + visRect.Width * 0.58,
                             visRect.Left + visRect.Width * 0.46,
                             sendX - 50 * effectiveScale));
-                    int minInputY = visRect.Top + (int)Math.Round(visRect.Height * (isStandalone ? 0.840 : 0.870));
-                    int maxInputY = Math.Max(minInputY, sendY - (int)Math.Round(28 * effectiveScale));
-                    int inputY = Math.Clamp(sendY - (int)Math.Round(48 * effectiveScale), minInputY, maxInputY);
+                    int minInputY = visRect.Top + (int)Math.Round(visRect.Height * (isStandalone ? 0.785 : 0.870));
+                    int maxInputY = Math.Max(minInputY, sendY - (int)Math.Round((isStandalone ? 36 : 28) * effectiveScale));
+                    int preferredInputY = isStandalone
+                        ? visRect.Top + (int)Math.Round(visRect.Height * 0.815)
+                        : sendY - (int)Math.Round(48 * effectiveScale);
+                    int inputY = Math.Clamp(preferredInputY, minInputY, maxInputY);
 
                     StoreComposerGeom(isStandalone, visRect.Width, visRect.Height, dpi,
                         inputX - visRect.Left, inputY - visRect.Top, sendX - visRect.Left, sendY - visRect.Top);
@@ -1253,7 +1257,7 @@ namespace Client.Services
 
             // Fallback when「发送」is faint gray (empty input box)
             int fbInputX = visRect.Left + (int)Math.Round(visRect.Width * (isStandalone ? 0.40 : 0.58));
-            int fbInputY = visRect.Top + (int)Math.Round(visRect.Height * (isStandalone ? 0.885 : 0.892));
+            int fbInputY = visRect.Top + (int)Math.Round(visRect.Height * (isStandalone ? 0.815 : 0.892));
             return (fbInputX, fbInputY, 0, 0, false);
         }
 

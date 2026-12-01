@@ -580,7 +580,7 @@ namespace Client.Services.WeChat4Db
                 if (remaining <= 40) break;
 
                 // Wait for FileSystemWatcher immediate DB-change edge (zero debounce!) with a lightweight fallback cap
-                int waitCap = Math.Min(remaining, checkIndex == 0 ? 700 : 900);
+                int waitCap = Math.Min(remaining, checkIndex < 2 ? 600 : 900);
                 bool wokeByFsw;
                 try
                 {
@@ -654,9 +654,9 @@ namespace Client.Services.WeChat4Db
                     if (acquired) _syncGate.Release();
                 }
 
-                // Mid-wait recovery: if ~700ms passed with no DB write yet, let the executor inspect whether unsent text
-                // is still sitting in the input box and safely click Send ONCE (never re-pasting!).
-                if (!triedResend && tryResendIfStuckAsync is not null && sw.ElapsedMilliseconds >= 680)
+                // DB-driven recovery: only after >=2 DB reads and ~1.15s confirm the message never landed in local WAL,
+                // let the executor re-focus, Ctrl+A overwrite-paste, and Send ONCE (100% DB-triggered, zero OCR guesswork!).
+                if (!triedResend && tryResendIfStuckAsync is not null && checkIndex >= 2 && sw.ElapsedMilliseconds >= 1150)
                 {
                     triedResend = true;
                     try

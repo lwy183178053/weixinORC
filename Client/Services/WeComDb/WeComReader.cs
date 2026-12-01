@@ -731,8 +731,11 @@ namespace Client.Services.WeComDb
                         if (msg is null || !msg.IsOutgoing) continue;
                         if (string.IsNullOrEmpty(expectedNorm)) return true; // Media / file send check
                         string actualNorm = NormalizeForMatch(msg.Content);
-                        if (actualNorm.Contains(expectedNorm, StringComparison.OrdinalIgnoreCase) ||
-                            expectedNorm.Contains(actualNorm, StringComparison.OrdinalIgnoreCase))
+                        if (actualNorm.Length == 0) continue;
+                        string probe = expectedNorm.Length > 24 ? expectedNorm[..24] : expectedNorm;
+                        if (actualNorm.Equals(expectedNorm, StringComparison.OrdinalIgnoreCase) ||
+                            (probe.Length >= 5 && actualNorm.Contains(probe, StringComparison.OrdinalIgnoreCase)) ||
+                            (expectedNorm.Length >= 8 && expectedNorm.Contains(actualNorm, StringComparison.OrdinalIgnoreCase) && actualNorm.Length >= Math.Min(12, expectedNorm.Length)))
                         {
                             return true;
                         }

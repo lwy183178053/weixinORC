@@ -899,12 +899,9 @@ namespace Client.Services
                 DateTimeOffset sentWindowStartUtc = DateTimeOffset.UtcNow;
                 var deliveredNotes = new List<string>(4);
                 bool usedNativeVoice = false;
-                byte[]? prePasteCleanInputStrip = null;
                 Win32WindowHelper.RECT textVisRect = default;
-                double textEffScale = winScale;
 
                 // Step A: Files / images / videos via CF_HDROP paste (pixel-change settle + single send trigger)
-                double inputLeftFraction = session.IsStandaloneWindow ? 0.03 : 0.30;
                 if (validFiles.Count > 0)
                 {
                     var mediaVisRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
@@ -958,73 +955,24 @@ namespace Client.Services
                     }
                 }
 
-                // Step B: Text (any group @mention nicknames have already been prepended into cleanReply as plain text
-                // so the full message pastes atomically in one Ctrl+V with zero @-popup interference)
+                // Step B: Text — no fragile pixel/OCR input-box checks! Select-all + single paste + immediate Send,
+                // then let the local DB/WAL FileSystemWatcher (Step D) act as the single source of truth & recovery trigger.
                 if (!string.IsNullOrWhiteSpace(cleanReply))
                 {
                     textVisRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
-                    textEffScale = Math.Max(winScale, Math.Min(textVisRect.Width / 1040.0, textVisRect.Height / 720.0));
                     _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
 
                     Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "点击微信消息输入框", skipReactivate: true);
-                    await Task.Delay(110 + slowPad, ct);
+                    await Task.Delay(95 + slowPad, ct);
                     if (CheckEscAborted(out escRes, sw)) return escRes;
 
-                    // Pre-paste leftover guard: if unsent text is ALREADY sitting in this chat's input box
-                    // (e.g. from an earlier stalled send), click Send ONCE to flush it cleanly before pasting the new text!
-                    if (autoSend && IsWeChatInputNonEmpty(textVisRect, session, textEffScale))
-                    {
-                        AppServices.Logs.Warn("AUTO", $"检测到「{cleanTarget}」微信输入框已有残留未发文字，先补点一次发送清空后再粘贴本次消息...");
-                        TriggerWeChatSendAction(session, "清空残留文字点击微信发送");
-
-                        var flushSw = Stopwatch.StartNew();
-                        int flushMaxMs = 320 + slowPad;
-                        while (flushSw.ElapsedMilliseconds < flushMaxMs)
-                        {
-                            await Task.Delay(35, ct);
-                            if (CheckEscAborted(out escRes, sw)) return escRes;
-                            if (!IsWeChatInputNonEmpty(textVisRect, session, textEffScale)) break;
-                        }
-
-                        await Task.Delay(110, ct);
-                        Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "清空残留后重聚微信输入框", skipReactivate: true);
-                        await Task.Delay(80 + slowPad, ct);
-
-                        // Refresh pre-send DB watermark after flushing leftover text so the flushed draft can never be mistaken for the new reply!
-                        if (needWalVerify)
-                        {
-                            (preSendWatermark, preSendDbGen) = await AppServices.WeChat4Sync.CaptureDeliveryWatermarkAsync(verifySessionKey!, ct);
-                        }
-                        sentWindowStartUtc = DateTimeOffset.UtcNow;
-                    }
-
-                    // Snapshot clean empty input box pixels right before pasting (<5ms) starting from the left edge of the
-                    // composer (~30% width on main window, ~6% on standalone window) so even short replies trigger pixel-diff cleanly
-                    prePasteCleanInputStrip = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, session.InputY, textEffScale, leftFraction: inputLeftFraction);
+                    // Ctrl+A guarantees a clean slate (atomically replaces any stray draft and can never double-paste)
+                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
+                    await Task.Delay(25, ct);
 
                     clipScope.MarkTouched();
                     await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 45, ct);
-
-                    // Dynamic paste guard: polls every 35ms until text visibly renders in the input box (typically 45~80ms
-                    // instead of blind 280ms sleep); if unchanged after 320ms, refocuses and retries pasting once!
-                    bool pasteRendered = await OcrRpaHelper.WaitForInputStripChangeAsync(
-                        textVisRect, session.InputY, textEffScale, prePasteCleanInputStrip,
-                        leftFraction: inputLeftFraction, minDiffPixels: 10, maxWaitMs: 320 + slowPad, ct: ct);
-                    if (!pasteRendered)
-                    {
-                        AppServices.Logs.Warn("AUTO", "首次粘贴后检测到微信输入框画面无变化，重新聚焦输入框并重试粘贴...");
-                        _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
-                        int retryX = textVisRect.Left + (int)Math.Round(textVisRect.Width * (session.IsStandaloneWindow ? 0.38 : 0.52));
-                        int retryY = textVisRect.Top + (int)Math.Round(textVisRect.Height * 0.895);
-                        Win32WindowHelper.LeftClickAt(retryX, retryY, session.Hwnd, "重试聚焦微信输入框", skipReactivate: true);
-                        await Task.Delay(180 + slowPad, ct);
-                        byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, retryY, textEffScale, leftFraction: inputLeftFraction);
-                        prePasteCleanInputStrip = retryBefore ?? prePasteCleanInputStrip;
-                        await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 50, ct);
-                        _ = await OcrRpaHelper.WaitForInputStripChangeAsync(
-                            textVisRect, retryY, textEffScale, retryBefore,
-                            leftFraction: inputLeftFraction, minDiffPixels: 10, maxWaitMs: 340 + slowPad, ct: ct);
-                    }
+                    await Task.Delay(70 + slowPad / 2, ct);
 
                     if (autoSend)
                     {
@@ -1112,22 +1060,20 @@ namespace Client.Services
                                 {
                                     return false;
                                 }
-                                bool stillHasUnsent = IsWeChatInputNonEmpty(textVisRect, session, textEffScale);
-                                if (!stillHasUnsent && prePasteCleanInputStrip is not null)
-                                {
-                                    byte[]? curStrip = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, session.InputY, textEffScale, leftFraction: inputLeftFraction);
-                                    if (curStrip is not null &&
-                                        OcrRpaHelper.CountDifferingPixels(prePasteCleanInputStrip, curStrip, threshold: 36, stopAt: 12) >= 12)
-                                    {
-                                        stillHasUnsent = true;
-                                    }
-                                }
-                                if (!stillHasUnsent) return false;
 
-                                AppServices.Logs.Warn("AUTO", $"首次发送后未检测到「{cleanTarget}」本地 DB 落库且输入框仍有未发文字，自动补点一次发送...");
+                                AppServices.Logs.Warn("AUTO", $"本地 DB 监听未检测到「{cleanTarget}」落库，重新聚焦并全选覆盖补发一次...");
                                 _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
-                                await Task.Delay(50, ct);
-                                TriggerWeChatSendAction(session, "未落库补点微信发送按钮");
+                                int retryX = textVisRect.Left + (int)Math.Round(textVisRect.Width * (session.IsStandaloneWindow ? 0.38 : 0.52));
+                                int retryY = textVisRect.Top + (int)Math.Round(textVisRect.Height * (session.IsStandaloneWindow ? 0.815 : 0.895));
+                                Win32WindowHelper.LeftClickAt(retryX, retryY, session.Hwnd, "DB未落库重聚微信输入框", skipReactivate: true);
+                                await Task.Delay(110 + slowPad, ct);
+                                // Ctrl+A replaces any unsent draft or fills cleanly if focus was missed — never concatenates!
+                                Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
+                                await Task.Delay(30, ct);
+                                clipScope.MarkTouched();
+                                await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 45, ct);
+                                await Task.Delay(70 + slowPad / 2, ct);
+                                TriggerWeChatSendAction(session, "DB未落库补发点击微信发送");
                                 return true;
                             };
                         }
@@ -1654,16 +1600,6 @@ namespace Client.Services
             }
 
             return (dropdownClosed, afterClickTop);
-        }
-
-        private static bool IsWeChatInputNonEmpty(Win32WindowHelper.RECT visRect, PreparedGroupSession session, double effScale)
-        {
-            if (session.HasSendButton)
-            {
-                return OcrRpaHelper.IsWeChatSendButtonActiveGreen(session.SendX, session.SendY);
-            }
-            return OcrRpaHelper.HasVisibleInkInInputBox(
-                visRect, session.InputY, effScale, leftFraction: session.IsStandaloneWindow ? 0.03 : 0.30);
         }
 
         private static void TriggerWeChatSendAction(PreparedGroupSession session, string label)

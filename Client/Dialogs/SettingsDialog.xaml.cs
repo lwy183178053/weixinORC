@@ -166,12 +166,12 @@ namespace Client.Dialogs
         {
             var (total, wx, wc, bound, items) = StandaloneChatWindowPool.GetLiveManagedSnapshot();
             PopoutPoolCountPillText.Text = total > 0
-                ? $"在线托管 {total} 个（个微 {wx} · 企微 {wc}）"
-                : "在线托管 0 个";
+                ? $"托管 {total} 个（个微 {wx} · 企微 {wc}）"
+                : "托管 0 个";
 
             if (total == 0)
             {
-                PopoutPoolSummaryText.Text = "当前未检测到已打开的微信/企微独立聊天窗口。";
+                PopoutPoolSummaryText.Text = "暂无已打开的独立聊天窗口";
                 return;
             }
 
@@ -179,11 +179,11 @@ namespace Client.Dialogs
             {
                 string plat = e.Platform == ImPlatform.WeCom ? "企微" : "个微";
                 string kind = e.IsGroup ? "群" : "私聊";
-                string bindTag = e.BoundToDb ? "" : "/待同步DB";
+                string bindTag = e.BoundToDb ? "" : "/待同步";
                 return $"[{plat}]{e.Title}({kind}{bindTag})";
             }));
             if (items.Count > 8) preview += $" 等 {items.Count} 个";
-            PopoutPoolSummaryText.Text = $"已关联本地聊天记录 {bound}/{total} 个：{preview}";
+            PopoutPoolSummaryText.Text = $"已关联 {bound}/{total}：{preview}";
         }
 
         private void AutoAcceptFriendToggle_Toggled(object sender, RoutedEventArgs e)

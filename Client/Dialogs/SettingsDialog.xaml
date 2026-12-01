@@ -141,7 +141,7 @@
 
                                 <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="3">
                                     <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="外观模式" />
-                                    <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="在明亮模式与黑夜模式之间自由切换" />
+                                    <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="切换明亮 / 黑夜外观" />
                                 </StackPanel>
 
                                 <Border
@@ -180,7 +180,7 @@
                             <StackPanel Spacing="12">
                                 <StackPanel Spacing="3">
                                     <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="颜色偏好" />
-                                    <TextBlock x:Name="PaletteHintText" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="选择工作台主色调（仅在明亮模式下生效）" />
+                                    <TextBlock x:Name="PaletteHintText" FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="主色调（明亮模式生效）" />
                                 </StackPanel>
 
                                 <Grid x:Name="PaletteSwatchGrid" ColumnSpacing="8">
@@ -273,14 +273,14 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="3">
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
                                         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                            <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="自动同意微信好友申请（OCR）" />
+                                            <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="自动同意微信好友" />
                                             <Border Padding="7,1.5" Background="{StaticResource InfoBgBrush}" CornerRadius="8">
                                                 <TextBlock x:Name="AutoAcceptCountPillText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource InfoTextBrush}" Text="累计通过 0 人" />
                                             </Border>
                                         </StackPanel>
-                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="后台自动监听个人微信新好友申请并按规则通过，通过后自动增量同步联系人" TextWrapping="Wrap" />
+                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="监听个人微信新好友申请并自动通过" />
                                     </StackPanel>
                                     <ToggleSwitch
                                         x:Name="AutoAcceptFriendToggle"
@@ -289,8 +289,8 @@
                                         Padding="0"
                                         HorizontalAlignment="Right"
                                         VerticalAlignment="Center"
-                                        OffContent="已关闭"
-                                        OnContent="已开启"
+                                        OffContent="关闭"
+                                        OnContent="开启"
                                         Toggled="AutoAcceptFriendToggle_Toggled" />
                                 </Grid>
 
@@ -308,19 +308,19 @@
                                                 x:Name="AutoAcceptTriggerModeCombo"
                                                 HorizontalAlignment="Stretch"
                                                 SelectionChanged="AutoAcceptRuleControl_Changed">
-                                                <ComboBoxItem Content="智能监听（新申请触发，推荐）" Tag="smart" />
-                                                <ComboBoxItem Content="每 30 秒定时巡检" Tag="interval_30" />
-                                                <ComboBoxItem Content="每 60 秒定时巡检" Tag="interval_60" />
-                                                <ComboBoxItem Content="每 2 分钟定时巡检" Tag="interval_120" />
+                                                <ComboBoxItem Content="智能监听（推荐）" Tag="smart" />
+                                                <ComboBoxItem Content="每 30 秒巡检" Tag="interval_30" />
+                                                <ComboBoxItem Content="每 60 秒巡检" Tag="interval_60" />
+                                                <ComboBoxItem Content="每 2 分钟巡检" Tag="interval_120" />
                                             </ComboBox>
                                         </StackPanel>
                                         <StackPanel Grid.Column="1" Spacing="4">
-                                            <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="自动备注前缀" />
+                                            <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="备注前缀" />
                                             <TextBox
                                                 x:Name="AutoAcceptRemarkPrefixBox"
                                                 Height="32"
                                                 LostFocus="AutoAcceptRuleText_LostFocus"
-                                                PlaceholderText="留空不改备注，如：AI客户-"
+                                                PlaceholderText="留空不修改，如：AI-"
                                                 Style="{StaticResource SoftTextBoxStyle}" />
                                         </StackPanel>
                                     </Grid>
@@ -331,12 +331,12 @@
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0" Spacing="4">
-                                            <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="验证语关键词过滤（留空全部通过，多词用逗号分隔）" />
+                                            <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="验证语关键词（留空全通过，逗号分隔）" />
                                             <TextBox
                                                 x:Name="AutoAcceptKeywordFilterBox"
                                                 Height="32"
                                                 LostFocus="AutoAcceptRuleText_LostFocus"
-                                                PlaceholderText="例如：咨询,报名,课程"
+                                                PlaceholderText="如：咨询,报名"
                                                 Style="{StaticResource SoftTextBoxStyle}" />
                                         </StackPanel>
                                         <Button
@@ -345,7 +345,7 @@
                                             Padding="12,0"
                                             VerticalAlignment="Bottom"
                                             Click="SaveAutoAcceptRules_Click"
-                                            Content="保存规则"
+                                            Content="保存"
                                             FontSize="12"
                                             Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                     </Grid>
@@ -364,14 +364,14 @@
                                             Grid.Row="0"
                                             Grid.Column="0"
                                             Click="AutoAcceptRuleControl_Changed"
-                                            Content="默认设为「仅聊天」权限"
+                                            Content="默认「仅聊天」权限"
                                             FontSize="12" />
                                         <CheckBox
                                             x:Name="AutoAcceptReturnToChatTabCheck"
                                             Grid.Row="0"
                                             Grid.Column="1"
                                             Click="AutoAcceptRuleControl_Changed"
-                                            Content="通过后自动切回「聊天」界面"
+                                            Content="通过后切回聊天页"
                                             FontSize="12" />
                                         <CheckBox
                                             x:Name="AutoAcceptIncludeExpiredCheck"
@@ -379,7 +379,7 @@
                                             Grid.Column="0"
                                             Grid.ColumnSpan="2"
                                             Click="AutoAcceptRuleControl_Changed"
-                                            Content="包含已过期申请（尝试主动加回）"
+                                            Content="包含已过期申请"
                                             FontSize="12" />
                                     </Grid>
                                 </StackPanel>
@@ -399,14 +399,14 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="3">
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
                                         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                            <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="独立聊天窗口统一托管（微信 / 企微）" />
+                                            <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="独立聊天窗口托管（微信 / 企微）" />
                                             <Border Padding="7,1.5" Background="{StaticResource SuccessBgBrush}" CornerRadius="8">
-                                                <TextBlock x:Name="PopoutPoolCountPillText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SuccessTextBrush}" Text="在线托管 0 个" />
+                                                <TextBlock x:Name="PopoutPoolCountPillText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SuccessTextBrush}" Text="托管 0 个" />
                                             </Border>
                                         </StackPanel>
-                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="实时同步桌面所有独立聊天窗（含人工与程序双击打开），自动映射对应本地聊天记录实现 0.05ms 零 OCR 直发；超限时统一自动关闭最久未用窗口" TextWrapping="Wrap" />
+                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="自动弹出并复用独立窗直发，超限关闭最久未用窗口" />
                                     </StackPanel>
                                     <ToggleSwitch
                                         x:Name="AutoPopoutChatsToggle"
@@ -415,8 +415,8 @@
                                         Padding="0"
                                         HorizontalAlignment="Right"
                                         VerticalAlignment="Center"
-                                        OffContent="已关闭"
-                                        OnContent="已开启"
+                                        OffContent="关闭"
+                                        OnContent="开启"
                                         Toggled="AutoPopoutChatsToggle_Toggled" />
                                 </Grid>
 
@@ -430,8 +430,8 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="1">
-                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="最大常驻独立窗口数" />
-                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="范围 0~30，默认 15（个微与企微分别计数；0 为不限）" TextWrapping="Wrap" />
+                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="最大常驻窗口数" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="0~30，默认 15（0 为不限）" />
                                     </StackPanel>
                                     <NumberBox
                                         x:Name="MaxPopoutWindowsBox"
@@ -450,7 +450,7 @@
                                         Padding="10,0"
                                         VerticalAlignment="Center"
                                         Click="SyncPopoutWindows_Click"
-                                        Content="刷新同步"
+                                        Content="刷新"
                                         FontSize="12"
                                         Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                     <Button
@@ -469,7 +469,7 @@
                                     x:Name="PopoutPoolSummaryText"
                                     FontSize="11.5"
                                     Foreground="{StaticResource TextMutedBrush}"
-                                    Text="当前未检测到已打开的微信/企微独立聊天窗口"
+                                    Text="暂无已打开的独立聊天窗口"
                                     TextWrapping="Wrap" />
                             </StackPanel>
                         </Border>
@@ -488,8 +488,8 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
-                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="桌面 OCR 识别框与点击可视化" />
-                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="自动操控微信/企微时，在桌面实时悬浮展示 OCR 扫描区域、识别文字、置信度与点击位置（截屏前自动隐藏，不干扰识别）" TextWrapping="Wrap" />
+                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="桌面识别框与点击提示" />
+                                        <TextBlock FontSize="12" Foreground="{StaticResource TextMutedBrush}" Text="实时悬浮展示 OCR 识别区与点击坐标" />
                                     </StackPanel>
                                     <Button
                                         Grid.Column="1"
@@ -497,7 +497,7 @@
                                         Padding="12,0"
                                         VerticalAlignment="Center"
                                         Click="PreviewOcrOverlay_Click"
-                                        Content="效果预览"
+                                        Content="预览"
                                         FontSize="12"
                                         Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                 </Grid>
@@ -509,10 +509,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="1">
-                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="显示桌面 OCR 识别框与文字标签" />
-                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="绘制每次截屏识别范围、每个文字框、识别文本与命中高亮" />
-                                    </StackPanel>
+                                    <TextBlock Grid.Column="0" VerticalAlignment="Center" FontSize="12.5" Foreground="{StaticResource TextPrimaryBrush}" Text="显示 OCR 识别框与文字标签" />
                                     <ToggleSwitch
                                         x:Name="ShowOcrOverlayToggle"
                                         Grid.Column="1"
@@ -530,10 +527,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="1">
-                                        <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="显示自动点击准星与坐标标签" />
-                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="在每次自动点击坐标处显示脉冲准星、操作说明与屏幕坐标" />
-                                    </StackPanel>
+                                    <TextBlock Grid.Column="0" VerticalAlignment="Center" FontSize="12.5" Foreground="{StaticResource TextPrimaryBrush}" Text="显示点击准星与坐标" />
                                     <ToggleSwitch
                                         x:Name="ShowClickOverlayToggle"
                                         Grid.Column="1"
@@ -585,13 +579,13 @@
                                     <CheckBox
                                         x:Name="AutoSwitchDefaultMicCheck"
                                         Checked="VCardOptionCheck_Changed"
-                                        Content="发送微信语音前自动切为默认麦克风，发完立即切回原麦克风"
+                                        Content="发语音时自动切默认麦克风并还原"
                                         FontSize="12"
                                         Unchecked="VCardOptionCheck_Changed" />
                                     <CheckBox
                                         x:Name="AutoBootstrapVCardCheck"
                                         Checked="VCardOptionCheck_Changed"
-                                        Content="启动客户端时自动加载内置虚拟声卡（保持原扬声器与麦克风不变）"
+                                        Content="启动时自动加载内置虚拟声卡"
                                         FontSize="12"
                                         Unchecked="VCardOptionCheck_Changed" />
                                 </StackPanel>
@@ -646,8 +640,8 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Spacing="2">
-                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="全本地单机存储（默认自动同步双端记录与头像）" />
-                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="所有客户档案、群聊记录、图片与语音缓存均安全保存在本机目录" TextWrapping="Wrap" />
+                                        <TextBlock FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="本地数据存储" />
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="聊天记录、头像与媒体缓存均保存在本机" TextWrapping="Wrap" />
                                     </StackPanel>
                                     <Button Grid.Column="1" Height="30" Padding="12,0" HorizontalAlignment="Right" VerticalAlignment="Center" Click="OpenDataDir_Click" Content="打开数据目录" FontSize="12" Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                 </Grid>

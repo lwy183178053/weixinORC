@@ -470,7 +470,6 @@ namespace Client.Services
                     return (false, false, "企业微信窗口在发送前已隐藏或失去焦点，已安全中止（避免误触本工作台）。");
                 }
 
-                double inputLeftFraction = isStandalone ? 0.03 : 0.28;
                 var (inputX, inputY, sendX, sendY, hasSendBtn) = await LocateWeComInputAndSendAsync(hwnd, rawRect, scale, ct, isStandalone);
                 var inputClickDiag = Win32WindowHelper.LeftClickAt(inputX, inputY, hwnd, isStandalone ? "点击企微独立窗输入框" : "点击企微输入框", skipReactivate: true);
                 if (!inputClickDiag.HitTargetProcess)
@@ -478,7 +477,7 @@ namespace Client.Services
                     return (false, false, "未能命中企业微信输入框（窗口可能已被关闭或被遮挡），已安全中止发送。");
                 }
                 // Give WXWork 5.x rich-text editor enough settle time to focus & display caret before pasting
-                await Task.Delay(240 + slowPad, ct);
+                await Task.Delay(180 + slowPad, ct);
 
                 bool needWalVerify = autoSend && !string.IsNullOrWhiteSpace(verifyConversationId) && (!string.IsNullOrWhiteSpace(cleanText) || hasFiles);
                 long preSendMaxMsgId = 0;
@@ -489,7 +488,6 @@ namespace Client.Services
                 }
 
                 DateTimeOffset sentWindowStartUtc = DateTimeOffset.UtcNow;
-                byte[]? prePasteCleanInputStrip = null;
 
                 // Step 4A: Send image/audio/video/file attachments via CF_HDROP paste
                 if (hasFiles)
@@ -518,74 +516,25 @@ namespace Client.Services
                     }
                 }
 
-                // Step 4B: Send text (any group @mention nicknames have already been prepended into cleanText as plain text
-                // so the full message pastes atomically in one Ctrl+V with zero @-popup interference)
+                // Step 4B: Text — no fragile pixel/OCR input-box checks! Select-all + single paste + immediate Send,
+                // then let the local DB/WAL FileSystemWatcher (Step 5) act as the single source of truth & recovery trigger.
                 if (!string.IsNullOrWhiteSpace(cleanText))
                 {
-                    // Pre-paste leftover guard: if unsent text is ALREADY sitting in WeCom's input box,
-                    // click Send ONCE to flush it cleanly before pasting the new message!
-                    if (autoSend && OcrRpaHelper.HasVisibleInkInInputBox(rawRect, inputY, scale, leftFraction: inputLeftFraction))
-                    {
-                        AppServices.Logs.Warn("WECOM-RPA", $"检测到企微「{cleanTitle}」输入框已有残留未发文字，先补点一次发送清空后再粘贴本次消息...");
-                        if (hasSendBtn) Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "清空残留文字点击企微发送", skipReactivate: true);
-                        else Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-
-                        var flushSw = Stopwatch.StartNew();
-                        while (flushSw.ElapsedMilliseconds < 320 + slowPad)
-                        {
-                            await Task.Delay(35, ct);
-                            if (!OcrRpaHelper.HasVisibleInkInInputBox(rawRect, inputY, scale, leftFraction: inputLeftFraction)) break;
-                        }
-                        await Task.Delay(110, ct);
-                        Win32WindowHelper.LeftClickAt(inputX, inputY, hwnd, "清空残留后重聚企微输入框", skipReactivate: true);
-                        await Task.Delay(120 + slowPad, ct);
-
-                        if (needWalVerify)
-                        {
-                            (_, preSendMaxMsgId, preSendDbGen) = await AppServices.WeComSync.CaptureDeliveryWatermarkAsync(verifyConversationId!, ct);
-                        }
-                        sentWindowStartUtc = DateTimeOffset.UtcNow;
-                    }
-
-                    // Snapshot clean input box pixels right before pasting (<5ms) so we can verify text actually entered
-                    prePasteCleanInputStrip = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: inputLeftFraction);
+                    // Ctrl+A guarantees a clean slate (atomically replaces any stray draft and can never double-paste)
+                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
+                    await Task.Delay(25, ct);
 
                     clipScope.MarkTouched();
                     if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
                     {
-                        await Task.Delay(80, ct);
+                        await Task.Delay(55, ct);
                         Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
                     }
                     else
                     {
                         Win32WindowHelper.SendUnicodeText(cleanText);
                     }
-                    // Dynamic paste guard: poll until WXWork renders the pasted text (typically 45~90ms instead of blind 320ms sleep);
-                    // if unchanged within 360ms, re-focus input box and retry paste once!
-                    bool pasteRendered = await OcrRpaHelper.WaitForInputStripChangeAsync(
-                        rawRect, inputY, scale, prePasteCleanInputStrip,
-                        leftFraction: inputLeftFraction, minDiffPixels: 12, maxWaitMs: 360 + slowPad, ct: ct);
-                    if (!pasteRendered)
-                    {
-                        AppServices.Logs.Warn("WECOM-RPA", "首次粘贴后检测到企微输入框画面无变化，重新聚焦输入框并重试粘贴...");
-                        int retryX = rawRect.Left + (int)Math.Round(rawRect.Width * (isStandalone ? 0.36 : 0.42));
-                        Win32WindowHelper.LeftClickAt(retryX, inputY, hwnd, "重试聚焦企微输入框", skipReactivate: true);
-                        await Task.Delay(200 + slowPad, ct);
-                        byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: inputLeftFraction);
-                        prePasteCleanInputStrip = retryBefore ?? prePasteCleanInputStrip;
-                        if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
-                        {
-                            await Task.Delay(60, ct);
-                            Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                        }
-                        else
-                        {
-                            Win32WindowHelper.SendUnicodeText(cleanText);
-                        }
-                        _ = await OcrRpaHelper.WaitForInputStripChangeAsync(
-                            rawRect, inputY, scale, retryBefore,
-                            leftFraction: inputLeftFraction, minDiffPixels: 12, maxWaitMs: 360 + slowPad, ct: ct);
-                    }
+                    await Task.Delay(75 + slowPad / 2, ct);
 
                     if (autoSend)
                     {
@@ -621,21 +570,25 @@ namespace Client.Services
                         tryResendIfStuckAsync = async () =>
                         {
                             if (!EnsureWeComWindowStillForeground(ref hwnd, ref rawRect, ref scale, isStandalone)) return false;
-                            bool stillHasUnsent = OcrRpaHelper.HasVisibleInkInInputBox(rawRect, inputY, scale, leftFraction: inputLeftFraction);
-                            if (!stillHasUnsent && prePasteCleanInputStrip is not null)
-                            {
-                                byte[]? curStrip = OcrRpaHelper.TryCaptureInputStripBgra(rawRect, inputY, scale, leftFraction: inputLeftFraction);
-                                if (curStrip is not null &&
-                                    OcrRpaHelper.CountDifferingPixels(prePasteCleanInputStrip, curStrip, threshold: 36, stopAt: 12) >= 12)
-                                {
-                                    stillHasUnsent = true;
-                                }
-                            }
-                            if (!stillHasUnsent) return false;
 
-                            AppServices.Logs.Warn("WECOM-RPA", $"首次发送后未检测到企微「{cleanTitle}」本地 DB 落库且输入框仍有未发文字，自动补点一次发送...");
-                            await Task.Delay(50, ct);
-                            if (hasSendBtn) Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "未落库补点企微发送", skipReactivate: true);
+                            AppServices.Logs.Warn("WECOM-RPA", $"本地 DB 监听未检测到企微「{cleanTitle}」落库，重新聚焦并全选覆盖补发一次...");
+                            int retryX = rawRect.Left + (int)Math.Round(rawRect.Width * (isStandalone ? 0.36 : 0.42));
+                            Win32WindowHelper.LeftClickAt(retryX, inputY, hwnd, "DB未落库重聚企微输入框", skipReactivate: true);
+                            await Task.Delay(120 + slowPad, ct);
+                            Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
+                            await Task.Delay(30, ct);
+                            clipScope.MarkTouched();
+                            if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
+                            {
+                                await Task.Delay(55, ct);
+                                Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+                            }
+                            else
+                            {
+                                Win32WindowHelper.SendUnicodeText(cleanText);
+                            }
+                            await Task.Delay(75 + slowPad / 2, ct);
+                            if (hasSendBtn) Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "DB未落库补发点击企微发送", skipReactivate: true);
                             else Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
                             return true;
                         };
@@ -1421,10 +1374,12 @@ namespace Client.Services
                             rawRect.Left + rawRect.Width * 0.56,
                             rawRect.Left + rawRect.Width * 0.42,
                             sx - 50 * scale));
-                    int iy = (int)Math.Round(Math.Clamp(
-                        sy - 44 * scale,
-                        rawRect.Top + rawRect.Height * 0.80,
-                        sy - 26 * scale));
+                    int minIy = rawRect.Top + (int)Math.Round(rawRect.Height * (isStandalone ? 0.785 : 0.80));
+                    int maxIy = Math.Max(minIy, sy - (int)Math.Round((isStandalone ? 34 : 26) * scale));
+                    int prefIy = isStandalone
+                        ? rawRect.Top + (int)Math.Round(rawRect.Height * 0.815)
+                        : sy - (int)Math.Round(44 * scale);
+                    int iy = Math.Clamp(prefIy, minIy, maxIy);
 
                     lock (WeComComposerLock)
                     {
@@ -1438,7 +1393,7 @@ namespace Client.Services
 
             return (
                 rawRect.Left + (int)Math.Round(rawRect.Width * (isStandalone ? 0.40 : 0.56)),
-                rawRect.Top + (int)Math.Round(rawRect.Height * 0.88),
+                rawRect.Top + (int)Math.Round(rawRect.Height * (isStandalone ? 0.815 : 0.88)),
                 0, 0, false);
         }
     }

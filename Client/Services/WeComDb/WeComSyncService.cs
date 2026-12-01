@@ -471,7 +471,7 @@ namespace Client.Services.WeComDb
                 int remaining = deadlineMs - (int)sw.ElapsedMilliseconds;
                 if (remaining <= 40) break;
 
-                int waitCap = Math.Min(remaining, checkIndex == 0 ? 700 : 900);
+                int waitCap = Math.Min(remaining, checkIndex < 2 ? 600 : 900);
                 bool wokeByFsw;
                 try
                 {
@@ -513,7 +513,8 @@ namespace Client.Services.WeComDb
                     }
                 }
 
-                if (!triedResend && tryResendIfStuckAsync is not null && sw.ElapsedMilliseconds >= 680)
+                // DB-driven recovery: only after >=2 DB reads and ~1.15s confirm the message never landed in local WAL
+                if (!triedResend && tryResendIfStuckAsync is not null && checkIndex >= 2 && sw.ElapsedMilliseconds >= 1150)
                 {
                     triedResend = true;
                     try

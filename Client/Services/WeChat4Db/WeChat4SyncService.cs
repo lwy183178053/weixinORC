@@ -23,6 +23,12 @@ namespace Client.Services.WeChat4Db
 
         private long _messageDbChangeGen;
         private TaskCompletionSource<long> _messageDbChangedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private long _anyDbChangeGen;
+        private TaskCompletionSource<long> _anyDbChangedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // In-memory cache of verified DB keys (eliminates repeated JSON reads & Page-1 HMAC-SHA512 every tick)
+        private string _memKeyStoragePath = string.Empty;
+        private Dictionary<string, string>? _memKeysByRelPath;
 
         private WeChat4Reader? _activeReader;
         private string? _activeDecryptedDir;
@@ -405,6 +411,7 @@ namespace Client.Services.WeChat4Db
         /// that an outgoing text reply actually persisted into the target session's Msg_&lt;md5&gt; table.
         /// </summary>
         public long CurrentMessageDbChangeGen => Interlocked.Read(ref _messageDbChangeGen);
+        public long CurrentAnyDbChangeGen => Interlocked.Read(ref _anyDbChangeGen);
 
         private void SignalMessageDbChanged()
         {
@@ -416,6 +423,47 @@ namespace Client.Services.WeChat4Db
                 _messageDbChangedTcs = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
             }
             prev.TrySetResult(nextGen);
+        }
+
+        private void SignalAnyDbChanged()
+        {
+            long nextGen = Interlocked.Increment(ref _anyDbChangeGen);
+            TaskCompletionSource<long> prev;
+            lock (_dbSignalLock)
+            {
+                prev = _anyDbChangedTcs;
+                _anyDbChangedTcs = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            prev.TrySetResult(nextGen);
+        }
+
+        /// <summary>
+        /// Event-driven wait for any relevant WeChat DB file write (message/session/contact .db or -wal),
+        /// used by the IM connector uplink watcher instead of a blind 3-second polling timer.
+        /// </summary>
+        public async Task<bool> WaitForAnyDbChangeAsync(long seenGen, int maxWaitMs, CancellationToken ct)
+        {
+            Task<long> waitTask;
+            lock (_dbSignalLock)
+            {
+                if (Interlocked.Read(ref _anyDbChangeGen) > seenGen)
+                {
+                    return true;
+                }
+                waitTask = _anyDbChangedTcs.Task;
+            }
+
+            if (maxWaitMs <= 0) return false;
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var delayTask = Task.Delay(maxWaitMs, delayCts.Token);
+            var winner = await Task.WhenAny(waitTask, delayTask);
+            if (winner == waitTask)
+            {
+                delayCts.Cancel();
+                return true;
+            }
+            ct.ThrowIfCancellationRequested();
+            return Interlocked.Read(ref _anyDbChangeGen) > seenGen;
         }
 
         private async Task<bool> WaitForMessageDbChangeAsync(long seenGen, int maxWaitMs, CancellationToken ct)
@@ -562,8 +610,25 @@ namespace Client.Services.WeChat4Db
                         var account = ResolveTargetAccount(AppServices.Settings.Current.WeChatSyncAccountDir);
                         if (account is not null)
                         {
-                            var loaded = await LoadSnapshotUnlockedAsync(account, null, null, ct);
-                            if (loaded.Success && _activeReader is not null)
+                            // Single-shard fast-path: when watermark already pinpoints the exact message_N.db shard,
+                            // WAL-patch ONLY that 1 shard (~1-3ms) without touching session.db/contact.db/head_image.db!
+                            bool refreshed = false;
+                            if (watermark is { DbReady: true, ShardIndex: >= 0 } wm &&
+                                _activeReader is not null &&
+                                _activeReader.GetMessageShardRelPath(wm.ShardIndex) is { Length: > 0 } targetShardRel)
+                            {
+                                refreshed = await Task.Run(
+                                    () => TryRefreshSingleMessageShardUnlocked(account, targetShardRel, ct),
+                                    ct);
+                            }
+
+                            if (!refreshed)
+                            {
+                                var loaded = await LoadSnapshotUnlockedAsync(account, null, null, ct);
+                                refreshed = loaded.Success;
+                            }
+
+                            if (refreshed && _activeReader is not null)
                             {
                                 everReadable = true;
                                 if (_activeReader.HasRecentOutgoingMessageMatching(
@@ -722,6 +787,8 @@ namespace Client.Services.WeChat4Db
             _lastSelfProfileSyncUtc = DateTimeOffset.MinValue;
             _lastSelfProfileSyncWxid = string.Empty;
             _debounceBurstStartedUtc = DateTimeOffset.MinValue;
+            _memKeyStoragePath = string.Empty;
+            _memKeysByRelPath = null;
             AccountsUpdated?.Invoke();
         }
 
@@ -828,6 +895,77 @@ namespace Client.Services.WeChat4Db
             }
         }
 
+        private Dictionary<string, string>? TryGetMemoryCachedKeys(string dbStoragePath, string? manualPassphraseHex)
+        {
+            if (!string.IsNullOrWhiteSpace(manualPassphraseHex)) return null;
+            if (_memKeysByRelPath is null || _memKeysByRelPath.Count == 0) return null;
+            if (!string.Equals(_memKeyStoragePath, dbStoragePath, StringComparison.OrdinalIgnoreCase)) return null;
+
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(dbStoragePath, "*.db", SearchOption.AllDirectories))
+                {
+                    string rel = Path.GetRelativePath(dbStoragePath, file);
+                    if (!WeChat4Decryptor.IsCoreSyncDatabase(rel)) continue;
+                    if (!_memKeysByRelPath.ContainsKey(rel))
+                    {
+                        // A brand-new core DB shard appeared (e.g. message_1.db) -> re-extract keys
+                        return null;
+                    }
+                }
+                return _memKeysByRelPath;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private bool TryRefreshSingleMessageShardUnlocked(
+            WeChat4AccountDir account,
+            string targetShardRel,
+            CancellationToken ct)
+        {
+            if (_activeReader is null) return false;
+            string cacheDir = WeChat4Decryptor.GetPersistentCacheDir(account.AccountPath);
+            if (!string.Equals(_activeDecryptedDir, cacheDir, StringComparison.OrdinalIgnoreCase)) return false;
+
+            var keys = TryGetMemoryCachedKeys(account.DbStoragePath, manualPassphraseHex: null);
+            if (keys is null || !keys.ContainsKey(targetShardRel)) return false;
+
+            var onlySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { targetShardRel };
+            var singleKeyMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                [targetShardRel] = keys[targetShardRel]
+            };
+            if (!WeChat4Decryptor.HasAnyDatabaseChanged(account.DbStoragePath, singleKeyMap, cacheDir))
+            {
+                return true;
+            }
+
+            _activeReader.CloseShardsForUpdate(onlySet);
+            try
+            {
+                var dec = WeChat4Decryptor.DecryptIncremental(
+                    account.DbStoragePath,
+                    keys,
+                    cacheDir,
+                    progress: null,
+                    retries: 2,
+                    ct: ct,
+                    onlyRelPaths: onlySet);
+                if (dec.Failed.Count > 0)
+                {
+                    _memKeysByRelPath = null;
+                }
+                return dec.TotalAvailable > 0;
+            }
+            finally
+            {
+                _activeReader.ReopenShardsAfterUpdate(onlySet);
+            }
+        }
+
         private Task<LoadSnapshotResult> LoadSnapshotUnlockedAsync(
             WeChat4AccountDir account,
             string? manualPassphraseHex,
@@ -838,39 +976,47 @@ namespace Client.Services.WeChat4Db
             {
                 try
                 {
-                    onProgress?.Invoke(new WeChat4SyncProgress
+                    var keys = TryGetMemoryCachedKeys(account.DbStoragePath, manualPassphraseHex);
+                    if (keys is null)
                     {
-                        Stage = "key",
-                        Message = $"正在连接微信账号 {account.Wxid}...",
-                        Percent = 12
-                    });
-
-                    var extractor = new WeChat4KeyExtractor(
-                        account.DbStoragePath,
-                        msg => onProgress?.Invoke(new WeChat4SyncProgress { Stage = "key", Message = msg, Percent = 25 }));
-
-                    var keys = extractor.Extract(manualPassphraseHex, useCache: true, ct: ct);
-                    if (keys.Count == 0)
-                    {
-                        LastSyncNeedsAdmin = extractor.EncounteredAccessDenied;
-                        string reason = extractor.EncounteredAccessDenied
-                            ? "读取运行中的微信进程权限不足，请点击「以管理员身份重启」后再试。"
-                            : "未能自动连接运行中的电脑微信。请确认电脑版微信已登录，必要时请以管理员身份运行本程序。";
-                        return new LoadSnapshotResult
+                        onProgress?.Invoke(new WeChat4SyncProgress
                         {
-                            Success = false,
-                            NeedsAdminPrivilege = extractor.EncounteredAccessDenied,
-                            ErrorMessage = reason
-                        };
+                            Stage = "key",
+                            Message = $"正在连接微信账号 {account.Wxid}...",
+                            Percent = 12
+                        });
+
+                        var extractor = new WeChat4KeyExtractor(
+                            account.DbStoragePath,
+                            msg => onProgress?.Invoke(new WeChat4SyncProgress { Stage = "key", Message = msg, Percent = 25 }));
+
+                        keys = extractor.Extract(manualPassphraseHex, useCache: true, ct: ct);
+                        if (keys.Count == 0)
+                        {
+                            LastSyncNeedsAdmin = extractor.EncounteredAccessDenied;
+                            string reason = extractor.EncounteredAccessDenied
+                                ? "读取运行中的微信进程权限不足，请点击「以管理员身份重启」后再试。"
+                                : "未能自动连接运行中的电脑微信。请确认电脑版微信已登录，必要时请以管理员身份运行本程序。";
+                            return new LoadSnapshotResult
+                            {
+                                Success = false,
+                                NeedsAdminPrivilege = extractor.EncounteredAccessDenied,
+                                ErrorMessage = reason
+                            };
+                        }
+
+                        _memKeyStoragePath = account.DbStoragePath;
+                        _memKeysByRelPath = keys;
                     }
 
                     LastSyncNeedsAdmin = false;
                     string cacheDir = WeChat4Decryptor.GetPersistentCacheDir(account.AccountPath);
 
-                    // Fast path: if zero DB files changed AND we already have an active reader on this cache dir, reuse immediately!
+                    // Fast path 1: zero DB files changed -> 0ms reuse!
+                    var changedRelPaths = WeChat4Decryptor.GetChangedDatabases(account.DbStoragePath, keys, cacheDir);
                     if (_activeReader is not null &&
                         string.Equals(_activeDecryptedDir, cacheDir, StringComparison.OrdinalIgnoreCase) &&
-                        !WeChat4Decryptor.HasAnyDatabaseChanged(account.DbStoragePath, keys, cacheDir))
+                        changedRelPaths.Count == 0)
                     {
                         onProgress?.Invoke(new WeChat4SyncProgress
                         {
@@ -890,7 +1036,55 @@ namespace Client.Services.WeChat4Db
                         };
                     }
 
-                    // Release SQLite file handles on the cache dir before incremental replacement
+                    // Fast path 2 (Selective Shard Hot-Reload + WAL-Only Patch):
+                    // When contact.db did NOT change (99%+ of live messages!), keep existing WeChat4Reader,
+                    // contacts, groups, members, and media file index alive — patch & reopen ONLY the 1-2 changed shards!
+                    if (_activeReader is not null &&
+                        string.Equals(_activeDecryptedDir, cacheDir, StringComparison.OrdinalIgnoreCase) &&
+                        WeChat4Reader.CanHotReloadRelPaths(changedRelPaths))
+                    {
+                        var changedSet = new HashSet<string>(changedRelPaths, StringComparer.OrdinalIgnoreCase);
+                        _activeReader.CloseShardsForUpdate(changedSet);
+                        WeChat4Decryptor.DecryptBatchResult hotDec;
+                        try
+                        {
+                            hotDec = WeChat4Decryptor.DecryptIncremental(
+                                account.DbStoragePath,
+                                keys,
+                                cacheDir,
+                                msg => onProgress?.Invoke(new WeChat4SyncProgress { Stage = "decrypt", Message = msg, Percent = 68 }),
+                                retries: 3,
+                                ct: ct,
+                                onlyRelPaths: changedSet);
+                            if (hotDec.Failed.Count > 0)
+                            {
+                                _memKeysByRelPath = null;
+                            }
+                        }
+                        finally
+                        {
+                            _activeReader.ReopenShardsAfterUpdate(changedSet);
+                        }
+
+                        if (changedSet.Any(r => Path.GetFileName(r).Equals("session.db", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            PublishLiveSessionStates(_activeReader);
+                        }
+                        Interlocked.Increment(ref _syncRevision);
+
+                        return new LoadSnapshotResult
+                        {
+                            Success = true,
+                            Account = account,
+                            FriendsCount = _activeReader.Friends.Count,
+                            GroupsCount = _activeReader.Groups.Count,
+                            GroupsWithMessagesCount = _activeReader.Groups.Count(g => g.HasMessages),
+                            TagsCount = _activeReader.LabelNames.Count,
+                            DecryptedDbCount = keys.Count
+                        };
+                    }
+
+                    // Full rebuild path (initial load or contact.db changed)
                     if (_activeReader is not null &&
                         string.Equals(_activeDecryptedDir, cacheDir, StringComparison.OrdinalIgnoreCase))
                     {
@@ -912,6 +1106,10 @@ namespace Client.Services.WeChat4Db
                         msg => onProgress?.Invoke(new WeChat4SyncProgress { Stage = "decrypt", Message = msg, Percent = 68 }),
                         retries: 3,
                         ct: ct);
+                    if (decResult.Failed.Count > 0)
+                    {
+                        _memKeysByRelPath = null;
+                    }
 
                     if (decResult.TotalAvailable == 0)
                     {
@@ -2078,13 +2276,15 @@ namespace Client.Services.WeChat4Db
             if (!IsRelevantWeChatDbFile(name)) return;
             LastFileChangeAt = DateTimeOffset.Now;
 
-            // Unified signal: immediately wake any in-flight outbound delivery confirmation on message*.db / .db-wal writes
-            // (zero debounce!), while also scheduling the normal debounced chat-sync pass.
+            // Unified signals:
+            // - SignalMessageDbChanged wakes outbound delivery confirmation on message*.db / .db-wal writes (zero debounce)
+            // - SignalAnyDbChanged wakes the IM uplink delta watcher immediately on message / session / contact writes
             string fileName = Path.GetFileName(name);
             if (fileName.StartsWith("message", StringComparison.OrdinalIgnoreCase))
             {
                 SignalMessageDbChanged();
             }
+            SignalAnyDbChanged();
 
             ScheduleDebouncedTargetedSync($"检测到 {fileName} 更新");
         }

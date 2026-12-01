@@ -111,11 +111,13 @@ namespace Client.Services.WeChat4Db
         private readonly Dictionary<string, WeChat4Contact> _allContactsByRowId = new(StringComparer.Ordinal);
         private readonly Dictionary<string, HashSet<string>> _groupMemberSet = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<(string Path, SqliteConnection Conn, HashSet<string> Tables, Dictionary<long, string> Name2Id)> _msgDbs = [];
-        private readonly List<(SqliteConnection Conn, HashSet<string> Tables)> _mediaDbs = [];
-        private readonly List<(SqliteConnection Conn, List<string> Tables)> _headImageDbs = [];
+        private readonly List<(string Path, SqliteConnection Conn, HashSet<string> Tables)> _mediaDbs = [];
+        private readonly List<(string Path, SqliteConnection Conn, List<string> Tables)> _headImageDbs = [];
         private readonly object _headImageDbLock = new();
         private readonly Dictionary<string, string?> _headImageUserColCache = new(StringComparer.OrdinalIgnoreCase);
         private SqliteConnection? _resourceConn;
+        private string? _resourceDbPath;
+        private string? _sessionDbPath;
         private readonly Dictionary<string, long> _resourceChatName2Id = new(StringComparer.OrdinalIgnoreCase);
         private bool _hasResourceDetailTable;
         private readonly WeChat4MediaDecoder _mediaDecoder;
@@ -157,6 +159,7 @@ namespace Client.Services.WeChat4Db
 
             if (resourceDb is not null)
             {
+                _resourceDbPath = resourceDb;
                 LoadResourceDbIndex(resourceDb);
             }
 
@@ -174,14 +177,14 @@ namespace Client.Services.WeChat4Db
             {
                 var conn = OpenReadOnly(p);
                 if (conn is null) continue;
-                _mediaDbs.Add((conn, ListTables(conn)));
+                _mediaDbs.Add((p, conn, ListTables(conn)));
             }
 
             foreach (var p in headDbPaths)
             {
                 var conn = OpenReadOnly(p);
                 if (conn is null) continue;
-                _headImageDbs.Add((conn, ListTables(conn).ToList()));
+                _headImageDbs.Add((p, conn, ListTables(conn).ToList()));
             }
 
             if (contactDb is not null)
@@ -195,6 +198,7 @@ namespace Client.Services.WeChat4Db
 
             if (sessionDb is not null)
             {
+                _sessionDbPath = sessionDb;
                 LoadSessionMetadata(sessionDb);
             }
 
@@ -220,6 +224,216 @@ namespace Client.Services.WeChat4Db
 
             int groupsWithMsg = Groups.Count(g => g.HasMessages);
             progress?.Invoke($"解析完成：{Friends.Count} 位好友、{LabelNames.Count} 个微信标签、{Groups.Count} 个群聊（其中 {groupsWithMsg} 个有群聊记录）、{_msgDbs.Count} 个消息库");
+        }
+
+        /// <summary>
+        /// Returns the relative path (under <see cref="DecryptedDir"/>) of message shard <paramref name="shardIndex"/>
+        /// for targeted single-shard refresh during post-send delivery verification.
+        /// </summary>
+        public string? GetMessageShardRelPath(int shardIndex)
+        {
+            if (shardIndex < 0 || shardIndex >= _msgDbs.Count) return null;
+            try
+            {
+                return Path.GetRelativePath(DecryptedDir, _msgDbs[shardIndex].Path);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Returns true when every changed DB file can be hot-reloaded in-place without rebuilding
+        /// contacts, groups, members, or media directory indexes (i.e. contact.db did not change).
+        /// </summary>
+        public static bool CanHotReloadRelPaths(IReadOnlyCollection<string> changedRelPaths)
+        {
+            if (changedRelPaths.Count == 0) return true;
+            foreach (string rel in changedRelPaths)
+            {
+                if (Path.GetFileName(rel).Equals("contact.db", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Temporarily closes ONLY the open SQLite file handles matching <paramref name="relPaths"/>
+        /// so <see cref="WeChat4Decryptor.DecryptIncremental"/> can WAL-patch them in-place without
+        /// tearing down unchanged shards, contacts, groups, or media indexes.
+        /// </summary>
+        public void CloseShardsForUpdate(IReadOnlyCollection<string> relPaths)
+        {
+            if (_disposed || relPaths.Count == 0) return;
+            var targetFullPaths = new HashSet<string>(
+                relPaths.Select(r => Path.GetFullPath(Path.Combine(DecryptedDir, r))),
+                StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < _msgDbs.Count; i++)
+            {
+                var item = _msgDbs[i];
+                if (targetFullPaths.Contains(Path.GetFullPath(item.Path)))
+                {
+                    try { item.Conn?.Dispose(); } catch { }
+                    _msgDbs[i] = (item.Path, null!, item.Tables, item.Name2Id);
+                }
+            }
+
+            for (int i = 0; i < _mediaDbs.Count; i++)
+            {
+                var item = _mediaDbs[i];
+                if (targetFullPaths.Contains(Path.GetFullPath(item.Path)))
+                {
+                    try { item.Conn?.Dispose(); } catch { }
+                    _mediaDbs[i] = (item.Path, null!, item.Tables);
+                }
+            }
+
+            lock (_headImageDbLock)
+            {
+                for (int i = 0; i < _headImageDbs.Count; i++)
+                {
+                    var item = _headImageDbs[i];
+                    if (targetFullPaths.Contains(Path.GetFullPath(item.Path)))
+                    {
+                        try { item.Conn?.Dispose(); } catch { }
+                        _headImageDbs[i] = (item.Path, null!, item.Tables);
+                    }
+                }
+            }
+
+            if (_resourceDbPath is not null && targetFullPaths.Contains(Path.GetFullPath(_resourceDbPath)))
+            {
+                try { _resourceConn?.Dispose(); } catch { }
+                _resourceConn = null;
+            }
+        }
+
+        /// <summary>
+        /// Reopens ONLY the SQLite shards listed in <paramref name="relPaths"/> after in-place WAL patching,
+        /// refreshing SessionTable if session.db changed while preserving all contacts, groups, and media caches.
+        /// </summary>
+        public void ReopenShardsAfterUpdate(IReadOnlyCollection<string> relPaths)
+        {
+            if (_disposed || relPaths.Count == 0) return;
+            var targetFullPaths = new HashSet<string>(
+                relPaths.Select(r => Path.GetFullPath(Path.Combine(DecryptedDir, r))),
+                StringComparer.OrdinalIgnoreCase);
+
+            var existingMsgPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _msgDbs.Count; i++)
+            {
+                var item = _msgDbs[i];
+                string full = Path.GetFullPath(item.Path);
+                existingMsgPaths.Add(full);
+                if (targetFullPaths.Contains(full) || item.Conn is null)
+                {
+                    var conn = OpenReadOnly(item.Path);
+                    if (conn is not null)
+                    {
+                        var tables = ListTables(conn);
+                        var n2i = LoadName2Id(conn, tables);
+                        _msgDbs[i] = (item.Path, conn, tables, n2i);
+                    }
+                }
+            }
+
+            var existingMediaPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _mediaDbs.Count; i++)
+            {
+                var item = _mediaDbs[i];
+                string full = Path.GetFullPath(item.Path);
+                existingMediaPaths.Add(full);
+                if (targetFullPaths.Contains(full) || item.Conn is null)
+                {
+                    var conn = OpenReadOnly(item.Path);
+                    if (conn is not null)
+                    {
+                        _mediaDbs[i] = (item.Path, conn, ListTables(conn));
+                    }
+                }
+            }
+
+            bool headChanged = false;
+            var existingHeadPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (_headImageDbLock)
+            {
+                for (int i = 0; i < _headImageDbs.Count; i++)
+                {
+                    var item = _headImageDbs[i];
+                    string full = Path.GetFullPath(item.Path);
+                    existingHeadPaths.Add(full);
+                    if (targetFullPaths.Contains(full) || item.Conn is null)
+                    {
+                        var conn = OpenReadOnly(item.Path);
+                        if (conn is not null)
+                        {
+                            _headImageDbs[i] = (item.Path, conn, ListTables(conn).ToList());
+                            headChanged = true;
+                        }
+                    }
+                }
+            }
+            if (headChanged) _avatarBytesCache.Clear();
+
+            // Also pick up any brand-new shard files that didn't exist when LoadAll ran
+            foreach (string full in targetFullPaths)
+            {
+                if (!File.Exists(full)) continue;
+                string name = Path.GetFileName(full).ToLowerInvariant();
+                if (name == "session.db")
+                {
+                    _sessionDbPath = full;
+                    LoadSessionMetadata(full);
+                    Friends.Sort((a, b) =>
+                    {
+                        int cmp = b.LastMessageTime.CompareTo(a.LastMessageTime);
+                        if (cmp != 0) return cmp;
+                        cmp = b.HasMessages.CompareTo(a.HasMessages);
+                        if (cmp != 0) return cmp;
+                        return string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
+                    });
+                    Groups.Sort((a, b) =>
+                    {
+                        int cmp = b.LastMessageTime.CompareTo(a.LastMessageTime);
+                        if (cmp != 0) return cmp;
+                        cmp = b.HasMessages.CompareTo(a.HasMessages);
+                        if (cmp != 0) return cmp;
+                        return string.Compare(a.GroupName, b.GroupName, StringComparison.CurrentCultureIgnoreCase);
+                    });
+                }
+                else if (name == "message_resource.db")
+                {
+                    _resourceDbPath = full;
+                    _resourceChatName2Id.Clear();
+                    LoadResourceDbIndex(full);
+                }
+                else if (MessageDbNameRegex().IsMatch(name) && !existingMsgPaths.Contains(full))
+                {
+                    var conn = OpenReadOnly(full);
+                    if (conn is not null)
+                    {
+                        var tables = ListTables(conn);
+                        _msgDbs.Add((full, conn, tables, LoadName2Id(conn, tables)));
+                    }
+                }
+                else if (MediaDbNameRegex().IsMatch(name) && !existingMediaPaths.Contains(full))
+                {
+                    var conn = OpenReadOnly(full);
+                    if (conn is not null) _mediaDbs.Add((full, conn, ListTables(conn)));
+                }
+                else if ((name.Contains("head") || name.Contains("avatar")) && !existingHeadPaths.Contains(full))
+                {
+                    var conn = OpenReadOnly(full);
+                    if (conn is not null)
+                    {
+                        lock (_headImageDbLock) _headImageDbs.Add((full, conn, ListTables(conn).ToList()));
+                    }
+                }
+            }
         }
 
         /// <summary>
@@ -856,9 +1070,9 @@ namespace Client.Services.WeChat4Db
         private byte[]? TryReadVoiceBlob(string sessionUsername, long svrId)
         {
             bool mapped = false;
-            foreach (var (conn, tables) in _mediaDbs)
+            foreach (var (_, conn, tables) in _mediaDbs)
             {
-                if (!tables.Contains("VoiceInfo")) continue;
+                if (conn is null || !tables.Contains("VoiceInfo")) continue;
                 try
                 {
                     if (tables.Contains("Name2Id"))
@@ -886,9 +1100,9 @@ namespace Client.Services.WeChat4Db
 
             if (!mapped && svrId > 0)
             {
-                foreach (var (conn, tables) in _mediaDbs)
+                foreach (var (_, conn, tables) in _mediaDbs)
                 {
-                    if (!tables.Contains("VoiceInfo")) continue;
+                    if (conn is null || !tables.Contains("VoiceInfo")) continue;
                     try
                     {
                         using var vCmd = conn.CreateCommand();
@@ -922,7 +1136,7 @@ namespace Client.Services.WeChat4Db
             {
                 ct.ThrowIfCancellationRequested();
                 var (_, conn, tables, name2Id) = _msgDbs[shard];
-                if (!tables.Contains(table)) continue;
+                if (conn is null || !tables.Contains(table)) continue;
 
                 try
                 {
@@ -1094,7 +1308,7 @@ namespace Client.Services.WeChat4Db
             for (int shard = _msgDbs.Count - 1; shard >= 0; shard--)
             {
                 var (_, conn, tables, name2Id) = _msgDbs[shard];
-                if (!tables.Contains(table)) continue;
+                if (conn is null || !tables.Contains(table)) continue;
                 try
                 {
                     var tableCols = ListColumns(conn, table);
@@ -1188,7 +1402,7 @@ namespace Client.Services.WeChat4Db
             for (int shard = _msgDbs.Count - 1; shard >= 0; shard--)
             {
                 var (_, conn, tables, _) = _msgDbs[shard];
-                if (!tables.Contains(table)) continue;
+                if (conn is null || !tables.Contains(table)) continue;
                 try
                 {
                     var tableCols = ListColumns(conn, table);
@@ -1338,7 +1552,7 @@ namespace Client.Services.WeChat4Db
                 }
 
                 var (_, conn, tables, name2Id) = _msgDbs[shard];
-                if (!tables.Contains(table)) continue;
+                if (conn is null || !tables.Contains(table)) continue;
                 try
                 {
                     var tableCols = ListColumns(conn, table);
@@ -1588,7 +1802,8 @@ namespace Client.Services.WeChat4Db
             {
                 for (int dbIdx = 0; dbIdx < _headImageDbs.Count; dbIdx++)
                 {
-                    var (conn, tables) = _headImageDbs[dbIdx];
+                    var (_, conn, tables) = _headImageDbs[dbIdx];
+                    if (conn is null) continue;
                     foreach (var table in tables)
                     {
                         try
@@ -2842,11 +3057,11 @@ namespace Client.Services.WeChat4Db
             if (_disposed) return;
             _disposed = true;
             _zstd.Dispose();
-            foreach (var (_, conn, _, _) in _msgDbs) { try { conn.Dispose(); } catch { } }
+            foreach (var (_, conn, _, _) in _msgDbs) { try { conn?.Dispose(); } catch { } }
             _msgDbs.Clear();
-            foreach (var (conn, _) in _mediaDbs) { try { conn.Dispose(); } catch { } }
+            foreach (var (_, conn, _) in _mediaDbs) { try { conn?.Dispose(); } catch { } }
             _mediaDbs.Clear();
-            foreach (var (conn, _) in _headImageDbs) { try { conn.Dispose(); } catch { } }
+            foreach (var (_, conn, _) in _headImageDbs) { try { conn?.Dispose(); } catch { } }
             _headImageDbs.Clear();
             try { _resourceConn?.Dispose(); } catch { }
             _resourceConn = null;

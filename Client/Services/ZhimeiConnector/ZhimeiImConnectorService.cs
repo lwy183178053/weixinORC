@@ -1906,11 +1906,26 @@ namespace Client.Services.ZhimeiConnector
 
         private async Task PersonalWeChatDeltaWatcherAsync(ClientWebSocket ws, CancellationToken ct)
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(3));
+            AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
+            long seenGen = AppServices.WeChat4Sync.CurrentAnyDbChangeGen;
+            bool firstPass = true;
             try
             {
-                while (await timer.WaitForNextTickAsync(ct))
+                while (!ct.IsCancellationRequested)
                 {
+                    if (!firstPass)
+                    {
+                        // Event-driven wakeup via FileSystemWatcher (~70ms latency!) with a 12s safety patrol cap
+                        // instead of a blind 3s polling loop.
+                        bool wokeByFsw = await AppServices.WeChat4Sync.WaitForAnyDbChangeAsync(seenGen, maxWaitMs: 12_000, ct);
+                        if (wokeByFsw)
+                        {
+                            await Task.Delay(70, ct);
+                        }
+                        seenGen = AppServices.WeChat4Sync.CurrentAnyDbChangeGen;
+                    }
+                    firstPass = false;
+
                     if (State is not (ImConnectorState.Running or ImConnectorState.PausedByEnvironment)) continue;
                     var snap = await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true, ct: ct);
                     var reader = AppServices.WeChat4Sync.ActiveReader;

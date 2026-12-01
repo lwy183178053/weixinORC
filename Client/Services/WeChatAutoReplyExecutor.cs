@@ -54,6 +54,114 @@ namespace Client.Services
     /// </summary>
     public sealed partial class WeChatAutoReplyExecutor
     {
+        private sealed record RecentActiveWeChatSession(
+            nint Hwnd,
+            string SessionKey,
+            string CleanTarget,
+            bool IsGroup,
+            Win32WindowHelper.RECT WindowRect,
+            int InputX,
+            int InputY,
+            int SendX,
+            int SendY,
+            bool HasSendButton,
+            DateTimeOffset LastSentUtc);
+
+        private static readonly object RecentSessionLock = new();
+        private static RecentActiveWeChatSession? _recentActiveSession;
+
+        private static PreparedGroupSession? TryReuseRecentActiveSession(
+            string cleanTarget,
+            bool isGroup,
+            string? verifySessionKey)
+        {
+            RecentActiveWeChatSession? recent;
+            lock (RecentSessionLock)
+            {
+                recent = _recentActiveSession;
+            }
+            if (recent is null) return null;
+            if ((DateTimeOffset.UtcNow - recent.LastSentUtc).TotalSeconds > 8.0) return null;
+            if (recent.IsGroup != isGroup) return null;
+
+            bool sameTarget = !string.IsNullOrWhiteSpace(verifySessionKey) && !string.IsNullOrWhiteSpace(recent.SessionKey)
+                ? string.Equals(recent.SessionKey, verifySessionKey.Trim(), StringComparison.OrdinalIgnoreCase)
+                : string.Equals(recent.CleanTarget, cleanTarget, StringComparison.OrdinalIgnoreCase);
+            if (!sameTarget) return null;
+
+            if (recent.Hwnd == nint.Zero ||
+                !Win32WindowHelper.IsWindow(recent.Hwnd) ||
+                !Win32WindowHelper.IsWindowVisible(recent.Hwnd) ||
+                Win32WindowHelper.GetForegroundWindow() != recent.Hwnd)
+            {
+                return null;
+            }
+
+            if (!Win32WindowHelper.GetWindowRect(recent.Hwnd, out var curRect)) return null;
+            if (Math.Abs(curRect.Left - recent.WindowRect.Left) > 4 ||
+                Math.Abs(curRect.Top - recent.WindowRect.Top) > 4 ||
+                Math.Abs(curRect.Width - recent.WindowRect.Width) > 4 ||
+                Math.Abs(curRect.Height - recent.WindowRect.Height) > 4)
+            {
+                return null;
+            }
+
+            return new PreparedGroupSession
+            {
+                Success = true,
+                UsedFastPathAlreadyInGroup = true,
+                GroupName = cleanTarget,
+                DetectedHeader = cleanTarget,
+                Hwnd = recent.Hwnd,
+                WindowLeft = curRect.Left,
+                WindowTop = curRect.Top,
+                WindowWidth = curRect.Width,
+                WindowHeight = curRect.Height,
+                InputX = recent.InputX,
+                InputY = recent.InputY,
+                SendX = recent.SendX,
+                SendY = recent.SendY,
+                HasSendButton = recent.HasSendButton
+            };
+        }
+
+        private static void RecordRecentActiveSession(
+            PreparedGroupSession session,
+            string cleanTarget,
+            bool isGroup,
+            string? verifySessionKey)
+        {
+            lock (RecentSessionLock)
+            {
+                _recentActiveSession = new RecentActiveWeChatSession(
+                    Hwnd: session.Hwnd,
+                    SessionKey: (verifySessionKey ?? string.Empty).Trim(),
+                    CleanTarget: cleanTarget,
+                    IsGroup: isGroup,
+                    WindowRect: new Win32WindowHelper.RECT
+                    {
+                        Left = session.WindowLeft,
+                        Top = session.WindowTop,
+                        Right = session.WindowLeft + session.WindowWidth,
+                        Bottom = session.WindowTop + session.WindowHeight
+                    },
+                    InputX: session.InputX,
+                    InputY: session.InputY,
+                    SendX: session.SendX,
+                    SendY: session.SendY,
+                    HasSendButton: session.HasSendButton,
+                    LastSentUtc: DateTimeOffset.UtcNow);
+            }
+        }
+
+        private static void ClearRecentActiveSession()
+        {
+            lock (RecentSessionLock)
+            {
+                _recentActiveSession = null;
+            }
+        }
+
         /// <summary>
         /// Phase 1 (can run in parallel with LLM generation!):
         /// Ensures WeChat is foreground, checks already-in-group fast path, otherwise searches &amp; confirms dropdown
@@ -426,9 +534,13 @@ namespace Client.Services
             {
                 if (CheckEscAborted(out var escRes, sw)) return escRes;
 
-                PreparedGroupSession? session = null;
-
-                if (isGroup)
+                PreparedGroupSession? session = TryReuseRecentActiveSession(cleanTarget, isGroup, verifySessionKey);
+                if (session is not null)
+                {
+                    AppServices.Logs.Info("AUTO",
+                        $"同会话连发直复用：「{cleanTarget}」仍在当前前台窗口，跳过切窗与按钮定位直接发送。");
+                }
+                else if (isGroup)
                 {
                     // Reuse pre-opened group session if valid & still on target group
                     if (preparedSession is { Success: true } &&
@@ -585,32 +697,50 @@ namespace Client.Services
                 Win32WindowHelper.RECT textVisRect = default;
                 double textEffScale = winScale;
 
-                // Step A: Files / images / videos via CF_HDROP paste
+                // Step A: Files / images / videos via CF_HDROP paste (pixel-change settle + single send trigger)
                 if (validFiles.Count > 0)
                 {
+                    var mediaVisRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
+                    var mediaPreviewRect = new Win32WindowHelper.RECT
+                    {
+                        Left = mediaVisRect.Left + (int)Math.Round(mediaVisRect.Width * 0.28),
+                        Top = mediaVisRect.Top + (int)Math.Round(mediaVisRect.Height * 0.65),
+                        Right = mediaVisRect.Right - 12,
+                        Bottom = mediaVisRect.Bottom - 12
+                    };
+
                     foreach (string fp in validFiles)
                     {
                         Win32WindowHelper.LeftClickAt(session.InputX, session.InputY, session.Hwnd, "点击微信输入框(媒体)", skipReactivate: true);
-                        await Task.Delay(120 + slowPad, ct);
+                        await Task.Delay(90 + slowPad, ct);
                         if (CheckEscAborted(out escRes, sw)) return escRes;
+
+                        byte[]? beforePasteBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                            mediaPreviewRect.Left, mediaPreviewRect.Top, mediaPreviewRect.Width, mediaPreviewRect.Height);
 
                         clipScope.MarkTouched();
                         if (!Win32WindowHelper.SetClipboardFileDropList(fp))
                         {
                             return Fail($"将文件写入剪贴板失败：{fp}", sw);
                         }
-                        await Task.Delay(60, ct);
+                        await Task.Delay(45, ct);
                         Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                        await Task.Delay(420 + slowPad, ct);
+                        _ = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                            mediaPreviewRect, beforePasteBgra,
+                            minDiffPixels: 60, maxWaitMs: 380 + slowPad, pollIntervalMs: 35, settleMs: 50, pixelStep: 2, ct: ct);
 
                         if (autoSend)
                         {
+                            byte[]? beforeSendBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                                mediaPreviewRect.Left, mediaPreviewRect.Top, mediaPreviewRect.Width, mediaPreviewRect.Height);
                             Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
-                            await Task.Delay(240 + slowPad, ct);
-                            if (session.HasSendButton)
+                            var (sentByEnter, _, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                                mediaPreviewRect, beforeSendBgra,
+                                minDiffPixels: 40, maxWaitMs: 260 + slowPad, pollIntervalMs: 35, settleMs: 40, pixelStep: 2, ct: ct);
+                            if (!sentByEnter && session.HasSendButton)
                             {
-                                Win32WindowHelper.LeftClickAt(session.SendX, session.SendY, session.Hwnd, "点击微信发送(媒体)", skipReactivate: true);
-                                await Task.Delay(180 + slowPad, ct);
+                                Win32WindowHelper.LeftClickAt(session.SendX, session.SendY, session.Hwnd, "回车未发出补点微信发送(媒体)", skipReactivate: true);
+                                await Task.Delay(140 + slowPad, ct);
                             }
                             deliveredNotes.Add("媒体已发送");
                         }
@@ -810,6 +940,7 @@ namespace Client.Services
 
                         if (!walConfirmed)
                         {
+                            ClearRecentActiveSession();
                             sw.Stop();
                             AppServices.Logs.Warn("AUTO",
                                 $"微信发送未通过本地聊天记录确权（目标=「{cleanTarget}」，耗时 {sw.ElapsedMilliseconds} ms）：{detailWal}");
@@ -842,6 +973,7 @@ namespace Client.Services
                     };
                 }
 
+                RecordRecentActiveSession(session, cleanTarget, isGroup, verifySessionKey);
                 AppServices.Logs.Success("AUTO", $"微信发送完成：目标=「{cleanTarget}」，{summary}，耗时 {sw.ElapsedMilliseconds} ms，WAL={(walConfirmed ? "本地DB已确权" : "免确权")}。");
                 return new AutoReplyAutomationResult
                 {

@@ -1520,7 +1520,9 @@ function renderChatArea(force = false) {
       const recallTag = m.recalled ? '<span class="tag">已撤回</span>' : '';
       const st = m.status === 'failed'
         ? `<span class="tag red">失败</span>${m.direction === 'downlink' ? `<button class="btn btn-ghost btn-xs" style="height:20px;padding:0 6px;font-size:11px;" onclick="event.stopPropagation();resendFailedMessage('${esc(m.id)}',this)">重试发送</button>` : ''}`
-        : (m.status === 'pending' ? `<span class="tag amber">发送中</span>` : '');
+        : (m.status === 'queued'
+          ? `<span class="tag amber">待补发</span>`
+          : (m.status === 'pending' ? `<span class="tag amber">发送中</span>` : ''));
       return `<div class="stream-row" onclick="jumpFromStream(${i})">
         <div class="row-inline" style="justify-content:space-between;margin-bottom:4px;">
           <div class="row-inline" style="gap:6px;">
@@ -1571,6 +1573,7 @@ function renderChatArea(force = false) {
       stHtml = '<div class="bubble-status">微信本人发出</div>';
     } else if (m.direction === 'downlink') {
       if (m.status === 'sent') stHtml = '<div class="bubble-status ok">已送达</div>';
+      else if (m.status === 'queued') stHtml = `<div class="bubble-status">等待客户端就绪自动补发（${esc(m.error_message || '暂离线/未就绪')}）…</div>`;
       else if (m.status === 'failed') stHtml = `<div class="bubble-status err">失败：${esc(m.error_message || '发送异常')} <button class="btn btn-ghost btn-xs" style="margin-left:6px;height:20px;padding:0 6px;font-size:11px;" onclick="resendFailedMessage('${esc(m.id)}',this)">重试发送</button></div>`;
       else stHtml = '<div class="bubble-status">发送中…</div>';
     }

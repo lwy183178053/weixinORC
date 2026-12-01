@@ -201,10 +201,153 @@ namespace Client.Services
         private readonly WeChatAutoReplyExecutor _weChatExecutor = new();
         private readonly WeComAutoReplyExecutor _weComExecutor = new();
         private long _weChatUiMutationEpoch;
+        private long _lastRpaCompletedTickMs;
 
         public bool IsDesktopRpaBusy => _desktopRpaGate.IsBusy;
         public bool HasPendingHighPriority => _desktopRpaGate.HasPendingHighPriority;
         public long CurrentWeChatUiEpoch => Volatile.Read(ref _weChatUiMutationEpoch);
+
+        private bool IsWithinRecentOwnRpaBurst(long windowMs = 1200)
+        {
+            long last = Volatile.Read(ref _lastRpaCompletedTickMs);
+            return last > 0 && (Environment.TickCount64 - last) < windowMs;
+        }
+
+        /// <summary>
+        /// Human-Idle Guard: prevents automated background RPA replies from yanking window focus while the operator
+        /// is mid-keystroke or dragging the mouse. Skips automatically during back-to-back RPA bursts (our own SendInput
+        /// updates GetLastInputInfo) and yields up to <paramref name="maxYieldMs"/> waiting for a brief pause.
+        /// </summary>
+        private async Task WaitForHumanIdleWindowAsync(int guardMs, int maxYieldMs, string callerTag, CancellationToken ct)
+        {
+            if (guardMs <= 0 || IsWithinRecentOwnRpaBurst()) return;
+
+            long idleMs = Win32WindowHelper.GetUserIdleMilliseconds();
+            if (idleMs >= guardMs) return;
+
+            int targetPauseMs = Math.Min(guardMs, 700);
+            AppServices.Logs.Info(callerTag,
+                $"检测到人工正在操作键鼠（空闲 {idleMs} ms），智能礼让最多 {maxYieldMs} ms 等待操作间隙...");
+
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < maxYieldMs && !ct.IsCancellationRequested)
+            {
+                await Task.Delay(150, ct);
+                if (Win32WindowHelper.GetUserIdleMilliseconds() >= targetPauseMs)
+                {
+                    break;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Speculatively pre-warms a personal WeChat chat window while the backend Agent LLM is still thinking.
+        /// Strictly non-disruptive: skips immediately if RPA is busy, human is active (&lt;2.5s idle), desktop is locked,
+        /// or target is already ready via RecentActiveSession or an open standalone pop-out window.
+        /// </summary>
+        public async Task<bool> TryPreWarmWeChatTargetAsync(string targetId, bool isGroup, CancellationToken ct = default)
+        {
+            string cleanTargetId = (targetId ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(cleanTargetId) || ct.IsCancellationRequested) return false;
+            if (_desktopRpaGate.IsBusy || _desktopRpaGate.HasPendingHighPriority) return false;
+            if (!WindowsSessionGuard.CheckInteractiveStatus().IsInteractive) return false;
+
+            // Never pop or switch windows while human operator is actively using the computer
+            if (!IsWithinRecentOwnRpaBurst() && Win32WindowHelper.GetUserIdleMilliseconds() < 2500)
+            {
+                return false;
+            }
+
+            try
+            {
+                bool resolvedIsGroup = isGroup || WeChat4Reader.IsGroupUsername(cleanTargetId);
+                var reader = AppServices.WeChat4Sync.ActiveReader;
+                string displayName = string.Empty;
+                string searchKey = string.Empty;
+                string? fallbackKey = null;
+
+                if (resolvedIsGroup)
+                {
+                    var grp = reader?.Groups.FirstOrDefault(g =>
+                        string.Equals(g.Username, cleanTargetId, StringComparison.OrdinalIgnoreCase));
+                    CachedWeChatGroupTarget? cachedGrp = null;
+                    if (grp is null) AppServices.WeChat4Sync.TryGetCachedGroupTarget(cleanTargetId, out cachedGrp);
+                    displayName = !string.IsNullOrWhiteSpace(grp?.GroupName) ? grp.GroupName
+                        : !string.IsNullOrWhiteSpace(cachedGrp?.GroupName) ? cachedGrp.GroupName
+                        : (reader?.FindContact(cleanTargetId)?.DisplayName ?? string.Empty);
+                    if (string.IsNullOrWhiteSpace(displayName) || WeChat4Reader.IsGroupUsername(displayName))
+                    {
+                        return false;
+                    }
+                    searchKey = displayName;
+                }
+                else
+                {
+                    var friend = reader?.FindContact(cleanTargetId) ??
+                                 reader?.Friends.FirstOrDefault(f =>
+                                     string.Equals(f.Username, cleanTargetId, StringComparison.OrdinalIgnoreCase));
+                    string alias = string.Empty;
+                    if (friend is not null)
+                    {
+                        if (!OcrTextMatcher.IsUnsearchableRawWeChatId(friend.DisplayName)) displayName = friend.DisplayName.Trim();
+                        if (!OcrTextMatcher.IsUnsearchableRawWeChatId(friend.Alias)) alias = friend.Alias.Trim();
+                    }
+                    if ((string.IsNullOrWhiteSpace(displayName) || string.IsNullOrWhiteSpace(alias)) &&
+                        AppServices.WeChat4Sync.TryGetCachedContactTarget(cleanTargetId, out var cached) &&
+                        cached is not null)
+                    {
+                        if (string.IsNullOrWhiteSpace(displayName) && !OcrTextMatcher.IsUnsearchableRawWeChatId(cached.DisplayName))
+                            displayName = cached.DisplayName.Trim();
+                        if (string.IsNullOrWhiteSpace(alias) && !OcrTextMatcher.IsUnsearchableRawWeChatId(cached.Alias))
+                            alias = cached.Alias.Trim();
+                    }
+                    if (string.IsNullOrWhiteSpace(displayName) && string.IsNullOrWhiteSpace(alias))
+                    {
+                        return false;
+                    }
+                    if (string.IsNullOrWhiteSpace(displayName)) displayName = alias;
+                    (searchKey, fallbackKey) = ChooseOptimalPrivateSearchOrder(reader, displayName, alias);
+                    if (string.IsNullOrWhiteSpace(searchKey) || OcrTextMatcher.IsUnsearchableRawWeChatId(searchKey))
+                    {
+                        return false;
+                    }
+                }
+
+                // Zero-cost check (~0.05ms): if already foreground or popped out as a standalone window, nothing to do!
+                if (WeChatAutoReplyExecutor.IsTargetAlreadyReadyZeroCost(displayName, resolvedIsGroup, cleanTargetId))
+                {
+                    return true;
+                }
+
+                if (!_desktopRpaGate.TryEnterImmediate())
+                {
+                    return false;
+                }
+                try
+                {
+                    AppServices.Logs.Info("PREWARM",
+                        $"大模型思考并行预热：提前切入个微{(resolvedIsGroup ? "群聊" : "私聊")}「{displayName}」...");
+                    bool ok = await _weChatExecutor.PreWarmChatSessionAsync(
+                        searchKey, displayName, resolvedIsGroup, cleanTargetId, fallbackKey, ct);
+                    Interlocked.Increment(ref _weChatUiMutationEpoch);
+                    return ok;
+                }
+                finally
+                {
+                    Volatile.Write(ref _lastRpaCompletedTickMs, Environment.TickCount64);
+                    _desktopRpaGate.Release();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("PREWARM", $"会话并行预热跳过（{cleanTargetId}）：{ex.Message}");
+                return false;
+            }
+        }
 
         /// <summary>
         /// Non-blocking exclusive desktop RPA entry for background maintenance flows (e.g. Friend Auto-Accept)
@@ -265,6 +408,15 @@ namespace Client.Services
                 }
             }
 
+            // Human-Idle Guard: for automated downlink / auto-reply dispatches, politely yield up to 2.5s if the
+            // human operator is actively typing or dragging the mouse so we never yank focus mid-sentence!
+            bool isAutomatedCaller = request.CallerTag is "IM-DOWN" or "AUTO-REPLY";
+            int idleGuardMs = AppServices.Settings.Current.RpaHumanIdleGuardMs;
+            if (isAutomatedCaller && idleGuardMs > 0)
+            {
+                await WaitForHumanIdleWindowAsync(idleGuardMs, maxYieldMs: 2500, request.CallerTag, ct);
+            }
+
             await _desktopRpaGate.WaitAsync(request.Priority, ct);
             try
             {
@@ -298,6 +450,7 @@ namespace Client.Services
             }
             finally
             {
+                Volatile.Write(ref _lastRpaCompletedTickMs, Environment.TickCount64);
                 _desktopRpaGate.Release();
             }
         }

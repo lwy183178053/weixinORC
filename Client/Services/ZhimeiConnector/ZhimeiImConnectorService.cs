@@ -77,6 +77,7 @@ namespace Client.Services.ZhimeiConnector
         private readonly ConcurrentDictionary<string, string> _uploadedAvatarUrlCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> _avatarHydrationInFlight = new(StringComparer.OrdinalIgnoreCase);
         private readonly SemaphoreSlim _avatarHydrationGate = new(3, 3);
+        private readonly ConcurrentQueue<byte[]> _pendingReceiptFrames = new();
 
         // Personal WeChat delta watcher baseline (prevents historical messages from flooding AI)
         private readonly Dictionary<string, long> _wxSessionWatermark = new(StringComparer.OrdinalIgnoreCase);
@@ -500,6 +501,9 @@ namespace Client.Services.ZhimeiConnector
 
                     SetState(ImConnectorState.Running);
                     AddLog("OK", "AUTH", $"智美 IM 认证通过（connector_id={ConnectorId}, account_id={ActiveThirdAccountId}, 账号={BoundAccountName}）");
+
+                    // Flush any downlink receipts buffered while WebSocket was transiently disconnected
+                    await FlushPendingReceiptsAsync(ws, ct);
 
                     // Step 4: Run concurrent session workers until disconnect, pong timeout, stall, or account switch
                     using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -1113,6 +1117,14 @@ namespace Client.Services.ZhimeiConnector
                         if (cmd.AvatarTargets.Count > 0)
                         {
                             await HydrateAvatarTargetsAsync(ws, cmd.AvatarTargets, ct);
+                        }
+                        break;
+                    case "prepare_chat":
+                        if (BoundPlatform == "wechat" && !string.IsNullOrWhiteSpace(cmd.GroupExternalId))
+                        {
+                            bool isGrp = string.Equals(cmd.TargetType, "group", StringComparison.OrdinalIgnoreCase) ||
+                                         WeChat4Reader.IsGroupUsername(cmd.GroupExternalId);
+                            _ = AppServices.ImOutbound.TryPreWarmWeChatTargetAsync(cmd.GroupExternalId, isGrp, ct);
                         }
                         break;
                 }
@@ -2493,43 +2505,161 @@ namespace Client.Services.ZhimeiConnector
         }
 
         // =========================================================================
-        // Downlink Serialized Execution Worker + Media Download + Receipts
+        // Downlink Serialized Execution Worker + Parallel Media Prefetch + Receipts
         // =========================================================================
 
-        private async Task DownlinkWorkerLoopAsync(ClientWebSocket ws, ChannelReader<ImDownlinkMessage> reader, CancellationToken ct)
+        private void EnqueuePendingReceipt(byte[] receiptFrame)
         {
-            await foreach (var msg in reader.ReadAllAsync(ct))
+            _pendingReceiptFrames.Enqueue(receiptFrame);
+            while (_pendingReceiptFrames.Count > 100)
             {
-                if (IsDuplicateDownlink(msg.OriginalMessageId))
-                {
-                    AddLog("WARN", "DOWN", $"跳过重复下行任务：{msg.OriginalMessageId}");
-                    continue;
-                }
-
-                var (ok, errMsg) = await ExecuteSingleDownlinkAsync(msg, ct);
-                if (ok) DownlinkExecutedCount++;
-                else DownlinkFailedCount++;
-
-                byte[] receipt = ZhimeiImProtocol.BuildDownlinkReceipt(
-                    msg.OriginalMessageId, ok, errMsg, ConnectorId, ActiveThirdAccountId);
-                await SendWsFrameSafeAsync(ws, receipt, ct);
-
-                AddLog(ok ? "OK" : "ERR", "RECEIPT",
-                    $"回执 {(ok ? "message_connector_sent" : "message_connector_failed")} id={msg.OriginalMessageId} {(ok ? "" : $"reason={errMsg}")}");
-                StateChanged?.Invoke();
+                _pendingReceiptFrames.TryDequeue(out _);
             }
         }
 
-        private async Task<(bool Success, string ErrorMessage)> ExecuteSingleDownlinkAsync(ImDownlinkMessage msg, CancellationToken ct)
+        private async Task FlushPendingReceiptsAsync(ClientWebSocket ws, CancellationToken ct)
+        {
+            if (_pendingReceiptFrames.IsEmpty) return;
+            int flushed = 0;
+            while (_pendingReceiptFrames.TryPeek(out var frame))
+            {
+                if (!await SendWsFrameSafeAsync(ws, frame, ct))
+                {
+                    break;
+                }
+                _pendingReceiptFrames.TryDequeue(out _);
+                flushed++;
+            }
+            if (flushed > 0)
+            {
+                AddLog("OK", "RECEIPT", $"重连后已自动补发断线期间缓存的 {flushed} 条下行回执。");
+            }
+        }
+
+        private async Task DownlinkWorkerLoopAsync(ClientWebSocket ws, ChannelReader<ImDownlinkMessage> reader, CancellationToken ct)
+        {
+            var localQueue = new Queue<ImDownlinkMessage>();
+            var prefetchedDownloads = new Dictionary<string, Task<(bool Success, string LocalPath, string ErrorMessage)>>(StringComparer.OrdinalIgnoreCase);
+
+            void DrainAndPrefetchUpcoming()
+            {
+                while (reader.TryRead(out var incoming))
+                {
+                    localQueue.Enqueue(incoming);
+                }
+
+                // Pre-download up to 2 upcoming queued media files in parallel while RPA delivers the current message!
+                int prefetchedCount = 0;
+                foreach (var upcoming in localQueue)
+                {
+                    if (prefetchedCount >= 2) break;
+                    string uType = ZhimeiImProtocol.NormalizeContentType(upcoming.ContentType);
+                    if (uType is not ("image" or "file" or "video" or "audio") || string.IsNullOrWhiteSpace(upcoming.FileUrl))
+                    {
+                        continue;
+                    }
+                    string key = upcoming.OriginalMessageId;
+                    if (string.IsNullOrWhiteSpace(key)) continue;
+                    if (!prefetchedDownloads.ContainsKey(key))
+                    {
+                        prefetchedDownloads[key] = DownloadRemoteFileToTempAsync(upcoming.FileUrl, upcoming.FileName, uType, ct);
+                    }
+                    prefetchedCount++;
+                }
+            }
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    DrainAndPrefetchUpcoming();
+                    if (localQueue.Count == 0)
+                    {
+                        if (!await reader.WaitToReadAsync(ct)) break;
+                        DrainAndPrefetchUpcoming();
+                        if (localQueue.Count == 0) continue;
+                    }
+
+                    var msg = localQueue.Dequeue();
+                    // Re-check queue & prefetch the next media item BEFORE RPA starts executing current message!
+                    DrainAndPrefetchUpcoming();
+
+                    Task<(bool Success, string LocalPath, string ErrorMessage)>? prefetchedTask = null;
+                    if (!string.IsNullOrWhiteSpace(msg.OriginalMessageId) &&
+                        prefetchedDownloads.Remove(msg.OriginalMessageId, out var existingTask))
+                    {
+                        prefetchedTask = existingTask;
+                    }
+
+                    if (IsDuplicateDownlink(msg.OriginalMessageId))
+                    {
+                        if (prefetchedTask is not null)
+                        {
+                            _ = CleanupUnusedPrefetchAsync(prefetchedTask);
+                        }
+                        AddLog("WARN", "DOWN", $"跳过重复下行任务：{msg.OriginalMessageId}");
+                        continue;
+                    }
+
+                    var (ok, errMsg) = await ExecuteSingleDownlinkAsync(msg, prefetchedTask, ct);
+                    if (ok) DownlinkExecutedCount++;
+                    else DownlinkFailedCount++;
+
+                    byte[] receipt = ZhimeiImProtocol.BuildDownlinkReceipt(
+                        msg.OriginalMessageId, ok, errMsg, ConnectorId, ActiveThirdAccountId);
+                    bool receiptSent = await SendWsFrameSafeAsync(ws, receipt, CancellationToken.None);
+                    if (!receiptSent)
+                    {
+                        EnqueuePendingReceipt(receipt);
+                        AddLog("WARN", "RECEIPT",
+                            $"发送回执时连接中断，已缓存 id={msg.OriginalMessageId}（{(ok ? "sent" : "failed")}），重连后将自动补发。");
+                    }
+                    else
+                    {
+                        AddLog(ok ? "OK" : "ERR", "RECEIPT",
+                            $"回执 {(ok ? "message_connector_sent" : "message_connector_failed")} id={msg.OriginalMessageId} {(ok ? "" : $"reason={errMsg}")}");
+                    }
+                    StateChanged?.Invoke();
+                }
+            }
+            finally
+            {
+                foreach (var pendingDl in prefetchedDownloads.Values)
+                {
+                    _ = CleanupUnusedPrefetchAsync(pendingDl);
+                }
+                prefetchedDownloads.Clear();
+            }
+        }
+
+        private static async Task CleanupUnusedPrefetchAsync(Task<(bool Success, string LocalPath, string ErrorMessage)> dlTask)
+        {
+            try
+            {
+                var res = await dlTask;
+                if (res.Success && !string.IsNullOrWhiteSpace(res.LocalPath) && File.Exists(res.LocalPath))
+                {
+                    File.Delete(res.LocalPath);
+                }
+            }
+            catch { }
+        }
+
+        private async Task<(bool Success, string ErrorMessage)> ExecuteSingleDownlinkAsync(
+            ImDownlinkMessage msg,
+            Task<(bool Success, string LocalPath, string ErrorMessage)>? prefetchedDownload,
+            CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(msg.ExternalId))
             {
+                if (prefetchedDownload is not null) _ = CleanupUnusedPrefetchAsync(prefetchedDownload);
                 return (false, "下行消息缺少目标 external_id");
             }
 
             var desk = WindowsSessionGuard.CheckInteractiveStatus();
             if (!desk.IsInteractive)
             {
+                if (prefetchedDownload is not null) _ = CleanupUnusedPrefetchAsync(prefetchedDownload);
                 return (false, desk.Message);
             }
 
@@ -2538,14 +2668,16 @@ namespace Client.Services.ZhimeiConnector
             string? tempFile = null;
             try
             {
-                // Download remote media if image/file/video/audio (Chapter 5.1)
+                // Download remote media if image/file/video/audio (Chapter 5.1) — reuse parallel prefetched file when ready!
                 if (contentType is "image" or "file" or "video" or "audio")
                 {
                     if (string.IsNullOrWhiteSpace(msg.FileUrl))
                     {
                         return (false, $"下行 {contentType} 消息缺少可下载的 file_url");
                     }
-                    var dl = await DownloadRemoteFileToTempAsync(msg.FileUrl, msg.FileName, contentType, ct);
+                    var dl = prefetchedDownload is not null
+                        ? await prefetchedDownload
+                        : await DownloadRemoteFileToTempAsync(msg.FileUrl, msg.FileName, contentType, ct);
                     if (!dl.Success || string.IsNullOrWhiteSpace(dl.LocalPath))
                     {
                         return (false, dl.ErrorMessage);

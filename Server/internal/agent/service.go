@@ -29,13 +29,14 @@ var (
 
 // DownlinkRequest represents a single downlink frame dispatched back to the IM client connector.
 type DownlinkRequest struct {
-	PersonalLicense   string
-	ExternalID        string
-	TargetType        string
-	ContentType       string // text | image | audio
-	Content           string
-	ContentAttributes map[string]any
-	AtList            []string
+	PersonalLicense    string
+	ExternalID         string
+	TargetType         string
+	ContentType        string // text | image | audio
+	Content            string
+	ContentAttributes  map[string]any
+	AtList             []string
+	QueueIfUnavailable bool
 }
 
 // MediaSaver persists generated image/audio bytes and returns a public UploadedFileRecord.
@@ -43,6 +44,9 @@ type MediaSaver func(origName string, data []byte) (*model.UploadedFileRecord, e
 
 // DownlinkSender sends a downlink message to a live connector over WebSocket.
 type DownlinkSender func(req DownlinkRequest) (string, error)
+
+// PreWarmSender asks an online connector to pre-open the target chat while the Agent LLM is thinking.
+type PreWarmSender func(personalLicense, externalID, targetType string)
 
 // QuotedMessageInfo holds structured metadata for a WeChat/WeCom quoted reply (<refermsg>),
 // including optional uploaded media_url when the user quoted an older image or voice message.
@@ -103,6 +107,7 @@ type Service struct {
 	store        *store.Store
 	saveMedia    MediaSaver
 	sendDown     DownlinkSender
+	sendPreWarm  PreWarmSender
 	httpClient   *http.Client
 	mu           sync.Mutex
 	lastReplyAt  map[string]time.Time
@@ -120,6 +125,14 @@ func NewService(st *store.Store, saveMedia MediaSaver, sendDown DownlinkSender) 
 		pendingMedia: make(map[string]chan struct{}),
 		burstPending: make(map[string]*burstBatch),
 	}
+}
+
+// SetPreWarmSender wires an optional callback invoked right before LLM generation starts
+// so the desktop connector can pre-open the target chat window in parallel with LLM thinking.
+func (s *Service) SetPreWarmSender(fn PreWarmSender) {
+	s.mu.Lock()
+	s.sendPreWarm = fn
+	s.mu.Unlock()
 }
 
 func (s *Service) beginPendingMedia(msgID string) (done func()) {
@@ -653,6 +666,15 @@ func (s *Service) runAutoReplyFlowBatch(sess *model.LiveSession, msgs []model.Me
 		}
 	}
 
+	// Speculative pre-warm: while LLM/TTS/ImageGen runs (1~5s), let the idle desktop connector
+	// pre-open the target chat window in parallel so final downlink delivery lands near-instantly!
+	s.mu.Lock()
+	preWarmFn := s.sendPreWarm
+	s.mu.Unlock()
+	if preWarmFn != nil {
+		go preWarmFn(sess.PersonalLicense, msg.ExternalID, msg.TargetType)
+	}
+
 	plan := s.RunPlan(ctx, PlanRequest{
 		Platform:          sess.Platform,
 		PersonalLicense:   sess.PersonalLicense,
@@ -746,12 +768,13 @@ func (s *Service) DispatchPlan(personalLicense, externalID, targetType string, a
 
 	send := func(contentType, content string, at []string) error {
 		if _, err := s.sendDown(DownlinkRequest{
-			PersonalLicense: personalLicense,
-			ExternalID:      externalID,
-			TargetType:      targetType,
-			ContentType:     contentType,
-			Content:         content,
-			AtList:          at,
+			PersonalLicense:    personalLicense,
+			ExternalID:         externalID,
+			TargetType:         targetType,
+			ContentType:        contentType,
+			Content:            content,
+			AtList:             at,
+			QueueIfUnavailable: true,
 		}); err != nil {
 			return err
 		}

@@ -109,6 +109,9 @@ func (app *App) handlePlatformWS(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 
+	// Automatically flush any queued automated downlinks buffered while this connector was offline!
+	go app.DrainPendingDownlinksForSession(session)
+
 	defer func() {
 		_ = conn.Close()
 		app.store.UnregisterSession(session)
@@ -292,6 +295,9 @@ func (app *App) handlePlatformEvent(sess *model.LiveSession, evType string, extr
 	case "wechat_ready_changed":
 		rdy, _ := extra["ready"].(bool)
 		app.store.UpdateSessionReady(sess, rdy, strVal(extra["reason"]))
+		if rdy {
+			go app.DrainPendingDownlinksForSession(sess)
+		}
 
 	case "account_profile_sync_result":
 		if prof, ok := extra["profile"].(map[string]any); ok {

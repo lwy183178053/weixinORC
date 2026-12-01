@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"zhimei-mock-im-server/internal/agent"
 	"zhimei-mock-im-server/internal/model"
 	"zhimei-mock-im-server/internal/store"
 )
@@ -52,5 +54,78 @@ func TestHandleAdminResendDownlinkValidation(t *testing.T) {
 	_ = json.Unmarshal(rr3.Body.Bytes(), &resp3)
 	if rr3.Code != http.StatusBadRequest || !strings.Contains(rr3.Body.String(), "未在线") {
 		t.Fatalf("expected 400 offline connector error from DispatchDownlink, got %d (%v)", rr3.Code, resp3)
+	}
+}
+
+func TestPendingDownlinkOutboxQueueAndExpiry(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	app := New(":18080", st)
+
+	// 1. Offline + QueueIfUnavailable=true -> queued cleanly with status="queued" instead of erroring
+	msgID, err := app.DispatchDownlink(agent.DownlinkRequest{
+		PersonalLicense:    store.DefaultWeChatLicense,
+		ExternalID:         "wxid_vip_01",
+		TargetType:         "person",
+		ContentType:        "text",
+		Content:            "您好，这是断线期间排队的 AI 自动回复",
+		QueueIfUnavailable: true,
+	})
+	if err != nil {
+		t.Fatalf("expected offline QueueIfUnavailable downlink to queue without error, got: %v", err)
+	}
+	if st.PendingDownlinkCount(store.DefaultWeChatLicense) != 1 {
+		t.Fatalf("expected 1 pending downlink, got %d", st.PendingDownlinkCount(store.DefaultWeChatLicense))
+	}
+	rec, ok := st.FindMessageByID(msgID)
+	if !ok || rec.Status != "queued" {
+		t.Fatalf("expected stored message status=queued, got ok=%v status=%q", ok, rec.Status)
+	}
+
+	// 2. Online but WeChatReady=false (e.g. screen locked) -> also queued cleanly
+	notReadySess := &model.LiveSession{
+		ConnectorID:     "conn_test_1",
+		PersonalLicense: store.DefaultWeChatLicense,
+		ThirdAccountID:  1001,
+		Platform:        "wechat",
+		WeChatReady:     false,
+		ReadyReason:     "screen_locked",
+	}
+	st.RegisterSession(notReadySess)
+	msgID2, err := app.DispatchDownlink(agent.DownlinkRequest{
+		PersonalLicense:    store.DefaultWeChatLicense,
+		ExternalID:         "wxid_vip_01",
+		TargetType:         "person",
+		ContentType:        "text",
+		Content:            "锁屏期间排队消息2",
+		QueueIfUnavailable: true,
+	})
+	if err != nil {
+		t.Fatalf("expected not-ready QueueIfUnavailable downlink to queue without error, got: %v", err)
+	}
+	if st.PendingDownlinkCount(store.DefaultWeChatLicense) != 2 {
+		t.Fatalf("expected 2 pending downlinks, got %d", st.PendingDownlinkCount(store.DefaultWeChatLicense))
+	}
+
+	// 3. Inject an expired item (>5m old) and verify DrainPendingDownlinks separates ready vs expired FIFO
+	st.EnqueuePendingDownlink(model.PendingDownlink{
+		MsgID:           "dl_expired_1",
+		Platform:        "wechat",
+		PersonalLicense: store.DefaultWeChatLicense,
+		ExternalID:      "wxid_vip_01",
+		Content:         "过期消息",
+		QueuedAt:        time.Now().Add(-10 * time.Minute),
+	}, 30)
+	ready, expired := st.DrainPendingDownlinks(store.DefaultWeChatLicense, 5*time.Minute)
+	if len(ready) != 2 || ready[0].MsgID != msgID || ready[1].MsgID != msgID2 {
+		t.Fatalf("expected 2 ready items in FIFO order [%s, %s], got %+v", msgID, msgID2, ready)
+	}
+	if len(expired) != 1 || expired[0].MsgID != "dl_expired_1" {
+		t.Fatalf("expected 1 expired item dl_expired_1, got %+v", expired)
+	}
+	if st.PendingDownlinkCount(store.DefaultWeChatLicense) != 0 {
+		t.Fatalf("expected queue empty after drain, got %d", st.PendingDownlinkCount(store.DefaultWeChatLicense))
 	}
 }

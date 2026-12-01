@@ -720,8 +720,16 @@ namespace Client.Services
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
 
+        private const uint WM_CLOSE = 0x0010;
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool PostMessage(nint hWnd, uint msg, nuint wParam, nint lParam);
+
+        internal static bool PostCloseMessage(nint hWnd)
+        {
+            if (hWnd == nint.Zero || !IsWindow(hWnd)) return false;
+            return PostMessage(hWnd, WM_CLOSE, 0, nint.Zero);
+        }
 
         /// <summary>
         /// Wakes an already-running window in-place from system tray (SW_HIDE), taskbar minimize (IsIconic),
@@ -1181,6 +1189,42 @@ namespace Client.Services
             }
 
             return diag;
+        }
+
+        internal static ClickDiagnostic DoubleClickAt(
+            int screenX,
+            int screenY,
+            nint expectedTargetHwnd = 0,
+            string? debugLabel = null,
+            bool skipReactivate = false)
+        {
+            var first = LeftClickAt(screenX, screenY, expectedTargetHwnd, debugLabel, skipReactivate);
+            Thread.Sleep(55);
+
+            bool hasNorm = TryComputeVirtualDesktopNormalized(screenX, screenY, out int normX, out int normY);
+            uint posFlags = hasNorm ? (MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK) : 0;
+
+            var down = new INPUT[1];
+            down[0].type = INPUT_MOUSE;
+            down[0].u.mi.dx = normX;
+            down[0].u.mi.dy = normY;
+            down[0].u.mi.dwFlags = posFlags | MOUSEEVENTF_LEFTDOWN;
+            uint sentDown = SendInput(1, down, Marshal.SizeOf<INPUT>());
+
+            Thread.Sleep(35);
+
+            var up = new INPUT[1];
+            up[0].type = INPUT_MOUSE;
+            up[0].u.mi.dx = normX;
+            up[0].u.mi.dy = normY;
+            up[0].u.mi.dwFlags = posFlags | MOUSEEVENTF_LEFTUP;
+            uint sentUp = SendInput(1, up, Marshal.SizeOf<INPUT>());
+
+            return first with
+            {
+                SendDown = sentDown == 1 ? first.SendDown : sentDown,
+                SendUp = sentUp == 1 ? first.SendUp : sentUp
+            };
         }
 
         internal static void ScrollWheelAt(int screenX, int screenY, int notches)

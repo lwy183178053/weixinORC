@@ -1,6 +1,10 @@
 package model
 
-import "zhimei-mock-im-server/internal/ws"
+import (
+	"time"
+
+	"zhimei-mock-im-server/internal/ws"
+)
 
 // DefaultSystemPrompt is the default persona for the backend IM Agent.
 const DefaultSystemPrompt = "你是智美 IM 服务端内置的智能客服与业务顾问 Agent。请基于当前对话上下文与参考话术，给出专业、清晰、自然、可直接发送给客户的中文纯文本回复。严禁输出 Markdown 标题/加粗/代码块，不要编造未提及的价格或承诺。"
@@ -91,11 +95,27 @@ type MessageRecord struct {
 	SenderExternalID  string         `json:"sender_external_id,omitempty"`
 	ContactName       string         `json:"contact_name,omitempty"`
 	AtList            []string       `json:"at_list,omitempty"`
-	Status            string         `json:"status"` // "received" | "pending" | "sent" | "failed"
+	Status            string         `json:"status"` // "received" | "queued" | "pending" | "sent" | "failed"
 	ErrorMessage      string         `json:"error_message,omitempty"`
 	Transcript        string         `json:"transcript,omitempty"` // Voice-to-text transcript or Vision image summary
 	Recalled          bool           `json:"recalled,omitempty"`
 	Timestamp         string         `json:"timestamp"`
+}
+
+// PendingDownlink holds an automated downlink message queued while the target connector
+// is transiently offline or reporting WeChatReady=false (e.g. screen lock / reconnect).
+type PendingDownlink struct {
+	MsgID             string
+	Platform          string
+	PersonalLicense   string
+	ThirdAccountID    int
+	ExternalID        string
+	TargetType        string
+	ContentType       string
+	Content           string
+	ContentAttributes map[string]any
+	AtList            []string
+	QueuedAt          time.Time
 }
 
 type ContactRecord struct {

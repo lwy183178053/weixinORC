@@ -40,10 +40,12 @@ namespace Client.Services
             "搜索网络结果", "网络查找微信号", "查看全部", "最近使用过的小程序", "聊天记录"
         ];
 
-        // Cache bottom-right Send/Input relative offsets per (VisWidth, VisHeight, Dpi) so repeated sends
-        // on our fixed 1040x720 window layout skip redundant ~90ms bottom-right OCR scans!
+        // Cache bottom-right Send/Input relative offsets per (IsStandalone, VisWidth, VisHeight, Dpi) so repeated sends
+        // on both the fixed 1040x720 main window AND standalone pop-out chat windows skip redundant ~90ms bottom-right OCR!
+        private readonly record struct ComposerGeomCacheKey(bool IsStandalone, int VisW, int VisH, uint Dpi);
+        private readonly record struct ComposerGeomCacheValue(int RelInputX, int RelInputY, int RelSendX, int RelSendY);
         private static readonly object ComposerGeomLock = new();
-        private static (int VisW, int VisH, uint Dpi, int RelInputX, int RelInputY, int RelSendX, int RelSendY, bool HasSend) _cachedComposerGeom;
+        private static readonly Dictionary<ComposerGeomCacheKey, ComposerGeomCacheValue> ComposerGeomCache = new();
 
         private sealed record MatchedDropdownLine(
             string Text,
@@ -166,8 +168,10 @@ namespace Client.Services
         }
 
         private static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureBottomRightRoiAsync(
-            nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct) =>
-            OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, 0.65, 0.74, 0.35, 0.26, stageLabel, ct, settleDelayMs: 0);
+            nint hwnd, Win32WindowHelper.RECT rawRect, string stageLabel, CancellationToken ct, bool isStandalone = false) =>
+            isStandalone
+                ? OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, 0.55, 0.72, 0.45, 0.28, stageLabel, ct, settleDelayMs: 0)
+                : OcrRpaHelper.CaptureWindowCropAndOcrAsync(hwnd, rawRect, 0.65, 0.74, 0.35, 0.26, stageLabel, ct, settleDelayMs: 0);
 
         private static void ShowTopBarVerdict(
             TopBarCaptureResult cap,
@@ -1170,23 +1174,40 @@ namespace Client.Services
             nint hwnd,
             Win32WindowHelper.RECT rawRect,
             double scale,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool isStandalone = false)
         {
             var visRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
             uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
             lock (ComposerGeomLock)
             {
-                if (_cachedComposerGeom.HasSend &&
-                    Math.Abs(_cachedComposerGeom.VisW - visRect.Width) <= 8 &&
-                    Math.Abs(_cachedComposerGeom.VisH - visRect.Height) <= 8 &&
-                    _cachedComposerGeom.Dpi == dpi)
+                foreach (var kv in ComposerGeomCache)
                 {
-                    return (
-                        visRect.Left + _cachedComposerGeom.RelInputX,
-                        visRect.Top + _cachedComposerGeom.RelInputY,
-                        visRect.Left + _cachedComposerGeom.RelSendX,
-                        visRect.Top + _cachedComposerGeom.RelSendY,
-                        true);
+                    if (kv.Key.IsStandalone == isStandalone &&
+                        kv.Key.Dpi == dpi &&
+                        Math.Abs(kv.Key.VisW - visRect.Width) <= 8 &&
+                        Math.Abs(kv.Key.VisH - visRect.Height) <= 8)
+                    {
+                        return (
+                            visRect.Left + kv.Value.RelInputX,
+                            visRect.Top + kv.Value.RelInputY,
+                            visRect.Left + kv.Value.RelSendX,
+                            visRect.Top + kv.Value.RelSendY,
+                            true);
+                    }
+                }
+            }
+
+            static void StoreComposerGeom(bool standalone, int visW, int visH, uint winDpi, int relInX, int relInY, int relSX, int relSY)
+            {
+                lock (ComposerGeomLock)
+                {
+                    if (ComposerGeomCache.Count >= 16)
+                    {
+                        ComposerGeomCache.Clear();
+                    }
+                    ComposerGeomCache[new ComposerGeomCacheKey(standalone, visW, visH, winDpi)] =
+                        new ComposerGeomCacheValue(relInX, relInY, relSX, relSY);
                 }
             }
 
@@ -1195,21 +1216,15 @@ namespace Client.Services
                     hwnd, visRect, out int uInX, out int uInY, out int uSendX, out int uSendY, out bool uHasSend) &&
                 uHasSend)
             {
-                lock (ComposerGeomLock)
-                {
-                    _cachedComposerGeom = (
-                        visRect.Width, visRect.Height, dpi,
-                        uInX - visRect.Left, uInY - visRect.Top,
-                        uSendX - visRect.Left, uSendY - visRect.Top,
-                        true);
-                }
+                StoreComposerGeom(isStandalone, visRect.Width, visRect.Height, dpi,
+                    uInX - visRect.Left, uInY - visRect.Top, uSendX - visRect.Left, uSendY - visRect.Top);
                 AppServices.Logs.Info("AUTO", $"UIA 免 OCR 定位输入框({uInX},{uInY})与发送按钮({uSendX},{uSendY})。");
                 return (uInX, uInY, uSendX, uSendY, true);
             }
 
             double effectiveScale = Math.Max(scale, Math.Min(visRect.Width / 1040.0, visRect.Height / 720.0));
 
-            var sendCapture = await CaptureBottomRightRoiAsync(hwnd, visRect, "定位发送按钮", ct);
+            var sendCapture = await CaptureBottomRightRoiAsync(hwnd, visRect, isStandalone ? "独立窗定位发送按钮" : "定位发送按钮", ct, isStandalone);
             if (sendCapture is not null)
             {
                 var (sendOcr, sendRect) = sendCapture.Value;
@@ -1217,7 +1232,7 @@ namespace Client.Services
                 if (sendBtnLine is not null)
                 {
                     OcrVisualOverlay.ShowOcrResult(
-                        sendRect, sendOcr, "定位发送按钮",
+                        sendRect, sendOcr, isStandalone ? "独立窗定位发送按钮" : "定位发送按钮",
                         verdictText: $"✓ 命中：{sendBtnLine.Text.Trim()}",
                         tone: OcrVisualTone.Success,
                         matchedBounds: sendBtnLine.Bounds,
@@ -1225,36 +1240,35 @@ namespace Client.Services
                     var (sendX, sendY) = OcrRpaHelper.ImageCenterToScreen(sendRect, sendOcr, sendBtnLine.Bounds);
 
                     // Measured WeChat 4.x composer geometry: top border sits at ~83.5%-84.3% height, toolbar/Send row
-                    // sits at ~95.9% height, so text input sweet spot is squarely at sendY - 48*effectiveScale (~89.2% height)
-                    // on BOTH compact and user-expanded composers!
-                    int inputX = (int)Math.Round(Math.Clamp(
-                        visRect.Left + visRect.Width * 0.58,
-                        visRect.Left + visRect.Width * 0.46,
-                        sendX - 50 * effectiveScale));
-                    int minInputY = visRect.Top + (int)Math.Round(visRect.Height * 0.870);
-                    int maxInputY = Math.Max(minInputY, sendY - (int)Math.Round(30 * effectiveScale));
+                    // sits at ~95.9% height, so text input sweet spot is squarely at sendY - 48*effectiveScale (~89.2% height).
+                    // Standalone pop-out chat windows have NO left sidebar, so inputX spans the full window width (~40%).
+                    int inputX = isStandalone
+                        ? (int)Math.Round(Math.Clamp(
+                            visRect.Left + visRect.Width * 0.40,
+                            visRect.Left + visRect.Width * 0.12,
+                            Math.Max(visRect.Left + visRect.Width * 0.14, sendX - 45 * effectiveScale)))
+                        : (int)Math.Round(Math.Clamp(
+                            visRect.Left + visRect.Width * 0.58,
+                            visRect.Left + visRect.Width * 0.46,
+                            sendX - 50 * effectiveScale));
+                    int minInputY = visRect.Top + (int)Math.Round(visRect.Height * (isStandalone ? 0.840 : 0.870));
+                    int maxInputY = Math.Max(minInputY, sendY - (int)Math.Round(28 * effectiveScale));
                     int inputY = Math.Clamp(sendY - (int)Math.Round(48 * effectiveScale), minInputY, maxInputY);
 
-                    lock (ComposerGeomLock)
-                    {
-                        _cachedComposerGeom = (
-                            visRect.Width, visRect.Height, dpi,
-                            inputX - visRect.Left, inputY - visRect.Top,
-                            sendX - visRect.Left, sendY - visRect.Top,
-                            true);
-                    }
+                    StoreComposerGeom(isStandalone, visRect.Width, visRect.Height, dpi,
+                        inputX - visRect.Left, inputY - visRect.Top, sendX - visRect.Left, sendY - visRect.Top);
 
                     return (inputX, inputY, sendX, sendY, true);
                 }
             }
 
-            // Fallback when「发送」is faint gray (empty input box): 89.2% height lands dead-center inside WeChat 4.x's white input box!
-            int fbInputX = visRect.Left + (int)Math.Round(visRect.Width * 0.58);
-            int fbInputY = visRect.Top + (int)Math.Round(visRect.Height * 0.892);
+            // Fallback when「发送」is faint gray (empty input box)
+            int fbInputX = visRect.Left + (int)Math.Round(visRect.Width * (isStandalone ? 0.40 : 0.58));
+            int fbInputY = visRect.Top + (int)Math.Round(visRect.Height * (isStandalone ? 0.885 : 0.892));
             return (fbInputX, fbInputY, 0, 0, false);
         }
 
-        private async Task<(bool Ok, string DetectedHeader)> TryLocateGroupInSessionListAsync(
+        private async Task<(bool Ok, string DetectedHeader, nint PoppedStandaloneHwnd)> TryLocateGroupInSessionListAsync(
             nint hwnd,
             Win32WindowHelper.RECT rawRect,
             string targetGroupName,
@@ -1264,12 +1278,13 @@ namespace Client.Services
             int slowPad,
             CancellationToken ct,
             int maxPasses = 2,
-            double minMatchScore = 0.74)
+            double minMatchScore = 0.74,
+            bool tryAutoPopout = false)
         {
             try
             {
                 string targetCore = OcrTextMatcher.ExtractTitleCore(targetGroupName);
-                if (string.IsNullOrEmpty(targetCore)) return (false, string.Empty);
+                if (string.IsNullOrEmpty(targetCore)) return (false, string.Empty, nint.Zero);
 
                 var visRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
                 uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
@@ -1303,10 +1318,28 @@ namespace Client.Services
                     Bottom = Math.Min(visRect.Bottom, visRect.Top + hdrH)
                 };
 
+                async Task<WeChatWindowService.StandaloneChatWindowMatch?> WaitForPoppedStandaloneAsync()
+                {
+                    bool hasCollision = HasCollidingPrivateFriend(targetGroupName, isGroup);
+                    int waited = 0;
+                    int maxPopWait = 360 + slowPad / 2;
+                    while (waited < maxPopWait && !ct.IsCancellationRequested)
+                    {
+                        await Task.Delay(45, ct);
+                        waited += 45;
+                        var popped = AppServices.WeChatWindows.FindStandaloneWeChatChatWindow(targetGroupName, isGroup, hasCollision);
+                        if (popped is not null)
+                        {
+                            return popped;
+                        }
+                    }
+                    return null;
+                }
+
                 int totalPasses = Math.Clamp(maxPasses, 1, 2);
                 for (int pass = 0; pass < totalPasses; pass++)
                 {
-                    if (Win32WindowHelper.IsEscapePressed()) return (false, string.Empty);
+                    if (Win32WindowHelper.IsEscapePressed()) return (false, string.Empty, nint.Zero);
 
                     // UIA-First (~5ms, 0 OCR): locate target session row directly in left pane before capturing & running RapidOCR
                     if (UiAutomationHelper.TryFindLeftPaneTarget(
@@ -1315,12 +1348,25 @@ namespace Client.Services
                         int ucx = uiaBounds.Left + uiaBounds.Width / 2;
                         int ucy = uiaBounds.Top + uiaBounds.Height / 2;
                         AppServices.Logs.Info("AUTO",
-                            $"UIA 免 OCR 命中左侧会话列表「{uiaHitName}」-> 点击 ({ucx},{ucy})");
+                            $"UIA 免 OCR 命中左侧会话列表「{uiaHitName}」-> {(tryAutoPopout ? "双击弹独立窗" : "点击")} ({ucx},{ucy})");
 
                         byte[]? beforeUiaHdrBgra = Win32WindowHelper.CaptureScreenRectBgra(
                             rightHeaderRect.Left, rightHeaderRect.Top, rightHeaderRect.Width, rightHeaderRect.Height);
 
-                        Win32WindowHelper.LeftClickAt(ucx, ucy, hwnd, $"UIA点击会话列表{(isGroup ? "群" : "私聊")}「{targetGroupName}」", skipReactivate: true);
+                        if (tryAutoPopout)
+                        {
+                            Win32WindowHelper.DoubleClickAt(ucx, ucy, hwnd, $"UIA双击弹出独立窗「{targetGroupName}」", skipReactivate: true);
+                            var popped = await WaitForPoppedStandaloneAsync();
+                            if (popped is not null)
+                            {
+                                return (true, popped.Title, popped.Hwnd);
+                            }
+                        }
+                        else
+                        {
+                            Win32WindowHelper.LeftClickAt(ucx, ucy, hwnd, $"UIA点击会话列表{(isGroup ? "群" : "私聊")}「{targetGroupName}」", skipReactivate: true);
+                        }
+
                         _ = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
                             rightHeaderRect, beforeUiaHdrBgra,
                             minDiffPixels: 24, maxWaitMs: 360 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
@@ -1328,7 +1374,7 @@ namespace Client.Services
                         if (UiAutomationHelper.TryConfirmAlreadyInTargetChat(
                                 hwnd, visRect, targetGroupName, isGroup, requireGroupHint: false, out string uiaAfterHeader))
                         {
-                            return (true, uiaAfterHeader);
+                            return (true, uiaAfterHeader, nint.Zero);
                         }
 
                         var verifyUiaTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "UIA点击会话后核验标题", ct);
@@ -1344,7 +1390,7 @@ namespace Client.Services
                                     tone: OcrVisualTone.Success,
                                     matchedBounds: hdrBoundsUia,
                                     matchedTag: isGroup ? "目标群" : "目标私聊");
-                                return (true, headerUia);
+                                return (true, headerUia, nint.Zero);
                             }
                         }
                     }
@@ -1394,12 +1440,25 @@ namespace Client.Services
                             matchedTag: "会话命中");
                         var (cx, cy) = OcrRpaHelper.ImageCenterToScreen(cropRect, ocr, hit.Bounds);
                         AppServices.Logs.Info("AUTO",
-                            $"左侧会话列表{(totalPasses == 1 ? "直点快切" : "兜底")}命中「{hit.Text}」(匹配分={bestScore:F2}) -> 点击 ({cx},{cy})");
+                            $"左侧会话列表{(totalPasses == 1 ? "直点快切" : "兜底")}命中「{hit.Text}」(匹配分={bestScore:F2}) -> {(tryAutoPopout ? "双击弹独立窗" : "点击")} ({cx},{cy})");
 
                         byte[]? beforeHdrBgra = Win32WindowHelper.CaptureScreenRectBgra(
                             rightHeaderRect.Left, rightHeaderRect.Top, rightHeaderRect.Width, rightHeaderRect.Height);
 
-                        Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"点击会话列表{(isGroup ? "群" : "私聊")}「{targetGroupName}」", skipReactivate: true);
+                        if (tryAutoPopout)
+                        {
+                            Win32WindowHelper.DoubleClickAt(cx, cy, hwnd, $"双击弹出独立窗「{targetGroupName}」", skipReactivate: true);
+                            var popped = await WaitForPoppedStandaloneAsync();
+                            if (popped is not null)
+                            {
+                                return (true, popped.Title, popped.Hwnd);
+                            }
+                        }
+                        else
+                        {
+                            Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"点击会话列表{(isGroup ? "群" : "私聊")}「{targetGroupName}」", skipReactivate: true);
+                        }
+
                         _ = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
                             rightHeaderRect, beforeHdrBgra,
                             minDiffPixels: 24, maxWaitMs: 360 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
@@ -1417,7 +1476,7 @@ namespace Client.Services
                                     tone: OcrVisualTone.Success,
                                     matchedBounds: hdrBounds,
                                     matchedTag: isGroup ? "目标群" : "目标私聊");
-                                return (true, header);
+                                return (true, header, nint.Zero);
                             }
                             OcrVisualOverlay.AnnotateLastResult(
                                 $"⚠ 点击后标题「{header}」≠「{targetGroupName}」",
@@ -1438,7 +1497,7 @@ namespace Client.Services
             {
                 AppServices.Logs.Warn("AUTO", $"左侧会话列表兜底定位异常：{ex.Message}");
             }
-            return (false, string.Empty);
+            return (false, string.Empty, nint.Zero);
         }
     }
 }

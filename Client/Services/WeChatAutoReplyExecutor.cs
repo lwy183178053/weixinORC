@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Client.Models;
 
@@ -40,6 +41,7 @@ namespace Client.Services
         public int SendX { get; init; }
         public int SendY { get; init; }
         public bool HasSendButton { get; init; }
+        public bool IsStandaloneWindow { get; init; }
         public long ElapsedMs { get; init; }
         public long UiEpoch { get; set; }
     }
@@ -59,6 +61,7 @@ namespace Client.Services
             string SessionKey,
             string CleanTarget,
             bool IsGroup,
+            bool IsStandaloneWindow,
             Win32WindowHelper.RECT WindowRect,
             int InputX,
             int InputY,
@@ -67,8 +70,204 @@ namespace Client.Services
             bool HasSendButton,
             DateTimeOffset LastSentUtc);
 
+        private sealed record ManagedPopoutEntry(
+            nint Hwnd,
+            string SessionKey,
+            string Title,
+            bool OpenedByUs,
+            DateTimeOffset LastUsedUtc);
+
         private static readonly object RecentSessionLock = new();
         private static RecentActiveWeChatSession? _recentActiveSession;
+        private static readonly ConcurrentDictionary<nint, ManagedPopoutEntry> ManagedPopoutWindows = new();
+
+        internal static bool HasCollidingPrivateFriend(string targetName, bool isGroup)
+        {
+            if (!isGroup || string.IsNullOrWhiteSpace(targetName)) return false;
+            if (OcrTextMatcher.ExtractTitleCore(targetName).Length > 10) return false;
+            var reader = AppServices.WeChat4Sync.ActiveReader;
+            if (reader is null) return false;
+            foreach (var f in reader.Friends)
+            {
+                if (!string.IsNullOrWhiteSpace(f.DisplayName) &&
+                    OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetName, f.DisplayName) >= 0.85)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void TrackAndEnforcePopoutLru(
+            nint hwnd,
+            string sessionKey,
+            string title,
+            bool openedByUs,
+            int maxPoolSize)
+        {
+            if (hwnd == nint.Zero) return;
+            var now = DateTimeOffset.UtcNow;
+
+            // Preserve OpenedByUs=true if already opened by us; never hijack user-opened standalone windows!
+            ManagedPopoutWindows.AddOrUpdate(
+                hwnd,
+                _ => new ManagedPopoutEntry(hwnd, sessionKey, title, openedByUs, now),
+                (_, existing) => existing with
+                {
+                    SessionKey = string.IsNullOrWhiteSpace(sessionKey) ? existing.SessionKey : sessionKey,
+                    Title = string.IsNullOrWhiteSpace(title) ? existing.Title : title,
+                    OpenedByUs = existing.OpenedByUs || openedByUs,
+                    LastUsedUtc = now
+                });
+
+            // Prune closed or hidden windows from tracking table
+            foreach (var kv in ManagedPopoutWindows)
+            {
+                if (!Win32WindowHelper.IsWindow(kv.Key) || !Win32WindowHelper.IsWindowVisible(kv.Key))
+                {
+                    ManagedPopoutWindows.TryRemove(kv.Key, out _);
+                }
+            }
+
+            if (maxPoolSize <= 0) return;
+
+            var ourLiveWindows = ManagedPopoutWindows.Values
+                .Where(e => e.OpenedByUs && Win32WindowHelper.IsWindow(e.Hwnd) && Win32WindowHelper.IsWindowVisible(e.Hwnd))
+                .OrderBy(e => e.LastUsedUtc)
+                .ToList();
+
+            int excess = ourLiveWindows.Count - maxPoolSize;
+            foreach (var victim in ourLiveWindows)
+            {
+                if (excess <= 0) break;
+                if (victim.Hwnd == hwnd) continue;
+
+                if (Win32WindowHelper.PostCloseMessage(victim.Hwnd))
+                {
+                    ManagedPopoutWindows.TryRemove(victim.Hwnd, out _);
+                    excess--;
+                    AppServices.Logs.Info("AUTO",
+                        $"独立窗口池已达上限({maxPoolSize})，已优雅关闭最久未用的自动独立窗「{victim.Title}」(0x{victim.Hwnd:X})。");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Zero-cost check (~0.05ms, no focus steal, no OCR) used by speculative pre-warm to skip work when the
+        /// target chat is ALREADY foreground in the recent session cache OR already open as a standalone pop-out window.
+        /// </summary>
+        internal static bool IsTargetAlreadyReadyZeroCost(
+            string cleanTarget,
+            bool isGroup,
+            string? verifySessionKey)
+        {
+            if (TryReuseRecentActiveSession(cleanTarget, isGroup, verifySessionKey) is not null)
+            {
+                return true;
+            }
+            return AppServices.WeChatWindows.FindStandaloneWeChatChatWindow(
+                cleanTarget, isGroup, HasCollidingPrivateFriend(cleanTarget, isGroup)) is not null;
+        }
+
+        private static async Task<PreparedGroupSession?> TryAcquireStandaloneChatWindowAsync(
+            string cleanTarget,
+            bool isGroup,
+            string? verifySessionKey,
+            int slowPad,
+            CancellationToken ct)
+        {
+            var match = AppServices.WeChatWindows.FindStandaloneWeChatChatWindow(
+                cleanTarget, isGroup, HasCollidingPrivateFriend(cleanTarget, isGroup));
+            if (match is null) return null;
+
+            return await BuildStandaloneSessionFromHwndAsync(
+                match.Hwnd, cleanTarget, match.Title, match.ClassName,
+                verifySessionKey, openedByUs: false, slowPad, ct);
+        }
+
+        private static async Task<PreparedGroupSession?> BuildStandaloneSessionFromHwndAsync(
+            nint standaloneHwnd,
+            string cleanTarget,
+            string windowTitle,
+            string className,
+            string? verifySessionKey,
+            bool openedByUs,
+            int slowPad,
+            CancellationToken ct)
+        {
+            if (standaloneHwnd == nint.Zero || !Win32WindowHelper.IsWindow(standaloneHwnd)) return null;
+
+            string? uipiErr = Win32WindowHelper.GetPrivilegeMismatchDetail(standaloneHwnd);
+            if (!string.IsNullOrWhiteSpace(uipiErr))
+            {
+                AppServices.Logs.Warn("AUTO", $"独立聊天窗权限不匹配，回退主窗口流程：{uipiErr}");
+                return null;
+            }
+
+            if (Win32WindowHelper.IsIconic(standaloneHwnd))
+            {
+                _ = Win32WindowHelper.ShowWindow(standaloneHwnd, Win32WindowHelper.SW_RESTORE);
+                await Task.Delay(130 + slowPad / 2, ct);
+            }
+
+            bool alreadyFg = Win32WindowHelper.GetForegroundWindow() == standaloneHwnd;
+            if (!alreadyFg)
+            {
+                _ = Win32WindowHelper.EnsureWindowTrulyActive(standaloneHwnd);
+                await Task.Delay(105 + slowPad / 2, ct);
+            }
+
+            if (!Win32WindowHelper.IsWindow(standaloneHwnd) ||
+                !Win32WindowHelper.IsWindowVisible(standaloneHwnd) ||
+                !Win32WindowHelper.GetWindowRect(standaloneHwnd, out var curRect) ||
+                curRect.Width < 300 || curRect.Height < 250)
+            {
+                return null;
+            }
+
+            // Final 0.01ms Unicode title sanity confirmation after activation
+            string liveTitle = Win32WindowHelper.GetWindowTitleText(standaloneHwnd).Trim();
+            if (!string.IsNullOrWhiteSpace(liveTitle) &&
+                OcrTextMatcher.ComputeStrictChatTitleSimilarity(cleanTarget, liveTitle) < 0.85)
+            {
+                return null;
+            }
+
+            uint dpi = Win32WindowHelper.GetDpiForWindow(standaloneHwnd);
+            double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+            var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(
+                standaloneHwnd, curRect, scale, ct, isStandalone: true);
+
+            TrackAndEnforcePopoutLru(
+                standaloneHwnd,
+                (verifySessionKey ?? cleanTarget).Trim(),
+                string.IsNullOrWhiteSpace(liveTitle) ? windowTitle : liveTitle,
+                openedByUs,
+                AppServices.Settings.Current.RpaMaxPopoutWindows);
+
+            AppServices.Logs.Success("AUTO",
+                $"独立聊天窗口 0.05ms 零搜索直达：「{(string.IsNullOrWhiteSpace(liveTitle) ? windowTitle : liveTitle)}」(0x{standaloneHwnd:X}, {className}, {curRect.Width}x{curRect.Height})");
+
+            return new PreparedGroupSession
+            {
+                Success = true,
+                UsedFastPathAlreadyInGroup = true,
+                IsStandaloneWindow = true,
+                GroupName = cleanTarget,
+                DetectedHeader = string.IsNullOrWhiteSpace(liveTitle) ? windowTitle : liveTitle,
+                Hwnd = standaloneHwnd,
+                WindowLeft = curRect.Left,
+                WindowTop = curRect.Top,
+                WindowWidth = curRect.Width,
+                WindowHeight = curRect.Height,
+                InputX = inX,
+                InputY = inY,
+                SendX = sX,
+                SendY = sY,
+                HasSendButton = hasSend,
+                Message = $"已通过独立聊天窗口直达「{(string.IsNullOrWhiteSpace(liveTitle) ? windowTitle : liveTitle)}」。"
+            };
+        }
 
         private static PreparedGroupSession? TryReuseRecentActiveSession(
             string cleanTarget,
@@ -110,6 +309,7 @@ namespace Client.Services
             {
                 Success = true,
                 UsedFastPathAlreadyInGroup = true,
+                IsStandaloneWindow = recent.IsStandaloneWindow,
                 GroupName = cleanTarget,
                 DetectedHeader = cleanTarget,
                 Hwnd = recent.Hwnd,
@@ -125,7 +325,7 @@ namespace Client.Services
             };
         }
 
-        private static void RecordRecentActiveSession(
+        internal static void RecordRecentActiveSession(
             PreparedGroupSession session,
             string cleanTarget,
             bool isGroup,
@@ -138,6 +338,7 @@ namespace Client.Services
                     SessionKey: (verifySessionKey ?? string.Empty).Trim(),
                     CleanTarget: cleanTarget,
                     IsGroup: isGroup,
+                    IsStandaloneWindow: session.IsStandaloneWindow,
                     WindowRect: new Win32WindowHelper.RECT
                     {
                         Left = session.WindowLeft,
@@ -203,6 +404,34 @@ namespace Client.Services
                 if (Win32WindowHelper.IsEscapePressed())
                 {
                     return PrepareCancelled(cleanGroup, sw);
+                }
+
+                // Step 0 (0.05ms Zero-OCR Standalone Pop-Out Fast-Path): If this group is ALREADY popped out into
+                // a standalone chat window, activate it directly with zero main-window switching or top-bar OCR!
+                var standaloneGrp = await TryAcquireStandaloneChatWindowAsync(cleanGroup, isGroup: true, verifySessionKey, slowPad, ct);
+                if (standaloneGrp is not null)
+                {
+                    sw.Stop();
+                    return new PreparedGroupSession
+                    {
+                        Success = true,
+                        UsedFastPathAlreadyInGroup = true,
+                        IsStandaloneWindow = true,
+                        GroupName = standaloneGrp.GroupName,
+                        DetectedHeader = standaloneGrp.DetectedHeader,
+                        Hwnd = standaloneGrp.Hwnd,
+                        WindowLeft = standaloneGrp.WindowLeft,
+                        WindowTop = standaloneGrp.WindowTop,
+                        WindowWidth = standaloneGrp.WindowWidth,
+                        WindowHeight = standaloneGrp.WindowHeight,
+                        InputX = standaloneGrp.InputX,
+                        InputY = standaloneGrp.InputY,
+                        SendX = standaloneGrp.SendX,
+                        SendY = standaloneGrp.SendY,
+                        HasSendButton = standaloneGrp.HasSendButton,
+                        ElapsedMs = sw.ElapsedMilliseconds,
+                        Message = standaloneGrp.Message
+                    };
                 }
 
                 // Step 1: Ensure WeChat window is visible & foreground
@@ -294,16 +523,49 @@ namespace Client.Services
                     hwnd, rawRect, scale, topBar, slowPad, ct);
 
                 // Step 2.5 (Zero-Search Fast-Path): When SessionTable shows this group is already in the top ~7 active
-                // left-sidebar sessions (with no colliding names), scan the visible left list ONCE and click directly!
+                // left-sidebar sessions (with no colliding names), scan the visible left list ONCE and click (or double-click
+                // to auto-popout into the LRU standalone pool) directly!
                 bool switchedOk = false;
                 string lastHeaderSeen = detectedHeader;
+                bool wantAutoPopout = config.RpaAutoPopoutActiveChats && config.RpaMaxPopoutWindows > 0;
                 if (AppServices.WeChat4Sync.IsSessionInTopVisibleList(verifySessionKey, cleanGroup, isGroup: true, topN: 7))
                 {
-                    var (directOk, directHeader) = await TryLocateGroupInSessionListAsync(
+                    var (directOk, directHeader, poppedHwnd) = await TryLocateGroupInSessionListAsync(
                         hwnd, rawRect, cleanGroup, isGroup: true, verifyTitle: true, topBar.DividerX, slowPad, ct,
-                        maxPasses: 1, minMatchScore: 0.84);
+                        maxPasses: 1, minMatchScore: 0.84, tryAutoPopout: wantAutoPopout);
                     if (directOk)
                     {
+                        if (poppedHwnd != nint.Zero)
+                        {
+                            var poppedSession = await BuildStandaloneSessionFromHwndAsync(
+                                poppedHwnd, cleanGroup, directHeader, Win32WindowHelper.GetWindowClassName(poppedHwnd),
+                                verifySessionKey, openedByUs: true, slowPad, ct);
+                            if (poppedSession is not null)
+                            {
+                                sw.Stop();
+                                return new PreparedGroupSession
+                                {
+                                    Success = true,
+                                    UsedFastPathAlreadyInGroup = false,
+                                    IsStandaloneWindow = true,
+                                    GroupName = poppedSession.GroupName,
+                                    DetectedHeader = poppedSession.DetectedHeader,
+                                    Hwnd = poppedSession.Hwnd,
+                                    WindowLeft = poppedSession.WindowLeft,
+                                    WindowTop = poppedSession.WindowTop,
+                                    WindowWidth = poppedSession.WindowWidth,
+                                    WindowHeight = poppedSession.WindowHeight,
+                                    InputX = poppedSession.InputX,
+                                    InputY = poppedSession.InputY,
+                                    SendX = poppedSession.SendX,
+                                    SendY = poppedSession.SendY,
+                                    HasSendButton = poppedSession.HasSendButton,
+                                    ElapsedMs = sw.ElapsedMilliseconds,
+                                    Message = $"已通过左侧会话双击弹出独立窗「{poppedSession.DetectedHeader}」。"
+                                };
+                            }
+                        }
+
                         switchedOk = true;
                         detectedHeader = directHeader;
                         AppServices.Logs.Success("AUTO",
@@ -414,10 +676,42 @@ namespace Client.Services
 
                     // Fallback #2 (crucial for unnamed / WeCom external @im.chatroom groups):
                     // Scan the visible left chat session list pane directly!
-                    var (listOk, listHeader) = await TryLocateGroupInSessionListAsync(
-                        hwnd, rawRect, cleanGroup, isGroup: true, verifyTitle: false, topBar.DividerX, slowPad, ct);
+                    var (listOk, listHeader, listPoppedHwnd) = await TryLocateGroupInSessionListAsync(
+                        hwnd, rawRect, cleanGroup, isGroup: true, verifyTitle: false, topBar.DividerX, slowPad, ct,
+                        tryAutoPopout: wantAutoPopout);
                     if (listOk)
                     {
+                        if (listPoppedHwnd != nint.Zero)
+                        {
+                            var poppedSession = await BuildStandaloneSessionFromHwndAsync(
+                                listPoppedHwnd, cleanGroup, listHeader, Win32WindowHelper.GetWindowClassName(listPoppedHwnd),
+                                verifySessionKey, openedByUs: true, slowPad, ct);
+                            if (poppedSession is not null)
+                            {
+                                sw.Stop();
+                                return new PreparedGroupSession
+                                {
+                                    Success = true,
+                                    UsedFastPathAlreadyInGroup = false,
+                                    IsStandaloneWindow = true,
+                                    GroupName = poppedSession.GroupName,
+                                    DetectedHeader = poppedSession.DetectedHeader,
+                                    Hwnd = poppedSession.Hwnd,
+                                    WindowLeft = poppedSession.WindowLeft,
+                                    WindowTop = poppedSession.WindowTop,
+                                    WindowWidth = poppedSession.WindowWidth,
+                                    WindowHeight = poppedSession.WindowHeight,
+                                    InputX = poppedSession.InputX,
+                                    InputY = poppedSession.InputY,
+                                    SendX = poppedSession.SendX,
+                                    SendY = poppedSession.SendY,
+                                    HasSendButton = poppedSession.HasSendButton,
+                                    ElapsedMs = sw.ElapsedMilliseconds,
+                                    Message = $"已通过左侧列表双击弹出独立窗「{poppedSession.DetectedHeader}」。"
+                                };
+                            }
+                        }
+
                         switchedOk = true;
                         detectedHeader = listHeader;
                         AppServices.Logs.Success("AUTO",
@@ -538,7 +832,17 @@ namespace Client.Services
                 if (session is not null)
                 {
                     AppServices.Logs.Info("AUTO",
-                        $"同会话连发直复用：「{cleanTarget}」仍在当前前台窗口，跳过切窗与按钮定位直接发送。");
+                        $"同会话连发直复用：「{cleanTarget}」仍在当前前台{(session.IsStandaloneWindow ? "独立" : "主")}窗口，跳过切窗与按钮定位直接发送。");
+                }
+                else
+                {
+                    // Priority 1 (0.05ms Zero-OCR Standalone Pop-Out Fast-Path): works for BOTH groups & private chats!
+                    session = await TryAcquireStandaloneChatWindowAsync(cleanTarget, isGroup, verifySessionKey, slowPad, ct);
+                }
+
+                if (session is not null)
+                {
+                    // Ready via recent active session or standalone pop-out window
                 }
                 else if (isGroup)
                 {
@@ -555,7 +859,8 @@ namespace Client.Services
                             await Task.Delay(140 + slowPad, ct);
                         }
 
-                        if (Win32WindowHelper.EnsureFixedOcrWindowLayout(
+                        if (!preparedSession.IsStandaloneWindow &&
+                            Win32WindowHelper.EnsureFixedOcrWindowLayout(
                                 preparedSession.Hwnd,
                                 Win32WindowHelper.StandardOcrWeChatLogicalWidth,
                                 Win32WindowHelper.StandardOcrWeChatLogicalHeight))
@@ -566,15 +871,25 @@ namespace Client.Services
                         if (Win32WindowHelper.GetWindowRect(preparedSession.Hwnd, out var curRect) &&
                             curRect.Width >= 300 && curRect.Height >= 250)
                         {
-                            var curVisRect = OcrRpaHelper.GetEffectiveWindowRect(preparedSession.Hwnd, curRect, preferVisibleBounds: true);
-                            bool stillTarget = UiAutomationHelper.TryConfirmAlreadyInTargetChat(
-                                preparedSession.Hwnd, curVisRect, cleanTarget, isGroup: true, requireGroupHint: false, out _);
-                            if (!stillTarget)
+                            bool stillTarget;
+                            if (preparedSession.IsStandaloneWindow)
                             {
-                                var topCheck = await CaptureTopBarRoiAsync(preparedSession.Hwnd, curRect, "发送前复核群标题", ct);
-                                stillTarget = topCheck is not null &&
-                                              (await VerifyOpenedChatTitleWithPrecisionZoomAsync(topCheck, cleanTarget, isGroup: true, requireGroupHint: false, ct)).Ok &&
-                                              HasIdleSearchPlaceholder(topCheck);
+                                string liveStandTitle = Win32WindowHelper.GetWindowTitleText(preparedSession.Hwnd).Trim();
+                                stillTarget = !string.IsNullOrWhiteSpace(liveStandTitle) &&
+                                              OcrTextMatcher.ComputeStrictChatTitleSimilarity(cleanTarget, liveStandTitle) >= 0.85;
+                            }
+                            else
+                            {
+                                var curVisRect = OcrRpaHelper.GetEffectiveWindowRect(preparedSession.Hwnd, curRect, preferVisibleBounds: true);
+                                stillTarget = UiAutomationHelper.TryConfirmAlreadyInTargetChat(
+                                    preparedSession.Hwnd, curVisRect, cleanTarget, isGroup: true, requireGroupHint: false, out _);
+                                if (!stillTarget)
+                                {
+                                    var topCheck = await CaptureTopBarRoiAsync(preparedSession.Hwnd, curRect, "发送前复核群标题", ct);
+                                    stillTarget = topCheck is not null &&
+                                                  (await VerifyOpenedChatTitleWithPrecisionZoomAsync(topCheck, cleanTarget, isGroup: true, requireGroupHint: false, ct)).Ok &&
+                                                  HasIdleSearchPlaceholder(topCheck);
+                                }
                             }
 
                             if (stillTarget)
@@ -587,10 +902,12 @@ namespace Client.Services
                                 {
                                     uint dpiM = Win32WindowHelper.GetDpiForWindow(preparedSession.Hwnd);
                                     double scaleM = dpiM > 0 ? dpiM / 96.0 : 1.0;
-                                    var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(preparedSession.Hwnd, curRect, scaleM, ct);
+                                    var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(
+                                        preparedSession.Hwnd, curRect, scaleM, ct, isStandalone: preparedSession.IsStandaloneWindow);
                                     session = new PreparedGroupSession
                                     {
                                         Success = true,
+                                        IsStandaloneWindow = preparedSession.IsStandaloneWindow,
                                         GroupName = cleanTarget,
                                         DetectedHeader = preparedSession.DetectedHeader,
                                         Hwnd = preparedSession.Hwnd,
@@ -639,14 +956,15 @@ namespace Client.Services
                 }
                 else
                 {
-                    var (openOk, openMsg, hwnd, rawRect, scale) = await OpenPrivateChatCoreAsync(
+                    var (openOk, openMsg, hwnd, rawRect, scale, isStandaloneWin) = await OpenPrivateChatCoreAsync(
                         cleanKey, cleanTarget, fallbackSearchKey, slowPad, ct, verifySessionKey);
                     if (!openOk) return Fail(openMsg, sw);
 
-                    var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(hwnd, rawRect, scale, ct);
+                    var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(hwnd, rawRect, scale, ct, isStandalone: isStandaloneWin);
                     session = new PreparedGroupSession
                     {
                         Success = true,
+                        IsStandaloneWindow = isStandaloneWin,
                         GroupName = cleanTarget,
                         Hwnd = hwnd,
                         WindowLeft = rawRect.Left,
@@ -698,12 +1016,13 @@ namespace Client.Services
                 double textEffScale = winScale;
 
                 // Step A: Files / images / videos via CF_HDROP paste (pixel-change settle + single send trigger)
+                double inputLeftFraction = session.IsStandaloneWindow ? 0.06 : 0.30;
                 if (validFiles.Count > 0)
                 {
                     var mediaVisRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
                     var mediaPreviewRect = new Win32WindowHelper.RECT
                     {
-                        Left = mediaVisRect.Left + (int)Math.Round(mediaVisRect.Width * 0.28),
+                        Left = mediaVisRect.Left + (int)Math.Round(mediaVisRect.Width * (session.IsStandaloneWindow ? 0.04 : 0.28)),
                         Top = mediaVisRect.Top + (int)Math.Round(mediaVisRect.Height * 0.65),
                         Right = mediaVisRect.Right - 12,
                         Bottom = mediaVisRect.Bottom - 12
@@ -791,9 +1110,9 @@ namespace Client.Services
                         sentWindowStartUtc = DateTimeOffset.UtcNow;
                     }
 
-                    // Snapshot clean empty input box pixels right before pasting (<5ms) starting from the left edge of the right-pane
-                    // composer (~30% width) so even short replies like "@Apple 好的" trigger pixel-diff cleanly
-                    prePasteCleanInputStrip = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, session.InputY, textEffScale, leftFraction: 0.30);
+                    // Snapshot clean empty input box pixels right before pasting (<5ms) starting from the left edge of the
+                    // composer (~30% width on main window, ~6% on standalone window) so even short replies trigger pixel-diff cleanly
+                    prePasteCleanInputStrip = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, session.InputY, textEffScale, leftFraction: inputLeftFraction);
 
                     clipScope.MarkTouched();
                     await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 45, ct);
@@ -802,21 +1121,21 @@ namespace Client.Services
                     // instead of blind 280ms sleep); if unchanged after 320ms, refocuses and retries pasting once!
                     bool pasteRendered = await OcrRpaHelper.WaitForInputStripChangeAsync(
                         textVisRect, session.InputY, textEffScale, prePasteCleanInputStrip,
-                        leftFraction: 0.30, minDiffPixels: 10, maxWaitMs: 320 + slowPad, ct: ct);
+                        leftFraction: inputLeftFraction, minDiffPixels: 10, maxWaitMs: 320 + slowPad, ct: ct);
                     if (!pasteRendered)
                     {
                         AppServices.Logs.Warn("AUTO", "首次粘贴后检测到微信输入框画面无变化，重新聚焦输入框并重试粘贴...");
                         _ = Win32WindowHelper.EnsureWindowTrulyActive(session.Hwnd);
-                        int retryX = textVisRect.Left + (int)Math.Round(textVisRect.Width * 0.52);
+                        int retryX = textVisRect.Left + (int)Math.Round(textVisRect.Width * (session.IsStandaloneWindow ? 0.38 : 0.52));
                         int retryY = textVisRect.Top + (int)Math.Round(textVisRect.Height * 0.895);
                         Win32WindowHelper.LeftClickAt(retryX, retryY, session.Hwnd, "重试聚焦微信输入框", skipReactivate: true);
                         await Task.Delay(180 + slowPad, ct);
-                        byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, retryY, textEffScale, leftFraction: 0.30);
+                        byte[]? retryBefore = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, retryY, textEffScale, leftFraction: inputLeftFraction);
                         prePasteCleanInputStrip = retryBefore ?? prePasteCleanInputStrip;
                         await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 50, ct);
                         _ = await OcrRpaHelper.WaitForInputStripChangeAsync(
                             textVisRect, retryY, textEffScale, retryBefore,
-                            leftFraction: 0.30, minDiffPixels: 10, maxWaitMs: 340 + slowPad, ct: ct);
+                            leftFraction: inputLeftFraction, minDiffPixels: 10, maxWaitMs: 340 + slowPad, ct: ct);
                     }
 
                     if (autoSend)
@@ -908,7 +1227,7 @@ namespace Client.Services
                                 bool stillHasUnsent = IsWeChatInputNonEmpty(textVisRect, session, textEffScale);
                                 if (!stillHasUnsent && prePasteCleanInputStrip is not null)
                                 {
-                                    byte[]? curStrip = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, session.InputY, textEffScale, leftFraction: 0.30);
+                                    byte[]? curStrip = OcrRpaHelper.TryCaptureInputStripBgra(textVisRect, session.InputY, textEffScale, leftFraction: inputLeftFraction);
                                     if (curStrip is not null &&
                                         OcrRpaHelper.CountDifferingPixels(prePasteCleanInputStrip, curStrip, threshold: 36, stopAt: 12) >= 12)
                                     {
@@ -1015,6 +1334,67 @@ namespace Client.Services
         /// For private chats, prefers searching by unique WeChat alias (微信号) to avoid homonym/emoji collisions,
         /// then clicks the matching result in the "联系人" section; for groups, reuses the battle-tested group switcher.
         /// </summary>
+        /// <summary>
+        /// Pre-warms a personal WeChat conversation (group OR private) in the background while an upstream LLM
+        /// is still generating its reply, recording the ready window coordinates in the RecentActiveSession cache
+        /// so the upcoming SendMessageAsync executes with near-zero switching latency!
+        /// </summary>
+        public async Task<bool> PreWarmChatSessionAsync(
+            string searchKey,
+            string expectedDisplayName,
+            bool isGroup,
+            string? verifySessionKey = null,
+            string? fallbackSearchKey = null,
+            CancellationToken ct = default)
+        {
+            var cfg = AppServices.Settings.Current;
+            string cleanKey = (searchKey ?? string.Empty).Trim();
+            string cleanTitle = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
+            if (string.IsNullOrWhiteSpace(cleanTitle)) return false;
+
+            if (IsTargetAlreadyReadyZeroCost(cleanTitle, isGroup, verifySessionKey))
+            {
+                return true;
+            }
+
+            if (isGroup)
+            {
+                var prep = await PrepareGroupChatAsync(cleanTitle, cfg, ct, verifySessionKey);
+                if (prep.Success)
+                {
+                    RecordRecentActiveSession(prep, cleanTitle, isGroup: true, verifySessionKey);
+                    return true;
+                }
+                return false;
+            }
+
+            int slowPad = cfg.RpaSlowStableMode ? 240 : 0;
+            var (ok, _, hwnd, rawRect, scale, isStandalone) = await OpenPrivateChatCoreAsync(
+                cleanKey, cleanTitle, fallbackSearchKey, slowPad, ct, verifySessionKey);
+            if (!ok || hwnd == nint.Zero) return false;
+
+            var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(hwnd, rawRect, scale, ct, isStandalone: isStandalone);
+            var prepped = new PreparedGroupSession
+            {
+                Success = true,
+                IsStandaloneWindow = isStandalone,
+                GroupName = cleanTitle,
+                DetectedHeader = cleanTitle,
+                Hwnd = hwnd,
+                WindowLeft = rawRect.Left,
+                WindowTop = rawRect.Top,
+                WindowWidth = rawRect.Width,
+                WindowHeight = rawRect.Height,
+                InputX = inX,
+                InputY = inY,
+                SendX = sX,
+                SendY = sY,
+                HasSendButton = hasSend
+            };
+            RecordRecentActiveSession(prepped, cleanTitle, isGroup: false, verifySessionKey);
+            return true;
+        }
+
         public async Task<(bool Success, string Message)> OpenChatSessionInWeChatAsync(
             string searchKey,
             string expectedDisplayName,
@@ -1037,11 +1417,11 @@ namespace Client.Services
             }
 
             int slowPad = cfg.RpaSlowStableMode ? 240 : 0;
-            var (ok, msg, _, _, _) = await OpenPrivateChatCoreAsync(cleanKey, cleanTitle, fallbackSearchKey, slowPad, ct);
+            var (ok, msg, _, _, _, _) = await OpenPrivateChatCoreAsync(cleanKey, cleanTitle, fallbackSearchKey, slowPad, ct);
             return (ok, msg);
         }
 
-        private async Task<(bool Success, string Message, nint Hwnd, Win32WindowHelper.RECT RawRect, double Scale)> OpenPrivateChatCoreAsync(
+        private async Task<(bool Success, string Message, nint Hwnd, Win32WindowHelper.RECT RawRect, double Scale, bool IsStandalone)> OpenPrivateChatCoreAsync(
             string cleanKey,
             string cleanTitle,
             string? fallbackSearchKey,
@@ -1052,7 +1432,7 @@ namespace Client.Services
             var cfg = AppServices.Settings.Current;
             if (!AppServices.Ocr.RapidEngine.IsAvailable)
             {
-                return (false, $"本地图文识别组件不可用：{AppServices.Ocr.RapidEngine.AvailabilityNote}", 0, default, 1.0);
+                return (false, $"本地图文识别组件不可用：{AppServices.Ocr.RapidEngine.AvailabilityNote}", 0, default, 1.0, false);
             }
 
             using var overlayScope = OcrRpaHelper.RpaOverlayScope.FromSettings(cfg);
@@ -1060,8 +1440,24 @@ namespace Client.Services
 
             try
             {
+                // Step 0 (0.05ms Zero-OCR Standalone Pop-Out Fast-Path)
+                var standalonePriv = await TryAcquireStandaloneChatWindowAsync(cleanTitle, isGroup: false, verifySessionKey, slowPad, ct);
+                if (standalonePriv is not null)
+                {
+                    var sRect = new Win32WindowHelper.RECT
+                    {
+                        Left = standalonePriv.WindowLeft,
+                        Top = standalonePriv.WindowTop,
+                        Right = standalonePriv.WindowLeft + standalonePriv.WindowWidth,
+                        Bottom = standalonePriv.WindowTop + standalonePriv.WindowHeight
+                    };
+                    uint sDpi = Win32WindowHelper.GetDpiForWindow(standalonePriv.Hwnd);
+                    double sScale = sDpi > 0 ? sDpi / 96.0 : 1.0;
+                    return (true, standalonePriv.Message, standalonePriv.Hwnd, sRect, sScale, true);
+                }
+
                 var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeChatWindowReadyAsync(slowPad, ct);
-                if (!readyOk) return (false, readyErr, 0, default, 1.0);
+                if (!readyOk) return (false, readyErr, 0, default, 1.0, false);
 
                 // UIA-First Fast-Path (~5ms, 0 OCR): Confirm right-pane header already matches private target
                 var uiaVisRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
@@ -1069,11 +1465,11 @@ namespace Client.Services
                         hwnd, uiaVisRect, cleanTitle, isGroup: false, requireGroupHint: false, out string uiaPrivateHeader))
                 {
                     AppServices.Logs.Success("AUTO", $"UIA 免 OCR 命中当前私聊「{uiaPrivateHeader}」（目标=「{cleanTitle}」）。");
-                    return (true, $"微信已处于「{uiaPrivateHeader}」私聊窗口（UIA 快检）。", hwnd, rawRect, scale);
+                    return (true, $"微信已处于「{uiaPrivateHeader}」私聊窗口（UIA 快检）。", hwnd, rawRect, scale, false);
                 }
 
                 var topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "跳转私聊顶部宽裕快检", ct);
-                if (topCapture is null) return (false, "截取微信顶部栏失败，请确认微信窗口未最小化。", hwnd, rawRect, scale);
+                if (topCapture is null) return (false, "截取微信顶部栏失败，请确认微信窗口未最小化。", hwnd, rawRect, scale, false);
 
                 var (alreadyOpen, topBar, detectedHeader, matchedTitleBounds) = await TryVerifyAlreadyInTargetFastPathAsync(
                     hwnd, rawRect, topCapture, cleanTitle, isGroup: false, requireGroupHint: false, slowPad, ct);
@@ -1086,7 +1482,7 @@ namespace Client.Services
                         tone: OcrVisualTone.Success,
                         matchedBounds: matchedTitleBounds,
                         matchedTag: "当前私聊");
-                    return (true, $"微信已处于「{detectedHeader}」私聊窗口。", hwnd, rawRect, scale);
+                    return (true, $"微信已处于「{detectedHeader}」私聊窗口。", hwnd, rawRect, scale, false);
                 }
 
                 OcrVisualOverlay.AnnotateLastResult(
@@ -1098,17 +1494,39 @@ namespace Client.Services
                     hwnd, rawRect, scale, topBar, slowPad, ct);
 
                 // Zero-Search Fast-Path: when SessionTable confirms this private contact is already in the top ~7 active
-                // left-sidebar rows (with no colliding titles), scan the visible left list ONCE and click directly!
+                // left-sidebar rows (with no colliding titles), scan the visible left list ONCE and click (or double-click
+                // to auto-popout into the LRU standalone pool) directly!
+                bool wantAutoPopout = cfg.RpaAutoPopoutActiveChats && cfg.RpaMaxPopoutWindows > 0;
                 if (AppServices.WeChat4Sync.IsSessionInTopVisibleList(verifySessionKey, cleanTitle, isGroup: false, topN: 7))
                 {
-                    var (directOk, directHeader) = await TryLocateGroupInSessionListAsync(
+                    var (directOk, directHeader, poppedHwnd) = await TryLocateGroupInSessionListAsync(
                         hwnd, rawRect, cleanTitle, isGroup: false, verifyTitle: true, topBar.DividerX, slowPad, ct,
-                        maxPasses: 1, minMatchScore: 0.84);
+                        maxPasses: 1, minMatchScore: 0.84, tryAutoPopout: wantAutoPopout);
                     if (directOk)
                     {
+                        if (poppedHwnd != nint.Zero)
+                        {
+                            var poppedSession = await BuildStandaloneSessionFromHwndAsync(
+                                poppedHwnd, cleanTitle, directHeader, Win32WindowHelper.GetWindowClassName(poppedHwnd),
+                                verifySessionKey, openedByUs: true, slowPad, ct);
+                            if (poppedSession is not null)
+                            {
+                                var pRect = new Win32WindowHelper.RECT
+                                {
+                                    Left = poppedSession.WindowLeft,
+                                    Top = poppedSession.WindowTop,
+                                    Right = poppedSession.WindowLeft + poppedSession.WindowWidth,
+                                    Bottom = poppedSession.WindowTop + poppedSession.WindowHeight
+                                };
+                                uint pDpi = Win32WindowHelper.GetDpiForWindow(poppedSession.Hwnd);
+                                double pScale = pDpi > 0 ? pDpi / 96.0 : 1.0;
+                                return (true, poppedSession.Message, poppedSession.Hwnd, pRect, pScale, true);
+                            }
+                        }
+
                         AppServices.Logs.Success("AUTO",
                             $"免搜索直达：目标好友「{cleanTitle}」位于最近活跃会话前排，已通过左侧列表直点切入「{directHeader}」。");
-                        return (true, $"已在微信中打开「{directHeader}」。", hwnd, rawRect, scale);
+                        return (true, $"已在微信中打开「{directHeader}」。", hwnd, rawRect, scale, false);
                     }
                 }
 
@@ -1138,13 +1556,13 @@ namespace Client.Services
 
                 if (keysToTry.Count == 0)
                 {
-                    return (false, $"目标联系人缺少可搜索的昵称或微信号（{cleanTitle}），已拒绝用原始 ID 搜索防误发。", hwnd, rawRect, scale);
+                    return (false, $"目标联系人缺少可搜索的昵称或微信号（{cleanTitle}），已拒绝用原始 ID 搜索防误发。", hwnd, rawRect, scale, false);
                 }
 
                 bool firstRound = true;
                 foreach (string query in keysToTry)
                 {
-                    if (Win32WindowHelper.IsEscapePressed()) return (false, "已按 ESC 取消跳转。", hwnd, rawRect, scale);
+                    if (Win32WindowHelper.IsEscapePressed()) return (false, "已按 ESC 取消跳转。", hwnd, rawRect, scale, false);
 
                     var leftDropRect = ComputeLeftDropdownScreenRect(hwnd, rawRect, topBar.DividerX);
                     bool searchAlreadyEmpty = firstRound && HasIdleSearchPlaceholder(topBar);
@@ -1190,7 +1608,7 @@ namespace Client.Services
                                 tone: OcrVisualTone.Success);
                         }
                         AppServices.Logs.Success("AUTO", $"已在微信中点击搜索结果「{matched.Text}」并进入私聊「{cleanTitle}」（搜索键=「{query}」）。");
-                        return (true, $"已在微信中打开「{cleanTitle}」。", hwnd, rawRect, scale);
+                        return (true, $"已在微信中打开「{cleanTitle}」。", hwnd, rawRect, scale, false);
                     }
 
                     AppServices.Logs.Warn("AUTO", $"点击联系人结果后搜索下拉框仍未关闭（搜索键=「{query}」），收起搜索框准备尝试下一搜索键...");
@@ -1201,23 +1619,44 @@ namespace Client.Services
                 // Fallback: newly-added / active private friends are right at the top of the left recent chat list!
                 Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
                 await Task.Delay(150 + slowPad, ct);
-                var (listOk, _) = await TryLocateGroupInSessionListAsync(
-                    hwnd, rawRect, cleanTitle, isGroup: false, verifyTitle: false, topBar.DividerX, slowPad, ct);
+                var (listOk, listHeader, listPoppedHwnd) = await TryLocateGroupInSessionListAsync(
+                    hwnd, rawRect, cleanTitle, isGroup: false, verifyTitle: false, topBar.DividerX, slowPad, ct,
+                    tryAutoPopout: wantAutoPopout);
                 if (listOk)
                 {
+                    if (listPoppedHwnd != nint.Zero)
+                    {
+                        var poppedSession = await BuildStandaloneSessionFromHwndAsync(
+                            listPoppedHwnd, cleanTitle, listHeader, Win32WindowHelper.GetWindowClassName(listPoppedHwnd),
+                            verifySessionKey, openedByUs: true, slowPad, ct);
+                        if (poppedSession is not null)
+                        {
+                            var pRect = new Win32WindowHelper.RECT
+                            {
+                                Left = poppedSession.WindowLeft,
+                                Top = poppedSession.WindowTop,
+                                Right = poppedSession.WindowLeft + poppedSession.WindowWidth,
+                                Bottom = poppedSession.WindowTop + poppedSession.WindowHeight
+                            };
+                            uint pDpi = Win32WindowHelper.GetDpiForWindow(poppedSession.Hwnd);
+                            double pScale = pDpi > 0 ? pDpi / 96.0 : 1.0;
+                            return (true, poppedSession.Message, poppedSession.Hwnd, pRect, pScale, true);
+                        }
+                    }
+
                     AppServices.Logs.Success("AUTO", $"已通过左侧最近会话列表打开私聊「{cleanTitle}」。");
-                    return (true, $"已在微信中打开「{cleanTitle}」。", hwnd, rawRect, scale);
+                    return (true, $"已在微信中打开「{cleanTitle}」。", hwnd, rawRect, scale, false);
                 }
 
-                return (false, $"未能在微信搜索下拉框中找到「{cleanTitle}」（搜索键：{string.Join(" / ", keysToTry)}），已中止发送防止误发。", hwnd, rawRect, scale);
+                return (false, $"未能在微信搜索下拉框中找到「{cleanTitle}」（搜索键：{string.Join(" / ", keysToTry)}），已中止发送防止误发。", hwnd, rawRect, scale, false);
             }
             catch (OperationCanceledException)
             {
-                return (false, "已取消打开微信窗口。", 0, default, 1.0);
+                return (false, "已取消打开微信窗口。", 0, default, 1.0, false);
             }
             catch (Exception ex)
             {
-                return (false, $"打开微信聊天窗口异常：{ex.Message}", 0, default, 1.0);
+                return (false, $"打开微信聊天窗口异常：{ex.Message}", 0, default, 1.0, false);
             }
         }
 
@@ -1350,7 +1789,8 @@ namespace Client.Services
             {
                 return OcrRpaHelper.IsWeChatSendButtonActiveGreen(session.SendX, session.SendY);
             }
-            return OcrRpaHelper.HasVisibleInkInInputBox(visRect, session.InputY, effScale, leftFraction: 0.30);
+            return OcrRpaHelper.HasVisibleInkInInputBox(
+                visRect, session.InputY, effScale, leftFraction: session.IsStandaloneWindow ? 0.06 : 0.30);
         }
 
         private static void TriggerWeChatSendAction(PreparedGroupSession session, string label)

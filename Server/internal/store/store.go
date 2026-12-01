@@ -35,23 +35,24 @@ type persistedState struct {
 // Store is the thread-safe central repository for organizations, personal licenses,
 // live WebSocket sessions, messages, contacts, groups, uploaded media, events, and Agent settings.
 type Store struct {
-	mu          sync.RWMutex
-	dataDir     string
-	uploadsDir  string
-	statePath   string
-	nextAcctID  int
-	orgs        map[string]*model.OrgRecord
-	licenses    map[string]*model.PersonalLicenseRecord
-	files       map[string]*model.UploadedFileRecord
-	sessions    map[string]*model.LiveSession // keyed by personal_license
-	messages    []model.MessageRecord
-	contacts    map[string]*model.ContactRecord
-	groups      map[string]*model.GroupRecord
-	events      []model.EventLogRecord
-	agentConfig model.AgentConfig
-	agentLogs   []model.AgentExecutionRecord
-	downlinkSeq int64
-	dirVersion  int64
+	mu               sync.RWMutex
+	dataDir          string
+	uploadsDir       string
+	statePath        string
+	nextAcctID       int
+	orgs             map[string]*model.OrgRecord
+	licenses         map[string]*model.PersonalLicenseRecord
+	files            map[string]*model.UploadedFileRecord
+	sessions         map[string]*model.LiveSession // keyed by personal_license
+	pendingDownlinks map[string][]model.PendingDownlink
+	messages         []model.MessageRecord
+	contacts         map[string]*model.ContactRecord
+	groups           map[string]*model.GroupRecord
+	events           []model.EventLogRecord
+	agentConfig      model.AgentConfig
+	agentLogs        []model.AgentExecutionRecord
+	downlinkSeq      int64
+	dirVersion       int64
 }
 
 type GroupBatchInput struct {
@@ -70,17 +71,18 @@ func New(dataDir string) (*Store, error) {
 	}
 
 	s := &Store{
-		dataDir:     dataDir,
-		uploadsDir:  uploadsDir,
-		statePath:   filepath.Join(dataDir, "state.json"),
-		nextAcctID:  1001,
-		orgs:        make(map[string]*model.OrgRecord),
-		licenses:    make(map[string]*model.PersonalLicenseRecord),
-		files:       make(map[string]*model.UploadedFileRecord),
-		sessions:    make(map[string]*model.LiveSession),
-		contacts:    make(map[string]*model.ContactRecord),
-		groups:      make(map[string]*model.GroupRecord),
-		agentConfig: model.DefaultAgentConfig(),
+		dataDir:          dataDir,
+		uploadsDir:       uploadsDir,
+		statePath:        filepath.Join(dataDir, "state.json"),
+		nextAcctID:       1001,
+		orgs:             make(map[string]*model.OrgRecord),
+		licenses:         make(map[string]*model.PersonalLicenseRecord),
+		files:            make(map[string]*model.UploadedFileRecord),
+		sessions:         make(map[string]*model.LiveSession),
+		pendingDownlinks: make(map[string][]model.PendingDownlink),
+		contacts:         make(map[string]*model.ContactRecord),
+		groups:           make(map[string]*model.GroupRecord),
+		agentConfig:      model.DefaultAgentConfig(),
 	}
 
 	hadStateFile := s.load()
@@ -765,6 +767,107 @@ func (s *Store) GetSession(personalLicense string) (*model.LiveSession, bool) {
 	defer s.mu.RUnlock()
 	sess, ok := s.sessions[strings.TrimSpace(personalLicense)]
 	return sess, ok
+}
+
+func (s *Store) GetLicenseByKey(personalLicense string) (*model.PersonalLicenseRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	lic, ok := s.licenses[strings.TrimSpace(personalLicense)]
+	if !ok || lic == nil {
+		return nil, false
+	}
+	cp := *lic
+	return &cp, true
+}
+
+func (s *Store) EnqueuePendingDownlink(item model.PendingDownlink, maxPerLicense int) *model.PendingDownlink {
+	key := strings.TrimSpace(item.PersonalLicense)
+	if key == "" {
+		return nil
+	}
+	if maxPerLicense <= 0 {
+		maxPerLicense = 30
+	}
+	if item.QueuedAt.IsZero() {
+		item.QueuedAt = time.Now()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := append(s.pendingDownlinks[key], item)
+	var dropped *model.PendingDownlink
+	if len(q) > maxPerLicense {
+		d := q[0]
+		dropped = &d
+		q = q[1:]
+	}
+	s.pendingDownlinks[key] = q
+	return dropped
+}
+
+func (s *Store) PrependPendingDownlinks(personalLicense string, items []model.PendingDownlink, maxPerLicense int) {
+	key := strings.TrimSpace(personalLicense)
+	if key == "" || len(items) == 0 {
+		return
+	}
+	if maxPerLicense <= 0 {
+		maxPerLicense = 30
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	combined := append(append([]model.PendingDownlink(nil), items...), s.pendingDownlinks[key]...)
+	if len(combined) > maxPerLicense {
+		combined = combined[len(combined)-maxPerLicense:]
+	}
+	s.pendingDownlinks[key] = combined
+}
+
+func (s *Store) DrainPendingDownlinks(personalLicense string, maxAge time.Duration) (ready []model.PendingDownlink, expired []model.PendingDownlink) {
+	key := strings.TrimSpace(personalLicense)
+	if key == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	q := s.pendingDownlinks[key]
+	if len(q) == 0 {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	delete(s.pendingDownlinks, key)
+	s.mu.Unlock()
+
+	now := time.Now()
+	for _, it := range q {
+		if maxAge > 0 && now.Sub(it.QueuedAt) > maxAge {
+			expired = append(expired, it)
+		} else {
+			ready = append(ready, it)
+		}
+	}
+	return ready, expired
+}
+
+func (s *Store) PendingDownlinkCount(personalLicense string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.pendingDownlinks[strings.TrimSpace(personalLicense)])
+}
+
+func (s *Store) UpdateDownlinkRecordStatus(origID, status, errMsg string) {
+	id := strings.TrimSpace(origID)
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		if s.messages[i].ID == id && s.messages[i].Direction == "downlink" {
+			s.messages[i].Status = status
+			s.messages[i].ErrorMessage = errMsg
+			s.dirVersion++
+			break
+		}
+	}
 }
 
 func (s *Store) TouchHeartbeat(sess *model.LiveSession) {
@@ -1557,6 +1660,9 @@ func (s *Store) SnapshotOverview() map[string]any {
 
 // SendEnvelope marshals and sends a WebSocket envelope frame.
 func SendEnvelope(conn *ws.Conn, env model.WSEnvelope) error {
+	if conn == nil {
+		return fmt.Errorf("websocket connection is nil")
+	}
 	raw, err := json.Marshal(env)
 	if err != nil {
 		return err

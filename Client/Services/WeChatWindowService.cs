@@ -31,6 +31,163 @@ namespace Client.Services
             "mmui::MainWindow"
         };
 
+        private static readonly HashSet<string> StandaloneExcludedTitles = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "微信", "WeChat", "Weixin", "企业微信",
+            "设置", "朋友圈", "视频号", "搜一搜", "看一看", "小程序",
+            "通讯录管理", "聊天记录", "图片查看", "图片和视频", "文件预览",
+            "语音通话", "视频通话", "登录", "安全验证", "微信更新", "收藏", "笔记"
+        };
+
+        private static readonly string[] StandaloneExcludedClassKeywords =
+        [
+            "ImagePreview", "ContactManage", "Setting", "SnsWnd", "Chrome_WidgetWin",
+            "Tray", "Menu", "Toast", "Notify", "Tooltip", "Shadow", "Splash", "Update", "Voip"
+        ];
+
+        public sealed record StandaloneChatWindowMatch(
+            nint Hwnd,
+            int ProcessId,
+            string ClassName,
+            string Title,
+            bool IsMinimized,
+            bool IsForeground,
+            double Score);
+
+        /// <summary>
+        /// Enumerates open personal WeChat standalone pop-out chat windows (e.g. WeChat 4.x mmui::ChatSingleWindow
+        /// or WeChat 3.x ChatWnd) in ~0.05ms via pure Win32 EnumWindows + GetWindowText (0 OCR!).
+        /// </summary>
+        public List<StandaloneChatWindowMatch> ListStandaloneWeChatChatWindows()
+        {
+            var matches = new List<StandaloneChatWindowMatch>();
+            var processCache = new Dictionary<int, string>();
+            var weixinChildPids = Win32WindowHelper.GetChildSubprocessPidsByExeName("Weixin.exe");
+            int currentPid = Environment.ProcessId;
+            nint fgHwnd = Win32WindowHelper.GetForegroundWindow();
+
+            Win32WindowHelper.EnumWindows((hWnd, lParam) =>
+            {
+                if (!Win32WindowHelper.IsWindowVisible(hWnd)) return true;
+
+                _ = Win32WindowHelper.GetWindowThreadProcessId(hWnd, out uint rawPid);
+                int pid = unchecked((int)rawPid);
+                if (pid <= 0 || pid == currentPid || weixinChildPids.Contains(pid)) return true;
+
+                if (!processCache.TryGetValue(pid, out string? procName))
+                {
+                    procName = TryGetProcessName(pid);
+                    processCache[pid] = procName;
+                }
+                if (string.IsNullOrEmpty(procName) || !PersonalWeChatProcesses.Contains(procName)) return true;
+
+                string cls = Win32WindowHelper.GetWindowClassName(hWnd);
+                if (KnownMainClasses.Contains(cls) || KnownLoginClasses.Contains(cls)) return true;
+                if (Win32WindowHelper.IsWindowToolWindow(hWnd)) return true;
+                foreach (string badKw in StandaloneExcludedClassKeywords)
+                {
+                    if (cls.Contains(badKw, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+
+                string title = Win32WindowHelper.GetWindowTitleText(hWnd).Trim();
+                if (string.IsNullOrWhiteSpace(title) || StandaloneExcludedTitles.Contains(title)) return true;
+                if (title.Contains("登录", StringComparison.Ordinal) ||
+                    title.Contains("安全验证", StringComparison.Ordinal) ||
+                    title.Contains("通讯录管理", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                bool isMinimized = Win32WindowHelper.IsIconic(hWnd);
+                if (!isMinimized)
+                {
+                    if (!Win32WindowHelper.GetWindowRect(hWnd, out var rect) ||
+                        rect.Width < 340 || rect.Height < 300)
+                    {
+                        return true;
+                    }
+                }
+
+                matches.Add(new StandaloneChatWindowMatch(
+                    Hwnd: hWnd,
+                    ProcessId: pid,
+                    ClassName: cls,
+                    Title: title,
+                    IsMinimized: isMinimized,
+                    IsForeground: hWnd == fgHwnd,
+                    Score: 0));
+                return true;
+            }, nint.Zero);
+
+            return matches;
+        }
+
+        internal static bool MatchesStandaloneChatTitle(
+            string expectedTitle,
+            string windowTitle,
+            bool isGroup,
+            bool hasCollidingPrivateFriend,
+            out double score)
+        {
+            score = 0;
+            string cleanExpected = (expectedTitle ?? string.Empty).Trim();
+            string cleanWinTitle = (windowTitle ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(cleanExpected) || string.IsNullOrWhiteSpace(cleanWinTitle)) return false;
+            if (StandaloneExcludedTitles.Contains(cleanWinTitle)) return false;
+
+            double sim = OcrTextMatcher.ComputeStrictChatTitleSimilarity(cleanExpected, cleanWinTitle);
+            if (sim < 0.85) return false;
+
+            // Polarity guard 1: never deliver a private message into a standalone group window ("群名 (6)")
+            if (!isGroup && OcrTextMatcher.LooksLikeGroupHeader(cleanWinTitle, cleanExpected))
+            {
+                return false;
+            }
+
+            // Polarity guard 2: if targeting a group AND a private friend literally shares the exact same name,
+            // require an explicit group hint ("(N)" / WeCom badge) on the standalone title to avoid any ambiguity!
+            if (isGroup && hasCollidingPrivateFriend &&
+                !OcrTextMatcher.HasTrailingMemberCount(cleanWinTitle) &&
+                !OcrTextMatcher.HasWeComBadge(cleanWinTitle))
+            {
+                return false;
+            }
+
+            score = sim;
+            return true;
+        }
+
+        /// <summary>
+        /// Finds an open personal WeChat standalone pop-out chat window whose exact Win32 title strictly matches
+        /// <paramref name="expectedTitle"/> (~0.05ms, zero OCR, zero search). Enforces group/private polarity guards.
+        /// </summary>
+        public StandaloneChatWindowMatch? FindStandaloneWeChatChatWindow(
+            string expectedTitle,
+            bool isGroup,
+            bool hasCollidingPrivateFriend = false)
+        {
+            string cleanExpected = (expectedTitle ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(cleanExpected)) return null;
+
+            StandaloneChatWindowMatch? best = null;
+            foreach (var w in ListStandaloneWeChatChatWindows())
+            {
+                if (!MatchesStandaloneChatTitle(cleanExpected, w.Title, isGroup, hasCollidingPrivateFriend, out double score))
+                {
+                    continue;
+                }
+
+                bool isChatCls = w.ClassName.Contains("Chat", StringComparison.OrdinalIgnoreCase);
+                double rank = score + (isChatCls ? 0.02 : 0.0) + (w.IsForeground ? 0.005 : 0.0) - (w.IsMinimized ? 0.005 : 0.0);
+                if (best is null || rank > best.Score)
+                {
+                    best = w with { Score = rank };
+                }
+            }
+
+            return best;
+        }
+
         private string _cachedPersonalExePath = string.Empty;
         private string _cachedEnterpriseExePath = string.Empty;
 

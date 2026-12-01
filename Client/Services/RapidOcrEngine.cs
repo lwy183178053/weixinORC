@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Client.Models;
+using Microsoft.ML.OnnxRuntime;
 using RapidOcrNet;
 using SkiaSharp;
 using Windows.Graphics.Imaging;
@@ -10,9 +11,13 @@ namespace Client.Services
 {
     public sealed class RapidOcrEngine : IOcrEngine, IDisposable
     {
+        private static readonly int OptimalIntraOpThreads = Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
+        private static readonly int OptimalRecParallelism = Math.Clamp(Environment.ProcessorCount / 6, 2, 3);
+
         private readonly object _initLock = new();
         private readonly object _inferLock = new();
         private RapidOcr? _ocr;
+        private SessionOptions? _sessionOptions;
         private readonly string _detPath;
         private readonly string _clsPath;
         private readonly string _recPath;
@@ -76,9 +81,19 @@ namespace Client.Services
                     throw new FileNotFoundException(AvailabilityNote);
                 }
 
-                AppServices.Logs.Info("OCR", "正在初始化本地识别组件...");
+                AppServices.Logs.Info("OCR", $"正在初始化本地识别组件（ONNX IntraOp={OptimalIntraOpThreads}, Rec并发={OptimalRecParallelism}）...");
+                var sessionOpts = new SessionOptions
+                {
+                    IntraOpNumThreads = OptimalIntraOpThreads,
+                    InterOpNumThreads = 1,
+                    ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                    EnableMemoryPattern = true,
+                    EnableCpuMemArena = true
+                };
                 var engine = new RapidOcr();
-                engine.InitModels(_detPath, _clsPath, _recPath, _keysPath);
+                engine.InitModels(_detPath, _clsPath, _recPath, _keysPath, sessionOpts);
+                _sessionOptions = sessionOpts;
                 _ocr = engine;
                 AppServices.Logs.Success("OCR", "本地识别组件初始化完成。");
                 return _ocr;
@@ -212,12 +227,16 @@ namespace Client.Services
 
                 // Desktop UI screenshots are upright; UnClipRatio = 1.45f keeps short 2-char CJK words (e.g.「文羽」)
                 // at their true horizontal aspect ratio so PP-OCRv5 rec never collapses them into a single character.
+                // Tight ImgResize avoids needlessly upscaling tiny 350x180 Send-button crops to 1440px in DBNet,
+                // while RecMaxDegreeOfParallelism parallelizes multi-line recognition across cores!
+                int maxInputDim = Math.Max(inputBitmap.Width, inputBitmap.Height);
                 var options = tightSingleLineMode
                     ? RapidOcrOptions.Default with
                     {
                         DoAngle = false,
                         Padding = 32,
-                        ImgResize = Math.Max(960, Math.Min(1920, Math.Max(inputBitmap.Width, inputBitmap.Height) + 64)),
+                        ImgResize = Math.Clamp(maxInputDim + 64, 960, 1600),
+                        RecMaxDegreeOfParallelism = OptimalRecParallelism,
                         BoxScoreThresh = 0.40f,
                         BoxThresh = 0.25f,
                         UnClipRatio = 1.45f,
@@ -227,7 +246,8 @@ namespace Client.Services
                     {
                         DoAngle = false,
                         Padding = 28,
-                        ImgResize = Math.Max(1440, Math.Min(1920, Math.Max(inputBitmap.Width, inputBitmap.Height) + 64)),
+                        ImgResize = Math.Clamp(maxInputDim + 64, 960, 1600),
+                        RecMaxDegreeOfParallelism = OptimalRecParallelism,
                         BoxScoreThresh = 0.45f,
                         BoxThresh = 0.28f,
                         UnClipRatio = 1.45f,
@@ -358,6 +378,8 @@ namespace Client.Services
         {
             _ocr?.Dispose();
             _ocr = null;
+            _sessionOptions?.Dispose();
+            _sessionOptions = null;
         }
     }
 }

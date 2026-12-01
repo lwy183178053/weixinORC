@@ -616,46 +616,7 @@ namespace Client.Services
                         Win32WindowHelper.LeftClickAt(next.RowSelectScreenX, next.RowSelectScreenY, hwnd, $"点选「{requesterName}」({next.ButtonLabel}) 进入验证详情");
                         await Task.Delay(360, ct);
 
-                        // UIA-First (~5ms, 0 OCR): find「前往验证/添加到通讯录/通过验证/接受」directly in right detail pane
-                        var detailPaneRect = new Win32WindowHelper.RECT
-                        {
-                            Left = rawRect.Left + (int)Math.Round(rawRect.Width * 0.35),
-                            Top = rawRect.Top + (int)Math.Round(rawRect.Height * 0.10),
-                            Right = rawRect.Left + (int)Math.Round(rawRect.Width * 0.99),
-                            Bottom = rawRect.Top + (int)Math.Round(rawRect.Height * 0.90)
-                        };
-                        bool clickedViaUia = false;
-                        if (UiAutomationHelper.TryFindButtonByLabels(hwnd, detailPaneRect, MiddlePaneActionButtons, out string uiaBtnLabel, out var uiaBtnRect))
-                        {
-                            int vx = uiaBtnRect.Left + uiaBtnRect.Width / 2;
-                            int vy = uiaBtnRect.Top + uiaBtnRect.Height / 2;
-                            AppServices.Logs.Info("FRIEND", $"UIA 免 OCR 命中右侧详情页按钮「{uiaBtnLabel}」({vx},{vy})");
-                            Win32WindowHelper.LeftClickAt(vx, vy, hwnd, $"UIA点击详情页「{uiaBtnLabel}」");
-                            await Task.Delay(520, ct);
-                            verifyPopup = await WaitForVerifyPopupAsync(hwnd, pid, rawRect, timeoutMs: 1800, allowProactiveAdd: cfg.AutoAcceptIncludeExpired, ct);
-                            popupOpened = verifyPopup is not null;
-                            clickedViaUia = true;
-
-                            if (!popupOpened)
-                            {
-                                if (UiAutomationHelper.TryFindButtonByLabels(hwnd, detailPaneRect, ["发消息"], out _, out _))
-                                {
-                                    acceptedDirectlyWithoutPopup = true;
-                                }
-                                else
-                                {
-                                    var afterMidUia = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "核验详情页是否已直接通过", ct);
-                                    if (afterMidUia is not null && afterMidUia.Value.Ocr.Lines.Any(l => l.Text.Contains("发消息", StringComparison.Ordinal)))
-                                    {
-                                        acceptedDirectlyWithoutPopup = true;
-                                    }
-                                }
-                            }
-                        }
-
-                        var midSnap = clickedViaUia
-                            ? null
-                            : await CaptureCropAndOcrAsync(hwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "识别右侧详情页验证按钮", ct);
+                        var midSnap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.35, 0.10, 0.64, 0.80, "识别右侧详情页验证按钮", ct);
                         if (midSnap is not null)
                         {
                             if (await TryDismissExpiredRequestDialogInOcrAsync(hwnd, midSnap.Value.CropRect, midSnap.Value.Ocr, ct))
@@ -1601,58 +1562,39 @@ namespace Client.Services
                 return (false, "按 ESC 中止确认", touchedClipboard);
             }
 
-            // Locate green「确定」/「发送」button in lower band of popup (UIA-first, anchored-OCR fallback)
-            int okX = 0, okY = 0;
-            string okLabel = "确定";
-            var lowerPopupRect = new Win32WindowHelper.RECT
-            {
-                Left = popupRect.Left,
-                Top = popupRect.Top + (int)Math.Round(popupRect.Height * 0.62),
-                Right = popupRect.Right,
-                Bottom = popupRect.Bottom
-            };
-            if (UiAutomationHelper.TryFindButtonByLabels(clickTargetHwnd, lowerPopupRect, ["确定", "发送"], out string uiaOkLabel, out var uiaOkRect))
-            {
-                okX = uiaOkRect.Left + uiaOkRect.Width / 2;
-                okY = uiaOkRect.Top + uiaOkRect.Height / 2;
-                okLabel = uiaOkLabel;
-                AppServices.Logs.Info("FRIEND", $"好友验证弹窗 UIA 免 OCR 命中「{okLabel}」({okX},{okY})");
-            }
-            else
-            {
-                var cancelBtn = popupOcr.Lines
-                    .Where(l => CompactText(l.Text).Equals("取消", StringComparison.Ordinal) && l.Bounds.Y >= popupOcr.ImageHeight * 0.65)
+            // Locate green「确定」/「发送」button in lower band of popup
+            var cancelBtn = popupOcr.Lines
+                .Where(l => CompactText(l.Text).Equals("取消", StringComparison.Ordinal) && l.Bounds.Y >= popupOcr.ImageHeight * 0.65)
+                .OrderByDescending(l => l.Bounds.Y)
+                .FirstOrDefault();
+
+            var confirmCandidates = popupOcr.Lines
+                .Where(l =>
+                {
+                    string t = CompactText(l.Text);
+                    return (t.Equals("确定", StringComparison.Ordinal) || t.Equals("发送", StringComparison.Ordinal)) &&
+                           l.Bounds.Y >= popupOcr.ImageHeight * 0.65;
+                })
+                .ToList();
+
+            OcrLineResult? confirmBtn = cancelBtn is not null
+                ? confirmCandidates
+                    .OrderBy(l => Math.Abs((l.Bounds.Y + l.Bounds.Height * 0.5) - (cancelBtn.Bounds.Y + cancelBtn.Bounds.Height * 0.5)))
+                    .ThenBy(l => l.Bounds.X)
+                    .FirstOrDefault()
+                : confirmCandidates
                     .OrderByDescending(l => l.Bounds.Y)
                     .FirstOrDefault();
 
-                var confirmCandidates = popupOcr.Lines
-                    .Where(l =>
-                    {
-                        string t = CompactText(l.Text);
-                        return (t.Equals("确定", StringComparison.Ordinal) || t.Equals("发送", StringComparison.Ordinal)) &&
-                               l.Bounds.Y >= popupOcr.ImageHeight * 0.65;
-                    })
-                    .ToList();
-
-                OcrLineResult? confirmBtn = cancelBtn is not null
-                    ? confirmCandidates
-                        .OrderBy(l => Math.Abs((l.Bounds.Y + l.Bounds.Height * 0.5) - (cancelBtn.Bounds.Y + cancelBtn.Bounds.Height * 0.5)))
-                        .ThenBy(l => l.Bounds.X)
-                        .FirstOrDefault()
-                    : confirmCandidates
-                        .OrderByDescending(l => l.Bounds.Y)
-                        .FirstOrDefault();
-
-                if (confirmBtn is null)
-                {
-                    string seenPopup = string.Join(" | ", popupOcr.Lines.Take(12).Select(l => l.Text.Trim()));
-                    AppServices.Logs.Warn("FRIEND", $"未在验证弹窗底部识别到「确定/发送」，OCR内容：{seenPopup}");
-                    return (false, "未在「通过朋友验证」弹窗底部识别到「确定」按钮", touchedClipboard);
-                }
-
-                (okX, okY) = ImageCenterToScreen(popupRect, popupOcr, confirmBtn.Bounds);
-                okLabel = CompactText(confirmBtn.Text);
+            if (confirmBtn is null)
+            {
+                string seenPopup = string.Join(" | ", popupOcr.Lines.Take(12).Select(l => l.Text.Trim()));
+                AppServices.Logs.Warn("FRIEND", $"未在验证弹窗底部识别到「确定/发送」，OCR内容：{seenPopup}");
+                return (false, "未在「通过朋友验证」弹窗底部识别到「确定」按钮", touchedClipboard);
             }
+
+            var (okX, okY) = ImageCenterToScreen(popupRect, popupOcr, confirmBtn.Bounds);
+            string okLabel = CompactText(confirmBtn.Text);
 
             Win32WindowHelper.LeftClickAt(okX, okY, clickTargetHwnd, $"点击「通过朋友验证 -> {okLabel}」", skipReactivate: true);
             await Task.Delay(520, ct);

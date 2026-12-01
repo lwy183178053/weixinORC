@@ -90,6 +90,14 @@ type PlanResult struct {
 	Warnings     []string `json:"warnings,omitempty"`
 }
 
+type burstBatch struct {
+	key       string
+	sess      *model.LiveSession
+	msgs      []model.MessageRecord
+	startedAt time.Time
+	timer     *time.Timer
+}
+
 // Service runs the backend multimodal AI Agent (migrated out of the WinUI client).
 type Service struct {
 	store        *store.Store
@@ -99,6 +107,7 @@ type Service struct {
 	mu           sync.Mutex
 	lastReplyAt  map[string]time.Time
 	pendingMedia map[string]chan struct{}
+	burstPending map[string]*burstBatch
 }
 
 func NewService(st *store.Store, saveMedia MediaSaver, sendDown DownlinkSender) *Service {
@@ -109,6 +118,7 @@ func NewService(st *store.Store, saveMedia MediaSaver, sendDown DownlinkSender) 
 		httpClient:   &http.Client{Timeout: 160 * time.Second},
 		lastReplyAt:  make(map[string]time.Time),
 		pendingMedia: make(map[string]chan struct{}),
+		burstPending: make(map[string]*burstBatch),
 	}
 }
 
@@ -293,19 +303,66 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 		}
 	}
 
-	// Per-conversation cooldown check
-	if cfg.CooldownSeconds > 0 {
-		cdKey := strings.ToLower(fmt.Sprintf("%s|%s|%s|%s", sess.Platform, sess.PersonalLicense, msg.ExternalID, msg.SenderExternalID))
-		s.mu.Lock()
-		now := time.Now()
-		if len(s.lastReplyAt) > 512 {
-			for k, t := range s.lastReplyAt {
-				if now.Sub(t) > time.Hour {
-					delete(s.lastReplyAt, k)
-				}
+	// Per-conversation burst debounce & cooldown check:
+	// When BurstMergeMs > 0, rapid consecutive messages from the same sender (e.g. "在吗" + "明天几点" + "带什么")
+	// are aggregated within the debounce window (capped at max 4.5s) into ONE coherent Agent turn, and cooldown
+	// is applied once on the merged burst instead of dropping fragments #2 and #3!
+	burstKey := strings.ToLower(fmt.Sprintf("%s|%s|%s|%s", sess.Platform, sess.PersonalLicense, msg.ExternalID, msg.SenderExternalID))
+	s.enqueueBurstOrRun(sess, msg, cfg, burstKey, recordSkip)
+}
+
+func (s *Service) enqueueBurstOrRun(
+	sess *model.LiveSession,
+	msg model.MessageRecord,
+	cfg model.AgentConfig,
+	burstKey string,
+	recordSkip func(sourceMode, detail string),
+) {
+	now := time.Now()
+	s.mu.Lock()
+	if len(s.lastReplyAt) > 512 {
+		for k, t := range s.lastReplyAt {
+			if now.Sub(t) > time.Hour {
+				delete(s.lastReplyAt, k)
 			}
 		}
-		if prev, ok := s.lastReplyAt[cdKey]; ok && now.Sub(prev) < time.Duration(cfg.CooldownSeconds)*time.Second {
+	}
+
+	// If a burst batch is already collecting for this sender in this conversation, append & reset debounce timer!
+	if existing, ok := s.burstPending[burstKey]; ok && existing != nil {
+		existing.sess = sess
+		existing.msgs = append(existing.msgs, msg)
+		if existing.timer != nil {
+			existing.timer.Stop()
+		}
+		mergeDur := time.Duration(cfg.BurstMergeMs) * time.Millisecond
+		maxCap := 4500 * time.Millisecond
+		if mergeDur+2500*time.Millisecond > maxCap {
+			maxCap = mergeDur + 2500*time.Millisecond
+		}
+		remain := maxCap - now.Sub(existing.startedAt)
+		if remain <= 0 || mergeDur <= 0 {
+			delete(s.burstPending, burstKey)
+			s.lastReplyAt[burstKey] = now
+			msgsCopy := append([]model.MessageRecord(nil), existing.msgs...)
+			s.mu.Unlock()
+			go s.runAutoReplyFlowBatch(sess, msgsCopy)
+			return
+		}
+		wait := mergeDur
+		if remain < wait {
+			wait = remain
+		}
+		existing.timer = time.AfterFunc(wait, func() {
+			s.flushBurstBatch(burstKey, existing)
+		})
+		s.mu.Unlock()
+		return
+	}
+
+	// No active burst batch: enforce cooldown first
+	if cfg.CooldownSeconds > 0 {
+		if prev, ok := s.lastReplyAt[burstKey]; ok && now.Sub(prev) < time.Duration(cfg.CooldownSeconds)*time.Second {
 			remain := cfg.CooldownSeconds - int(now.Sub(prev).Seconds())
 			if remain < 1 {
 				remain = 1
@@ -314,16 +371,112 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 			recordSkip("冷却跳过", fmt.Sprintf("同一对话冷却中（间隔 %d 秒，剩余约 %d 秒）", cfg.CooldownSeconds, remain))
 			return
 		}
-		s.lastReplyAt[cdKey] = now
-		s.mu.Unlock()
 	}
 
-	go s.runAutoReplyFlow(sess, msg)
+	// Burst merge disabled: fire immediately
+	if cfg.BurstMergeMs <= 0 {
+		s.lastReplyAt[burstKey] = now
+		s.mu.Unlock()
+		go s.runAutoReplyFlowBatch(sess, []model.MessageRecord{msg})
+		return
+	}
+
+	batch := &burstBatch{
+		key:       burstKey,
+		sess:      sess,
+		msgs:      []model.MessageRecord{msg},
+		startedAt: now,
+	}
+	s.burstPending[burstKey] = batch
+	batch.timer = time.AfterFunc(time.Duration(cfg.BurstMergeMs)*time.Millisecond, func() {
+		s.flushBurstBatch(burstKey, batch)
+	})
+	s.mu.Unlock()
 }
 
-func (s *Service) runAutoReplyFlow(sess *model.LiveSession, msg model.MessageRecord) {
+func (s *Service) flushBurstBatch(burstKey string, expected *burstBatch) {
+	s.mu.Lock()
+	cur, ok := s.burstPending[burstKey]
+	if !ok || cur != expected {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.burstPending, burstKey)
+	msgs := append([]model.MessageRecord(nil), cur.msgs...)
+	sess := cur.sess
+	if len(msgs) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.lastReplyAt[burstKey] = time.Now()
+	s.mu.Unlock()
+
+	s.runAutoReplyFlowBatch(sess, msgs)
+}
+
+// NotifyMessageRecalled strips a recalled message from any pending burst-merge queue in this conversation
+// so the Agent will never answer a message the customer already revoked before the debounce timer elapsed.
+func (s *Service) NotifyMessageRecalled(platform, personalLicense, externalID, recalledID string) {
+	prefix := strings.ToLower(fmt.Sprintf("%s|%s|%s|", platform, personalLicense, externalID))
+	rid := strings.TrimSpace(recalledID)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for k, batch := range s.burstPending {
+		if !strings.HasPrefix(k, prefix) || batch == nil || len(batch.msgs) == 0 {
+			continue
+		}
+		kept := make([]model.MessageRecord, 0, len(batch.msgs))
+		removed := 0
+		for i, m := range batch.msgs {
+			isMatch := false
+			if rid != "" {
+				isMatch = m.ID == rid || strings.HasSuffix(m.ID, ":"+rid)
+			} else if i == len(batch.msgs)-1 {
+				isMatch = true
+			}
+			if isMatch {
+				removed++
+				continue
+			}
+			kept = append(kept, m)
+		}
+		if removed == 0 {
+			continue
+		}
+		if len(kept) == 0 {
+			if batch.timer != nil {
+				batch.timer.Stop()
+			}
+			delete(s.burstPending, k)
+			s.store.AddEvent("INFO", "AGENT", platform,
+				fmt.Sprintf("待合并消息已被对方撤回，已取消自动回复（%s）", externalID), rid)
+		} else {
+			batch.msgs = kept
+		}
+	}
+}
+
+func (s *Service) runAutoReplyFlowBatch(sess *model.LiveSession, msgs []model.MessageRecord) {
+	if sess == nil || len(msgs) == 0 {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
+
+	// Filter out any message already marked recalled in store before running
+	active := make([]model.MessageRecord, 0, len(msgs))
+	for _, m := range msgs {
+		if latest, ok := s.store.FindMessageByID(m.ID); ok && latest.Recalled {
+			continue
+		}
+		active = append(active, m)
+	}
+	if len(active) == 0 {
+		return
+	}
+	msg := active[len(active)-1]
 
 	cfg := s.store.GetAgentConfig()
 	groupName := ""
@@ -331,14 +484,21 @@ func (s *Service) runAutoReplyFlow(sess *model.LiveSession, msg model.MessageRec
 		groupName = s.store.GetGroupName(sess.Platform, sess.ThirdAccountID, msg.ExternalID)
 	}
 
-	// Wait briefly (up to 7s) for any in-flight STT / VLM jobs on recent messages in this conversation
+	// Wait briefly (up to 7s) for any in-flight STT / VLM jobs on all burst messages + recent messages in this conversation
 	// (crucial when a user sends a voice/image in a group and immediately follows up with @bot!).
 	initialHist := s.store.ListConversationMessages(sess.Platform, sess.PersonalLicense, msg.ExternalID, 30)
-	waitIDs := make([]string, 0, 6)
-	waitIDs = append(waitIDs, msg.ID)
-	for i := len(initialHist) - 1; i >= 0 && len(waitIDs) < 6; i-- {
+	waitIDs := make([]string, 0, 8)
+	waitSeen := make(map[string]bool)
+	for _, am := range active {
+		if am.ID != "" && !waitSeen[am.ID] {
+			waitSeen[am.ID] = true
+			waitIDs = append(waitIDs, am.ID)
+		}
+	}
+	for i := len(initialHist) - 1; i >= 0 && len(waitIDs) < 8; i-- {
 		hm := initialHist[i]
-		if hm.ID != msg.ID && (hm.ContentType == "audio" || hm.ContentType == "image") {
+		if !hm.Recalled && !waitSeen[hm.ID] && (hm.ContentType == "audio" || hm.ContentType == "image") {
+			waitSeen[hm.ID] = true
 			waitIDs = append(waitIDs, hm.ID)
 		}
 	}
@@ -346,89 +506,144 @@ func (s *Service) runAutoReplyFlow(sess *model.LiveSession, msg model.MessageRec
 
 	// Re-fetch fresh full 30-message history AFTER any pending STT/VLM transcripts have been persisted!
 	history := s.store.ListConversationMessages(sess.Platform, sess.PersonalLicense, msg.ExternalID, 30)
-
-	// Hydrate latest transcript onto current trigger msg if eager background indexing finished
-	for i := len(history) - 1; i >= 0; i-- {
-		if history[i].ID == msg.ID && strings.TrimSpace(history[i].Transcript) != "" {
-			msg.Transcript = history[i].Transcript
-			break
-		}
+	histByID := make(map[string]model.MessageRecord, len(history))
+	for _, hm := range history {
+		histByID[hm.ID] = hm
 	}
 
-	ct := strings.ToLower(strings.TrimSpace(msg.ContentType))
-	triggerText := stripLeadingMention(msg.Content)
-	triggerMediaURL := ""
-	triggerTranscript := strings.TrimSpace(msg.Transcript)
-	triggerQuoted := extractQuotedMessage(msg)
-
-	// If this is a quoted reply (<refermsg>) with structured quoted_message metadata:
-	// - Strip the redundant trailing "\n「引用 ...」" display line from triggerText so the model sees the clean reply + structured quote block
-	// - Reuse or run STT on a quoted historical voice message!
-	if triggerQuoted != nil {
-		if idx := strings.Index(triggerText, "\n「引用 "); idx >= 0 {
-			triggerText = strings.TrimSpace(triggerText[:idx])
-		}
-		if triggerQuoted.ContentType == "audio" && strings.TrimSpace(triggerQuoted.MediaURL) != "" {
-			// Check if already transcribed in conversation history
-			if triggerQuoted.Transcript == "" {
-				for i := len(history) - 1; i >= 0; i-- {
-					hm := history[i]
-					if strings.EqualFold(hm.ContentType, "audio") &&
-						strings.TrimSpace(hm.Transcript) != "" &&
-						(strings.TrimSpace(hm.Content) == triggerQuoted.MediaURL ||
-							(triggerQuoted.ServerID != "" && strings.Contains(hm.ID, triggerQuoted.ServerID))) {
-						triggerQuoted.Transcript = strings.TrimSpace(hm.Transcript)
-						break
-					}
-				}
+	// Hydrate latest transcripts & re-check recall flag on all burst messages
+	hydrated := make([]model.MessageRecord, 0, len(active))
+	for _, am := range active {
+		if hm, ok := histByID[am.ID]; ok {
+			if hm.Recalled {
+				continue
 			}
-			if triggerQuoted.Transcript == "" && cfg.SttEnabled {
-				if txt, engine, err := s.TranscribeAudio(ctx, cfg, triggerQuoted.MediaURL); err == nil && txt != "" {
-					triggerQuoted.Transcript = txt
+			if strings.TrimSpace(hm.Transcript) != "" {
+				am.Transcript = hm.Transcript
+			}
+		}
+		hydrated = append(hydrated, am)
+	}
+	if len(hydrated) == 0 {
+		return
+	}
+	msg = hydrated[len(hydrated)-1]
+
+	var (
+		textParts         []string
+		triggerMediaURL   string
+		triggerTranscript string
+		triggerQuoted     *QuotedMessageInfo
+		hasImageInBurst   bool
+		hasAudioInBurst   bool
+		hasTextInBurst    bool
+	)
+
+	for _, bm := range hydrated {
+		bct := strings.ToLower(strings.TrimSpace(bm.ContentType))
+		if q := extractQuotedMessage(bm); q != nil {
+			triggerQuoted = q
+		}
+		switch bct {
+		case "audio":
+			hasAudioInBurst = true
+			mediaURL := strings.TrimSpace(bm.Content)
+			tr := strings.TrimSpace(bm.Transcript)
+			if tr == "" && cfg.SttEnabled && mediaURL != "" {
+				if txt, engine, err := s.TranscribeAudio(ctx, cfg, mediaURL); err == nil && txt != "" {
+					tr = txt
+					s.store.UpdateMessageTranscript(bm.ID, txt)
 					s.store.AddEvent("OK", "AGENT_STT", sess.Platform,
-						fmt.Sprintf("引用语音转文字（%s）：%s", engine, truncateRunes(txt, 48)), msg.ID)
+						fmt.Sprintf("语音转文字（%s）：%s", engine, truncateRunes(txt, 48)), bm.ID)
+					history = s.store.ListConversationMessages(sess.Platform, sess.PersonalLicense, msg.ExternalID, 30)
 				}
+			}
+			if tr != "" {
+				if hit := findBlockedKeyword(tr, cfg.BlockedKeywords); hit != "" {
+					s.store.AddAgentLog(model.AgentExecutionRecord{
+						ID:              "ag_" + store.RandomHex(4),
+						Time:            time.Now().Format("15:04:05"),
+						Platform:        sess.Platform,
+						PersonalLicense: sess.PersonalLicense,
+						TargetType:      msg.TargetType,
+						ExternalID:      msg.ExternalID,
+						ContactName:     store.FirstNonEmpty(msg.ContactName, groupName, msg.ExternalID),
+						TriggerMessage:  "[语音] " + tr,
+						SourceMode:      "敏感词拦截",
+						MediaSummary:    "-",
+						Status:          "skipped",
+						Detail:          fmt.Sprintf("语音转文字命中黑名单关键词「%s」，已转人工处理", hit),
+					})
+					return
+				}
+				textParts = append(textParts, tr)
+				triggerTranscript = tr
+			} else if len(hydrated) == 1 {
+				textParts = append(textParts, "（对方发来一条语音消息，但未能转出清晰文字，请礼貌说明暂未听清语音内容并请对方用文字简述或重发）")
+			}
+			triggerMediaURL = mediaURL
+		case "image":
+			hasImageInBurst = true
+			triggerMediaURL = strings.TrimSpace(bm.Content)
+			if strings.TrimSpace(bm.Transcript) != "" {
+				triggerTranscript = strings.TrimSpace(bm.Transcript)
+			}
+		default:
+			hasTextInBurst = true
+			cleaned := stripLeadingMention(bm.Content)
+			if extractQuotedMessage(bm) != nil {
+				if idx := strings.Index(cleaned, "\n「引用 "); idx >= 0 {
+					cleaned = strings.TrimSpace(cleaned[:idx])
+				}
+			}
+			if cleaned != "" {
+				textParts = append(textParts, cleaned)
 			}
 		}
 	}
 
-	if ct == "audio" {
-		triggerMediaURL = strings.TrimSpace(msg.Content)
-		if triggerTranscript == "" && cfg.SttEnabled {
-			if txt, engine, err := s.TranscribeAudio(ctx, cfg, triggerMediaURL); err == nil && txt != "" {
-				triggerTranscript = txt
-				s.store.UpdateMessageTranscript(msg.ID, txt)
+	// If this burst includes a quoted reply (<refermsg>) pointing to an older voice message, hydrate/run STT
+	if triggerQuoted != nil && triggerQuoted.ContentType == "audio" && strings.TrimSpace(triggerQuoted.MediaURL) != "" {
+		if triggerQuoted.Transcript == "" {
+			for i := len(history) - 1; i >= 0; i-- {
+				hm := history[i]
+				if !hm.Recalled && strings.EqualFold(hm.ContentType, "audio") &&
+					strings.TrimSpace(hm.Transcript) != "" &&
+					(strings.TrimSpace(hm.Content) == triggerQuoted.MediaURL ||
+						(triggerQuoted.ServerID != "" && strings.Contains(hm.ID, triggerQuoted.ServerID))) {
+					triggerQuoted.Transcript = strings.TrimSpace(hm.Transcript)
+					break
+				}
+			}
+		}
+		if triggerQuoted.Transcript == "" && cfg.SttEnabled {
+			if txt, engine, err := s.TranscribeAudio(ctx, cfg, triggerQuoted.MediaURL); err == nil && txt != "" {
+				triggerQuoted.Transcript = txt
 				s.store.AddEvent("OK", "AGENT_STT", sess.Platform,
-					fmt.Sprintf("语音转文字（%s）：%s", engine, truncateRunes(txt, 48)), msg.ID)
-				// Refresh history so transcript appears consistently
-				history = s.store.ListConversationMessages(sess.Platform, sess.PersonalLicense, msg.ExternalID, 30)
+					fmt.Sprintf("引用语音转文字（%s）：%s", engine, truncateRunes(txt, 48)), msg.ID)
 			}
 		}
-		if triggerTranscript != "" {
-			if hit := findBlockedKeyword(triggerTranscript, cfg.BlockedKeywords); hit != "" {
-				s.store.AddAgentLog(model.AgentExecutionRecord{
-					ID:              "ag_" + store.RandomHex(4),
-					Time:            time.Now().Format("15:04:05"),
-					Platform:        sess.Platform,
-					PersonalLicense: sess.PersonalLicense,
-					TargetType:      msg.TargetType,
-					ExternalID:      msg.ExternalID,
-					ContactName:     store.FirstNonEmpty(msg.ContactName, groupName, msg.ExternalID),
-					TriggerMessage:  "[语音] " + triggerTranscript,
-					SourceMode:      "敏感词拦截",
-					MediaSummary:    "-",
-					Status:          "skipped",
-					Detail:          fmt.Sprintf("语音转文字命中黑名单关键词「%s」，已转人工处理", hit),
-				})
-				return
-			}
-			triggerText = triggerTranscript
-		} else {
-			triggerText = "（对方发来一条语音消息，但未能转出清晰文字，请礼貌说明暂未听清语音内容并请对方用文字简述或重发）"
-		}
-	} else if ct == "image" {
-		triggerMediaURL = strings.TrimSpace(msg.Content)
+	}
+
+	triggerText := strings.Join(textParts, "\n")
+	ct := strings.ToLower(strings.TrimSpace(msg.ContentType))
+	if hasImageInBurst && strings.TrimSpace(triggerText) == "" {
+		ct = "image"
 		triggerText = "请查看对方发来的这张图片并直接给出自然、有用的中文回复。"
+	} else if len(hydrated) > 1 && (hasTextInBurst || hasAudioInBurst) {
+		ct = "text"
+	}
+
+	if len(hydrated) > 1 {
+		s.store.AddEvent("INFO", "AGENT_MERGE", sess.Platform,
+			fmt.Sprintf("已合并 %d 条连续消息一并回复（%s）：%s",
+				len(hydrated), store.FirstNonEmpty(msg.ContactName, groupName, msg.ExternalID), truncateRunes(triggerText, 48)),
+			msg.ID)
+	}
+
+	mergedSummary := formatMessageSummary(msg)
+	if len(hydrated) > 1 {
+		mergedSummary = fmt.Sprintf("[合并%d条] %s", len(hydrated), truncateRunes(triggerText, 120))
 	}
 
 	senderDisplay := store.FirstNonEmpty(msg.ContactName, msg.SenderExternalID, "客户")
@@ -464,7 +679,7 @@ func (s *Service) runAutoReplyFlow(sess *model.LiveSession, msg model.MessageRec
 		TargetType:      msg.TargetType,
 		ExternalID:      msg.ExternalID,
 		ContactName:     store.FirstNonEmpty(msg.ContactName, groupName, msg.ExternalID),
-		TriggerMessage:  formatMessageSummary(msg),
+		TriggerMessage:  mergedSummary,
 		ReplyText:       plan.ReplyText,
 		ImageURL:        plan.ImageURL,
 		AudioURL:        plan.AudioURL,
@@ -631,7 +846,7 @@ func collectRecentRelevantImages(req PlanRequest) []model.MessageRecord {
 	scanned := 0
 	for i := len(req.History) - 1; i >= 0 && len(picked) < 3 && scanned < 8; i-- {
 		m := req.History[i]
-		if m.ID == req.TriggerMessageID {
+		if m.ID == req.TriggerMessageID || m.Recalled {
 			continue
 		}
 		if isBotMessage(m) {
@@ -959,6 +1174,9 @@ func (s *Service) RunPlan(ctx context.Context, req PlanRequest) PlanResult {
 }
 
 func formatMessageForContext(m model.MessageRecord) string {
+	if m.Recalled {
+		return "[对方已撤回该消息]"
+	}
 	ct := strings.ToLower(strings.TrimSpace(m.ContentType))
 	tr := strings.TrimSpace(m.Transcript)
 	switch ct {

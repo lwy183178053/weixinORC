@@ -983,6 +983,10 @@ namespace Client.Services.WeChat4Db
                                 text = eventText;
                                 isSystemEvent = true;
                                 joinedMembers = joined;
+                                if (kind == "recall" && string.IsNullOrWhiteSpace(refSvrId))
+                                {
+                                    refSvrId = TryExtractRevokedServerId(body, serverId);
+                                }
                             }
                             else if (skipSystem)
                             {
@@ -1904,6 +1908,32 @@ namespace Client.Services.WeChat4Db
             }
 
             return (string.Empty, string.Empty, []);
+        }
+
+        /// <summary>
+        /// Extracts the revoked message's server ID from WeChat 4.x <c>10002</c> recall XML
+        /// (<c>&lt;revokemsg&gt;&lt;newmsgid&gt;...&lt;/newmsgid&gt;</c> or <c>&lt;msgid&gt;</c>),
+        /// falling back to the row's own <paramref name="fallbackServerId"/> when WeChat overwrites
+        /// the original message row in-place.
+        /// </summary>
+        internal static string TryExtractRevokedServerId(string rawBody, string fallbackServerId = "")
+        {
+            if (!string.IsNullOrWhiteSpace(rawBody))
+            {
+                var root = ParseXmlSafe(rawBody);
+                if (root is not null)
+                {
+                    var revokeNode = FindXmlElement(root, "revokemsg") ?? root;
+                    string newMsgId = XmlText(revokeNode, "newmsgid").Trim();
+                    if (!string.IsNullOrWhiteSpace(newMsgId) && newMsgId != "0") return newMsgId;
+
+                    string msgId = XmlText(revokeNode, "msgid").Trim();
+                    if (!string.IsNullOrWhiteSpace(msgId) && msgId != "0") return msgId;
+                }
+            }
+
+            string fb = (fallbackServerId ?? string.Empty).Trim();
+            return !string.IsNullOrWhiteSpace(fb) && fb != "0" ? fb : string.Empty;
         }
 
         /// <summary>

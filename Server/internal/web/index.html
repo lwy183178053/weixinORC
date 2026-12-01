@@ -702,7 +702,7 @@
                   <label class="check"><input type="checkbox" id="ag-voice-also-text" /> 语音附带文字</label>
                 </div>
               </div>
-              <div class="grid-4" style="grid-template-columns:1.2fr 1.2fr 0.7fr 0.7fr;">
+              <div class="grid-4" style="grid-template-columns:1.1fr 1.2fr 0.7fr 0.85fr 0.7fr;">
                 <div class="field"><label>回复模式</label>
                   <select class="select" id="ag-reply-mode">
                     <option value="auto">智能多模态</option>
@@ -712,6 +712,7 @@
                 </div>
                 <div class="field"><label>群触发别名（逗号分隔）</label><input class="input" id="ag-extra-names" placeholder="智美,小美,助手" /></div>
                 <div class="field"><label>冷却(秒)</label><input class="input" type="number" id="ag-cooldown" min="0" max="600" /></div>
+                <div class="field"><label>连发合并(ms)</label><input class="input" type="number" id="ag-burst-merge" min="0" max="8000" step="100" title="同一客户短时间连续发多条消息时合并为一次回复；0 关闭" /></div>
                 <div class="field"><label>字数上限</label><input class="input" type="number" id="ag-max-chars" min="40" max="2000" /></div>
               </div>
             </div>
@@ -1484,7 +1485,19 @@ function renderMessageContent(m) {
     const qIdx = bodyTxt.indexOf('\n「引用 ');
     if (qIdx >= 0) bodyTxt = bodyTxt.slice(0, qIdx);
   }
-  return `${quoteHtml}${esc(bodyTxt)}`;
+  const bodyHtml = `${quoteHtml}${esc(bodyTxt)}`;
+  if (m.recalled) {
+    return `<div style="opacity:0.58;font-style:italic;text-decoration:line-through;">${bodyHtml}</div><div style="margin-top:4px;"><span class="tag">↩ 对方已撤回</span></div>`;
+  }
+  return bodyHtml;
+}
+
+function renderMessageBodyWithRecall(m) {
+  const inner = renderMessageContent(m);
+  if (m.recalled && (m.content_type === 'image' || m.content_type === 'audio' || m.content_type === 'file')) {
+    return `<div style="opacity:0.5;filter:grayscale(60%);">${inner}</div><div style="margin-top:4px;"><span class="tag">↩ 对方已撤回</span></div>`;
+  }
+  return inner;
 }
 
 function renderChatArea(force = false) {
@@ -1492,7 +1505,7 @@ function renderChatArea(force = false) {
   const el = document.getElementById('chat-body');
 
   if (globalStreamMode) {
-    const sig = 'STREAM|' + allMsgs.map(m => m.id + ':' + m.status + ':' + (m.transcript || '').length).join(',');
+    const sig = 'STREAM|' + allMsgs.map(m => m.id + ':' + m.status + ':' + (m.recalled ? 'R' : '') + ':' + (m.transcript || '').length).join(',');
     if (!force && sig === lastChatRenderSig) return;
     lastChatRenderSig = sig;
     if (allMsgs.length === 0) {
@@ -1504,18 +1517,21 @@ function renderChatArea(force = false) {
       const dir = m.direction === 'downlink'
         ? '<span class="tag green">下行</span>'
         : (isSelfUplink ? '<span class="tag">本人发出</span>' : '<span class="tag indigo">上行</span>');
-      const st = m.status === 'failed' ? `<span class="tag red">失败</span>` : (m.status === 'pending' ? `<span class="tag amber">发送中</span>` : '');
+      const recallTag = m.recalled ? '<span class="tag">已撤回</span>' : '';
+      const st = m.status === 'failed'
+        ? `<span class="tag red">失败</span>${m.direction === 'downlink' ? `<button class="btn btn-ghost btn-xs" style="height:20px;padding:0 6px;font-size:11px;" onclick="event.stopPropagation();resendFailedMessage('${esc(m.id)}',this)">重试发送</button>` : ''}`
+        : (m.status === 'pending' ? `<span class="tag amber">发送中</span>` : '');
       return `<div class="stream-row" onclick="jumpFromStream(${i})">
         <div class="row-inline" style="justify-content:space-between;margin-bottom:4px;">
           <div class="row-inline" style="gap:6px;">
             ${dir} ${platTag(m.platform)}
             <b>${esc(m.contact_name || m.external_id)}</b>
             <span class="mono" style="font-size:11px;color:var(--muted);">${esc(m.external_id)}</span>
-            ${st}
+            ${recallTag} ${st}
           </div>
           <span class="mono" style="font-size:11px;color:var(--muted);">${esc((m.timestamp || '').slice(11, 19) || m.timestamp)}</span>
         </div>
-        <div style="font-size:12.5px;color:var(--ink-2);">${renderMessageContent(m)}</div>
+        <div style="font-size:12.5px;color:var(--ink-2);">${renderMessageBodyWithRecall(m)}</div>
       </div>`;
     }).join('');
     return;
@@ -1535,7 +1551,7 @@ function renderChatArea(force = false) {
     String(m.external_id || '').toLowerCase() === String(selectedTarget.external_id || '').toLowerCase()
   ).slice().reverse();
 
-  const sig = 'CHAT|' + selectedTarget.external_id + '|' + list.map(m => m.id + ':' + m.status + ':' + (m.transcript || '').length).join(',');
+  const sig = 'CHAT|' + selectedTarget.external_id + '|' + list.map(m => m.id + ':' + m.status + ':' + (m.recalled ? 'R' : '') + ':' + (m.transcript || '').length).join(',');
   if (!force && sig === lastChatRenderSig) return;
   lastChatRenderSig = sig;
 
@@ -1555,16 +1571,34 @@ function renderChatArea(force = false) {
       stHtml = '<div class="bubble-status">微信本人发出</div>';
     } else if (m.direction === 'downlink') {
       if (m.status === 'sent') stHtml = '<div class="bubble-status ok">已送达</div>';
-      else if (m.status === 'failed') stHtml = `<div class="bubble-status err">失败：${esc(m.error_message || '发送异常')}</div>`;
+      else if (m.status === 'failed') stHtml = `<div class="bubble-status err">失败：${esc(m.error_message || '发送异常')} <button class="btn btn-ghost btn-xs" style="margin-left:6px;height:20px;padding:0 6px;font-size:11px;" onclick="resendFailedMessage('${esc(m.id)}',this)">重试发送</button></div>`;
       else stHtml = '<div class="bubble-status">发送中…</div>';
     }
     return `<div class="bubble-row ${isOut ? 'out' : 'in'}">
       <div class="bubble-meta">${sender ? `<span>${esc(sender)}</span>` : ''}${atTxt}<span>${esc(timeStr)}</span></div>
-      <div class="bubble">${renderMessageContent(m)}</div>
+      <div class="bubble">${renderMessageBodyWithRecall(m)}</div>
       ${stHtml}
     </div>`;
   }).join('');
   el.scrollTop = el.scrollHeight;
+}
+
+async function resendFailedMessage(msgId, btn) {
+  if (!msgId) return;
+  if (btn) { btn.disabled = true; btn.textContent = '重发中…'; }
+  try {
+    const res = await api('/admin/api/resend', { message_id: msgId });
+    if (res.success) {
+      toast('已重新下发至客户端');
+      await refreshSummary();
+    } else {
+      toast(res.message || '重发失败', true);
+      if (btn) { btn.disabled = false; btn.textContent = '重试发送'; }
+    }
+  } catch (e) {
+    toast('重发异常：' + e.message, true);
+    if (btn) { btn.disabled = false; btn.textContent = '重试发送'; }
+  }
 }
 
 function jumpFromStream(idx) {
@@ -2412,6 +2446,7 @@ function hydrateAgentForm(c) {
   document.getElementById('ag-reply-mode').value = c.reply_mode || 'auto';
   document.getElementById('ag-extra-names').value = c.extra_trigger_names || '';
   document.getElementById('ag-cooldown').value = c.cooldown_seconds ?? 6;
+  document.getElementById('ag-burst-merge').value = c.burst_merge_ms ?? 1800;
   document.getElementById('ag-max-chars').value = c.max_reply_chars ?? 400;
   document.getElementById('ag-sys-prompt').value = c.system_prompt || '';
   document.getElementById('ag-blocked-kw').value = c.blocked_keywords || '';
@@ -2467,6 +2502,7 @@ function collectAgentConfig() {
     reply_mode: document.getElementById('ag-reply-mode').value,
     extra_trigger_names: document.getElementById('ag-extra-names').value.trim(),
     cooldown_seconds: parseInt(document.getElementById('ag-cooldown').value, 10) || 0,
+    burst_merge_ms: (() => { const v = parseInt(document.getElementById('ag-burst-merge').value, 10); return Number.isNaN(v) ? 1800 : Math.max(0, v); })(),
     max_reply_chars: parseInt(document.getElementById('ag-max-chars').value, 10) || 400,
     system_prompt: document.getElementById('ag-sys-prompt').value.trim(),
     blocked_keywords: document.getElementById('ag-blocked-kw').value.trim(),

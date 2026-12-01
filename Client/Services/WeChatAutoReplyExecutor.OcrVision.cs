@@ -1190,6 +1190,23 @@ namespace Client.Services
                 }
             }
 
+            // UIA-First (~5ms, 0 OCR): locate composer Edit &「发送」button directly from Windows UI Automation tree
+            if (UiAutomationHelper.TryLocateInputAndSendControls(
+                    hwnd, visRect, out int uInX, out int uInY, out int uSendX, out int uSendY, out bool uHasSend) &&
+                uHasSend)
+            {
+                lock (ComposerGeomLock)
+                {
+                    _cachedComposerGeom = (
+                        visRect.Width, visRect.Height, dpi,
+                        uInX - visRect.Left, uInY - visRect.Top,
+                        uSendX - visRect.Left, uSendY - visRect.Top,
+                        true);
+                }
+                AppServices.Logs.Info("AUTO", $"UIA 免 OCR 定位输入框({uInX},{uInY})与发送按钮({uSendX},{uSendY})。");
+                return (uInX, uInY, uSendX, uSendY, true);
+            }
+
             double effectiveScale = Math.Max(scale, Math.Min(visRect.Width / 1040.0, visRect.Height / 720.0));
 
             var sendCapture = await CaptureBottomRightRoiAsync(hwnd, visRect, "定位发送按钮", ct);
@@ -1290,6 +1307,47 @@ namespace Client.Services
                 for (int pass = 0; pass < totalPasses; pass++)
                 {
                     if (Win32WindowHelper.IsEscapePressed()) return (false, string.Empty);
+
+                    // UIA-First (~5ms, 0 OCR): locate target session row directly in left pane before capturing & running RapidOCR
+                    if (UiAutomationHelper.TryFindLeftPaneTarget(
+                            hwnd, visRect, targetGroupName, isGroup, minMatchScore, out string uiaHitName, out var uiaBounds))
+                    {
+                        int ucx = uiaBounds.Left + uiaBounds.Width / 2;
+                        int ucy = uiaBounds.Top + uiaBounds.Height / 2;
+                        AppServices.Logs.Info("AUTO",
+                            $"UIA 免 OCR 命中左侧会话列表「{uiaHitName}」-> 点击 ({ucx},{ucy})");
+
+                        byte[]? beforeUiaHdrBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                            rightHeaderRect.Left, rightHeaderRect.Top, rightHeaderRect.Width, rightHeaderRect.Height);
+
+                        Win32WindowHelper.LeftClickAt(ucx, ucy, hwnd, $"UIA点击会话列表{(isGroup ? "群" : "私聊")}「{targetGroupName}」", skipReactivate: true);
+                        _ = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                            rightHeaderRect, beforeUiaHdrBgra,
+                            minDiffPixels: 24, maxWaitMs: 360 + slowPad, pollIntervalMs: 35, settleMs: 45, pixelStep: 2, ct: ct);
+
+                        if (UiAutomationHelper.TryConfirmAlreadyInTargetChat(
+                                hwnd, visRect, targetGroupName, isGroup, requireGroupHint: false, out string uiaAfterHeader))
+                        {
+                            return (true, uiaAfterHeader);
+                        }
+
+                        var verifyUiaTop = await CaptureTopBarRoiAsync(hwnd, rawRect, "UIA点击会话后核验标题", ct);
+                        if (verifyUiaTop is not null)
+                        {
+                            var (okUiaTitle, headerUia, hdrBoundsUia) = await VerifyOpenedChatTitleWithPrecisionZoomAsync(
+                                verifyUiaTop, targetGroupName, isGroup, requireGroupHint: false, ct);
+                            if (okUiaTitle || !verifyTitle)
+                            {
+                                ShowTopBarVerdict(
+                                    verifyUiaTop, "UIA点击会话后核验标题",
+                                    verdictText: $"✓ 标题核验通过：{headerUia}",
+                                    tone: OcrVisualTone.Success,
+                                    matchedBounds: hdrBoundsUia,
+                                    matchedTag: isGroup ? "目标群" : "目标私聊");
+                                return (true, headerUia);
+                            }
+                        }
+                    }
 
                     using var bmp = await Task.Run(
                         () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(cropRect.Left, cropRect.Top, cropRect.Width, cropRect.Height),

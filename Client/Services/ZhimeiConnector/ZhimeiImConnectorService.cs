@@ -81,6 +81,7 @@ namespace Client.Services.ZhimeiConnector
         // Personal WeChat delta watcher baseline (prevents historical messages from flooding AI)
         private readonly Dictionary<string, long> _wxSessionWatermark = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, long> _wxSessionLocalIdWatermark = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _wxSessionSummaryWatermark = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, int> _wxSessionLagRetries = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _wxReportedExtIds = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (string Name, HashSet<string> Members)> _wxGroupSnapshots = new(StringComparer.OrdinalIgnoreCase);
@@ -200,6 +201,7 @@ namespace Client.Services.ZhimeiConnector
                 _wxBaselineReady = false;
                 _wxSessionWatermark.Clear();
                 _wxSessionLocalIdWatermark.Clear();
+                _wxSessionSummaryWatermark.Clear();
                 _wxSessionLagRetries.Clear();
                 _wxGroupSnapshots.Clear();
                 _wxSyncedContactSnapshots.Clear();
@@ -1934,6 +1936,7 @@ namespace Client.Services.ZhimeiConnector
                 {
                     _wxSessionWatermark[kv.Key] = kv.Value.LastTimestamp;
                     if (kv.Value.LastMsgLocalId > 0) _wxSessionLocalIdWatermark[kv.Key] = kv.Value.LastMsgLocalId;
+                    _wxSessionSummaryWatermark[kv.Key] = kv.Value.Summary ?? string.Empty;
                 }
                 foreach (var g in reader.Groups)
                 {
@@ -1948,13 +1951,18 @@ namespace Client.Services.ZhimeiConnector
                 string sessionKey = kv.Key;
                 long ts = kv.Value.LastTimestamp;
                 long msgLocalId = kv.Value.LastMsgLocalId;
+                string curSummary = kv.Value.Summary ?? string.Empty;
                 if (ts <= 0 && msgLocalId <= 0) continue;
                 bool hadPrev = _wxSessionWatermark.TryGetValue(sessionKey, out long prevTs);
                 bool hadPrevLocal = _wxSessionLocalIdWatermark.TryGetValue(sessionKey, out long prevLocalId);
+                bool hadPrevSummary = _wxSessionSummaryWatermark.TryGetValue(sessionKey, out string? prevSummary);
                 bool localIdAdvanced = msgLocalId > 0 && (!hadPrevLocal || msgLocalId != prevLocalId);
+                bool summaryChanged = !string.IsNullOrEmpty(curSummary) &&
+                                      (!hadPrevSummary || !string.Equals(prevSummary, curSummary, StringComparison.Ordinal));
                 bool hasLagRetry = _wxSessionLagRetries.TryGetValue(sessionKey, out int lagRetryCount) && lagRetryCount > 0;
-                if (hadPrev && ts <= prevTs && !localIdAdvanced && !hasLagRetry) continue;
+                if (hadPrev && ts <= prevTs && !localIdAdvanced && !summaryChanged && !hasLagRetry) continue;
                 if (msgLocalId > 0) _wxSessionLocalIdWatermark[sessionKey] = msgLocalId;
+                _wxSessionSummaryWatermark[sessionKey] = curSummary;
 
                 // Keep a 5-second lookback window deduplicated by _wxReportedExtIds so same-second messages
                 // and slight session.db/message.db WAL flush skew are never missed!
@@ -1968,6 +1976,44 @@ namespace Client.Services.ZhimeiConnector
                 foreach (var m in recent)
                 {
                     if (m.CreateTime > maxObservedCreateTime) maxObservedCreateTime = m.CreateTime;
+
+                    // Handle WeChat 4.x recall (10002 / in-place overwritten row) BEFORE skipping system events!
+                    if (m.Kind == "recall")
+                    {
+                        string recalledSvr = !string.IsNullOrWhiteSpace(m.ReferencedServerId)
+                            ? m.ReferencedServerId
+                            : (!string.IsNullOrWhiteSpace(m.ServerId) && m.ServerId != "0" ? m.ServerId : string.Empty);
+                        bool recentEnough = m.CreateTime >= effectiveFloorTs ||
+                                            (!string.IsNullOrWhiteSpace(recalledSvr) && _wxReportedExtIds.Contains($"wx4:s:{recalledSvr}"));
+                        if (recentEnough)
+                        {
+                            string recallDedupKey = $"recall:{sessionKey}:{(!string.IsNullOrWhiteSpace(recalledSvr) ? recalledSvr : m.ExternalId)}";
+                            if (_wxReportedExtIds.Add(recallDedupKey))
+                            {
+                                string recallSenderName = !string.IsNullOrWhiteSpace(m.SenderWxid)
+                                    ? reader.ResolveDisplayName(m.SenderWxid)
+                                    : m.SenderName;
+                                await SendWsFrameSafeAsync(ws, ZhimeiImProtocol.BuildPlatformEvent("message_recalled", BoundAccountId, w =>
+                                {
+                                    w.WriteStartObject();
+                                    w.WriteString("external_id", sessionKey);
+                                    w.WriteString("target_type", isGroup ? "group" : "person");
+                                    if (!string.IsNullOrWhiteSpace(recalledSvr))
+                                    {
+                                        w.WriteString("recalled_server_id", recalledSvr);
+                                        w.WriteString("recalled_external_id", $"wx4:s:{recalledSvr}");
+                                    }
+                                    w.WriteString("sender_external_id", m.SenderWxid ?? string.Empty);
+                                    w.WriteString("sender_name", recallSenderName);
+                                    w.WriteString("summary", m.Content);
+                                    w.WriteEndObject();
+                                }, ConnectorId, ActiveThirdAccountId), ct);
+                                AddLog("INFO", "UP", $"[撤回同步] 会话={sessionKey}，撤回ID={(string.IsNullOrEmpty(recalledSvr) ? "未知" : recalledSvr)}，{m.Content}");
+                            }
+                        }
+                        continue;
+                    }
+
                     if (m.CreateTime < effectiveFloorTs) continue;
                     if (m.IsSystemEvent || m.Kind is "system" or "friend_request") continue;
                     if (!_wxReportedExtIds.Add(m.ExternalId)) continue;

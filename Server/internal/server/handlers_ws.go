@@ -386,6 +386,14 @@ func (app *App) handlePlatformEvent(sess *model.LiveSession, evType string, extr
 		}
 		app.store.AddEvent("OK", "EVENT", sess.Platform, fmt.Sprintf("同步群成员完成：%s（%d 人）", gid, len(items)), "")
 
+	case "message_recalled":
+		convID := strVal(extra["external_id"])
+		recalledSvr := strVal(extra["recalled_server_id"])
+		recalledExt := strVal(extra["recalled_external_id"])
+		summary := strVal(extra["summary"])
+		matchedID, _ := app.store.MarkMessageRecalled(sess.Platform, sess.PersonalLicense, convID, recalledSvr, recalledExt, summary)
+		app.agent.NotifyMessageRecalled(sess.Platform, sess.PersonalLicense, convID, store.FirstNonEmpty(matchedID, recalledSvr, recalledExt))
+
 	default:
 		b, _ := json.Marshal(extra)
 		app.store.AddEvent("INFO", "EVENT", sess.Platform, fmt.Sprintf("平台事件：%s", evType), string(b))
@@ -426,6 +434,45 @@ func (app *App) handleAdminSendDownlink(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message_id": msgID})
+}
+
+// POST /admin/api/resend — one-click resend of a previously failed downlink message with exact original payload.
+func (app *App) handleAdminResendDownlink(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
+		return
+	}
+	var req struct {
+		MessageID string `json:"message_id"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	orig, ok := app.store.FindMessageByID(req.MessageID)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "message": "未找到对应的历史消息记录"})
+		return
+	}
+	if orig.Direction != "downlink" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "仅支持重发下行消息"})
+		return
+	}
+
+	newMsgID, err := app.DispatchDownlink(agent.DownlinkRequest{
+		PersonalLicense:   orig.PersonalLicense,
+		ExternalID:        orig.ExternalID,
+		TargetType:        orig.TargetType,
+		ContentType:       orig.ContentType,
+		Content:           orig.Content,
+		ContentAttributes: orig.ContentAttributes,
+		AtList:            orig.AtList,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message_id": newMsgID})
 }
 
 // POST /admin/api/command

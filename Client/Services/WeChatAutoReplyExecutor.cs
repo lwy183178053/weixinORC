@@ -106,7 +106,36 @@ namespace Client.Services
 
                 if (Win32WindowHelper.IsEscapePressed()) return PrepareCancelled(cleanGroup, sw);
 
-                // Step 2: Generous upper-zone ROI OCR (~60ms, 17.5% height with pixel-detected horizontal/vertical
+                // Step 2a (UIA-First Fast-Path, ~5ms, 0 OCR): Check exact Unicode right-pane chat title via COM IUIAutomation
+                var uiaVisRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
+                if (UiAutomationHelper.TryConfirmAlreadyInTargetChat(
+                        hwnd, uiaVisRect, cleanGroup, isGroup: true, requireGroupHint: true, out string uiaHeader))
+                {
+                    AppServices.Logs.Success("AUTO", $"UIA 免 OCR 命中当前群聊「{uiaHeader}」（目标=「{cleanGroup}」）。");
+                    var (inX, inY, sX, sY, hasSend) = await LocateInputAndSendBoxAsync(hwnd, rawRect, scale, ct);
+                    sw.Stop();
+                    return new PreparedGroupSession
+                    {
+                        Success = true,
+                        UsedFastPathAlreadyInGroup = true,
+                        GroupName = cleanGroup,
+                        DetectedHeader = uiaHeader,
+                        Hwnd = hwnd,
+                        WindowLeft = rawRect.Left,
+                        WindowTop = rawRect.Top,
+                        WindowWidth = rawRect.Width,
+                        WindowHeight = rawRect.Height,
+                        InputX = inX,
+                        InputY = inY,
+                        SendX = sX,
+                        SendY = sY,
+                        HasSendButton = hasSend,
+                        ElapsedMs = sw.ElapsedMilliseconds,
+                        Message = $"微信已处于目标群「{uiaHeader}」（UIA 快检）。"
+                    };
+                }
+
+                // Step 2b (RapidOCR Fallback): Generous upper-zone ROI OCR (~60ms, 17.5% height with pixel-detected horizontal/vertical
                 // partition dividers so titles are NEVER clipped and message bubbles/chat list are logically excluded!)
                 var topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "顶部宽裕快检", ct);
                 if (topCapture is null)
@@ -425,10 +454,16 @@ namespace Client.Services
                         if (Win32WindowHelper.GetWindowRect(preparedSession.Hwnd, out var curRect) &&
                             curRect.Width >= 300 && curRect.Height >= 250)
                         {
-                            var topCheck = await CaptureTopBarRoiAsync(preparedSession.Hwnd, curRect, "发送前复核群标题", ct);
-                            bool stillTarget = topCheck is not null &&
-                                               (await VerifyOpenedChatTitleWithPrecisionZoomAsync(topCheck, cleanTarget, isGroup: true, requireGroupHint: false, ct)).Ok &&
-                                               HasIdleSearchPlaceholder(topCheck);
+                            var curVisRect = OcrRpaHelper.GetEffectiveWindowRect(preparedSession.Hwnd, curRect, preferVisibleBounds: true);
+                            bool stillTarget = UiAutomationHelper.TryConfirmAlreadyInTargetChat(
+                                preparedSession.Hwnd, curVisRect, cleanTarget, isGroup: true, requireGroupHint: false, out _);
+                            if (!stillTarget)
+                            {
+                                var topCheck = await CaptureTopBarRoiAsync(preparedSession.Hwnd, curRect, "发送前复核群标题", ct);
+                                stillTarget = topCheck is not null &&
+                                              (await VerifyOpenedChatTitleWithPrecisionZoomAsync(topCheck, cleanTarget, isGroup: true, requireGroupHint: false, ct)).Ok &&
+                                              HasIdleSearchPlaceholder(topCheck);
+                            }
 
                             if (stillTarget)
                             {
@@ -896,6 +931,15 @@ namespace Client.Services
                 var (readyOk, hwnd, rawRect, scale, readyErr) = await EnsureWeChatWindowReadyAsync(slowPad, ct);
                 if (!readyOk) return (false, readyErr, 0, default, 1.0);
 
+                // UIA-First Fast-Path (~5ms, 0 OCR): Confirm right-pane header already matches private target
+                var uiaVisRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
+                if (UiAutomationHelper.TryConfirmAlreadyInTargetChat(
+                        hwnd, uiaVisRect, cleanTitle, isGroup: false, requireGroupHint: false, out string uiaPrivateHeader))
+                {
+                    AppServices.Logs.Success("AUTO", $"UIA 免 OCR 命中当前私聊「{uiaPrivateHeader}」（目标=「{cleanTitle}」）。");
+                    return (true, $"微信已处于「{uiaPrivateHeader}」私聊窗口（UIA 快检）。", hwnd, rawRect, scale);
+                }
+
                 var topCapture = await CaptureTopBarRoiAsync(hwnd, rawRect, "跳转私聊顶部宽裕快检", ct);
                 if (topCapture is null) return (false, "截取微信顶部栏失败，请确认微信窗口未最小化。", hwnd, rawRect, scale);
 
@@ -1164,6 +1208,12 @@ namespace Client.Services
 
         private static bool IsWeChatInputNonEmpty(Win32WindowHelper.RECT visRect, PreparedGroupSession session, double effScale)
         {
+            // UIA-First: if ValuePattern exposes non-empty text inside the composer Edit control, trust it immediately!
+            if (UiAutomationHelper.TryReadInputBoxText(session.Hwnd, visRect, out string uiaInputText) &&
+                !string.IsNullOrWhiteSpace(uiaInputText))
+            {
+                return true;
+            }
             if (session.HasSendButton)
             {
                 return OcrRpaHelper.IsWeChatSendButtonActiveGreen(session.SendX, session.SendY);

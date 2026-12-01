@@ -94,6 +94,7 @@ type MessageRecord struct {
 	Status            string         `json:"status"` // "received" | "pending" | "sent" | "failed"
 	ErrorMessage      string         `json:"error_message,omitempty"`
 	Transcript        string         `json:"transcript,omitempty"` // Voice-to-text transcript or Vision image summary
+	Recalled          bool           `json:"recalled,omitempty"`
 	Timestamp         string         `json:"timestamp"`
 }
 
@@ -194,6 +195,7 @@ type AgentConfig struct {
 	GroupRequireMention   bool   `json:"group_require_mention"`
 	ExtraTriggerNames     string `json:"extra_trigger_names"`
 	CooldownSeconds       int    `json:"cooldown_seconds"`
+	BurstMergeMs          int    `json:"burst_merge_ms"` // Debounce window (ms) to merge rapid consecutive customer messages; 0 disables
 	MaxReplyChars         int    `json:"max_reply_chars"`
 	BlockedKeywords       string `json:"blocked_keywords"`
 	FallbackReply         string `json:"fallback_reply"`
@@ -262,6 +264,7 @@ func DefaultAgentConfig() AgentConfig {
 		GroupRequireMention:    true,
 		ExtraTriggerNames:      "智美,小美,助手",
 		CooldownSeconds:        6,
+		BurstMergeMs:           1800,
 		MaxReplyChars:          400,
 		BlockedKeywords:        "",
 		FallbackReply:          "",

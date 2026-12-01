@@ -230,6 +230,9 @@ func (s *Store) load() bool {
 			ps.AgentConfig.SttEnabled = true
 			ps.AgentConfig.SttProviderMode = "auto"
 		}
+		if !strings.Contains(rawText, `"burst_merge_ms"`) {
+			ps.AgentConfig.BurstMergeMs = 1800
+		}
 		s.agentConfig = normalizeAgentConfig(*ps.AgentConfig)
 	}
 	return true
@@ -273,6 +276,12 @@ func normalizeAgentConfig(c model.AgentConfig) model.AgentConfig {
 	}
 	if c.CooldownSeconds > 600 {
 		c.CooldownSeconds = 600
+	}
+	if c.BurstMergeMs < 0 {
+		c.BurstMergeMs = 0
+	}
+	if c.BurstMergeMs > 8000 {
+		c.BurstMergeMs = 8000
 	}
 	c.LlmBaseURL = strings.TrimRight(strings.TrimSpace(c.LlmBaseURL), "/")
 	if c.LlmBaseURL == "" {
@@ -812,6 +821,78 @@ func (s *Store) UpdateMessageTranscript(msgID, transcript string) {
 			break
 		}
 	}
+}
+
+// FindMessageByID returns a stored message record by its exact ID.
+func (s *Store) FindMessageByID(msgID string) (model.MessageRecord, bool) {
+	id := strings.TrimSpace(msgID)
+	if id == "" {
+		return model.MessageRecord{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, m := range s.messages {
+		if m.ID == id {
+			return m, true
+		}
+	}
+	return model.MessageRecord{}, false
+}
+
+// MarkMessageRecalled marks a recalled message inside a conversation (matched by server/external ID,
+// falling back to the most recent non-recalled uplink message in that conversation if no ID was provided).
+func (s *Store) MarkMessageRecalled(platform, personalLicense, externalID, recalledServerID, recalledExternalID, summary string) (string, bool) {
+	svrID := strings.TrimSpace(recalledServerID)
+	extMsgID := strings.TrimSpace(recalledExternalID)
+	convID := strings.TrimSpace(externalID)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	matchedIdx := -1
+	if svrID != "" || extMsgID != "" {
+		for i := range s.messages {
+			m := s.messages[i]
+			if !strings.EqualFold(m.Platform, platform) ||
+				(personalLicense != "" && !strings.EqualFold(m.PersonalLicense, personalLicense)) ||
+				(convID != "" && !strings.EqualFold(m.ExternalID, convID)) {
+				continue
+			}
+			if (svrID != "" && (m.ID == svrID || strings.HasSuffix(m.ID, ":"+svrID))) ||
+				(extMsgID != "" && m.ID == extMsgID) {
+				matchedIdx = i
+				break
+			}
+		}
+	}
+
+	if matchedIdx < 0 && svrID == "" && extMsgID == "" && convID != "" {
+		// Fallback when recall notice omitted <newmsgid>: mark latest non-recalled uplink message in this conversation
+		for i := range s.messages {
+			m := s.messages[i]
+			if m.Direction == "uplink" && !m.Recalled &&
+				strings.EqualFold(m.Platform, platform) &&
+				(personalLicense == "" || strings.EqualFold(m.PersonalLicense, personalLicense)) &&
+				strings.EqualFold(m.ExternalID, convID) {
+				matchedIdx = i
+				break
+			}
+		}
+	}
+
+	matchedID := svrID
+	if matchedIdx >= 0 {
+		s.messages[matchedIdx].Recalled = true
+		matchedID = s.messages[matchedIdx].ID
+		s.dirVersion++
+	}
+	note := strings.TrimSpace(summary)
+	if note == "" {
+		note = "消息已撤回"
+	}
+	s.addEventLocked("INFO", "RECALL", platform,
+		fmt.Sprintf("收到撤回同步：%s（%s）", FirstNonEmpty(convID, "会话"), note), matchedID)
+	return matchedID, matchedIdx >= 0
 }
 
 // GetGroupMemberName looks up a group member's public nickname from synced group rosters.

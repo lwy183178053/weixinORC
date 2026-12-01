@@ -582,7 +582,15 @@ namespace Client.Services
                 return (false, "企业微信主窗口不可见或已被遮挡，已中止导航。", false, hwnd, rawRect, scale);
             }
 
-            // Step 1: Fast Top-Bar check FIRST — if WXWork is ALREADY open on the target chat (even in multi-corp mode!),
+            // Step 1a (UIA-First Fast-Path, ~5ms, 0 OCR): if WXWork is ALREADY open on the target chat, skip OCR & search!
+            if (UiAutomationHelper.TryConfirmAlreadyInTargetChat(
+                    hwnd, rawRect, cleanTitle, isGroup, requireGroupHint: false, out string uiaHeader))
+            {
+                AppServices.Logs.Info("WECOM-RPA", $"企微 UIA 免 OCR 直达：当前会话已是「{uiaHeader}」。");
+                return (true, string.Empty, false, hwnd, rawRect, scale);
+            }
+
+            // Step 1b (RapidOCR Fallback): Fast Top-Bar check FIRST — if WXWork is ALREADY open on the target chat (even in multi-corp mode!),
             // skip enterprise switching & searching completely!
             bool clickedMsgTab = false;
             var topCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.16, "企微顶部快检", ct);
@@ -1138,6 +1146,14 @@ namespace Client.Services
             double scale,
             CancellationToken ct)
         {
+            if (UiAutomationHelper.TryLocateInputAndSendControls(
+                    hwnd, rawRect, out int uInX, out int uInY, out int uSendX, out int uSendY, out bool uHasSend) &&
+                uHasSend)
+            {
+                AppServices.Logs.Info("WECOM-RPA", $"企微 UIA 免 OCR 定位输入框({uInX},{uInY})与发送按钮({uSendX},{uSendY})。");
+                return (uInX, uInY, uSendX, uSendY, true);
+            }
+
             var cap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.65, 0.72, 0.35, 0.28, "企微定位发送按钮", ct);
             if (cap is not null)
             {

@@ -82,6 +82,7 @@ func (app *App) Handler() http.Handler {
 	mux.HandleFunc("/admin/api/licenses", app.handleAdminCreateLicense)
 	mux.HandleFunc("/admin/api/licenses/action", app.handleAdminLicenseAction)
 	mux.HandleFunc("/admin/api/send", app.handleAdminSendDownlink)
+	mux.HandleFunc("/admin/api/resend", app.handleAdminResendDownlink)
 	mux.HandleFunc("/admin/api/command", app.handleAdminCommand)
 	mux.HandleFunc("/admin/api/generate-sample", app.handleAdminGenerateSample)
 	mux.HandleFunc("/admin/api/clear-logs", app.handleAdminClearLogs)

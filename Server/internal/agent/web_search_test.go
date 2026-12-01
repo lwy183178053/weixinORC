@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"zhimei-mock-im-server/internal/media"
 	"zhimei-mock-im-server/internal/model"
@@ -330,5 +332,133 @@ func TestVisionSTTContextAndGroupVoiceSplitDelivery(t *testing.T) {
 	})
 	if !quotedPlan.Success || !strings.Contains(quotedPlan.ReplyText, "十点") {
 		t.Fatalf("quoted historical image RunPlan failed: %+v", quotedPlan)
+	}
+}
+
+func TestBurstMergeRecallSyncAndResendLookup(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+
+	var (
+		llmMu      sync.Mutex
+		llmPrompts []string
+		downMu     sync.Mutex
+		downlinks  []DownlinkRequest
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := json.Marshal(body)
+		llmMu.Lock()
+		llmPrompts = append(llmPrompts, string(raw))
+		llmMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"周末正常营业，时间是早九点到晚九点哦～"}}]}`))
+	}))
+	defer llmSrv.Close()
+
+	doneCh := make(chan struct{}, 4)
+	svc := NewService(st, nil, func(req DownlinkRequest) (string, error) {
+		downMu.Lock()
+		downlinks = append(downlinks, req)
+		downMu.Unlock()
+		doneCh <- struct{}{}
+		return "dl_test_1", nil
+	})
+
+	cfg := model.DefaultAgentConfig()
+	cfg.Enabled = true
+	cfg.LlmEnabled = true
+	cfg.LlmBaseURL = llmSrv.URL
+	cfg.LlmAPIKey = "test-key"
+	cfg.LlmModel = "deepseek-chat"
+	cfg.CooldownSeconds = 6
+	cfg.BurstMergeMs = 120
+	st.SaveAgentConfig(cfg)
+
+	sess := &model.LiveSession{
+		ConnectorID:     "conn_1",
+		PersonalLicense: "LIC_TEST_1",
+		ThirdAccountID:  1001,
+		Platform:        "wechat",
+		UserID:          "wxid_bot",
+		DisplayName:     "小助手",
+	}
+
+	// 1. Burst merge: 3 rapid consecutive customer messages merge into ONE Agent turn despite 6s cooldown!
+	burstMsgs := []model.MessageRecord{
+		{ID: "svr_101", Direction: "uplink", Platform: "wechat", PersonalLicense: "LIC_TEST_1", ExternalID: "wxid_cust1", TargetType: "person", ContentType: "text", Content: "你好", SenderType: "customer", ContactName: "小李", Status: "received", Timestamp: "2026-12-01T08:40:01"},
+		{ID: "svr_102", Direction: "uplink", Platform: "wechat", PersonalLicense: "LIC_TEST_1", ExternalID: "wxid_cust1", TargetType: "person", ContentType: "text", Content: "请问周末上班吗", SenderType: "customer", ContactName: "小李", Status: "received", Timestamp: "2026-12-01T08:40:01"},
+		{ID: "svr_103", Direction: "uplink", Platform: "wechat", PersonalLicense: "LIC_TEST_1", ExternalID: "wxid_cust1", TargetType: "person", ContentType: "text", Content: "几点到几点", SenderType: "customer", ContactName: "小李", Status: "received", Timestamp: "2026-12-01T08:40:02"},
+	}
+	for _, m := range burstMsgs {
+		st.RecordMessage(m, "OK", "UPLINK", "")
+		svc.HandleUplinkMessage(sess, m)
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for merged burst reply")
+	}
+	time.Sleep(180 * time.Millisecond)
+
+	downMu.Lock()
+	gotDowns := len(downlinks)
+	downMu.Unlock()
+	if gotDowns != 1 {
+		t.Fatalf("expected exactly 1 merged reply for 3 rapid messages, got %d", gotDowns)
+	}
+	llmMu.Lock()
+	prompt0 := llmPrompts[0]
+	llmMu.Unlock()
+	if !strings.Contains(prompt0, "你好") || !strings.Contains(prompt0, "请问周末上班吗") || !strings.Contains(prompt0, "几点到几点") {
+		t.Fatalf("expected all 3 merged burst fragments in LLM prompt, got: %s", prompt0)
+	}
+
+	// 2. Recall cancels a pending burst message before debounce timer fires!
+	recMsg := model.MessageRecord{
+		ID: "svr_201", Direction: "uplink", Platform: "wechat", PersonalLicense: "LIC_TEST_1",
+		ExternalID: "wxid_cust2", TargetType: "person", ContentType: "text", Content: "发错了别回",
+		SenderType: "customer", ContactName: "小王", Status: "received", Timestamp: "2026-12-01T08:41:00",
+	}
+	st.RecordMessage(recMsg, "OK", "UPLINK", "")
+	svc.HandleUplinkMessage(sess, recMsg)
+	time.Sleep(20 * time.Millisecond)
+
+	matchedID, ok := st.MarkMessageRecalled("wechat", "LIC_TEST_1", "wxid_cust2", "svr_201", "wx4:s:svr_201", `"小王"撤回了一条消息`)
+	if !ok || matchedID != "svr_201" {
+		t.Fatalf("expected MarkMessageRecalled to match svr_201, got ok=%v id=%q", ok, matchedID)
+	}
+	svc.NotifyMessageRecalled("wechat", "LIC_TEST_1", "wxid_cust2", matchedID)
+	time.Sleep(220 * time.Millisecond)
+
+	downMu.Lock()
+	afterRecallDowns := len(downlinks)
+	downMu.Unlock()
+	if afterRecallDowns != 1 {
+		t.Fatalf("expected recalled pending message NOT to trigger a reply, got total downlinks=%d", afterRecallDowns)
+	}
+
+	// 3. Recalled messages render as [对方已撤回该消息] in context & recalled images are skipped!
+	storedRec, found := st.FindMessageByID("svr_201")
+	if !found || !storedRec.Recalled {
+		t.Fatalf("expected FindMessageByID(svr_201) to return Recalled=true, got found=%v rec=%+v", found, storedRec)
+	}
+	if got := formatMessageForContext(storedRec); got != "[对方已撤回该消息]" {
+		t.Fatalf("expected recalled context placeholder, got %q", got)
+	}
+	recalledImg := model.MessageRecord{
+		ID: "svr_img_rec", Direction: "uplink", ContentType: "image", SenderType: "customer",
+		Content: "http://127.0.0.1:18080/files/f_deleted.png", Recalled: true,
+	}
+	imgs := collectRecentRelevantImages(PlanRequest{
+		TargetType: "person", TriggerMessage: "看下这张图", History: []model.MessageRecord{recalledImg},
+	})
+	if len(imgs) != 0 {
+		t.Fatalf("expected recalled image to be excluded from vision context, got %d", len(imgs))
 	}
 }

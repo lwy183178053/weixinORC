@@ -101,7 +101,7 @@ namespace Client.Dialogs
                     .Where(s => !string.IsNullOrEmpty(s))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase)!;
 
-                _allFriends = reader.Friends.ToList();
+                _allFriends = reader.GetFriendsSnapshot();
                 foreach (var f in _allFriends)
                 {
                     f.IsAlreadyImported = existingNativeIds.Contains(f.Username) ||
@@ -187,28 +187,39 @@ namespace Client.Dialogs
             _avatarCts?.Dispose();
             var cts = new CancellationTokenSource();
             _avatarCts = cts;
+            CancellationToken token = cts.Token;
             var reader = AppServices.WeChat4Sync.ActiveReader;
             if (reader is null) return;
 
             _ = Task.Run(async () =>
             {
-                foreach (var f in batch)
+                try
                 {
-                    if (cts.IsCancellationRequested) return;
-                    if (f.AvatarImage is not null) continue;
-                    byte[]? bytes = await reader.TryGetAvatarBytesAsync(f.Username, cts.Token);
-                    if (bytes is null || cts.IsCancellationRequested) continue;
-                    DispatcherQueue.TryEnqueue(async () =>
+                    foreach (var f in batch)
                     {
-                        if (cts.IsCancellationRequested) return;
-                        var img = await AvatarImageService.BytesToBitmapImageAsync(bytes);
-                        if (img is not null && !cts.IsCancellationRequested)
+                        if (token.IsCancellationRequested) return;
+                        if (f.AvatarImage is not null) continue;
+                        byte[]? bytes = await reader.TryGetAvatarBytesAsync(f.Username, token);
+                        if (bytes is null || token.IsCancellationRequested) continue;
+                        DispatcherQueue.TryEnqueue(async () =>
                         {
-                            f.AvatarImage = img;
-                        }
-                    });
+                            try
+                            {
+                                if (token.IsCancellationRequested) return;
+                                var img = await AvatarImageService.BytesToBitmapImageAsync(bytes);
+                                if (img is not null && !token.IsCancellationRequested)
+                                {
+                                    f.AvatarImage = img;
+                                }
+                            }
+                            catch (OperationCanceledException) { }
+                            catch { }
+                        });
+                    }
                 }
-            }, cts.Token);
+                catch (OperationCanceledException) { }
+                catch { }
+            }, token);
         }
 
         private void TagsListView_SelectionChanged(object sender, SelectionChangedEventArgs e)

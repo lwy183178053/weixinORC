@@ -36,7 +36,9 @@ namespace Client.Services.WeComDb
         private static readonly HttpClient AvatarHttpClient = CreateAvatarHttpClient();
         private readonly object _msgConnLock = new();
         private SqliteConnection? _msgConn;
-        private bool _disposed;
+        private volatile bool _disposed;
+
+        internal bool IsDisposed => _disposed;
 
         private static HttpClient CreateAvatarHttpClient()
         {
@@ -729,7 +731,11 @@ namespace Client.Services.WeComDb
                     {
                         var msg = ParseMessageRow(r);
                         if (msg is null || !msg.IsOutgoing) continue;
-                        if (string.IsNullOrEmpty(expectedNorm)) return true; // Media / file send check
+                        if (string.IsNullOrEmpty(expectedNorm))
+                        {
+                            if (msg.Kind is "system" or "unknown") continue;
+                            return true; // Media / file send check
+                        }
                         string actualNorm = NormalizeForMatch(msg.Content);
                         if (actualNorm.Length == 0) continue;
                         string probe = expectedNorm.Length > 24 ? expectedNorm[..24] : expectedNorm;
@@ -1373,6 +1379,7 @@ namespace Client.Services.WeComDb
             string? singleConvId = null,
             CancellationToken ct = default)
         {
+            if (_disposed) return null;
             string uid = (userId ?? string.Empty).Trim();
             WeComUser? user = !string.IsNullOrEmpty(uid) ? FindUser(uid) : null;
             string url = !string.IsNullOrWhiteSpace(avatarUrl) ? avatarUrl.Trim() : (user?.AvatarUrl?.Trim() ?? string.Empty);
@@ -1391,6 +1398,7 @@ namespace Client.Services.WeComDb
             {
                 return cached;
             }
+            if (ct.IsCancellationRequested) return null;
 
             // Tier 1: Local Avator\*.db cached file
             byte[]? localUrlBytes = TryReadLocalAvatorFileByUrl(url);
@@ -1418,7 +1426,10 @@ namespace Client.Services.WeComDb
                 }
             }
 
-            _avatarBytesCache[cacheKey] = null;
+            if (!ct.IsCancellationRequested)
+            {
+                _avatarBytesCache[cacheKey] = null;
+            }
             return null;
         }
 
@@ -1431,12 +1442,13 @@ namespace Client.Services.WeComDb
         /// </summary>
         public async Task<byte[]?> TryGetGroupAvatarOrCollageBytesAsync(WeComGroup group, CancellationToken ct = default)
         {
-            if (group is null || string.IsNullOrWhiteSpace(group.ConversationId)) return null;
+            if (group is null || string.IsNullOrWhiteSpace(group.ConversationId) || _disposed) return null;
             string cacheKey = "g:" + group.ConversationId;
             if (_avatarBytesCache.TryGetValue(cacheKey, out var cached))
             {
                 return cached;
             }
+            if (ct.IsCancellationRequested) return null;
 
             // 1. Custom group avatar URL if set
             if (!string.IsNullOrWhiteSpace(group.AvatarUrl))
@@ -1483,6 +1495,7 @@ namespace Client.Services.WeComDb
 
                 try { await Task.WhenAll(tasks); }
                 catch { }
+                if (ct.IsCancellationRequested) return null;
 
                 foreach (var b in fetched)
                 {
@@ -1518,7 +1531,10 @@ namespace Client.Services.WeComDb
                 return memberBytes[0];
             }
 
-            _avatarBytesCache[cacheKey] = null;
+            if (!ct.IsCancellationRequested)
+            {
+                _avatarBytesCache[cacheKey] = null;
+            }
             return null;
         }
 
@@ -1772,6 +1788,15 @@ namespace Client.Services.WeComDb
             if (val is byte[] b) return b;
             if (val is string s) return Encoding.UTF8.GetBytes(s);
             return [];
+        }
+
+        internal void CloseMessageConnectionForUpdate()
+        {
+            lock (_msgConnLock)
+            {
+                try { _msgConn?.Dispose(); } catch { }
+                _msgConn = null;
+            }
         }
 
         public void Dispose()

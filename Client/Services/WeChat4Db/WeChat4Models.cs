@@ -384,6 +384,7 @@ namespace Client.Services.WeChat4Db
         public long LocalId { get; init; }
         public string ServerId { get; init; } = string.Empty;
         public int Shard { get; init; }
+        public long SortSeq { get; init; }
         public int BaseType { get; init; }
         public string Kind { get; init; } = "text";
         public string SenderWxid { get; init; } = string.Empty;

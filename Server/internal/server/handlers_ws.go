@@ -96,9 +96,8 @@ func (app *App) handlePlatformWS(w http.ResponseWriter, r *http.Request) {
 		WS:              conn,
 	}
 
-	app.store.RegisterSession(session)
-
-	_ = store.SendEnvelope(conn, model.WSEnvelope{
+	// Send auth_success before RegisterSession so concurrent DispatchDownlink cannot precede auth_success.
+	if err := store.SendEnvelope(conn, model.WSEnvelope{
 		Type:           "auth_success",
 		MessageID:      fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
 		Timestamp:      store.NowISO(),
@@ -110,10 +109,17 @@ func (app *App) handlePlatformWS(w http.ResponseWriter, r *http.Request) {
 			"platform":         session.Platform,
 			"message":          "认证成功",
 		},
-	})
+	}); err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	app.store.RegisterSession(session)
 
 	// Automatically flush any queued automated downlinks buffered while this connector was offline!
-	go app.DrainPendingDownlinksForSession(session)
+	if snap, ok := app.store.GetSession(session.PersonalLicense); ok {
+		go app.DrainPendingDownlinksForSession(snap)
+	}
 
 	defer func() {
 		_ = conn.Close()
@@ -244,8 +250,12 @@ func (app *App) handleIncomingWSFrame(sess *model.LiveSession, raw string) {
 			},
 		})
 
-		// Trigger backend Multimodal Agent auto-reply pipeline asynchronously!
-		app.agent.HandleUplinkMessage(sess, rec)
+		// Trigger backend Multimodal Agent auto-reply pipeline asynchronously using a session snapshot!
+		if snap, ok := app.store.GetSession(sess.PersonalLicense); ok {
+			app.agent.HandleUplinkMessage(snap, rec)
+		} else {
+			app.agent.HandleUplinkMessage(sess, rec)
+		}
 
 	case "contact_update":
 		extID := strVal(env.Data["external_id"])
@@ -314,7 +324,9 @@ func (app *App) handlePlatformEvent(sess *model.LiveSession, evType string, extr
 		rdy, _ := extra["ready"].(bool)
 		app.store.UpdateSessionReady(sess, rdy, strVal(extra["reason"]))
 		if rdy {
-			go app.DrainPendingDownlinksForSession(sess)
+			if snap, ok := app.store.GetSession(sess.PersonalLicense); ok {
+				go app.DrainPendingDownlinksForSession(snap)
+			}
 		}
 
 	case "account_profile_sync_result":

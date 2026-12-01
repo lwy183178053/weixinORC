@@ -1,0 +1,6 @@
+.build/
+bin/
+obj/
+test-results/
+*.user
+*.suo

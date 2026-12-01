@@ -42,6 +42,9 @@ namespace Client.Services.WeChat4Db
             return false;
         }
 
+        internal static bool IsMessageDatabase(string relPath) =>
+            MessageDbRegex().IsMatch(Path.GetFileName(relPath));
+
         public sealed class DecryptBatchResult
         {
             public string OutputDir { get; init; } = string.Empty;
@@ -251,16 +254,14 @@ namespace Client.Services.WeChat4Db
                         {
                             Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
                             string snap = CopySnapshot(src, snapDir);
-                            string postBaseFp = ComputeBaseDbFingerprint(src);
-                            string postFp = ComputeSingleDbFingerprint(src);
                             var (pages, walState) = DecryptFileWithWalState(snap, tmpDst, encKey, applyWal: true, ct);
                             if (QuickCheck(tmpDst))
                             {
                                 File.Move(tmpDst, dst, overwrite: true);
                                 manifest[rel] = new CacheManifestEntry
                                 {
-                                    Fingerprint = postFp,
-                                    BaseDbFingerprint = postBaseFp,
+                                    Fingerprint = fp,
+                                    BaseDbFingerprint = baseDbFp,
                                     KeyPrefix = keyPrefix,
                                     WalSalt1 = walState.Salt1,
                                     WalSalt2 = walState.Salt2,

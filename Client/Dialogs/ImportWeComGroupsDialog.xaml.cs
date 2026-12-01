@@ -158,6 +158,7 @@ namespace Client.Dialogs
             _avatarCts?.Dispose();
             var cts = new CancellationTokenSource();
             _avatarCts = cts;
+            CancellationToken token = cts.Token;
 
             var targets = batch.Where(i => i.AvatarImage is null).ToList();
             if (targets.Count == 0) return;
@@ -167,21 +168,21 @@ namespace Client.Dialogs
                 using var gate = new SemaphoreSlim(4, 4);
                 var tasks = targets.Select(async item =>
                 {
-                    await gate.WaitAsync(cts.Token);
+                    await gate.WaitAsync(token);
                     try
                     {
-                        if (cts.IsCancellationRequested) return;
+                        if (token.IsCancellationRequested) return;
                         var reader = AppServices.WeComSync.GetReaderForAccount(item.Group.OwnerAccountId);
                         if (reader is null) return;
-                        byte[]? bytes = await reader.TryGetGroupAvatarOrCollageBytesAsync(item.Group, cts.Token);
-                        if (bytes is null || bytes.Length == 0 || cts.IsCancellationRequested) return;
+                        byte[]? bytes = await reader.TryGetGroupAvatarOrCollageBytesAsync(item.Group, token);
+                        if (bytes is null || bytes.Length == 0 || token.IsCancellationRequested) return;
                         DispatcherQueue.TryEnqueue(async () =>
                         {
-                            if (cts.IsCancellationRequested) return;
                             try
                             {
+                                if (token.IsCancellationRequested) return;
                                 var img = await AvatarImageService.BytesToBitmapImageAsync(bytes);
-                                if (img is not null && !cts.IsCancellationRequested) item.AvatarImage = img;
+                                if (img is not null && !token.IsCancellationRequested) item.AvatarImage = img;
                             }
                             catch { }
                         });
@@ -195,7 +196,7 @@ namespace Client.Dialogs
 
                 try { await Task.WhenAll(tasks); }
                 catch { }
-            }, cts.Token);
+            }, token);
         }
 
         private void CorpsListView_SelectionChanged(object sender, SelectionChangedEventArgs e)

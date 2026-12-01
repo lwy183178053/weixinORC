@@ -79,13 +79,23 @@ namespace Client.Services
         private readonly Dictionary<string, DateTimeOffset> _recentAttemptedKeys = new(StringComparer.OrdinalIgnoreCase);
 
         private CancellationTokenSource? _loopCts;
+        private Task? _loopTask;
         private string _lastDbWatchFingerprint = string.Empty;
         private string _lastGeneralDbFingerprint = string.Empty;
         private string _lastFriendTicketFingerprint = string.Empty;
         private bool _isExecuting;
-        private bool _disposed;
+        private volatile bool _disposed;
 
-        public bool IsWatcherRunning => _loopCts is not null && !_loopCts.IsCancellationRequested;
+        public bool IsWatcherRunning
+        {
+            get
+            {
+                lock (_stateLock)
+                {
+                    return _loopCts is not null && !_loopCts.IsCancellationRequested;
+                }
+            }
+        }
         public bool IsExecuting => _isExecuting;
         public string StatusText { get; private set; } = "自动同意好友：未开启";
         public DateTimeOffset? LastCheckedAt { get; private set; }
@@ -157,216 +167,276 @@ namespace Client.Services
 
         public void StartWatching(bool runInitialPass = false)
         {
+            CancellationTokenSource cts;
+            CancellationToken token;
             lock (_stateLock)
             {
-                if (IsWatcherRunning) return;
-                _loopCts = new CancellationTokenSource();
+                if (_disposed || (_loopCts is not null && !_loopCts.IsCancellationRequested)) return;
+                cts = new CancellationTokenSource();
+                _loopCts = cts;
+                token = cts.Token;
             }
 
-            var cts = _loopCts!;
             UpdateStatus(BuildIdleStatusLabel());
 
-            _ = Task.Run(async () =>
+            _loopTask = Task.Run(async () =>
             {
+                using var ownedCts = cts;
                 try
                 {
                     // Silently establish baseline on startup — NEVER pop open WeChat unprompted when no new request arrived!
                     // When the user explicitly toggles the switch ON (runInitialPass=true), run one pass automatically once ready.
-                    _lastDbWatchFingerprint = ComputeContactDbWriteFingerprint();
-                    _lastGeneralDbFingerprint = ComputeGeneralDbWriteFingerprint();
-                    _lastFriendTicketFingerprint = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
-                        refreshIfChanged: false, ct: cts.Token) ?? string.Empty;
+                    try
+                    {
+                        _lastDbWatchFingerprint = ComputeContactDbWriteFingerprint();
+                        _lastGeneralDbFingerprint = ComputeGeneralDbWriteFingerprint();
+                        _lastFriendTicketFingerprint = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                            refreshIfChanged: false, ct: token) ?? string.Empty;
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppServices.Logs.Warn("FRIEND", $"自动同意好友基线初始化异常（将继续巡检）：{ex.Message}");
+                    }
 
                     // Persistent pending flag across ticks so busy RPA / cooldown NEVER drops a detected request!
                     bool pendingPass = runInitialPass;
                     string pendingReason = runInitialPass ? "手动开启自动同意首次检测" : string.Empty;
 
-                    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
                     DateTimeOffset lastRunUtc = DateTimeOffset.MinValue;
                     DateTimeOffset lastBadgeCheckUtc = DateTimeOffset.MinValue;
                     DateTimeOffset lastBadgeTriggerUtc = DateTimeOffset.MinValue;
 
-                    while (await timer.WaitForNextTickAsync(cts.Token))
+                    await RunPeriodicTickLoopAsync(
+                        TimeSpan.FromSeconds(4),
+                        async tickToken =>
+                        {
+                            var cfg = AppServices.Settings.Current;
+                            if (!cfg.AutoAcceptFriendEnabled) return false;
+
+                            if (WeChat4Paths.FindWeixinProcesses().Count == 0 &&
+                                !AppServices.WeChatWindows.EnumerateWindows(false).Any(w => w.AccountType == WeChatAccountType.Personal))
+                            {
+                                return true;
+                            }
+
+                            var nowUtc = DateTimeOffset.UtcNow;
+                            string mode = cfg.AutoAcceptTriggerMode ?? "smart";
+
+                            // Keep monitoring DB & zero-focus red badge even if RPA/user is currently busy,
+                            // storing into persistent `pendingPass` so no friend request is ever lost!
+                            if (!pendingPass && string.Equals(mode, "smart", StringComparison.OrdinalIgnoreCase))
+                            {
+                                // Lazily finish startup baseline if initial sync held _syncGate on boot
+                                if (string.IsNullOrEmpty(_lastFriendTicketFingerprint))
+                                {
+                                    string? initTicket = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                                        refreshIfChanged: false, ct: tickToken);
+                                    if (!string.IsNullOrEmpty(initTicket))
+                                    {
+                                        _lastFriendTicketFingerprint = initTicket;
+                                    }
+                                }
+
+                                string fp = ComputeContactDbWriteFingerprint();
+                                string genFp = ComputeGeneralDbWriteFingerprint();
+
+                                if (string.IsNullOrEmpty(_lastDbWatchFingerprint) && !string.IsNullOrEmpty(fp))
+                                {
+                                    _lastDbWatchFingerprint = fp;
+                                }
+                                else if (!string.IsNullOrEmpty(fp) && !string.Equals(fp, _lastDbWatchFingerprint, StringComparison.Ordinal))
+                                {
+                                    _lastDbWatchFingerprint = fp;
+
+                                    // Verify via decrypted contact.db (ticket_info / stranger_ticket_info / stranger / encrypt_name2id)
+                                    // OR non-intrusive Contacts red-badge check (covers repeat/group-member friend requests whose ticket row already existed!)
+                                    await Task.Delay(900, tickToken);
+                                    string? ticketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                                        refreshIfChanged: true, ct: tickToken);
+
+                                    if (!string.IsNullOrEmpty(ticketFp))
+                                    {
+                                        if (string.IsNullOrEmpty(_lastFriendTicketFingerprint))
+                                        {
+                                            // Startup baseline wasn't ready yet when contact.db changed -> NEVER swallow; check badge or trigger!
+                                            _lastFriendTicketFingerprint = ticketFp;
+                                            pendingPass = true;
+                                            pendingReason = "检测到微信联系人库写入（首轮校验）";
+                                        }
+                                        else if (!string.Equals(ticketFp, _lastFriendTicketFingerprint, StringComparison.Ordinal))
+                                        {
+                                            _lastFriendTicketFingerprint = ticketFp;
+                                            pendingPass = true;
+                                            pendingReason = "检测到微信本地好友验证票据/陌生人记录变化";
+                                        }
+                                        else if (HasPersonalWeChatContactsRedBadge())
+                                        {
+                                            pendingPass = true;
+                                            pendingReason = "检测到微信「通讯录」新好友红点（同群/重复验证）";
+                                            lastBadgeTriggerUtc = nowUtc;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        // Fallback when WeChat DB keys are unavailable
+                                        if (HasPersonalWeChatContactsRedBadge() || (nowUtc - lastRunUtc).TotalSeconds >= 25)
+                                        {
+                                            pendingPass = true;
+                                            pendingReason = "检测到微信联系人库变化（离线兜底）";
+                                        }
+                                    }
+                                }
+
+                                // Signal 2: general.db-wal change OR lightweight 12s zero-focus PrintWindow check of Contacts icon red badge
+                                // (Never steals focus or activates WeChat; catches 100% of group-member/repeat requests!)
+                                if (!pendingPass)
+                                {
+                                    bool generalChanged = false;
+                                    if (string.IsNullOrEmpty(_lastGeneralDbFingerprint) && !string.IsNullOrEmpty(genFp))
+                                    {
+                                        _lastGeneralDbFingerprint = genFp;
+                                    }
+                                    else if (!string.IsNullOrEmpty(genFp) && !string.Equals(genFp, _lastGeneralDbFingerprint, StringComparison.Ordinal))
+                                    {
+                                        _lastGeneralDbFingerprint = genFp;
+                                        generalChanged = true;
+                                    }
+
+                                    bool duePeriodicBadgeCheck = (nowUtc - lastBadgeCheckUtc).TotalSeconds >= 12;
+                                    if ((generalChanged || duePeriodicBadgeCheck) && (nowUtc - lastBadgeTriggerUtc).TotalSeconds >= 25)
+                                    {
+                                        lastBadgeCheckUtc = nowUtc;
+                                        if (HasPersonalWeChatContactsRedBadge())
+                                        {
+                                            pendingPass = true;
+                                            pendingReason = "检测到微信左侧「通讯录」新好友红点";
+                                            lastBadgeTriggerUtc = nowUtc;
+                                        }
+                                    }
+                                }
+                            }
+                            else if (!pendingPass)
+                            {
+                                int intervalSec = mode switch
+                                {
+                                    "interval_30" => 30,
+                                    "interval_60" => 60,
+                                    "interval_120" => 120,
+                                    _ => 60
+                                };
+                                if ((nowUtc - lastRunUtc).TotalSeconds >= intervalSec)
+                                {
+                                    pendingPass = true;
+                                    pendingReason = $"定时巡检（每 {intervalSec} 秒）";
+                                }
+                            }
+
+                            if (!pendingPass) return true;
+
+                            // Wait safely while IM downlink / RPA / modal dialog is active — NEVER clear pendingPass!
+                            if (AppServices.ImOutbound.IsDesktopRpaBusy ||
+                                AppServices.ImOutbound.HasPendingHighPriority ||
+                                AppServices.IsModalDialogOpen)
+                            {
+                                return true;
+                            }
+
+                            // Short anti-bounce cooldown without losing pendingPass
+                            if ((nowUtc - lastRunUtc).TotalSeconds < 8)
+                            {
+                                return true;
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(pendingReason))
+                            {
+                                AppServices.Logs.Info("FRIEND", $"{pendingReason}，开始执行自动通过好友。");
+                            }
+
+                            var passRes = await RunPassInternalAsync(tickToken);
+                            if (passRes.DeferredByBusy)
+                            {
+                                // Desktop RPA mutex was busy -> keep pendingPass=true to retry on next tick!
+                                return true;
+                            }
+
+                            pendingPass = false;
+                            pendingReason = string.Empty;
+                            lastRunUtc = DateTimeOffset.UtcNow;
+
+                            // Refresh baselines after our own pass so accepting a friend doesn't self-retrigger
+                            _lastDbWatchFingerprint = ComputeContactDbWriteFingerprint();
+                            _lastGeneralDbFingerprint = ComputeGeneralDbWriteFingerprint();
+                            string? postTicketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                                refreshIfChanged: false, ct: tickToken);
+                            if (!string.IsNullOrEmpty(postTicketFp))
+                            {
+                                _lastFriendTicketFingerprint = postTicketFp;
+                            }
+                            return true;
+                        },
+                        token,
+                        ex => AppServices.Logs.Warn("FRIEND", $"自动同意好友单轮巡检异常（将继续下次巡检）：{ex.Message}"));
+                }
+                finally
+                {
+                    lock (_stateLock)
                     {
-                        var cfg = AppServices.Settings.Current;
-                        if (!cfg.AutoAcceptFriendEnabled) break;
-
-                        if (WeChat4Paths.FindWeixinProcesses().Count == 0 &&
-                            !AppServices.WeChatWindows.EnumerateWindows(false).Any(w => w.AccountType == WeChatAccountType.Personal))
+                        if (ReferenceEquals(_loopCts, ownedCts))
                         {
-                            continue;
-                        }
-
-                        var nowUtc = DateTimeOffset.UtcNow;
-                        string mode = cfg.AutoAcceptTriggerMode ?? "smart";
-
-                        // Keep monitoring DB & zero-focus red badge even if RPA/user is currently busy,
-                        // storing into persistent `pendingPass` so no friend request is ever lost!
-                        if (!pendingPass && string.Equals(mode, "smart", StringComparison.OrdinalIgnoreCase))
-                        {
-                            // Lazily finish startup baseline if initial sync held _syncGate on boot
-                            if (string.IsNullOrEmpty(_lastFriendTicketFingerprint))
-                            {
-                                string? initTicket = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
-                                    refreshIfChanged: false, ct: cts.Token);
-                                if (!string.IsNullOrEmpty(initTicket))
-                                {
-                                    _lastFriendTicketFingerprint = initTicket;
-                                }
-                            }
-
-                            string fp = ComputeContactDbWriteFingerprint();
-                            string genFp = ComputeGeneralDbWriteFingerprint();
-
-                            if (string.IsNullOrEmpty(_lastDbWatchFingerprint) && !string.IsNullOrEmpty(fp))
-                            {
-                                _lastDbWatchFingerprint = fp;
-                            }
-                            else if (!string.IsNullOrEmpty(fp) && !string.Equals(fp, _lastDbWatchFingerprint, StringComparison.Ordinal))
-                            {
-                                _lastDbWatchFingerprint = fp;
-
-                                // Verify via decrypted contact.db (ticket_info / stranger_ticket_info / stranger / encrypt_name2id)
-                                // OR non-intrusive Contacts red-badge check (covers repeat/group-member friend requests whose ticket row already existed!)
-                                await Task.Delay(900, cts.Token);
-                                string? ticketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
-                                    refreshIfChanged: true, ct: cts.Token);
-
-                                if (!string.IsNullOrEmpty(ticketFp))
-                                {
-                                    if (string.IsNullOrEmpty(_lastFriendTicketFingerprint))
-                                    {
-                                        // Startup baseline wasn't ready yet when contact.db changed -> NEVER swallow; check badge or trigger!
-                                        _lastFriendTicketFingerprint = ticketFp;
-                                        pendingPass = true;
-                                        pendingReason = "检测到微信联系人库写入（首轮校验）";
-                                    }
-                                    else if (!string.Equals(ticketFp, _lastFriendTicketFingerprint, StringComparison.Ordinal))
-                                    {
-                                        _lastFriendTicketFingerprint = ticketFp;
-                                        pendingPass = true;
-                                        pendingReason = "检测到微信本地好友验证票据/陌生人记录变化";
-                                    }
-                                    else if (HasPersonalWeChatContactsRedBadge())
-                                    {
-                                        pendingPass = true;
-                                        pendingReason = "检测到微信「通讯录」新好友红点（同群/重复验证）";
-                                        lastBadgeTriggerUtc = nowUtc;
-                                    }
-                                }
-                                else
-                                {
-                                    // Fallback when WeChat DB keys are unavailable
-                                    if (HasPersonalWeChatContactsRedBadge() || (nowUtc - lastRunUtc).TotalSeconds >= 25)
-                                    {
-                                        pendingPass = true;
-                                        pendingReason = "检测到微信联系人库变化（离线兜底）";
-                                    }
-                                }
-                            }
-
-                            // Signal 2: general.db-wal change OR lightweight 12s zero-focus PrintWindow check of Contacts icon red badge
-                            // (Never steals focus or activates WeChat; catches 100% of group-member/repeat requests!)
-                            if (!pendingPass)
-                            {
-                                bool generalChanged = false;
-                                if (string.IsNullOrEmpty(_lastGeneralDbFingerprint) && !string.IsNullOrEmpty(genFp))
-                                {
-                                    _lastGeneralDbFingerprint = genFp;
-                                }
-                                else if (!string.IsNullOrEmpty(genFp) && !string.Equals(genFp, _lastGeneralDbFingerprint, StringComparison.Ordinal))
-                                {
-                                    _lastGeneralDbFingerprint = genFp;
-                                    generalChanged = true;
-                                }
-
-                                bool duePeriodicBadgeCheck = (nowUtc - lastBadgeCheckUtc).TotalSeconds >= 12;
-                                if ((generalChanged || duePeriodicBadgeCheck) && (nowUtc - lastBadgeTriggerUtc).TotalSeconds >= 25)
-                                {
-                                    lastBadgeCheckUtc = nowUtc;
-                                    if (HasPersonalWeChatContactsRedBadge())
-                                    {
-                                        pendingPass = true;
-                                        pendingReason = "检测到微信左侧「通讯录」新好友红点";
-                                        lastBadgeTriggerUtc = nowUtc;
-                                    }
-                                }
-                            }
-                        }
-                        else if (!pendingPass)
-                        {
-                            int intervalSec = mode switch
-                            {
-                                "interval_30" => 30,
-                                "interval_60" => 60,
-                                "interval_120" => 120,
-                                _ => 60
-                            };
-                            if ((nowUtc - lastRunUtc).TotalSeconds >= intervalSec)
-                            {
-                                pendingPass = true;
-                                pendingReason = $"定时巡检（每 {intervalSec} 秒）";
-                            }
-                        }
-
-                        if (!pendingPass) continue;
-
-                        // Wait safely while IM downlink / RPA / modal dialog is active — NEVER clear pendingPass!
-                        if (AppServices.ImOutbound.IsDesktopRpaBusy ||
-                            AppServices.ImOutbound.HasPendingHighPriority ||
-                            AppServices.IsModalDialogOpen)
-                        {
-                            continue;
-                        }
-
-                        // Short anti-bounce cooldown without losing pendingPass
-                        if ((nowUtc - lastRunUtc).TotalSeconds < 8)
-                        {
-                            continue;
-                        }
-
-                        if (!string.IsNullOrWhiteSpace(pendingReason))
-                        {
-                            AppServices.Logs.Info("FRIEND", $"{pendingReason}，开始执行自动通过好友。");
-                        }
-
-                        var passRes = await RunPassInternalAsync(cts.Token);
-                        if (passRes.DeferredByBusy)
-                        {
-                            // Desktop RPA mutex was busy -> keep pendingPass=true to retry on next tick!
-                            continue;
-                        }
-
-                        pendingPass = false;
-                        pendingReason = string.Empty;
-                        lastRunUtc = DateTimeOffset.UtcNow;
-
-                        // Refresh baselines after our own pass so accepting a friend doesn't self-retrigger
-                        _lastDbWatchFingerprint = ComputeContactDbWriteFingerprint();
-                        _lastGeneralDbFingerprint = ComputeGeneralDbWriteFingerprint();
-                        string? postTicketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
-                            refreshIfChanged: false, ct: cts.Token);
-                        if (!string.IsNullOrEmpty(postTicketFp))
-                        {
-                            _lastFriendTicketFingerprint = postTicketFp;
+                            _loopCts = null;
                         }
                     }
                 }
-                catch (OperationCanceledException) { }
+            });
+        }
+
+        internal static async Task RunPeriodicTickLoopAsync(
+            TimeSpan interval,
+            Func<CancellationToken, Task<bool>> tickAsync,
+            CancellationToken ct,
+            Action<Exception>? onError = null)
+        {
+            using var timer = new PeriodicTimer(interval);
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    if (!await timer.WaitForNextTickAsync(ct)) break;
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                try
+                {
+                    bool keepRunning = await tickAsync(ct);
+                    if (!keepRunning) break;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
                 catch (Exception ex)
                 {
-                    AppServices.Logs.Warn("FRIEND", $"自动同意好友巡检循环异常：{ex.Message}");
+                    onError?.Invoke(ex);
                 }
-            }, cts.Token);
+            }
         }
 
         public void StopWatching()
         {
+            CancellationTokenSource? cts;
             lock (_stateLock)
             {
-                try { _loopCts?.Cancel(); _loopCts?.Dispose(); } catch { }
+                cts = _loopCts;
                 _loopCts = null;
             }
+            try { cts?.Cancel(); } catch { }
             UpdateStatus("自动同意好友：已关闭");
         }
 
@@ -384,7 +454,22 @@ namespace Client.Services
 
         private async Task<FriendAutoAcceptPassResult> RunPassInternalAsync(CancellationToken ct)
         {
-            if (!await _execGate.WaitAsync(TimeSpan.Zero, ct))
+            if (_disposed)
+            {
+                return new FriendAutoAcceptPassResult { Success = false, Message = "服务已停止。" };
+            }
+
+            bool entered = false;
+            try
+            {
+                entered = await _execGate.WaitAsync(TimeSpan.Zero, ct);
+            }
+            catch (ObjectDisposedException)
+            {
+                return new FriendAutoAcceptPassResult { Success = false, Message = "服务已停止。" };
+            }
+
+            if (!entered)
             {
                 return new FriendAutoAcceptPassResult { Success = false, Message = "已有一次好友申请检测正在执行中，请稍候。" };
             }
@@ -408,7 +493,7 @@ namespace Client.Services
             }
             finally
             {
-                _execGate.Release();
+                try { _execGate.Release(); } catch (ObjectDisposedException) { }
             }
         }
 
@@ -1746,7 +1831,22 @@ namespace Client.Services
             if (_disposed) return;
             _disposed = true;
             StopWatching();
-            _execGate.Dispose();
+            Task? loopTask;
+            lock (_stateLock)
+            {
+                loopTask = _loopTask;
+            }
+            if (loopTask is not null)
+            {
+                try { loopTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            }
+            bool acquired = false;
+            try { acquired = _execGate.Wait(TimeSpan.FromSeconds(1)); } catch { }
+            if (acquired)
+            {
+                try { _execGate.Release(); } catch { }
+            }
+            try { _execGate.Dispose(); } catch { }
         }
     }
 }

@@ -574,17 +574,19 @@ namespace Client.Services
                     }
                 }
 
-                if (rawPcm.Length == 0 || sampleRate <= 0 || channels <= 0 || bitsPerSample <= 0)
+                if (rawPcm.Length == 0 || sampleRate <= 0 || channels <= 0 || bitsPerSample <= 0 || bitsPerSample % 8 != 0)
                 {
                     return (false, [], "音频内容为空或采样参数无效。");
                 }
 
-                int blockAlign = channels * (bitsPerSample / 8);
-                int bytesPerSecond = sampleRate * blockAlign;
-                if (blockAlign <= 0 || bytesPerSecond <= 0)
+                long blockAlignLong = (long)channels * (bitsPerSample / 8);
+                long bytesPerSecondLong = (long)sampleRate * blockAlignLong;
+                if (blockAlignLong <= 0 || blockAlignLong > 64 || bytesPerSecondLong <= 0 || bytesPerSecondLong > int.MaxValue / 60)
                 {
                     return (false, [], "音频字节对齐参数异常。");
                 }
+                int blockAlign = (int)blockAlignLong;
+                int bytesPerSecond = (int)bytesPerSecondLong;
 
                 int maxPayloadBytes = AlignToBlock((int)Math.Floor(Math.Clamp(maxChunkSeconds, 10, 56) * bytesPerSecond), blockAlign);
                 int preSilenceBytes = AlignToBlock((int)Math.Round(0.26 * bytesPerSecond), blockAlign);
@@ -1088,7 +1090,7 @@ namespace Client.Services
         private static int AlignToBlock(int bytes, int blockAlign) =>
             blockAlign <= 1 ? bytes : (bytes / blockAlign) * blockAlign;
 
-        private static bool TryParsePcmWav(
+        internal static bool TryParsePcmWav(
             byte[] wav,
             out int sampleRate,
             out short channels,
@@ -1100,46 +1102,58 @@ namespace Client.Services
             bitsPerSample = 0;
             pcmData = [];
 
-            if (wav.Length < 44) return false;
-            if (Encoding.ASCII.GetString(wav, 0, 4) != "RIFF" ||
-                Encoding.ASCII.GetString(wav, 8, 4) != "WAVE")
+            if (wav is null || wav.Length < 44) return false;
+            if (!wav.AsSpan(0, 4).SequenceEqual("RIFF"u8) ||
+                !wav.AsSpan(8, 4).SequenceEqual("WAVE"u8))
             {
                 return false;
             }
 
             ushort audioFormat = 0;
+            bool foundFmt = false;
             int offset = 12;
             byte[]? foundData = null;
 
-            while (offset + 8 <= wav.Length)
+            while (offset >= 0 && offset + 8 <= wav.Length)
             {
-                string chunkId = Encoding.ASCII.GetString(wav, offset, 4);
-                int chunkSize = BinaryPrimitives.ReadInt32LittleEndian(wav.AsSpan(offset + 4, 4));
-                offset += 8;
-                if (chunkSize < 0 || offset + chunkSize > wav.Length)
+                ReadOnlySpan<byte> chunkIdSpan = wav.AsSpan(offset, 4);
+                uint rawChunkSize = BinaryPrimitives.ReadUInt32LittleEndian(wav.AsSpan(offset + 4, 4));
+                ulong payloadStart = (ulong)offset + 8UL;
+                ulong payloadEnd = payloadStart + rawChunkSize;
+
+                if (payloadEnd > (ulong)wav.Length)
                 {
-                    if (chunkId == "data" && offset < wav.Length) chunkSize = wav.Length - offset;
-                    else break;
+                    return false;
                 }
 
-                if (chunkId == "fmt " && chunkSize >= 16)
+                int chunkSize = (int)rawChunkSize;
+                int payloadOffset = (int)payloadStart;
+
+                if (chunkIdSpan.SequenceEqual("fmt "u8) && chunkSize >= 16)
                 {
-                    audioFormat = BinaryPrimitives.ReadUInt16LittleEndian(wav.AsSpan(offset, 2));
-                    channels = BinaryPrimitives.ReadInt16LittleEndian(wav.AsSpan(offset + 2, 2));
-                    sampleRate = BinaryPrimitives.ReadInt32LittleEndian(wav.AsSpan(offset + 4, 4));
-                    bitsPerSample = BinaryPrimitives.ReadInt16LittleEndian(wav.AsSpan(offset + 14, 2));
+                    audioFormat = BinaryPrimitives.ReadUInt16LittleEndian(wav.AsSpan(payloadOffset, 2));
+                    channels = BinaryPrimitives.ReadInt16LittleEndian(wav.AsSpan(payloadOffset + 2, 2));
+                    sampleRate = BinaryPrimitives.ReadInt32LittleEndian(wav.AsSpan(payloadOffset + 4, 4));
+                    bitsPerSample = BinaryPrimitives.ReadInt16LittleEndian(wav.AsSpan(payloadOffset + 14, 2));
+                    foundFmt = true;
+                    if (foundData is not null) break;
                 }
-                else if (chunkId == "data")
+                else if (chunkIdSpan.SequenceEqual("data"u8))
                 {
                     foundData = new byte[chunkSize];
-                    Buffer.BlockCopy(wav, offset, foundData, 0, chunkSize);
-                    break;
+                    Buffer.BlockCopy(wav, payloadOffset, foundData, 0, chunkSize);
+                    if (foundFmt) break;
                 }
 
-                offset += chunkSize + (chunkSize & 1);
+                ulong nextOffset = payloadEnd + (rawChunkSize & 1u);
+                if (nextOffset > (ulong)wav.Length || nextOffset > int.MaxValue)
+                {
+                    break;
+                }
+                offset = (int)nextOffset;
             }
 
-            if (foundData is null || foundData.Length == 0 || sampleRate <= 0 || channels <= 0) return false;
+            if (foundData is null || foundData.Length == 0 || sampleRate <= 0 || channels <= 0 || bitsPerSample <= 0) return false;
 
             if (audioFormat == 1 && (bitsPerSample == 16 || bitsPerSample == 8))
             {

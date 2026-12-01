@@ -29,7 +29,13 @@ namespace Client.Services
             public double ThresholdPx { get; set; }
         }
 
+        private sealed class TranscriptionGate
+        {
+            public int InFlight;
+        }
+
         private static readonly ConditionalWeakTable<ScrollViewer, ScrollWatcherToken> AttachedScrollWatchers = new();
+        private static readonly ConditionalWeakTable<ChatBubbleItem, TranscriptionGate> InFlightVoiceTranscriptions = new();
 
         public static ScrollViewer? FindScrollViewer(DependencyObject? root)
         {
@@ -263,8 +269,16 @@ namespace Client.Services
             };
             copyItem.Click += async (_, _) =>
             {
-                string status = await CopyBubbleToClipboardAsync(item);
-                onStatus?.Invoke(status);
+                try
+                {
+                    string status = await CopyBubbleToClipboardAsync(item);
+                    onStatus?.Invoke(status);
+                }
+                catch (Exception ex)
+                {
+                    AppServices.Logs.Warn("UI", $"复制消息异常：{ex.Message}");
+                    onStatus?.Invoke($"复制失败：{ex.Message}");
+                }
             };
             flyout.Items.Add(copyItem);
 
@@ -275,7 +289,18 @@ namespace Client.Services
                     Text = VoiceTranscriptionService.HasSavedTranscript(item.Content) ? "重新转文字" : "语音转文字",
                     Icon = new FontIcon { Glyph = "\uE8C1" }
                 };
-                transcribeItem.Click += async (_, _) => await onTranscribeVoiceAsync(item);
+                transcribeItem.Click += async (_, _) =>
+                {
+                    try
+                    {
+                        await onTranscribeVoiceAsync(item);
+                    }
+                    catch (Exception ex)
+                    {
+                        AppServices.Logs.Warn("UI", $"语音转文字异常：{ex.Message}");
+                        onStatus?.Invoke($"语音转文字异常：{ex.Message}");
+                    }
+                };
                 flyout.Items.Add(transcribeItem);
             }
 
@@ -428,33 +453,100 @@ namespace Client.Services
             }
         }
 
-        public static async Task<string> TranscribeVoiceBubbleAsync(
+        public static Task<string> TranscribeVoiceBubbleAsync(
             ChatBubbleItem item,
-            Func<string, Task<(bool Ok, string ErrorMessage)>>? persistMergedContentAsync)
+            Func<string, Task<(bool Ok, string ErrorMessage)>>? persistMergedContentAsync,
+            DispatcherQueue? dispatcher = null,
+            CancellationToken ct = default) =>
+            TranscribeVoiceBubbleCoreAsync(
+                item,
+                persistMergedContentAsync,
+                VoiceTranscriptionService.TranscribeAsync,
+                msg => AppServices.Logs.Warn("UI", msg),
+                dispatcher,
+                ct);
+
+        internal static async Task<string> TranscribeVoiceBubbleCoreAsync(
+            ChatBubbleItem item,
+            Func<string, Task<(bool Ok, string ErrorMessage)>>? persistMergedContentAsync,
+            Func<string, CancellationToken, Task<VoiceTranscriptionResult>> transcribeAsync,
+            Action<string>? warnLog = null,
+            DispatcherQueue? dispatcher = null,
+            CancellationToken ct = default)
         {
             if (string.IsNullOrWhiteSpace(item.AudioUrl))
             {
                 return "该条语音音频尚未落盘，请稍候自动同步完成后再试。";
             }
 
-            var res = await VoiceTranscriptionService.TranscribeAsync(item.AudioUrl);
-            if (!res.Success || string.IsNullOrWhiteSpace(res.Text))
+            if (ct.IsCancellationRequested)
             {
-                return res.ErrorMessage;
+                return "已取消语音转文字。";
             }
 
-            string mergedContent = VoiceTranscriptionService.MergeTranscriptIntoContent(item.Content, res.Text);
-            item.Content = mergedContent;
-
-            if (item.Id > 0 && persistMergedContentAsync is not null)
+            var gate = InFlightVoiceTranscriptions.GetOrCreateValue(item);
+            if (Interlocked.CompareExchange(ref gate.InFlight, 1, 0) != 0)
             {
-                var (ok, err) = await persistMergedContentAsync(mergedContent);
-                return ok
-                    ? $"✓ 语音转文字已完成并永久保存（{res.EngineLabel}）。"
-                    : $"已识别文字，但保存到服务端失败：{err}";
+                return "该条语音正在转文字中，请稍候...";
             }
 
-            return $"✓ 语音转文字已完成（{res.EngineLabel}）。";
+            try
+            {
+                var res = await transcribeAsync(item.AudioUrl, ct);
+                if (res.IsCancelled || ct.IsCancellationRequested)
+                {
+                    return "已取消语音转文字。";
+                }
+
+                if (!res.Success || string.IsNullOrWhiteSpace(res.Text))
+                {
+                    return res.ErrorMessage;
+                }
+
+                string mergedContent = VoiceTranscriptionService.MergeTranscriptIntoContent(item.Content, res.Text);
+                if (dispatcher is not null && !dispatcher.HasThreadAccess)
+                {
+                    await RunOnUiAsync(dispatcher, () =>
+                    {
+                        item.Content = mergedContent;
+                        return Task.CompletedTask;
+                    });
+                }
+                else
+                {
+                    item.Content = mergedContent;
+                }
+
+                if (item.Id > 0 && persistMergedContentAsync is not null)
+                {
+                    try
+                    {
+                        var (ok, err) = await persistMergedContentAsync(mergedContent);
+                        return ok
+                            ? $"✓ 语音转文字已完成并永久保存（{res.EngineLabel}）。"
+                            : $"已识别文字，但本地持久化保存失败：{err}";
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return "已取消语音转文字。";
+                    }
+                    catch (Exception ex)
+                    {
+                        warnLog?.Invoke($"语音转文字持久化失败：{ex.Message}");
+                        return $"已识别文字，但本地持久化保存失败：{ex.Message}";
+                    }
+                }
+
+                return $"✓ 语音转文字已完成（{res.EngineLabel}）。";
+            }
+            catch (OperationCanceledException)
+            {
+                return "已取消语音转文字。";
+            }
+            finally
+            {
+                Volatile.Write(ref gate.InFlight, 0);
+            }
         }
     }
 

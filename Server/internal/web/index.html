@@ -1009,6 +1009,13 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+function safeUrl(u) {
+  const s = String(u || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s) || /^\/files\//.test(s)) return s;
+  return '';
+}
+
 const AV_COLORS = ['#6366f1','#0ea5e9','#10b981','#f59e0b','#ec4899','#8b5cf6','#14b8a6','#f97316'];
 function pickColor(str) {
   let h = 0;
@@ -1021,9 +1028,10 @@ function renderAvatar(url, name, sizeCls, isGroup) {
   const ch = (String(name || (isGroup ? '群' : '?')).trim()[0] || '?').toUpperCase();
   const bg = pickColor(name || ch);
   const badge = isGroup ? '<span class="av-badge">群</span>' : '';
-  if (url) {
+  const safeAv = safeUrl(url);
+  if (safeAv) {
     return `<div class="av ${sizeCls}" style="background:${bg};">
-      <img src="${esc(url)}" referrerpolicy="no-referrer" loading="lazy" onerror="this.remove();" />
+      <img src="${esc(safeAv)}" referrerpolicy="no-referrer" loading="lazy" onerror="this.remove();" />
       <span style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:0;">${esc(ch)}</span>
       ${badge}
     </div>`.replace('<img ', '<img style="position:relative;z-index:1;" ');
@@ -1044,7 +1052,19 @@ async function api(url, body) {
     ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
     : { method: 'GET' };
   const res = await fetch(url, opts);
-  return await res.json();
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {}
+  if (!res.ok) {
+    const msg = (data && data.message) ? data.message : (text || `HTTP ${res.status}`);
+    throw new Error(msg);
+  }
+  if (data === null) {
+    throw new Error('服务端返回了非 JSON 响应');
+  }
+  return data;
 }
 
 function copyText(text, label = '已复制') {
@@ -1189,11 +1209,34 @@ function getActiveSession() {
 
 function renderSessionPills() {
   const sessions = summary.sessions || [];
+  let autoSwitched = false;
   if (!selectedSessionKey || !sessions.some(s => s.personal_license === selectedSessionKey)) {
-    selectedSessionKey = sessions.length > 0 ? sessions[0].personal_license : '';
+    const nextKey = sessions.length > 0 ? sessions[0].personal_license : '';
+    if (nextKey !== selectedSessionKey) {
+      selectedSessionKey = nextKey;
+      selectedTarget = null;
+      infoProfile = null;
+      infoInspectMember = null;
+      infoMemberProfile = null;
+      infoMemberQuery = '';
+      selectedAtIds.clear();
+      dirItems = [];
+      lastDirVersion = -1;
+      lastChatRenderSig = '';
+      lastInfoProfileSig = '';
+      autoSwitched = true;
+    }
   }
   const sig = JSON.stringify(sessions.map(s => [s.personal_license, s.display_name, s.avatar_url, s.wechat_ready, s.platform])) + '|' + selectedSessionKey;
-  if (sig === lastSessRenderSig) return;
+  if (sig === lastSessRenderSig) {
+    if (autoSwitched) {
+      renderChatHeader();
+      renderAtBar();
+      renderChatArea(true);
+      renderInfoPane();
+    }
+    return;
+  }
   lastSessRenderSig = sig;
 
   const box = document.getElementById('session-pills');
@@ -1202,6 +1245,12 @@ function renderSessionPills() {
       <button class="btn btn-ghost btn-xs" onclick="switchView('licenses')">查看 License →</button>`;
     dirItems = [];
     renderDirectoryList();
+    if (autoSwitched) {
+      renderChatHeader();
+      renderAtBar();
+      renderChatArea(true);
+      renderInfoPane();
+    }
     return;
   }
 
@@ -1216,6 +1265,13 @@ function renderSessionPills() {
       ${platTag(s.platform)}
     </div>`;
   }).join('');
+
+  if (autoSwitched) {
+    renderChatHeader();
+    renderAtBar();
+    renderChatArea(true);
+    renderInfoPane();
+  }
 }
 
 async function selectSession(licKey) {
@@ -1433,6 +1489,8 @@ async function triggerSyncAll() {
     const res = await api('/admin/api/command', { personal_license: selectedSessionKey, command: 'sync_all' });
     if (res.success) toast('已触发全量快速同步');
     else toast(res.message || '同步失败', true);
+  } catch (err) {
+    toast('同步异常：' + (err && err.message ? err.message : String(err)), true);
   } finally { setTimeout(() => { btn.disabled = false; }, 800); }
 }
 
@@ -1845,13 +1903,18 @@ function renderInfoPane() {
 
 async function refreshCurrentAvatar() {
   if (!selectedSessionKey || !selectedTarget) return;
-  const res = await api('/admin/api/command', {
-    personal_license: selectedSessionKey,
-    command: 'sync_avatar',
-    external_id: selectedTarget.external_id,
-    target_type: selectedTarget.target_type
-  });
-  if (res.success) toast('已请求刷新头像');
+  try {
+    const res = await api('/admin/api/command', {
+      personal_license: selectedSessionKey,
+      command: 'sync_avatar',
+      external_id: selectedTarget.external_id,
+      target_type: selectedTarget.target_type
+    });
+    if (res.success) toast('已请求刷新头像');
+    else toast(res.message || '刷新头像失败', true);
+  } catch (err) {
+    toast('刷新头像异常：' + (err && err.message ? err.message : String(err)), true);
+  }
 }
 
 async function loadGroupMembers(extId, requestFromClient) {
@@ -1926,29 +1989,31 @@ function renderMessageContent(m) {
   let quoteHtml = '';
   if (qm && (qm.content || qm.media_url)) {
     const qWho = qm.sender_name ? `${esc(qm.sender_name)}：` : '';
+    const qMediaSafe = safeUrl(qm.media_url);
     let qBody = esc(qm.content || '');
-    if (qm.content_type === 'image' && qm.media_url) {
-      qBody = `<a href="${esc(qm.media_url)}" target="_blank"><img src="${esc(qm.media_url)}" style="max-height:56px;border-radius:5px;vertical-align:middle;margin-top:3px;display:block;" /></a>`;
-    } else if (qm.content_type === 'audio' && qm.media_url) {
-      qBody = `<audio controls src="${esc(qm.media_url)}" style="height:26px;max-width:200px;display:block;margin-top:3px;"></audio>`;
+    if (qm.content_type === 'image' && qMediaSafe) {
+      qBody = `<a href="${esc(qMediaSafe)}" target="_blank"><img src="${esc(qMediaSafe)}" style="max-height:56px;border-radius:5px;vertical-align:middle;margin-top:3px;display:block;" /></a>`;
+    } else if (qm.content_type === 'audio' && qMediaSafe) {
+      qBody = `<audio controls src="${esc(qMediaSafe)}" style="height:26px;max-width:200px;display:block;margin-top:3px;"></audio>`;
     }
     quoteHtml = `<div style="margin-bottom:6px;padding:4px 8px;border-left:3px solid rgba(16,185,129,0.55);background:rgba(0,0,0,0.045);border-radius:4px;font-size:11.5px;color:var(--muted);line-height:1.4;">↩ 引用 ${qWho}${qBody}</div>`;
   }
-  if (m.content_type === 'image' && /^https?:\/\//i.test(m.content || '')) {
+  const safeContentUrl = safeUrl(m.content);
+  if (m.content_type === 'image' && safeContentUrl) {
     const cap = transcript
       ? `<div style="margin-top:6px;padding:4px 8px;border-radius:6px;background:rgba(0,0,0,0.045);font-size:11.5px;color:var(--ink-2);line-height:1.45;white-space:pre-wrap;">🖼️ 识图：${esc(transcript)}</div>`
       : '';
-    return `${quoteHtml}<a href="${esc(m.content)}" target="_blank"><img class="msg-img" src="${esc(m.content)}" /></a>${cap}`;
+    return `${quoteHtml}<a href="${esc(safeContentUrl)}" target="_blank"><img class="msg-img" src="${esc(safeContentUrl)}" /></a>${cap}`;
   }
-  if (m.content_type === 'audio' && /^https?:\/\//i.test(m.content || '')) {
+  if (m.content_type === 'audio' && safeContentUrl) {
     const cap = transcript
       ? `<div style="margin-top:5px;padding:4px 8px;border-radius:6px;background:rgba(0,0,0,0.045);font-size:11.5px;color:var(--ink-2);line-height:1.45;white-space:pre-wrap;">📝 转文字：${esc(transcript)}</div>`
       : '';
-    return `${quoteHtml}<audio controls src="${esc(m.content)}"></audio>${cap}`;
+    return `${quoteHtml}<audio controls src="${esc(safeContentUrl)}"></audio>${cap}`;
   }
-  if (m.content_type === 'file' && /^https?:\/\//i.test(m.content || '')) {
-    const fn = (m.content_attributes && m.content_attributes.original_filename) || m.content.split('/').pop() || '文件';
-    return `${quoteHtml}<a href="${esc(m.content)}" target="_blank" style="text-decoration:underline;">📎 ${esc(fn)}</a>`;
+  if (m.content_type === 'file' && safeContentUrl) {
+    const fn = (m.content_attributes && m.content_attributes.original_filename) || safeContentUrl.split('/').pop() || '文件';
+    return `${quoteHtml}<a href="${esc(safeContentUrl)}" target="_blank" style="text-decoration:underline;">📎 ${esc(fn)}</a>`;
   }
   let bodyTxt = m.content || '';
   if (quoteHtml) {
@@ -1964,7 +2029,7 @@ function renderMessageContent(m) {
 
 function renderMessageBodyWithRecall(m) {
   const inner = renderMessageContent(m);
-  const isMediaUrl = (m.content_type === 'image' || m.content_type === 'audio' || m.content_type === 'file') && /^https?:\/\//i.test(m.content || '');
+  const isMediaUrl = (m.content_type === 'image' || m.content_type === 'audio' || m.content_type === 'file') && !!safeUrl(m.content);
   if (m.recalled && isMediaUrl) {
     return `<div style="opacity:0.5;filter:grayscale(60%);">${inner}</div><div style="margin-top:4px;"><span class="tag">↩ 对方已撤回</span></div>`;
   }
@@ -2013,14 +2078,14 @@ function renderChatArea(force = false) {
       el.innerHTML = '<div class="empty" style="margin:auto;">暂无上下行消息记录</div>';
       return;
     }
-    el.innerHTML = allMsgs.map((m, i) => {
+    el.innerHTML = allMsgs.map(m => {
       const isSelfUplink = m.direction === 'uplink' && (m.sender_type === 'user' || m.sender_type === 'agent');
       const dir = m.direction === 'downlink'
         ? '<span class="tag green">下行</span>'
         : (isSelfUplink ? '<span class="tag">本人发出</span>' : '<span class="tag indigo">上行</span>');
       const recallTag = m.recalled ? '<span class="tag">已撤回</span>' : '';
       const st = renderStreamStatusTag(m);
-      return `<div class="stream-row" onclick="jumpFromStream(${i})">
+      return `<div class="stream-row" data-mid="${esc(m.id)}" data-ext="${esc(m.external_id)}" data-lic="${esc(m.personal_license || '')}" onclick="jumpFromStream(this.dataset.mid,this.dataset.ext,this.dataset.lic)">
         <div class="row-inline" style="justify-content:space-between;margin-bottom:4px;">
           <div class="row-inline" style="gap:6px;">
             ${dir} ${platTag(m.platform)}
@@ -2098,13 +2163,17 @@ async function resendFailedMessage(msgId, btn) {
   }
 }
 
-async function jumpFromStream(idx) {
-  const m = (summary.messages || [])[idx];
+async function jumpFromStream(msgId, extId, personalLic) {
+  const msgs = summary.messages || [];
+  const m = msgs.find(x => x.id === msgId && (!personalLic || x.personal_license === personalLic) && x.external_id === extId)
+    || msgs.find(x => x.external_id === extId && (!personalLic || x.personal_license === personalLic))
+    || (extId ? { external_id: extId, personal_license: personalLic } : null);
   if (!m) return;
   let switchedSess = false;
   if (m.personal_license && m.personal_license !== selectedSessionKey && (summary.sessions || []).some(s => s.personal_license === m.personal_license)) {
     selectedSessionKey = m.personal_license;
     lastSessRenderSig = '';
+    lastDirVersion = -1;
     renderSessionPills();
     switchedSess = true;
     await fetchDirectory();
@@ -2160,10 +2229,14 @@ async function handleComposerUpload(input, type) {
 }
 
 async function stageSample(kind) {
-  const res = await api('/admin/api/generate-sample', { kind });
-  if (!res.success) return toast(res.message || '生成失败', true);
-  stagedMedia = { type: kind, url: res.file.file_url, name: res.file.original_filename };
-  renderStagedBar();
+  try {
+    const res = await api('/admin/api/generate-sample', { kind });
+    if (!res.success) return toast(res.message || '生成失败', true);
+    stagedMedia = { type: kind, url: res.file.file_url, name: res.file.original_filename };
+    renderStagedBar();
+  } catch (err) {
+    toast('生成失败：' + (err && err.message ? err.message : String(err)), true);
+  }
 }
 
 function clearStagedMedia() {
@@ -2175,9 +2248,10 @@ function renderStagedBar() {
   const bar = document.getElementById('staged-bar');
   if (!stagedMedia) { bar.classList.remove('open'); bar.innerHTML = ''; return; }
   bar.classList.add('open');
+  const safeMedia = safeUrl(stagedMedia.url);
   let prev = `<span class="tag indigo">${esc(stagedMedia.name)}</span>`;
-  if (stagedMedia.type === 'image') prev = `<img src="${esc(stagedMedia.url)}" />`;
-  else if (stagedMedia.type === 'audio') prev = `<audio controls src="${esc(stagedMedia.url)}"></audio>`;
+  if (stagedMedia.type === 'image' && safeMedia) prev = `<img src="${esc(safeMedia)}" />`;
+  else if (stagedMedia.type === 'audio' && safeMedia) prev = `<audio controls src="${esc(safeMedia)}"></audio>`;
   bar.innerHTML = `${prev}
     <span style="flex:1;font-size:12px;color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(stagedMedia.name)}</span>
     <button class="btn btn-primary btn-xs" onclick="sendComposer(true)">发送媒体</button>
@@ -2226,6 +2300,8 @@ async function sendComposer(mediaOnly = false) {
       renderAtBar();
     }
     await pollSummary();
+  } catch (err) {
+    toast('发送异常：' + (err && err.message ? err.message : String(err)), true);
   } finally { btn.disabled = false; }
 }
 
@@ -2828,69 +2904,93 @@ function openIniModal() {
 }
 
 async function restoreDefaults() {
-  const res = await api('/admin/api/restore-defaults', {});
-  if (res.success) {
-    selectedOrgLicense = res.org ? res.org.org_license : '';
-    toast('已恢复默认测试机构与 License');
-    await refreshOverview();
+  try {
+    const res = await api('/admin/api/restore-defaults', {});
+    if (res.success) {
+      selectedOrgLicense = res.org ? res.org.org_license : '';
+      toast('已恢复默认测试机构与 License');
+      await refreshOverview();
+    } else toast(res.message || '恢复失败', true);
+  } catch (err) {
+    toast('恢复失败：' + (err && err.message ? err.message : String(err)), true);
   }
 }
 async function createOrg() {
-  const res = await api('/admin/api/orgs', {
-    org_name: document.getElementById('no-name').value.trim(),
-    org_license: document.getElementById('no-key').value.trim(),
-    note: document.getElementById('no-note').value.trim()
-  });
-  if (res.success) {
-    document.getElementById('no-name').value = '';
-    document.getElementById('no-key').value = '';
-    document.getElementById('no-note').value = '';
-    closeModal('modal-new-org');
-    selectedOrgLicense = res.org.org_license;
-    toast('机构已创建');
-    await refreshOverview();
-  } else toast(res.message || '创建失败', true);
+  try {
+    const res = await api('/admin/api/orgs', {
+      org_name: document.getElementById('no-name').value.trim(),
+      org_license: document.getElementById('no-key').value.trim(),
+      note: document.getElementById('no-note').value.trim()
+    });
+    if (res.success) {
+      document.getElementById('no-name').value = '';
+      document.getElementById('no-key').value = '';
+      document.getElementById('no-note').value = '';
+      closeModal('modal-new-org');
+      selectedOrgLicense = res.org.org_license;
+      toast('机构已创建');
+      await refreshOverview();
+    } else toast(res.message || '创建失败', true);
+  } catch (err) {
+    toast('创建失败：' + (err && err.message ? err.message : String(err)), true);
+  }
 }
 async function toggleOrgState() {
   const org = (overview.orgs || []).find(o => o.org_license === selectedOrgLicense);
   if (!org) return;
   const next = !org.disabled;
   if (next && !confirm(`确定停用机构「${org.org_name}」？该机构下在线客户端将被断开。`)) return;
-  await api('/admin/api/orgs/toggle', { org_license: org.org_license, disabled: next });
-  toast(next ? '已停用' : '已启用');
-  await refreshOverview();
+  try {
+    await api('/admin/api/orgs/toggle', { org_license: org.org_license, disabled: next });
+    toast(next ? '已停用' : '已启用');
+    await refreshOverview();
+  } catch (err) {
+    toast('操作失败：' + (err && err.message ? err.message : String(err)), true);
+  }
 }
 async function deleteOrg() {
   const org = (overview.orgs || []).find(o => o.org_license === selectedOrgLicense);
   if (!org) return;
   if (!confirm(`确定删除机构「${org.org_name}」及其下属全部 License？`)) return;
-  await api('/admin/api/orgs/delete', { org_license: org.org_license });
-  selectedOrgLicense = '';
-  toast('已删除机构');
-  await refreshOverview();
+  try {
+    await api('/admin/api/orgs/delete', { org_license: org.org_license });
+    selectedOrgLicense = '';
+    toast('已删除机构');
+    await refreshOverview();
+  } catch (err) {
+    toast('删除失败：' + (err && err.message ? err.message : String(err)), true);
+  }
 }
 async function createLicense(count) {
   if (!selectedOrgLicense) return toast('请先选择机构', true);
-  const res = await api('/admin/api/licenses', {
-    org_license: selectedOrgLicense,
-    label: document.getElementById('nl-label').value.trim(),
-    personal_license: count === 1 ? document.getElementById('nl-key').value.trim() : '',
-    count
-  });
-  if (res.success) {
-    document.getElementById('nl-label').value = '';
-    document.getElementById('nl-key').value = '';
-    closeModal('modal-new-lic');
-    toast(count > 1 ? `已签发 ${count} 张 License` : '已签发 License');
-    await refreshOverview();
-  } else toast(res.message || '签发失败', true);
+  try {
+    const res = await api('/admin/api/licenses', {
+      org_license: selectedOrgLicense,
+      label: document.getElementById('nl-label').value.trim(),
+      personal_license: count === 1 ? document.getElementById('nl-key').value.trim() : '',
+      count
+    });
+    if (res.success) {
+      document.getElementById('nl-label').value = '';
+      document.getElementById('nl-key').value = '';
+      closeModal('modal-new-lic');
+      toast(count > 1 ? `已签发 ${count} 张 License` : '已签发 License');
+      await refreshOverview();
+    } else toast(res.message || '签发失败', true);
+  } catch (err) {
+    toast('签发失败：' + (err && err.message ? err.message : String(err)), true);
+  }
 }
 async function licAction(key, action) {
   if (action === 'delete' && !confirm('确定删除该 License？')) return;
   if (action === 'reset_binding' && !confirm('确定重置该 License 的绑定记录？')) return;
-  await api('/admin/api/licenses/action', { personal_license: key, action });
-  toast('已完成');
-  await refreshOverview();
+  try {
+    await api('/admin/api/licenses/action', { personal_license: key, action });
+    toast('已完成');
+    await refreshOverview();
+  } catch (err) {
+    toast('操作失败：' + (err && err.message ? err.message : String(err)), true);
+  }
 }
 
 // ==================== VIEW 3: Agent Config ====================
@@ -3046,11 +3146,15 @@ function syncAgentFieldStates() {
 }
 
 async function saveAgentConfig(showToast = true) {
-  const res = await api('/admin/api/agent/config', collectAgentConfig());
-  if (res.success) {
-    if (showToast) toast('已保存 Agent 配置');
-    pollSummary();
-  } else if (showToast) toast(res.message || '保存失败', true);
+  try {
+    const res = await api('/admin/api/agent/config', collectAgentConfig());
+    if (res.success) {
+      if (showToast) toast('已保存 Agent 配置');
+      pollSummary();
+    } else if (showToast) toast(res.message || '保存失败', true);
+  } catch (err) {
+    if (showToast) toast('保存失败：' + (err && err.message ? err.message : String(err)), true);
+  }
 }
 
 function setInlineMsg(id, html, ok) {
@@ -3066,6 +3170,8 @@ async function testAgentLLM() {
   try {
     const res = await api('/admin/api/agent/test-llm', { config: collectAgentConfig() });
     setInlineMsg('ag-llm-msg', esc(res.message || ''), !!res.success);
+  } catch (err) {
+    setInlineMsg('ag-llm-msg', '测试连接失败：' + esc(err && err.message ? err.message : String(err)), false);
   } finally { btn.disabled = false; }
 }
 
@@ -3082,6 +3188,8 @@ async function testAgentSearch() {
         '</div>';
     }
     setInlineMsg('ag-llm-msg', html, !!res.success);
+  } catch (err) {
+    setInlineMsg('ag-llm-msg', '联网搜索测试失败：' + esc(err && err.message ? err.message : String(err)), false);
   } finally { btn.disabled = false; }
 }
 
@@ -3096,9 +3204,12 @@ async function testAgentImage() {
       config: collectAgentConfig()
     });
     setInlineMsg('ag-img-msg', esc(res.message || ''), !!res.success);
-    if (res.success && res.file && res.file.file_url) {
-      document.getElementById('ag-img-preview').innerHTML = `<a href="${esc(res.file.file_url)}" target="_blank"><img src="${esc(res.file.file_url)}" style="max-height:140px;border-radius:8px;border:1px solid var(--border);" /></a>`;
+    const imgUrl = res.success && res.file ? safeUrl(res.file.file_url) : '';
+    if (imgUrl) {
+      document.getElementById('ag-img-preview').innerHTML = `<a href="${esc(imgUrl)}" target="_blank"><img src="${esc(imgUrl)}" style="max-height:140px;border-radius:8px;border:1px solid var(--border);" /></a>`;
     }
+  } catch (err) {
+    setInlineMsg('ag-img-msg', '生图测试失败：' + esc(err && err.message ? err.message : String(err)), false);
   } finally { btn.disabled = false; }
 }
 
@@ -3113,9 +3224,12 @@ async function testAgentTTS() {
       config: collectAgentConfig()
     });
     setInlineMsg('ag-tts-msg', esc(res.message || ''), !!res.success);
-    if (res.success && res.file && res.file.file_url) {
-      document.getElementById('ag-tts-preview').innerHTML = `<audio controls src="${esc(res.file.file_url)}" style="height:32px;width:100%;"></audio>`;
+    const audioUrl = res.success && res.file ? safeUrl(res.file.file_url) : '';
+    if (audioUrl) {
+      document.getElementById('ag-tts-preview').innerHTML = `<audio controls src="${esc(audioUrl)}" style="height:32px;width:100%;"></audio>`;
     }
+  } catch (err) {
+    setInlineMsg('ag-tts-msg', '语音合成测试失败：' + esc(err && err.message ? err.message : String(err)), false);
   } finally { btn.disabled = false; }
 }
 
@@ -3126,6 +3240,8 @@ async function testAgentVision() {
   try {
     const res = await api('/admin/api/agent/test-vision', { config: collectAgentConfig() });
     setInlineMsg('ag-vision-msg', esc(res.message || ''), !!res.success);
+  } catch (err) {
+    setInlineMsg('ag-vision-msg', '图像理解测试失败：' + esc(err && err.message ? err.message : String(err)), false);
   } finally { btn.disabled = false; }
 }
 
@@ -3136,6 +3252,8 @@ async function testAgentSTT() {
   try {
     const res = await api('/admin/api/agent/test-stt', { config: collectAgentConfig() });
     setInlineMsg('ag-stt-msg', esc(res.message || ''), !!res.success);
+  } catch (err) {
+    setInlineMsg('ag-stt-msg', '语音转文字请求失败：' + esc(err && err.message ? err.message : String(err)), false);
   } finally { btn.disabled = false; }
 }
 
@@ -3204,10 +3322,14 @@ async function runAgentTest() {
       html += `<div style="margin-top:5px;display:flex;gap:4px;flex-wrap:wrap;">${p.tools_used.map(t => `<span class="tag indigo">${esc(t)}</span>`).join('')}</div>`;
     }
     if (p.reply_text) html += `<div style="margin-top:6px;white-space:pre-wrap;color:var(--ink);">${esc(p.reply_text)}</div>`;
-    if (p.image_url) html += `<div style="margin-top:8px;"><a href="${esc(p.image_url)}" target="_blank"><img src="${esc(p.image_url)}" style="max-height:150px;border-radius:8px;" /></a></div>`;
-    if (p.audio_url) html += `<div style="margin-top:8px;"><audio controls src="${esc(p.audio_url)}" style="height:32px;width:100%;"></audio></div>`;
+    const safeImg = safeUrl(p.image_url);
+    const safeAud = safeUrl(p.audio_url);
+    if (safeImg) html += `<div style="margin-top:8px;"><a href="${esc(safeImg)}" target="_blank"><img src="${esc(safeImg)}" style="max-height:150px;border-radius:8px;" /></a></div>`;
+    if (safeAud) html += `<div style="margin-top:8px;"><audio controls src="${esc(safeAud)}" style="height:32px;width:100%;"></audio></div>`;
     setInlineMsg('at-res', html, !!res.success);
     if (sendNow) pollSummary();
+  } catch (err) {
+    setInlineMsg('at-res', 'Agent 测试请求失败：' + esc(err && err.message ? err.message : String(err)), false);
   } finally { btn.disabled = false; }
 }
 
@@ -3241,28 +3363,35 @@ function renderLogsView() {
           ${Array.isArray(r.tools_used) && r.tools_used.length ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${r.tools_used.map(t => `<span class="tag indigo">${esc(t)}</span>`).join('')}</div>` : ''}
           ${r.reply_text ? `<div style="font-size:12.5px;margin-top:3px;">答：${esc(r.reply_text)}</div>` : ''}
           ${r.detail && (r.status === 'skipped' || r.status === 'failed') ? `<div style="font-size:12px;margin-top:3px;color:${r.status === 'failed' ? 'var(--red)' : 'var(--amber)'};">原因：${esc(r.detail)}</div>` : ''}
-          ${r.image_url ? `<a href="${esc(r.image_url)}" target="_blank"><img src="${esc(r.image_url)}" style="max-height:110px;border-radius:7px;margin-top:6px;" /></a>` : ''}
-          ${r.audio_url ? `<audio controls src="${esc(r.audio_url)}" style="height:30px;margin-top:6px;"></audio>` : ''}
+          ${safeUrl(r.image_url) ? `<a href="${esc(safeUrl(r.image_url))}" target="_blank"><img src="${esc(safeUrl(r.image_url))}" style="max-height:110px;border-radius:7px;margin-top:6px;" /></a>` : ''}
+          ${safeUrl(r.audio_url) ? `<audio controls src="${esc(safeUrl(r.audio_url))}" style="height:30px;margin-top:6px;"></audio>` : ''}
         </div>`;
       }).join('');
 
   const files = overview.files || [];
   document.getElementById('files-tbody').innerHTML = files.length === 0
     ? '<tr><td colspan="5" class="empty">暂无媒体文件</td></tr>'
-    : files.map(f => `<tr>
+    : files.map(f => {
+        const fu = safeUrl(f.file_url);
+        return `<tr>
         <td><b>${esc(f.original_filename)}</b></td>
         <td><span class="tag">${esc(f.file_category)}</span></td>
         <td class="mono">${Math.max(1, Math.round(f.file_size / 1024))} KB</td>
-        <td><a href="${esc(f.file_url)}" target="_blank" class="mono" style="color:var(--accent);">${esc(f.file_id)}</a></td>
-        <td>${f.file_category === 'image' ? `<img src="${esc(f.file_url)}" style="height:32px;border-radius:5px;" />` : (f.file_category === 'audio' ? `<audio controls src="${esc(f.file_url)}" style="height:26px;max-width:170px;"></audio>` : '-')}</td>
-      </tr>`).join('');
+        <td>${fu ? `<a href="${esc(fu)}" target="_blank" class="mono" style="color:var(--accent);">${esc(f.file_id)}</a>` : `<span class="mono">${esc(f.file_id)}</span>`}</td>
+        <td>${f.file_category === 'image' && fu ? `<img src="${esc(fu)}" style="height:32px;border-radius:5px;" />` : (f.file_category === 'audio' && fu ? `<audio controls src="${esc(fu)}" style="height:26px;max-width:170px;"></audio>` : '-')}</td>
+      </tr>`;
+      }).join('');
 }
 
 async function clearAllLogs() {
-  await api('/admin/api/clear-logs', {});
-  toast('已清空日志');
-  await pollSummary();
-  await refreshOverview();
+  try {
+    await api('/admin/api/clear-logs', {});
+    toast('已清空日志');
+    await pollSummary();
+    await refreshOverview();
+  } catch (err) {
+    toast('清空失败：' + (err && err.message ? err.message : String(err)), true);
+  }
 }
 
 // ==================== Boot ====================

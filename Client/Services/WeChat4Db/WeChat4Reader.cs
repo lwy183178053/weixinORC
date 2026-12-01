@@ -72,7 +72,7 @@ namespace Client.Services.WeChat4Db
         public List<WeChat4Contact> Friends { get; } = [];
         public List<WeChat4Group> Groups { get; } = [];
         public Dictionary<string, string> LabelNames { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public Dictionary<string, WeChatSessionState> SessionStates { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, WeChatSessionState> SessionStates { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public static bool IsWeComGroupUsername(string? username) =>
             !string.IsNullOrWhiteSpace(username) &&
@@ -111,7 +111,9 @@ namespace Client.Services.WeChat4Db
         private readonly Dictionary<string, WeChat4Contact> _allContactsByRowId = new(StringComparer.Ordinal);
         private readonly Dictionary<string, HashSet<string>> _groupMemberSet = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<(string Path, SqliteConnection Conn, HashSet<string> Tables, Dictionary<long, string> Name2Id)> _msgDbs = [];
+        private readonly object _msgDbLock = new();
         private readonly List<(string Path, SqliteConnection Conn, HashSet<string> Tables)> _mediaDbs = [];
+        private readonly object _mediaDbLock = new();
         private readonly List<(string Path, SqliteConnection Conn, List<string> Tables)> _headImageDbs = [];
         private readonly object _headImageDbLock = new();
         private readonly Dictionary<string, string?> _headImageUserColCache = new(StringComparer.OrdinalIgnoreCase);
@@ -119,13 +121,43 @@ namespace Client.Services.WeChat4Db
         private string? _resourceDbPath;
         private string? _sessionDbPath;
         private readonly Dictionary<string, long> _resourceChatName2Id = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _resourceLock = new();
         private bool _hasResourceDetailTable;
         private readonly WeChat4MediaDecoder _mediaDecoder;
         private readonly ConcurrentDictionary<string, byte[]?> _avatarBytesCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly HttpClient AvatarHttpClient = new() { Timeout = TimeSpan.FromSeconds(4) };
         private readonly Decompressor _zstd = new();
         private readonly object _zstdLock = new();
-        private bool _disposed;
+        private readonly object _collectionsLock = new();
+        private volatile bool _disposed;
+
+        private (string Path, SqliteConnection Conn, HashSet<string> Tables, Dictionary<long, string> Name2Id)[] GetMsgDbsSnapshot()
+        {
+            lock (_msgDbLock)
+            {
+                if (_disposed) return [];
+                return [.. _msgDbs];
+            }
+        }
+
+        private (string Path, SqliteConnection Conn, HashSet<string> Tables)[] GetMediaDbsSnapshot()
+        {
+            lock (_mediaDbLock)
+            {
+                if (_disposed) return [];
+                return [.. _mediaDbs];
+            }
+        }
+
+        public List<WeChat4Contact> GetFriendsSnapshot()
+        {
+            lock (_collectionsLock) return [.. Friends];
+        }
+
+        public List<WeChat4Group> GetGroupsSnapshot()
+        {
+            lock (_collectionsLock) return [.. Groups];
+        }
 
         public WeChat4Reader(string decryptedDir, string wxid, string accountPath = "", Action<string>? progress = null)
         {
@@ -226,16 +258,29 @@ namespace Client.Services.WeChat4Db
             progress?.Invoke($"解析完成：{Friends.Count} 位好友、{LabelNames.Count} 个微信标签、{Groups.Count} 个群聊（其中 {groupsWithMsg} 个有群聊记录）、{_msgDbs.Count} 个消息库");
         }
 
+        internal int MessageShardCount
+        {
+            get
+            {
+                lock (_msgDbLock) return _disposed ? 0 : _msgDbs.Count;
+            }
+        }
+
         /// <summary>
         /// Returns the relative path (under <see cref="DecryptedDir"/>) of message shard <paramref name="shardIndex"/>
         /// for targeted single-shard refresh during post-send delivery verification.
         /// </summary>
         public string? GetMessageShardRelPath(int shardIndex)
         {
-            if (shardIndex < 0 || shardIndex >= _msgDbs.Count) return null;
+            string? path;
+            lock (_msgDbLock)
+            {
+                if (_disposed || shardIndex < 0 || shardIndex >= _msgDbs.Count) return null;
+                path = _msgDbs[shardIndex].Path;
+            }
             try
             {
-                return Path.GetRelativePath(DecryptedDir, _msgDbs[shardIndex].Path);
+                return Path.GetRelativePath(DecryptedDir, path);
             }
             catch
             {
@@ -272,28 +317,37 @@ namespace Client.Services.WeChat4Db
                 relPaths.Select(r => Path.GetFullPath(Path.Combine(DecryptedDir, r))),
                 StringComparer.OrdinalIgnoreCase);
 
-            for (int i = 0; i < _msgDbs.Count; i++)
+            lock (_msgDbLock)
             {
-                var item = _msgDbs[i];
-                if (targetFullPaths.Contains(Path.GetFullPath(item.Path)))
+                if (_disposed) return;
+                for (int i = 0; i < _msgDbs.Count; i++)
                 {
-                    try { item.Conn?.Dispose(); } catch { }
-                    _msgDbs[i] = (item.Path, null!, item.Tables, item.Name2Id);
+                    var item = _msgDbs[i];
+                    if (targetFullPaths.Contains(Path.GetFullPath(item.Path)))
+                    {
+                        try { item.Conn?.Dispose(); } catch { }
+                        _msgDbs[i] = (item.Path, null!, item.Tables, item.Name2Id);
+                    }
                 }
             }
 
-            for (int i = 0; i < _mediaDbs.Count; i++)
+            lock (_mediaDbLock)
             {
-                var item = _mediaDbs[i];
-                if (targetFullPaths.Contains(Path.GetFullPath(item.Path)))
+                if (_disposed) return;
+                for (int i = 0; i < _mediaDbs.Count; i++)
                 {
-                    try { item.Conn?.Dispose(); } catch { }
-                    _mediaDbs[i] = (item.Path, null!, item.Tables);
+                    var item = _mediaDbs[i];
+                    if (targetFullPaths.Contains(Path.GetFullPath(item.Path)))
+                    {
+                        try { item.Conn?.Dispose(); } catch { }
+                        _mediaDbs[i] = (item.Path, null!, item.Tables);
+                    }
                 }
             }
 
             lock (_headImageDbLock)
             {
+                if (_disposed) return;
                 for (int i = 0; i < _headImageDbs.Count; i++)
                 {
                     var item = _headImageDbs[i];
@@ -305,10 +359,13 @@ namespace Client.Services.WeChat4Db
                 }
             }
 
-            if (_resourceDbPath is not null && targetFullPaths.Contains(Path.GetFullPath(_resourceDbPath)))
+            lock (_resourceLock)
             {
-                try { _resourceConn?.Dispose(); } catch { }
-                _resourceConn = null;
+                if (!_disposed && _resourceDbPath is not null && targetFullPaths.Contains(Path.GetFullPath(_resourceDbPath)))
+                {
+                    try { _resourceConn?.Dispose(); } catch { }
+                    _resourceConn = null;
+                }
             }
         }
 
@@ -319,59 +376,142 @@ namespace Client.Services.WeChat4Db
         public void ReopenShardsAfterUpdate(IReadOnlyCollection<string> relPaths)
         {
             if (_disposed || relPaths.Count == 0) return;
-            var targetFullPaths = new HashSet<string>(
-                relPaths.Select(r => Path.GetFullPath(Path.Combine(DecryptedDir, r))),
-                StringComparer.OrdinalIgnoreCase);
+            var targetFullPaths = relPaths
+                .Select(r => Path.GetFullPath(Path.Combine(DecryptedDir, r)))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var targetSet = new HashSet<string>(targetFullPaths, StringComparer.OrdinalIgnoreCase);
 
-            var existingMsgPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < _msgDbs.Count; i++)
+            lock (_msgDbLock)
             {
-                var item = _msgDbs[i];
-                string full = Path.GetFullPath(item.Path);
-                existingMsgPaths.Add(full);
-                if (targetFullPaths.Contains(full) || item.Conn is null)
+                if (_disposed) return;
+                var existingMsgPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < _msgDbs.Count; i++)
                 {
-                    var conn = OpenReadOnly(item.Path);
-                    if (conn is not null)
+                    var item = _msgDbs[i];
+                    string full = Path.GetFullPath(item.Path);
+                    existingMsgPaths.Add(full);
+                    if (targetSet.Contains(full) || item.Conn is null)
                     {
-                        var tables = ListTables(conn);
-                        var n2i = LoadName2Id(conn, tables);
-                        _msgDbs[i] = (item.Path, conn, tables, n2i);
+                        if (item.Conn is not null)
+                        {
+                            try { item.Conn.Dispose(); } catch { }
+                        }
+                        var conn = OpenReadOnly(item.Path);
+                        if (conn is not null)
+                        {
+                            var tables = ListTables(conn);
+                            var n2i = LoadName2Id(conn, tables);
+                            _msgDbs[i] = (item.Path, conn, tables, n2i);
+                        }
+                        else if (item.Conn is not null)
+                        {
+                            _msgDbs[i] = (item.Path, null!, item.Tables, item.Name2Id);
+                        }
+                    }
+                }
+
+                foreach (string full in targetFullPaths)
+                {
+                    if (!File.Exists(full)) continue;
+                    string name = Path.GetFileName(full).ToLowerInvariant();
+                    if (MessageDbNameRegex().IsMatch(name) && !existingMsgPaths.Contains(full))
+                    {
+                        var conn = OpenReadOnly(full);
+                        if (conn is not null)
+                        {
+                            var tables = ListTables(conn);
+                            _msgDbs.Add((full, conn, tables, LoadName2Id(conn, tables)));
+                            existingMsgPaths.Add(full);
+                        }
                     }
                 }
             }
 
-            var existingMediaPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < _mediaDbs.Count; i++)
+            lock (_mediaDbLock)
             {
-                var item = _mediaDbs[i];
-                string full = Path.GetFullPath(item.Path);
-                existingMediaPaths.Add(full);
-                if (targetFullPaths.Contains(full) || item.Conn is null)
+                if (_disposed) return;
+                var existingMediaPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < _mediaDbs.Count; i++)
                 {
-                    var conn = OpenReadOnly(item.Path);
-                    if (conn is not null)
+                    var item = _mediaDbs[i];
+                    string full = Path.GetFullPath(item.Path);
+                    existingMediaPaths.Add(full);
+                    if (targetSet.Contains(full) || item.Conn is null)
                     {
-                        _mediaDbs[i] = (item.Path, conn, ListTables(conn));
+                        if (item.Conn is not null)
+                        {
+                            try { item.Conn.Dispose(); } catch { }
+                        }
+                        var conn = OpenReadOnly(item.Path);
+                        if (conn is not null)
+                        {
+                            _mediaDbs[i] = (item.Path, conn, ListTables(conn));
+                        }
+                        else if (item.Conn is not null)
+                        {
+                            _mediaDbs[i] = (item.Path, null!, item.Tables);
+                        }
+                    }
+                }
+
+                foreach (string full in targetFullPaths)
+                {
+                    if (!File.Exists(full)) continue;
+                    string name = Path.GetFileName(full).ToLowerInvariant();
+                    if (MediaDbNameRegex().IsMatch(name) && !existingMediaPaths.Contains(full))
+                    {
+                        var conn = OpenReadOnly(full);
+                        if (conn is not null)
+                        {
+                            _mediaDbs.Add((full, conn, ListTables(conn)));
+                            existingMediaPaths.Add(full);
+                        }
                     }
                 }
             }
 
             bool headChanged = false;
-            var existingHeadPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             lock (_headImageDbLock)
             {
+                if (_disposed) return;
+                var existingHeadPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < _headImageDbs.Count; i++)
                 {
                     var item = _headImageDbs[i];
                     string full = Path.GetFullPath(item.Path);
                     existingHeadPaths.Add(full);
-                    if (targetFullPaths.Contains(full) || item.Conn is null)
+                    if (targetSet.Contains(full) || item.Conn is null)
                     {
+                        if (item.Conn is not null)
+                        {
+                            try { item.Conn.Dispose(); } catch { }
+                        }
                         var conn = OpenReadOnly(item.Path);
                         if (conn is not null)
                         {
                             _headImageDbs[i] = (item.Path, conn, ListTables(conn).ToList());
+                            headChanged = true;
+                        }
+                        else if (item.Conn is not null)
+                        {
+                            _headImageDbs[i] = (item.Path, null!, item.Tables);
+                        }
+                    }
+                }
+
+                foreach (string full in targetFullPaths)
+                {
+                    if (!File.Exists(full)) continue;
+                    string name = Path.GetFileName(full).ToLowerInvariant();
+                    if ((name.Contains("head") || name.Contains("avatar")) && !existingHeadPaths.Contains(full))
+                    {
+                        var conn = OpenReadOnly(full);
+                        if (conn is not null)
+                        {
+                            _headImageDbs.Add((full, conn, ListTables(conn).ToList()));
+                            existingHeadPaths.Add(full);
                             headChanged = true;
                         }
                     }
@@ -379,58 +519,45 @@ namespace Client.Services.WeChat4Db
             }
             if (headChanged) _avatarBytesCache.Clear();
 
-            // Also pick up any brand-new shard files that didn't exist when LoadAll ran
             foreach (string full in targetFullPaths)
             {
+                if (_disposed) return;
                 if (!File.Exists(full)) continue;
                 string name = Path.GetFileName(full).ToLowerInvariant();
                 if (name == "session.db")
                 {
                     _sessionDbPath = full;
                     LoadSessionMetadata(full);
-                    Friends.Sort((a, b) =>
+                    lock (_collectionsLock)
                     {
-                        int cmp = b.LastMessageTime.CompareTo(a.LastMessageTime);
-                        if (cmp != 0) return cmp;
-                        cmp = b.HasMessages.CompareTo(a.HasMessages);
-                        if (cmp != 0) return cmp;
-                        return string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
-                    });
-                    Groups.Sort((a, b) =>
-                    {
-                        int cmp = b.LastMessageTime.CompareTo(a.LastMessageTime);
-                        if (cmp != 0) return cmp;
-                        cmp = b.HasMessages.CompareTo(a.HasMessages);
-                        if (cmp != 0) return cmp;
-                        return string.Compare(a.GroupName, b.GroupName, StringComparison.CurrentCultureIgnoreCase);
-                    });
+                        Friends.Sort((a, b) =>
+                        {
+                            int cmp = b.LastMessageTime.CompareTo(a.LastMessageTime);
+                            if (cmp != 0) return cmp;
+                            cmp = b.HasMessages.CompareTo(a.HasMessages);
+                            if (cmp != 0) return cmp;
+                            return string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
+                        });
+                        Groups.Sort((a, b) =>
+                        {
+                            int cmp = b.LastMessageTime.CompareTo(a.LastMessageTime);
+                            if (cmp != 0) return cmp;
+                            cmp = b.HasMessages.CompareTo(a.HasMessages);
+                            if (cmp != 0) return cmp;
+                            return string.Compare(a.GroupName, b.GroupName, StringComparison.CurrentCultureIgnoreCase);
+                        });
+                    }
                 }
                 else if (name == "message_resource.db")
                 {
-                    _resourceDbPath = full;
-                    _resourceChatName2Id.Clear();
-                    LoadResourceDbIndex(full);
-                }
-                else if (MessageDbNameRegex().IsMatch(name) && !existingMsgPaths.Contains(full))
-                {
-                    var conn = OpenReadOnly(full);
-                    if (conn is not null)
+                    lock (_resourceLock)
                     {
-                        var tables = ListTables(conn);
-                        _msgDbs.Add((full, conn, tables, LoadName2Id(conn, tables)));
-                    }
-                }
-                else if (MediaDbNameRegex().IsMatch(name) && !existingMediaPaths.Contains(full))
-                {
-                    var conn = OpenReadOnly(full);
-                    if (conn is not null) _mediaDbs.Add((full, conn, ListTables(conn)));
-                }
-                else if ((name.Contains("head") || name.Contains("avatar")) && !existingHeadPaths.Contains(full))
-                {
-                    var conn = OpenReadOnly(full);
-                    if (conn is not null)
-                    {
-                        lock (_headImageDbLock) _headImageDbs.Add((full, conn, ListTables(conn).ToList()));
+                        if (_disposed) return;
+                        try { _resourceConn?.Dispose(); } catch { }
+                        _resourceConn = null;
+                        _resourceDbPath = full;
+                        _resourceChatName2Id.Clear();
+                        LoadResourceDbIndex(full);
                     }
                 }
             }
@@ -448,7 +575,9 @@ namespace Client.Services.WeChat4Db
             }
 
             int untaggedTotal = 0, untaggedWithMsgs = 0;
-            foreach (var f in Friends)
+            List<WeChat4Contact> friendsSnapshot;
+            lock (_collectionsLock) friendsSnapshot = [.. Friends];
+            foreach (var f in friendsSnapshot)
             {
                 if (f.TagList.Count == 0)
                 {
@@ -845,8 +974,13 @@ namespace Client.Services.WeChat4Db
             var tables = ListTables(conn);
             if (!tables.Contains("SessionTable")) return;
 
-            var friendMap = Friends.ToDictionary(f => f.Username, StringComparer.OrdinalIgnoreCase);
-            var groupMap = Groups.ToDictionary(g => g.Username, StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, WeChat4Contact> friendMap;
+            Dictionary<string, WeChat4Group> groupMap;
+            lock (_collectionsLock)
+            {
+                friendMap = Friends.ToDictionary(f => f.Username, StringComparer.OrdinalIgnoreCase);
+                groupMap = Groups.ToDictionary(g => g.Username, StringComparer.OrdinalIgnoreCase);
+            }
             const long Year2100Unix = 4_102_444_800L;
 
             try
@@ -933,7 +1067,7 @@ namespace Client.Services.WeChat4Db
                             IsPinned = isPinned,
                             Draft = draft
                         };
-                        Groups.Add(fbGroup);
+                        lock (_collectionsLock) Groups.Add(fbGroup);
                         groupMap[username] = fbGroup;
                     }
                 }
@@ -943,7 +1077,7 @@ namespace Client.Services.WeChat4Db
 
         private void AnnotateMessageCounts(Action<string>? progress)
         {
-            if (_msgDbs.Count == 0) return;
+            if (MessageShardCount == 0) return;
             progress?.Invoke("正在统计好友与群聊的历史消息数量...");
 
             foreach (var f in Friends)
@@ -964,9 +1098,10 @@ namespace Client.Services.WeChat4Db
         {
             string table = MsgTableFor(username);
             int total = 0;
-            foreach (var (_, conn, tables, _) in _msgDbs)
+            var msgDbs = GetMsgDbsSnapshot();
+            foreach (var (_, conn, tables, _) in msgDbs)
             {
-                if (!tables.Contains(table)) continue;
+                if (conn is null || !tables.Contains(table)) continue;
                 try
                 {
                     using var cmd = conn.CreateCommand();
@@ -1070,7 +1205,8 @@ namespace Client.Services.WeChat4Db
         private byte[]? TryReadVoiceBlob(string sessionUsername, long svrId)
         {
             bool mapped = false;
-            foreach (var (_, conn, tables) in _mediaDbs)
+            var mediaDbs = GetMediaDbsSnapshot();
+            foreach (var (_, conn, tables) in mediaDbs)
             {
                 if (conn is null || !tables.Contains("VoiceInfo")) continue;
                 try
@@ -1100,7 +1236,7 @@ namespace Client.Services.WeChat4Db
 
             if (!mapped && svrId > 0)
             {
-                foreach (var (_, conn, tables) in _mediaDbs)
+                foreach (var (_, conn, tables) in mediaDbs)
                 {
                     if (conn is null || !tables.Contains("VoiceInfo")) continue;
                     try
@@ -1131,11 +1267,12 @@ namespace Client.Services.WeChat4Db
             string table = MsgTableFor(sessionUsername);
             var all = new List<WeChat4Message>();
             bool isGroup = IsGroupUsername(sessionUsername);
+            var msgDbs = GetMsgDbsSnapshot();
 
-            for (int shard = 0; shard < _msgDbs.Count; shard++)
+            for (int shard = 0; shard < msgDbs.Length; shard++)
             {
                 ct.ThrowIfCancellationRequested();
-                var (_, conn, tables, name2Id) = _msgDbs[shard];
+                var (_, conn, tables, name2Id) = msgDbs[shard];
                 if (conn is null || !tables.Contains(table)) continue;
 
                 try
@@ -1160,6 +1297,7 @@ namespace Client.Services.WeChat4Db
                         long localId = r.IsDBNull(0) ? 0 : r.GetInt64(0);
                         string serverId = r.IsDBNull(1) ? string.Empty : Convert.ToString(r.GetValue(1)) ?? string.Empty;
                         long rawType = r.IsDBNull(2) ? 0 : r.GetInt64(2);
+                        long sortSeq = r.IsDBNull(3) ? 0 : r.GetInt64(3);
                         long realSenderId = r.IsDBNull(4) ? 0 : r.GetInt64(4);
                         long createTime = r.IsDBNull(5) ? 0 : r.GetInt64(5);
                         object? rawMsgContent = r.IsDBNull(6) ? null : r.GetValue(6);
@@ -1250,6 +1388,7 @@ namespace Client.Services.WeChat4Db
                             LocalId = localId,
                             ServerId = serverId,
                             Shard = shard,
+                            SortSeq = sortSeq,
                             BaseType = baseType,
                             Kind = kind,
                             SenderWxid = sender,
@@ -1304,10 +1443,11 @@ namespace Client.Services.WeChat4Db
 
             string table = MsgTableFor(sessionUsername);
             bool isGroup = IsGroupUsername(sessionUsername);
+            var msgDbs = GetMsgDbsSnapshot();
 
-            for (int shard = _msgDbs.Count - 1; shard >= 0; shard--)
+            for (int shard = msgDbs.Length - 1; shard >= 0; shard--)
             {
-                var (_, conn, tables, name2Id) = _msgDbs[shard];
+                var (_, conn, tables, name2Id) = msgDbs[shard];
                 if (conn is null || !tables.Contains(table)) continue;
                 try
                 {
@@ -1386,6 +1526,13 @@ namespace Client.Services.WeChat4Db
             long MaxSortSeq,
             long MaxLocalId);
 
+        public readonly record struct WeChat4OutgoingMatch(
+            int Shard,
+            long LocalId,
+            long SortSeq,
+            string ServerId,
+            long CreateTime);
+
         /// <summary>
         /// Snapshots the highest persisted message watermark (<c>ShardIndex</c>, <c>sort_seq</c>, <c>local_id</c>)
         /// for <paramref name="sessionUsername"/> right before sending an outgoing message so post-send WAL
@@ -1393,15 +1540,16 @@ namespace Client.Services.WeChat4Db
         /// </summary>
         public WeChat4DeliveryWatermark GetSessionDeliveryWatermark(string sessionUsername)
         {
-            if (string.IsNullOrWhiteSpace(sessionUsername) || _msgDbs.Count == 0)
+            var msgDbs = GetMsgDbsSnapshot();
+            if (string.IsNullOrWhiteSpace(sessionUsername) || msgDbs.Length == 0)
             {
-                return new WeChat4DeliveryWatermark(DbReady: _msgDbs.Count > 0, ShardIndex: -1, MaxSortSeq: 0, MaxLocalId: 0);
+                return new WeChat4DeliveryWatermark(DbReady: msgDbs.Length > 0, ShardIndex: -1, MaxSortSeq: 0, MaxLocalId: 0);
             }
 
             string table = MsgTableFor(sessionUsername);
-            for (int shard = _msgDbs.Count - 1; shard >= 0; shard--)
+            for (int shard = msgDbs.Length - 1; shard >= 0; shard--)
             {
-                var (_, conn, tables, _) = _msgDbs[shard];
+                var (_, conn, tables, _) = msgDbs[shard];
                 if (conn is null || !tables.Contains(table)) continue;
                 try
                 {
@@ -1443,7 +1591,7 @@ namespace Client.Services.WeChat4Db
         /// </summary>
         public bool IsSessionInTopVisibleList(string? sessionKey, string? expectedTitle, bool isGroup, int topN = 7)
         {
-            if (SessionStates.Count == 0) return false;
+            if (SessionStates.IsEmpty) return false;
             string cleanKey = (sessionKey ?? string.Empty).Trim();
             string cleanTitle = (expectedTitle ?? string.Empty).Trim();
             if (string.IsNullOrEmpty(cleanKey) && string.IsNullOrEmpty(cleanTitle)) return false;
@@ -1462,14 +1610,22 @@ namespace Client.Services.WeChat4Db
 
             if (ordered.Count == 0) return false;
 
+            List<WeChat4Group> groupsSnapshot;
+            List<WeChat4Contact> friendsSnapshot;
+            lock (_collectionsLock)
+            {
+                groupsSnapshot = [.. Groups];
+                friendsSnapshot = [.. Friends];
+            }
+
             string ResolveVisibleTitle(string username)
             {
                 if (IsGroupUsername(username))
                 {
-                    var g = Groups.FirstOrDefault(x => string.Equals(x.Username, username, StringComparison.OrdinalIgnoreCase));
+                    var g = groupsSnapshot.FirstOrDefault(x => string.Equals(x.Username, username, StringComparison.OrdinalIgnoreCase));
                     return g?.GroupName ?? string.Empty;
                 }
-                var f = Friends.FirstOrDefault(x => string.Equals(x.Username, username, StringComparison.OrdinalIgnoreCase));
+                var f = friendsSnapshot.FirstOrDefault(x => string.Equals(x.Username, username, StringComparison.OrdinalIgnoreCase));
                 return f is not null
                     ? (!string.IsNullOrWhiteSpace(f.Remark) ? f.Remark : f.NickName)
                     : string.Empty;
@@ -1533,25 +1689,47 @@ namespace Client.Services.WeChat4Db
             string? expectedText,
             long minCreateTimeUnix,
             int expectedMediaBaseType = 0,
+            WeChat4DeliveryWatermark? watermark = null) =>
+            TryFindRecentOutgoingMessageMatches(
+                sessionUsername,
+                expectedText,
+                minCreateTimeUnix,
+                expectedMediaBaseType,
+                watermark).Count > 0;
+
+        /// <summary>
+        /// Searches the newest messages of a session across message shards for outgoing automated replies
+        /// (text, image, voice, video, or file) newer than <paramref name="watermark"/>, sorted ascending by
+        /// <c>(Shard, SortSeq, LocalId)</c> so an earlier connector row is selected even if a subsequent phone
+        /// message arrives right after it. Returns all matching rows for multi-chunk native voice (<c>34</c>),
+        /// or the earliest matching row otherwise.
+        /// </summary>
+        public IReadOnlyList<WeChat4OutgoingMatch> TryFindRecentOutgoingMessageMatches(
+            string sessionUsername,
+            string? expectedText,
+            long minCreateTimeUnix,
+            int expectedMediaBaseType = 0,
             WeChat4DeliveryWatermark? watermark = null)
         {
-            if (string.IsNullOrWhiteSpace(sessionUsername)) return false;
+            if (string.IsNullOrWhiteSpace(sessionUsername)) return [];
             string expectedNorm = NormalizeMessageForDeliveryMatch(expectedText ?? string.Empty);
             bool checkText = expectedNorm.Length > 0;
-            if (!checkText && expectedMediaBaseType == 0) return false;
+            if (!checkText && expectedMediaBaseType == 0) return [];
             string probe = checkText && expectedNorm.Length > 32 ? expectedNorm[..32] : expectedNorm;
 
             string table = MsgTableFor(sessionUsername);
             bool isGroup = IsGroupUsername(sessionUsername);
+            var matches = new List<WeChat4OutgoingMatch>();
+            var msgDbs = GetMsgDbsSnapshot();
 
-            for (int shard = _msgDbs.Count - 1; shard >= 0; shard--)
+            for (int shard = msgDbs.Length - 1; shard >= 0; shard--)
             {
                 if (watermark is { DbReady: true, ShardIndex: >= 0 } wmFloor && shard < wmFloor.ShardIndex)
                 {
                     break;
                 }
 
-                var (_, conn, tables, name2Id) = _msgDbs[shard];
+                var (_, conn, tables, name2Id) = msgDbs[shard];
                 if (conn is null || !tables.Contains(table)) continue;
                 try
                 {
@@ -1565,7 +1743,7 @@ namespace Client.Services.WeChat4Db
                     cmd.CommandText =
                         $"SELECT {Sel("local_type", "1")}, {Sel("real_sender_id", "0")}, {Sel("create_time", "0")}, " +
                         $"{Sel("message_content", "NULL")}, {Sel("compress_content", "NULL")}, " +
-                        $"{Sel("sort_seq", "0")}, {Sel("local_id", "rowid")} " +
+                        $"{Sel("sort_seq", "0")}, {Sel("local_id", "rowid")}, {Sel("server_id", "0")} " +
                         $"FROM \"{table}\" {orderBy} LIMIT 15";
                     using var r = cmd.ExecuteReader();
                     while (r.Read())
@@ -1573,6 +1751,7 @@ namespace Client.Services.WeChat4Db
                         long createTime = r.IsDBNull(2) ? 0 : r.GetInt64(2);
                         long sortSeq = r.IsDBNull(5) ? 0 : r.GetInt64(5);
                         long localId = r.IsDBNull(6) ? 0 : r.GetInt64(6);
+                        string serverId = r.IsDBNull(7) ? string.Empty : Convert.ToString(r.GetValue(7)) ?? string.Empty;
 
                         if (watermark is { DbReady: true } wm)
                         {
@@ -1629,11 +1808,16 @@ namespace Client.Services.WeChat4Db
                             StripGroupSenderPrefix(sessionUsername, name2Id, ref sender, ref body);
                         }
 
-                        bool isOutgoing = !string.IsNullOrEmpty(SelfWxid) &&
-                                          (string.IsNullOrEmpty(sender) || sender.Equals(SelfWxid, StringComparison.OrdinalIgnoreCase));
+                        bool isOutgoing = !string.IsNullOrEmpty(sender) &&
+                                          !string.IsNullOrEmpty(SelfWxid) &&
+                                          sender.Equals(SelfWxid, StringComparison.OrdinalIgnoreCase);
                         if (!isOutgoing) continue;
 
-                        if (!checkText) return true;
+                        if (!checkText)
+                        {
+                            matches.Add(new WeChat4OutgoingMatch(shard, localId, sortSeq, serverId, createTime));
+                            continue;
+                        }
 
                         string actualNorm = NormalizeMessageForDeliveryMatch(body);
                         if (actualNorm.Length == 0) continue;
@@ -1641,13 +1825,29 @@ namespace Client.Services.WeChat4Db
                             (probe.Length >= 5 && actualNorm.Contains(probe, StringComparison.OrdinalIgnoreCase)) ||
                             (expectedNorm.Length >= 8 && expectedNorm.Contains(actualNorm, StringComparison.OrdinalIgnoreCase) && actualNorm.Length >= Math.Min(12, expectedNorm.Length)))
                         {
-                            return true;
+                            matches.Add(new WeChat4OutgoingMatch(shard, localId, sortSeq, serverId, createTime));
                         }
                     }
                 }
                 catch { }
             }
-            return false;
+
+            if (matches.Count == 0) return [];
+            matches.Sort((a, b) =>
+            {
+                int c = a.Shard.CompareTo(b.Shard);
+                if (c != 0) return c;
+                c = a.SortSeq.CompareTo(b.SortSeq);
+                if (c != 0) return c;
+                return a.LocalId.CompareTo(b.LocalId);
+            });
+
+            if (!checkText && expectedMediaBaseType == 34)
+            {
+                return matches;
+            }
+
+            return [matches[0]];
         }
 
         private static string NormalizeMessageForDeliveryMatch(string text)
@@ -1707,8 +1907,9 @@ namespace Client.Services.WeChat4Db
         /// </summary>
         public async Task<byte[]?> TryGetAvatarBytesAsync(string username, CancellationToken ct = default)
         {
-            if (string.IsNullOrWhiteSpace(username)) return null;
+            if (string.IsNullOrWhiteSpace(username) || _disposed) return null;
             if (_avatarBytesCache.TryGetValue(username, out var cached)) return cached;
+            if (ct.IsCancellationRequested) return null;
 
             byte[]? local = TryGetLocalAvatarBytes(username);
             if (local is { Length: > 0 })
@@ -1734,10 +1935,17 @@ namespace Client.Services.WeChat4Db
                         }
                     }
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return null;
+                }
                 catch { }
             }
 
-            _avatarBytesCache[username] = null;
+            if (!ct.IsCancellationRequested)
+            {
+                _avatarBytesCache[username] = null;
+            }
             return null;
         }
 
@@ -1748,18 +1956,26 @@ namespace Client.Services.WeChat4Db
         /// </summary>
         public async Task<byte[]?> TryGetGroupAvatarOrCollageBytesAsync(string groupUsername, CancellationToken ct = default)
         {
-            if (string.IsNullOrWhiteSpace(groupUsername)) return null;
+            if (string.IsNullOrWhiteSpace(groupUsername) || _disposed) return null;
 
             byte[]? direct = await TryGetAvatarBytesAsync(groupUsername, ct);
             if (direct is { Length: > 0 }) return direct;
+            if (ct.IsCancellationRequested) return null;
 
             string collageKey = "__collage__:" + groupUsername;
             if (_avatarBytesCache.TryGetValue(collageKey, out var cachedCollage)) return cachedCollage;
 
-            var group = Groups.FirstOrDefault(g => g.Username.Equals(groupUsername, StringComparison.OrdinalIgnoreCase));
+            WeChat4Group? group;
+            lock (_collectionsLock)
+            {
+                group = Groups.FirstOrDefault(g => g.Username.Equals(groupUsername, StringComparison.OrdinalIgnoreCase));
+            }
             if (group is null || group.Members.Count == 0)
             {
-                _avatarBytesCache[collageKey] = null;
+                if (!ct.IsCancellationRequested)
+                {
+                    _avatarBytesCache[collageKey] = null;
+                }
                 return null;
             }
 
@@ -1779,7 +1995,10 @@ namespace Client.Services.WeChat4Db
                 ? await AvatarImageService.BuildWeChatGroupCollagePngAsync(memberAvatars, 192)
                 : null;
 
-            _avatarBytesCache[collageKey] = collage;
+            if (!ct.IsCancellationRequested)
+            {
+                _avatarBytesCache[collageKey] = collage;
+            }
             return collage;
         }
 
@@ -1796,10 +2015,11 @@ namespace Client.Services.WeChat4Db
 
         public byte[]? TryGetLocalAvatarBytes(string username)
         {
-            if (string.IsNullOrWhiteSpace(username)) return null;
+            if (string.IsNullOrWhiteSpace(username) || _disposed) return null;
 
             lock (_headImageDbLock)
             {
+                if (_disposed) return null;
                 for (int dbIdx = 0; dbIdx < _headImageDbs.Count; dbIdx++)
                 {
                     var (_, conn, tables) = _headImageDbs[dbIdx];
@@ -1934,6 +2154,7 @@ namespace Client.Services.WeChat4Db
                     {
                         lock (_zstdLock)
                         {
+                            if (_disposed) return string.Empty;
                             var decompressed = _zstd.Unwrap(bytes);
                             return Encoding.UTF8.GetString(decompressed);
                         }
@@ -2603,8 +2824,7 @@ namespace Client.Services.WeChat4Db
 
         private void EnrichMediaHintsFromResourceDb(string sessionUsername, long localId, string serverId, List<string> hints)
         {
-            if (_resourceConn is null || !_resourceChatName2Id.TryGetValue(sessionUsername, out long chatId))
-                return;
+            if (_disposed) return;
 
             var seen = new HashSet<string>(hints, StringComparer.OrdinalIgnoreCase);
             void AddHint(string? raw)
@@ -2614,66 +2834,72 @@ namespace Client.Services.WeChat4Db
                 if (seen.Add(clean)) hints.Add(clean);
             }
 
-            try
+            lock (_resourceLock)
             {
-                bool hasSvr = long.TryParse(serverId, out long svrId) && svrId != 0;
-                using var cmd = _resourceConn.CreateCommand();
-                if (hasSvr)
-                {
-                    cmd.CommandText = "SELECT message_id, packed_info FROM MessageResourceInfo WHERE chat_id = @cid AND (message_svr_id = @sid OR message_local_id = @lid) LIMIT 4";
-                    cmd.Parameters.AddWithValue("@cid", chatId);
-                    cmd.Parameters.AddWithValue("@sid", svrId);
-                    cmd.Parameters.AddWithValue("@lid", localId);
-                }
-                else
-                {
-                    cmd.CommandText = "SELECT message_id, packed_info FROM MessageResourceInfo WHERE chat_id = @cid AND message_local_id = @lid LIMIT 4";
-                    cmd.Parameters.AddWithValue("@cid", chatId);
-                    cmd.Parameters.AddWithValue("@lid", localId);
-                }
+                if (_disposed || _resourceConn is null || !_resourceChatName2Id.TryGetValue(sessionUsername, out long chatId))
+                    return;
 
-                var matchedMsgIds = new List<long>();
-                using (var r = cmd.ExecuteReader())
+                try
                 {
-                    while (r.Read())
+                    bool hasSvr = long.TryParse(serverId, out long svrId) && svrId != 0;
+                    using var cmd = _resourceConn.CreateCommand();
+                    if (hasSvr)
                     {
-                        if (!r.IsDBNull(0)) matchedMsgIds.Add(r.GetInt64(0));
-                        if (!r.IsDBNull(1) && r.GetValue(1) is byte[] packed && packed.Length > 0)
+                        cmd.CommandText = "SELECT message_id, packed_info FROM MessageResourceInfo WHERE chat_id = @cid AND (message_svr_id = @sid OR message_local_id = @lid) LIMIT 4";
+                        cmd.Parameters.AddWithValue("@cid", chatId);
+                        cmd.Parameters.AddWithValue("@sid", svrId);
+                        cmd.Parameters.AddWithValue("@lid", localId);
+                    }
+                    else
+                    {
+                        cmd.CommandText = "SELECT message_id, packed_info FROM MessageResourceInfo WHERE chat_id = @cid AND message_local_id = @lid LIMIT 4";
+                        cmd.Parameters.AddWithValue("@cid", chatId);
+                        cmd.Parameters.AddWithValue("@lid", localId);
+                    }
+
+                    var matchedMsgIds = new List<long>();
+                    using (var r = cmd.ExecuteReader())
+                    {
+                        while (r.Read())
                         {
-                            foreach (var h in ExtractMediaHints(string.Empty, packed)) AddHint(h);
+                            if (!r.IsDBNull(0)) matchedMsgIds.Add(r.GetInt64(0));
+                            if (!r.IsDBNull(1) && r.GetValue(1) is byte[] packed && packed.Length > 0)
+                            {
+                                foreach (var h in ExtractMediaHints(string.Empty, packed)) AddHint(h);
+                            }
                         }
                     }
-                }
 
-                if (_hasResourceDetailTable && matchedMsgIds.Count > 0)
-                {
-                    foreach (long mid in matchedMsgIds)
+                    if (_hasResourceDetailTable && matchedMsgIds.Count > 0)
                     {
-                        using var dCmd = _resourceConn.CreateCommand();
-                        dCmd.CommandText = "SELECT data_index, packed_info FROM MessageResourceDetail WHERE message_id = @mid LIMIT 8";
-                        dCmd.Parameters.AddWithValue("@mid", mid);
-                        using var dr = dCmd.ExecuteReader();
-                        while (dr.Read())
+                        foreach (long mid in matchedMsgIds)
                         {
-                            if (!dr.IsDBNull(0))
+                            using var dCmd = _resourceConn.CreateCommand();
+                            dCmd.CommandText = "SELECT data_index, packed_info FROM MessageResourceDetail WHERE message_id = @mid LIMIT 8";
+                            dCmd.Parameters.AddWithValue("@mid", mid);
+                            using var dr = dCmd.ExecuteReader();
+                            while (dr.Read())
                             {
-                                string dataIdx = dr.GetString(0)?.Trim() ?? string.Empty;
-                                if (!string.IsNullOrWhiteSpace(dataIdx))
+                                if (!dr.IsDBNull(0))
                                 {
-                                    AddHint(dataIdx);
-                                    string fname = Path.GetFileNameWithoutExtension(dataIdx);
-                                    if (!string.IsNullOrWhiteSpace(fname)) AddHint(fname);
+                                    string dataIdx = dr.GetString(0)?.Trim() ?? string.Empty;
+                                    if (!string.IsNullOrWhiteSpace(dataIdx))
+                                    {
+                                        AddHint(dataIdx);
+                                        string fname = Path.GetFileNameWithoutExtension(dataIdx);
+                                        if (!string.IsNullOrWhiteSpace(fname)) AddHint(fname);
+                                    }
+                                }
+                                if (!dr.IsDBNull(1) && dr.GetValue(1) is byte[] dPacked && dPacked.Length > 0)
+                                {
+                                    foreach (var h in ExtractMediaHints(string.Empty, dPacked)) AddHint(h);
                                 }
                             }
-                            if (!dr.IsDBNull(1) && dr.GetValue(1) is byte[] dPacked && dPacked.Length > 0)
-                            {
-                                foreach (var h in ExtractMediaHints(string.Empty, dPacked)) AddHint(h);
-                            }
                         }
                     }
                 }
+                catch { }
             }
-            catch { }
         }
 
         private static string FormatBytes(long bytes)
@@ -3056,15 +3282,31 @@ namespace Client.Services.WeChat4Db
         {
             if (_disposed) return;
             _disposed = true;
-            _zstd.Dispose();
-            foreach (var (_, conn, _, _) in _msgDbs) { try { conn?.Dispose(); } catch { } }
-            _msgDbs.Clear();
-            foreach (var (_, conn, _) in _mediaDbs) { try { conn?.Dispose(); } catch { } }
-            _mediaDbs.Clear();
-            foreach (var (_, conn, _) in _headImageDbs) { try { conn?.Dispose(); } catch { } }
-            _headImageDbs.Clear();
-            try { _resourceConn?.Dispose(); } catch { }
-            _resourceConn = null;
+            lock (_zstdLock)
+            {
+                try { _zstd.Dispose(); } catch { }
+            }
+            lock (_msgDbLock)
+            {
+                foreach (var (_, conn, _, _) in _msgDbs) { try { conn?.Dispose(); } catch { } }
+                _msgDbs.Clear();
+            }
+            lock (_mediaDbLock)
+            {
+                foreach (var (_, conn, _) in _mediaDbs) { try { conn?.Dispose(); } catch { } }
+                _mediaDbs.Clear();
+            }
+            lock (_headImageDbLock)
+            {
+                foreach (var (_, conn, _) in _headImageDbs) { try { conn?.Dispose(); } catch { } }
+                _headImageDbs.Clear();
+            }
+            lock (_resourceLock)
+            {
+                try { _resourceConn?.Dispose(); } catch { }
+                _resourceConn = null;
+                _resourceChatName2Id.Clear();
+            }
         }
     }
 }

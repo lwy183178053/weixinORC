@@ -18,6 +18,7 @@ namespace Client.Services
         private readonly object _inferLock = new();
         private RapidOcr? _ocr;
         private SessionOptions? _sessionOptions;
+        private volatile bool _disposed;
         private readonly string _detPath;
         private readonly string _clsPath;
         private readonly string _recPath;
@@ -64,6 +65,7 @@ namespace Client.Services
 
         private RapidOcr EnsureInitialized()
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_ocr is not null)
             {
                 return _ocr;
@@ -71,6 +73,7 @@ namespace Client.Services
 
             lock (_initLock)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 if (_ocr is not null)
                 {
                     return _ocr;
@@ -82,21 +85,33 @@ namespace Client.Services
                 }
 
                 AppServices.Logs.Info("OCR", $"正在初始化本地识别组件（ONNX IntraOp={OptimalIntraOpThreads}, Rec并发={OptimalRecParallelism}）...");
-                var sessionOpts = new SessionOptions
+                SessionOptions? sessionOpts = null;
+                RapidOcr? engine = null;
+                try
                 {
-                    IntraOpNumThreads = OptimalIntraOpThreads,
-                    InterOpNumThreads = 1,
-                    ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-                    EnableMemoryPattern = true,
-                    EnableCpuMemArena = true
-                };
-                var engine = new RapidOcr();
-                engine.InitModels(_detPath, _clsPath, _recPath, _keysPath, sessionOpts);
-                _sessionOptions = sessionOpts;
-                _ocr = engine;
-                AppServices.Logs.Success("OCR", "本地识别组件初始化完成。");
-                return _ocr;
+                    sessionOpts = new SessionOptions
+                    {
+                        IntraOpNumThreads = OptimalIntraOpThreads,
+                        InterOpNumThreads = 1,
+                        ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+                        GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                        EnableMemoryPattern = true,
+                        EnableCpuMemArena = true
+                    };
+                    engine = new RapidOcr();
+                    engine.InitModels(_detPath, _clsPath, _recPath, _keysPath, sessionOpts);
+                    _sessionOptions = sessionOpts;
+                    _ocr = engine;
+                    sessionOpts = null;
+                    engine = null;
+                    AppServices.Logs.Success("OCR", "本地识别组件初始化完成。");
+                    return _ocr;
+                }
+                finally
+                {
+                    try { engine?.Dispose(); } catch { }
+                    try { sessionOpts?.Dispose(); } catch { }
+                }
             }
         }
 
@@ -107,12 +122,12 @@ namespace Client.Services
         /// </summary>
         public Task WarmUpAsync(CancellationToken ct = default)
         {
-            if (!IsAvailable) return Task.CompletedTask;
+            if (_disposed || !IsAvailable) return Task.CompletedTask;
             return Task.Run(() =>
             {
                 try
                 {
-                    if (ct.IsCancellationRequested) return;
+                    if (_disposed || ct.IsCancellationRequested) return;
                     var sw = Stopwatch.StartNew();
                     var ocr = EnsureInitialized();
                     using var dummy = new SKBitmap(new SKImageInfo(96, 36, SKColorType.Bgra8888, SKAlphaType.Premul));
@@ -129,7 +144,7 @@ namespace Client.Services
                     };
                     lock (_inferLock)
                     {
-                        if (!ct.IsCancellationRequested)
+                        if (!_disposed && !ct.IsCancellationRequested)
                         {
                             _ = ocr.Detect(dummy, opts);
                         }
@@ -145,8 +160,10 @@ namespace Client.Services
             SoftwareBitmap bitmap,
             CancellationToken cancellationToken = default)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             return Task.Run(() =>
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 cancellationToken.ThrowIfCancellationRequested();
                 using var skBitmap = ConvertToSkBitmap(bitmap);
                 return RecognizeSkBitmap(skBitmap, tightSingleLineMode: false, cancellationToken);
@@ -162,8 +179,10 @@ namespace Client.Services
             SoftwareBitmap bitmap,
             CancellationToken cancellationToken = default)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             return Task.Run(() =>
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 cancellationToken.ThrowIfCancellationRequested();
                 using var skBitmap = ConvertToSkBitmap(bitmap);
                 return RecognizeSkBitmap(skBitmap, tightSingleLineMode: true, cancellationToken);
@@ -172,6 +191,7 @@ namespace Client.Services
 
         private OcrRecognitionResult RecognizeSkBitmap(SKBitmap skBitmap, bool tightSingleLineMode, CancellationToken ct)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var sw = Stopwatch.StartNew();
             var ocr = EnsureInitialized();
             ct.ThrowIfCancellationRequested();
@@ -257,6 +277,7 @@ namespace Client.Services
                 OcrResult raw;
                 lock (_inferLock)
                 {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
                     ct.ThrowIfCancellationRequested();
                     raw = ocr.Detect(inputBitmap, options);
                 }
@@ -376,10 +397,18 @@ namespace Client.Services
 
         public void Dispose()
         {
-            _ocr?.Dispose();
-            _ocr = null;
-            _sessionOptions?.Dispose();
-            _sessionOptions = null;
+            if (_disposed) return;
+            _disposed = true;
+            lock (_initLock)
+            {
+                lock (_inferLock)
+                {
+                    try { _ocr?.Dispose(); } catch { }
+                    _ocr = null;
+                    try { _sessionOptions?.Dispose(); } catch { }
+                    _sessionOptions = null;
+                }
+            }
         }
     }
 }

@@ -385,6 +385,11 @@ namespace Client.Dialogs
                 RefreshVirtualAudioCardUi();
                 ShowVCardBanner(msg, isSuccess: ok);
             }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("AUDIO", $"安装虚拟声卡异常：{ex.Message}");
+                ShowVCardBanner($"安装虚拟声卡异常：{ex.Message}", isSuccess: false);
+            }
             finally
             {
                 InstallVCardButton.IsEnabled = true;
@@ -405,6 +410,11 @@ namespace Client.Dialogs
                     AppServices.Settings.Current.VirtualAudioDeviceName);
                 RefreshVirtualAudioCardUi();
                 ShowVCardBanner(msg, isSuccess: ok);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("AUDIO", $"检测虚拟声卡异常：{ex.Message}");
+                ShowVCardBanner($"检测虚拟声卡异常：{ex.Message}", isSuccess: false);
             }
             finally
             {

@@ -140,16 +140,35 @@ namespace Client.Services.WeChat4Db
                         if (!fi.Exists || fi.Length is < 32 or > 8 * 1024 * 1024) continue;
                         byte[] raw = File.ReadAllBytes(matchedPath);
 
-                        if (raw.Length >= 31 && raw.AsSpan(0, 6).SequenceEqual(SigV2) && _v2AesKey is null)
+                        bool needV2Discovery;
+                        lock (_v2KeyLock)
+                        {
+                            needV2Discovery = raw.Length >= 31 && raw.AsSpan(0, 6).SequenceEqual(SigV2) && _v2AesKey is null;
+                        }
+                        if (needV2Discovery)
                         {
                             EnsureV2AesKeyDiscovered(raw);
                         }
 
-                        byte[]? decoded = DecodeDat(raw, _v2AesKey, _cachedXorKey, out byte? discoveredXor);
-                        if (discoveredXor.HasValue && _cachedXorKey != discoveredXor)
+                        byte[]? aesKey;
+                        byte? xorKey;
+                        lock (_v2KeyLock)
                         {
-                            _cachedXorKey = discoveredXor;
-                            if (_v2AesKey is not null) SaveCachedMediaKey(_v2AesKey, _cachedXorKey);
+                            aesKey = _v2AesKey;
+                            xorKey = _cachedXorKey;
+                        }
+
+                        byte[]? decoded = DecodeDat(raw, aesKey, xorKey, out byte? discoveredXor);
+                        if (discoveredXor.HasValue)
+                        {
+                            lock (_v2KeyLock)
+                            {
+                                if (_cachedXorKey != discoveredXor)
+                                {
+                                    _cachedXorKey = discoveredXor;
+                                    if (_v2AesKey is not null) SaveCachedMediaKey(_v2AesKey, _cachedXorKey);
+                                }
+                            }
                         }
                         if (decoded is { Length: >= 32 and <= 8 * 1024 * 1024 } && IsWebSafeImage(decoded))
                         {
@@ -305,8 +324,8 @@ namespace Client.Services.WeChat4Db
             if (rawVoiceBytes is null || rawVoiceBytes.Length < 12 || rawVoiceBytes.Length > 16 * 1024 * 1024)
                 return null;
 
-            // Already standard WAV or MP3
-            if (rawVoiceBytes.Length >= 44 &&
+            // Already standard WAV (or 43+ byte malformed Konata WAV) or MP3
+            if (rawVoiceBytes.Length > 42 &&
                 rawVoiceBytes[0] == 'R' && rawVoiceBytes[1] == 'I' && rawVoiceBytes[2] == 'F' && rawVoiceBytes[3] == 'F' &&
                 rawVoiceBytes[8] == 'W' && rawVoiceBytes[9] == 'A' && rawVoiceBytes[10] == 'V' && rawVoiceBytes[11] == 'E')
             {
@@ -730,20 +749,35 @@ namespace Client.Services.WeChat4Db
         private void SaveCachedMediaKey(byte[] key, byte? xorKey)
         {
             if (string.IsNullOrWhiteSpace(_accountDir)) return;
-            try
+            lock (_v2KeyLock)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(MediaKeyCachePath)!);
-                var map = File.Exists(MediaKeyCachePath)
-                    ? JsonSerializer.Deserialize<Dictionary<string, CachedMediaKeyEntry>>(File.ReadAllText(MediaKeyCachePath)) ?? new(StringComparer.OrdinalIgnoreCase)
-                    : new Dictionary<string, CachedMediaKeyEntry>(StringComparer.OrdinalIgnoreCase);
-                map[Path.GetFullPath(_accountDir)] = new CachedMediaKeyEntry
+                string? tmpPath = null;
+                try
                 {
-                    AesHex = Convert.ToHexString(key).ToLowerInvariant(),
-                    XorKey = xorKey.HasValue ? xorKey.Value : null
-                };
-                File.WriteAllText(MediaKeyCachePath, JsonSerializer.Serialize(map, new JsonSerializerOptions { WriteIndented = true }));
+                    string cachePath = MediaKeyCachePath;
+                    Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
+                    var map = File.Exists(cachePath)
+                        ? JsonSerializer.Deserialize<Dictionary<string, CachedMediaKeyEntry>>(File.ReadAllText(cachePath)) ?? new(StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, CachedMediaKeyEntry>(StringComparer.OrdinalIgnoreCase);
+                    map[Path.GetFullPath(_accountDir)] = new CachedMediaKeyEntry
+                    {
+                        AesHex = Convert.ToHexString(key).ToLowerInvariant(),
+                        XorKey = xorKey.HasValue ? xorKey.Value : null
+                    };
+                    string json = JsonSerializer.Serialize(map, new JsonSerializerOptions { WriteIndented = true });
+                    tmpPath = cachePath + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+                    File.WriteAllText(tmpPath, json);
+                    File.Move(tmpPath, cachePath, overwrite: true);
+                }
+                catch { }
+                finally
+                {
+                    if (!string.IsNullOrEmpty(tmpPath))
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    }
+                }
             }
-            catch { }
         }
 
         public static byte[]? DecodeDat(byte[] data, byte[]? accountAesKey = null, byte? fallbackXorKey = null) =>

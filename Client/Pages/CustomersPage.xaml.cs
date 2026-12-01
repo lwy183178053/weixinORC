@@ -34,6 +34,7 @@ namespace Client.Pages
         private PendingChatImage? _pendingChatImage;
         private CancellationTokenSource? _avatarHydrationCts;
         private CancellationTokenSource? _chatImageHydrationCts;
+        private CancellationTokenSource? _voiceTranscribeCts;
         private bool _hasLoadedOnce;
         private long _handledSyncRevision = -1;
         private int _unreadNewMessagesCount;
@@ -90,6 +91,9 @@ namespace Client.Pages
             _chatImageHydrationCts?.Cancel();
             _chatImageHydrationCts?.Dispose();
             _chatImageHydrationCts = null;
+            _voiceTranscribeCts?.Cancel();
+            _voiceTranscribeCts?.Dispose();
+            _voiceTranscribeCts = null;
             StopLocalVoiceRecordingUi(cancelAudio: true);
         }
 
@@ -496,32 +500,39 @@ namespace Client.Pages
 
         private async void CustomersListView_ItemClick(object sender, ItemClickEventArgs e)
         {
-            if (e.ClickedItem is not CustomerListRow row) return;
-
-            if (row.IsGroupHeader)
+            try
             {
-                if (!string.IsNullOrWhiteSpace(SearchBox.Text)) return;
-                ToggleTagGroupCollapsedInPlace(row);
-                return;
+                if (e.ClickedItem is not CustomerListRow row) return;
+
+                if (row.IsGroupHeader)
+                {
+                    if (!string.IsNullOrWhiteSpace(SearchBox.Text)) return;
+                    ToggleTagGroupCollapsedInPlace(row);
+                    return;
+                }
+
+                if (row.Customer is not { } customer) return;
+
+                if (_isCustomerMultiSelectMode)
+                {
+                    bool nowChecked = !_selectedCustomerIds.Contains(customer.Id);
+                    if (nowChecked) _selectedCustomerIds.Add(customer.Id);
+                    else _selectedCustomerIds.Remove(customer.Id);
+                    row.IsChecked = nowChecked;
+                    SyncGroupSelectionStates();
+                    UpdateCustomerMultiSelectSummary();
+                    return;
+                }
+
+                if (_selectedCustomer?.Id == customer.Id) return;
+                _selectedCustomer = customer;
+                UpdateActiveRowHighlight();
+                await ActivateSelectedCustomerAsync(customer);
             }
-
-            if (row.Customer is not { } customer) return;
-
-            if (_isCustomerMultiSelectMode)
+            catch (Exception ex)
             {
-                bool nowChecked = !_selectedCustomerIds.Contains(customer.Id);
-                if (nowChecked) _selectedCustomerIds.Add(customer.Id);
-                else _selectedCustomerIds.Remove(customer.Id);
-                row.IsChecked = nowChecked;
-                SyncGroupSelectionStates();
-                UpdateCustomerMultiSelectSummary();
-                return;
+                AppServices.Logs.Warn("UI", $"选择客户切换异常：{ex.Message}");
             }
-
-            if (_selectedCustomer?.Id == customer.Id) return;
-            _selectedCustomer = customer;
-            UpdateActiveRowHighlight();
-            await ActivateSelectedCustomerAsync(customer);
         }
 
         private async Task ActivateSelectedCustomerAsync(CustomerDto? selected)
@@ -691,15 +702,29 @@ namespace Client.Pages
 
         private async void DeleteCustomerRowMenuItem_Click(object sender, RoutedEventArgs e)
         {
-            if ((sender as FrameworkElement)?.DataContext is not CustomerListRow row || row.Customer is null) return;
-            await ConfirmAndDeleteCustomersAsync([row.Customer]);
+            try
+            {
+                if ((sender as FrameworkElement)?.DataContext is not CustomerListRow row || row.Customer is null) return;
+                await ConfirmAndDeleteCustomersAsync([row.Customer]);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"删除客户菜单操作异常：{ex.Message}");
+            }
         }
 
         private async void DeleteSelectedCustomersButton_Click(object sender, RoutedEventArgs e)
         {
-            var targets = _filteredCustomers.Where(c => _selectedCustomerIds.Contains(c.Id)).ToList();
-            if (targets.Count == 0) return;
-            await ConfirmAndDeleteCustomersAsync(targets);
+            try
+            {
+                var targets = _filteredCustomers.Where(c => _selectedCustomerIds.Contains(c.Id)).ToList();
+                if (targets.Count == 0) return;
+                await ConfirmAndDeleteCustomersAsync(targets);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"批量删除客户异常：{ex.Message}");
+            }
         }
 
         private void UpdateSelectedCustomerUi()
@@ -829,8 +854,15 @@ namespace Client.Pages
 
         private async void DeleteCustomerButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_selectedCustomer is null) return;
-            await ConfirmAndDeleteCustomersAsync([_selectedCustomer]);
+            try
+            {
+                if (_selectedCustomer is null) return;
+                await ConfirmAndDeleteCustomersAsync([_selectedCustomer]);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"删除当前客户异常：{ex.Message}");
+            }
         }
 
         private async Task ConfirmAndDeleteCustomersAsync(List<CustomerDto> targets)
@@ -1253,8 +1285,16 @@ namespace Client.Pages
 
         private async void ChatBubbleImage_Click(object sender, RoutedEventArgs e)
         {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            await ChatPageSharedHelper.OpenBubbleImageViewerAsync(item, _selectedCustomer?.DisplayName, "聊天图片");
+            try
+            {
+                if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
+                await ChatPageSharedHelper.OpenBubbleImageViewerAsync(item, _selectedCustomer?.DisplayName, "聊天图片");
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"打开聊天图片查看器异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"打开图片失败：{ex.Message}", isError: true);
+            }
         }
 
         private void BubbleBorder_ContextRequested(UIElement sender, ContextRequestedEventArgs args) =>
@@ -1271,6 +1311,8 @@ namespace Client.Pages
         private async Task TranscribeVoiceBubbleAsync(ChatBubbleItem item)
         {
             var customer = _selectedCustomer;
+            _voiceTranscribeCts ??= new CancellationTokenSource();
+            var ct = _voiceTranscribeCts.Token;
             ComposerHintText.Text = "正在将语音转为文字...";
             WorkbenchPage.Current?.ShowToast("正在将语音转为文字...");
             string resultMsg = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(
@@ -1278,31 +1320,50 @@ namespace Client.Pages
                 customer is not null
                     ? async mergedContent =>
                     {
-                        string dir = item.IsOutgoing ? "outgoing" : "incoming";
-                        var patchRes = await AppServices.Backend.UpdateCustomerMessageAsync(
-                            customer.Id, item.Id, dir, mergedContent, item.ImageUrl);
+                        var patchRes = await AppServices.Backend.UpdateCustomerMessageContentAsync(
+                            customer.Id, item.Id, mergedContent, CancellationToken.None);
                         return patchRes.IsSuccess
                             ? (true, string.Empty)
                             : (false, patchRes.ErrorMessage);
                     }
-                    : null);
-            ComposerHintText.Text = resultMsg;
+                    : null,
+                DispatcherQueue,
+                ct);
+            if (ct.IsCancellationRequested) return;
+            if (_selectedCustomer?.Id == customer?.Id)
+            {
+                ComposerHintText.Text = resultMsg;
+            }
             WorkbenchPage.Current?.ShowToast(resultMsg, isError: !resultMsg.StartsWith("✓", StringComparison.Ordinal));
         }
 
         private async void MessageInputBox_KeyDown(object sender, KeyRoutedEventArgs e)
         {
-            if (e.Key != VirtualKey.Enter) return;
-            var shiftState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift);
-            if ((shiftState & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down) return;
+            try
+            {
+                if (e.Key != VirtualKey.Enter) return;
+                var shiftState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift);
+                if ((shiftState & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down) return;
 
-            e.Handled = true;
-            await SendCurrentCustomerMessageAsync();
+                e.Handled = true;
+                await SendCurrentCustomerMessageAsync();
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"回车发送客户消息异常：{ex.Message}");
+            }
         }
 
         private async void SendMessageButton_Click(object sender, RoutedEventArgs e)
         {
-            await SendCurrentCustomerMessageAsync();
+            try
+            {
+                await SendCurrentCustomerMessageAsync();
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"点击发送客户消息异常：{ex.Message}");
+            }
         }
 
         private void SetPendingChatImage(PendingChatImage? image)
@@ -1428,6 +1489,11 @@ namespace Client.Pages
                     try { File.Delete(wavPath); } catch { }
                 }
             }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("VOICE", $"结束录音并发送异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"发送语音失败：{ex.Message}", isError: true);
+            }
             finally
             {
                 _isFinishingVoiceRecord = false;
@@ -1436,11 +1502,19 @@ namespace Client.Pages
 
         private async void SendAudioFileVoiceMenuItem_Click(object sender, RoutedEventArgs e)
         {
-            var target = _selectedCustomer;
-            if (target is null) return;
-            string? path = Win32WindowHelper.PickAudioFilePath(AppServices.MainWindowHandle);
-            if (string.IsNullOrWhiteSpace(path)) return;
-            await SendVoiceToCustomerAsync(target, path, Path.GetFileName(path));
+            try
+            {
+                var target = _selectedCustomer;
+                if (target is null) return;
+                string? path = Win32WindowHelper.PickAudioFilePath(AppServices.MainWindowHandle);
+                if (string.IsNullOrWhiteSpace(path)) return;
+                await SendVoiceToCustomerAsync(target, path, Path.GetFileName(path));
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("VOICE", $"选择并发送音频文件异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"发送音频文件失败：{ex.Message}", isError: true);
+            }
         }
 
         private async Task SendVoiceToCustomerAsync(CustomerDto target, string audioPath, string label)

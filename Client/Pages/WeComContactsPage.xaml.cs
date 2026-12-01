@@ -31,6 +31,7 @@ namespace Client.Pages
         private bool _isMultiSelectMode;
         private bool _isLoading;
         private CancellationTokenSource? _avatarCts;
+        private CancellationTokenSource? _voiceTranscribeCts;
 
         public WeComContactsPage()
         {
@@ -53,20 +54,27 @@ namespace Client.Pages
 
         private async void WeComContactsPage_Loaded(object sender, RoutedEventArgs e)
         {
-            AppServices.Settings.ThemeChanged -= OnThemeChanged;
-            AppServices.WeComSync.AccountsUpdated -= OnWeComAccountsUpdated;
-            AppServices.WeComSync.ImportedSelectionChanged -= OnImportedSelectionChanged;
-            AppServices.Settings.ThemeChanged += OnThemeChanged;
-            AppServices.WeComSync.AccountsUpdated += OnWeComAccountsUpdated;
-            AppServices.WeComSync.ImportedSelectionChanged += OnImportedSelectionChanged;
+            try
+            {
+                AppServices.Settings.ThemeChanged -= OnThemeChanged;
+                AppServices.WeComSync.AccountsUpdated -= OnWeComAccountsUpdated;
+                AppServices.WeComSync.ImportedSelectionChanged -= OnImportedSelectionChanged;
+                AppServices.Settings.ThemeChanged += OnThemeChanged;
+                AppServices.WeComSync.AccountsUpdated += OnWeComAccountsUpdated;
+                AppServices.WeComSync.ImportedSelectionChanged += OnImportedSelectionChanged;
 
-            if (_accounts.Count == 0)
-            {
-                await LoadAllAccountsAsync(forceRefresh: false);
+                if (_accounts.Count == 0)
+                {
+                    await LoadAllAccountsAsync(forceRefresh: false);
+                }
+                else
+                {
+                    RebuildRows();
+                }
             }
-            else
+            catch (Exception ex)
             {
-                RebuildRows();
+                AppServices.Logs.Warn("WECOM", $"企微联系人页面加载异常：{ex.Message}");
             }
         }
 
@@ -78,6 +86,9 @@ namespace Client.Pages
             _avatarCts?.Cancel();
             _avatarCts?.Dispose();
             _avatarCts = null;
+            _voiceTranscribeCts?.Cancel();
+            _voiceTranscribeCts?.Dispose();
+            _voiceTranscribeCts = null;
         }
 
         private void OnThemeChanged(bool _)
@@ -335,13 +346,21 @@ namespace Client.Pages
 
         private async void SwitchWeComEnterpriseMenuItem_Click(object sender, RoutedEventArgs e)
         {
-            if ((sender as FrameworkElement)?.DataContext is not WeComSidebarRow row || !row.IsCorpHeader) return;
-            WorkbenchPage.Current?.ShowToast($"正在切换企业微信至「{row.CorpName}」...");
-            var (ok, msg) = await AppServices.ImOutbound.SwitchWeComEnterpriseAsync(row.CorpName);
-            WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
-            if (ok)
+            try
             {
-                await LoadAllAccountsAsync(forceRefresh: true);
+                if ((sender as FrameworkElement)?.DataContext is not WeComSidebarRow row || !row.IsCorpHeader) return;
+                WorkbenchPage.Current?.ShowToast($"正在切换企业微信至「{row.CorpName}」...");
+                var (ok, msg) = await AppServices.ImOutbound.SwitchWeComEnterpriseAsync(row.CorpName);
+                WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
+                if (ok)
+                {
+                    await LoadAllAccountsAsync(forceRefresh: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("WECOM", $"切换企业微信企业异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"切换企业失败：{ex.Message}", isError: true);
             }
         }
 
@@ -515,6 +534,7 @@ namespace Client.Pages
 
             string contactKey = WeComSyncService.MakeContactKey(u.OwnerAccountId, u.UserId);
             _contactAvatarCache.TryGetValue(contactKey, out var contactAvatar);
+            var savedTranscripts = AppServices.Backend.Store.LoadWeComVoiceTranscripts(u.OwnerAccountId, convId);
 
             var msgs = reader.ReadConversationMessages(convId, 200);
             foreach (var m in msgs)
@@ -548,7 +568,12 @@ namespace Client.Pages
                     {
                         item.AudioUrl = m.LocalFilePath;
                     }
-                    if (string.IsNullOrWhiteSpace(item.Content) || item.Content == "[语音]")
+                    if (savedTranscripts.TryGetValue(m.MessageId, out string? savedTranscript) &&
+                        !string.IsNullOrWhiteSpace(savedTranscript))
+                    {
+                        item.Content = savedTranscript;
+                    }
+                    else if (string.IsNullOrWhiteSpace(item.Content) || item.Content == "[语音]")
                     {
                         item.Content = "🎤 [语音]";
                     }
@@ -580,6 +605,11 @@ namespace Client.Pages
                     targetCorpName: _selectedUser.OwnerCorpName);
                 WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
             }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("WECOM", $"在企业微信打开会话异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"打开企业微信会话失败：{ex.Message}", isError: true);
+            }
             finally
             {
                 OpenInWeComButton.IsEnabled = _selectedUser is not null;
@@ -598,12 +628,19 @@ namespace Client.Pages
                     : reader?.BuildSingleConversationId(u.UserId) ?? string.Empty;
 
                 var allMsgs = reader?.ReadConversationMessages(convId, 2000) ?? [];
+                var savedTranscripts = !string.IsNullOrWhiteSpace(convId)
+                    ? await AppServices.Backend.LoadWeComVoiceTranscriptsAsync(u.OwnerAccountId, convId)
+                    : [];
                 var items = allMsgs.Select(m => new ChatHistorySearchItem
                 {
                     Id = m.MessageId,
                     SenderName = m.IsOutgoing ? "我" : u.DisplayName,
                     IsOutgoing = m.IsOutgoing,
-                    Content = m.Content ?? string.Empty,
+                    Content = m.Kind == "audio" &&
+                              savedTranscripts.TryGetValue(m.MessageId, out string? savedText) &&
+                              !string.IsNullOrWhiteSpace(savedText)
+                        ? savedText
+                        : (m.Content ?? string.Empty),
                     ImageUrl = m.Kind == "image" ? (m.LocalFilePath ?? string.Empty) : string.Empty,
                     LocalTime = m.SendTime > 0
                         ? DateTimeOffset.FromUnixTimeSeconds(m.SendTime).ToLocalTime().DateTime
@@ -636,13 +673,51 @@ namespace Client.Pages
             ChatPageSharedHelper.ShowBubbleContextMenu(
                 sender,
                 args,
-                onTranscribeVoiceAsync: async item =>
+                onTranscribeVoiceAsync: TranscribeVoiceBubbleAsync,
+                onStatus: msg =>
                 {
-                    WorkbenchPage.Current?.ShowToast("正在将语音转为文字...");
-                    string resultMsg = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(item, persistMergedContentAsync: null);
-                    WorkbenchPage.Current?.ShowToast(resultMsg, isError: !resultMsg.StartsWith("✓", StringComparison.Ordinal));
-                },
-                onStatus: msg => WorkbenchPage.Current?.ShowToast(msg, isError: msg.StartsWith("复制失败", StringComparison.Ordinal)));
+                    SendStatusText.Text = msg;
+                    WorkbenchPage.Current?.ShowToast(msg, isError: msg.StartsWith("复制失败", StringComparison.Ordinal));
+                });
+
+        private async Task TranscribeVoiceBubbleAsync(ChatBubbleItem item)
+        {
+            var user = _selectedUser;
+            _voiceTranscribeCts ??= new CancellationTokenSource();
+            var ct = _voiceTranscribeCts.Token;
+            string convId = string.Empty;
+            if (user is not null)
+            {
+                var reader = AppServices.WeComSync.GetReaderForAccount(user.OwnerAccountId);
+                convId = !string.IsNullOrWhiteSpace(user.ConversationId)
+                    ? user.ConversationId
+                    : reader?.BuildSingleConversationId(user.UserId) ?? string.Empty;
+            }
+
+            SendStatusText.Text = "正在将语音转为文字...";
+            WorkbenchPage.Current?.ShowToast("正在将语音转为文字...");
+            string resultMsg = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(
+                item,
+                user is not null && !string.IsNullOrWhiteSpace(convId)
+                    ? async mergedContent =>
+                    {
+                        var saveRes = await AppServices.Backend.SaveWeComVoiceTranscriptAsync(
+                            user.OwnerAccountId, convId, item.Id, mergedContent, CancellationToken.None);
+                        return saveRes.IsSuccess
+                            ? (true, string.Empty)
+                            : (false, saveRes.ErrorMessage);
+                    }
+                    : null,
+                DispatcherQueue,
+                ct);
+            if (ct.IsCancellationRequested) return;
+            if (_selectedUser?.OwnerAccountId == user?.OwnerAccountId &&
+                string.Equals(_selectedUser?.UserId, user?.UserId, StringComparison.Ordinal))
+            {
+                SendStatusText.Text = resultMsg;
+            }
+            WorkbenchPage.Current?.ShowToast(resultMsg, isError: !resultMsg.StartsWith("✓", StringComparison.Ordinal));
+        }
 
         private void BubbleImage_Click(object sender, RoutedEventArgs e)
         {
@@ -681,11 +756,18 @@ namespace Client.Pages
 
         private async void SendInputBox_Paste(object sender, TextControlPasteEventArgs e)
         {
-            var img = await ChatImageHelper.TryLoadFromClipboardAsync();
-            if (img is not null)
+            try
             {
-                e.Handled = true;
-                SetPendingChatImage(img);
+                var img = await ChatImageHelper.TryLoadFromClipboardAsync();
+                if (img is not null)
+                {
+                    e.Handled = true;
+                    SetPendingChatImage(img);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("WECOM", $"剪贴板粘贴图片异常：{ex.Message}");
             }
         }
 

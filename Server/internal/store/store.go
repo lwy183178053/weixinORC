@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -136,16 +137,25 @@ func (s *Store) seedDefaultsLocked() {
 func (s *Store) RestoreDefaults() (*model.OrgRecord, []*model.PersonalLicenseRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, ok := s.orgs[DefaultOrgLicense]; ok {
+	if existing, ok := s.orgs[DefaultOrgLicense]; ok && existing != nil {
 		existing.Disabled = false
 	}
 	s.seedDefaultsLocked()
 	s.saveLocked()
 	s.addEventLocked("OK", "ORG", "", "已一键恢复默认测试机构与双端个人 License", DefaultOrgLicense)
-	return s.orgs[DefaultOrgLicense], []*model.PersonalLicenseRecord{
-		s.licenses[DefaultWeChatLicense],
-		s.licenses[DefaultWeComLicense],
+	var orgCopy *model.OrgRecord
+	if org, ok := s.orgs[DefaultOrgLicense]; ok && org != nil {
+		cp := *org
+		orgCopy = &cp
 	}
+	lics := make([]*model.PersonalLicenseRecord, 0, 2)
+	for _, key := range []string{DefaultWeChatLicense, DefaultWeComLicense} {
+		if lic, ok := s.licenses[key]; ok && lic != nil {
+			cp := *lic
+			lics = append(lics, &cp)
+		}
+	}
+	return orgCopy, lics
 }
 
 func (s *Store) UploadsDir() string { return s.uploadsDir }
@@ -200,23 +210,46 @@ func boolLabel(b bool, t, f string) string {
 func (s *Store) load() bool {
 	raw, err := os.ReadFile(s.statePath)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("store: read state %s failed: %v", s.statePath, err)
+			s.addEventLocked("ERR", "SYSTEM", "", "读取 state.json 失败", err.Error())
+		}
 		return false
 	}
 	var ps persistedState
 	if err := json.Unmarshal(raw, &ps); err != nil {
-		return true
+		log.Printf("store: parse state %s failed: %v", s.statePath, err)
+		backupPath := fmt.Sprintf("%s.corrupt.%s", s.statePath, time.Now().Format("20060102150405"))
+		_ = os.Rename(s.statePath, backupPath)
+		s.addEventLocked("ERR", "SYSTEM", "", "state.json 解析失败，已备份损坏文件", err.Error())
+		return false
 	}
 	if ps.NextThirdAccountID > s.nextAcctID {
 		s.nextAcctID = ps.NextThirdAccountID
 	}
 	if ps.Orgs != nil {
-		s.orgs = ps.Orgs
+		for k, v := range ps.Orgs {
+			if v == nil || strings.TrimSpace(k) == "" {
+				continue
+			}
+			s.orgs[k] = v
+		}
 	}
 	if ps.Licenses != nil {
-		s.licenses = ps.Licenses
+		for k, v := range ps.Licenses {
+			if v == nil || strings.TrimSpace(k) == "" {
+				continue
+			}
+			s.licenses[k] = v
+		}
 	}
 	if ps.Files != nil {
-		s.files = ps.Files
+		for k, v := range ps.Files {
+			if v == nil || strings.TrimSpace(k) == "" {
+				continue
+			}
+			s.files[k] = v
+		}
 	}
 	if ps.AgentConfig != nil {
 		rawText := string(raw)
@@ -235,13 +268,13 @@ func (s *Store) load() bool {
 		if !strings.Contains(rawText, `"burst_merge_ms"`) {
 			ps.AgentConfig.BurstMergeMs = 1800
 		}
-		s.agentConfig = normalizeAgentConfig(*ps.AgentConfig)
+		s.agentConfig = NormalizeAgentConfig(*ps.AgentConfig)
 	}
 	return true
 }
 
 func (s *Store) saveLocked() {
-	cfgCopy := s.agentConfig
+	cfgCopy := cloneAgentConfig(s.agentConfig)
 	ps := persistedState{
 		NextThirdAccountID: s.nextAcctID,
 		Orgs:               s.orgs,
@@ -251,15 +284,25 @@ func (s *Store) saveLocked() {
 	}
 	raw, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
+		log.Printf("store: marshal state failed: %v", err)
+		s.addEventLocked("ERR", "PERSIST", "", "序列化 state.json 失败", err.Error())
 		return
 	}
 	tmp := s.statePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err == nil {
-		_ = os.Rename(tmp, s.statePath)
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		log.Printf("store: write temp state %s failed: %v", tmp, err)
+		s.addEventLocked("ERR", "PERSIST", "", "写入 state.json.tmp 失败", err.Error())
+		return
+	}
+	if err := os.Rename(tmp, s.statePath); err != nil {
+		_ = os.Remove(tmp)
+		log.Printf("store: rename %s -> %s failed: %v", tmp, s.statePath, err)
+		s.addEventLocked("ERR", "PERSIST", "", "替换 state.json 失败", err.Error())
 	}
 }
 
-func normalizeAgentConfig(c model.AgentConfig) model.AgentConfig {
+func NormalizeAgentConfig(c model.AgentConfig) model.AgentConfig {
 	if c.ReplyMode != "text_only" && c.ReplyMode != "always_voice" {
 		c.ReplyMode = "auto"
 	}
@@ -345,7 +388,12 @@ func normalizeAgentConfig(c model.AgentConfig) model.AgentConfig {
 	}
 
 	sttMode := strings.ToLower(strings.TrimSpace(c.SttProviderMode))
-	if sttMode != "windows_local" && sttMode != "openai_api" {
+	switch sttMode {
+	case "windows_local", "offline", "windows_offline":
+		sttMode = "windows_local"
+	case "openai_api":
+		sttMode = "openai_api"
+	default:
 		sttMode = "auto"
 	}
 	c.SttProviderMode = sttMode
@@ -360,6 +408,10 @@ func normalizeAgentConfig(c model.AgentConfig) model.AgentConfig {
 	}
 	if c.Examples == nil {
 		c.Examples = []model.AgentExample{}
+	} else {
+		cpEx := make([]model.AgentExample, len(c.Examples))
+		copy(cpEx, c.Examples)
+		c.Examples = cpEx
 	}
 	for i := range c.Examples {
 		if strings.TrimSpace(c.Examples[i].ID) == "" {
@@ -367,6 +419,86 @@ func normalizeAgentConfig(c model.AgentConfig) model.AgentConfig {
 		}
 	}
 	return c
+}
+
+func cloneAgentConfig(c model.AgentConfig) model.AgentConfig {
+	if c.Examples == nil {
+		c.Examples = []model.AgentExample{}
+	} else {
+		cpEx := make([]model.AgentExample, len(c.Examples))
+		copy(cpEx, c.Examples)
+		c.Examples = cpEx
+	}
+	return c
+}
+
+func deepCloneValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return deepCloneMap(x)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		cp := make([]any, len(x))
+		for i, it := range x {
+			cp[i] = deepCloneValue(it)
+		}
+		return cp
+	case []string:
+		if x == nil {
+			return nil
+		}
+		cp := make([]string, len(x))
+		copy(cp, x)
+		return cp
+	case []map[string]any:
+		if x == nil {
+			return nil
+		}
+		cp := make([]map[string]any, len(x))
+		for i, m := range x {
+			cp[i] = deepCloneMap(m)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func deepCloneMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = deepCloneValue(v)
+	}
+	return cp
+}
+
+func cloneAgentExecutionRecord(r model.AgentExecutionRecord) model.AgentExecutionRecord {
+	if r.ToolsUsed != nil {
+		cp := make([]string, len(r.ToolsUsed))
+		copy(cp, r.ToolsUsed)
+		r.ToolsUsed = cp
+	}
+	if r.Warnings != nil {
+		cp := make([]string, len(r.Warnings))
+		copy(cp, r.Warnings)
+		r.Warnings = cp
+	}
+	return r
+}
+
+func clonePendingDownlink(p model.PendingDownlink) model.PendingDownlink {
+	if p.AtList != nil {
+		cp := make([]string, len(p.AtList))
+		copy(cp, p.AtList)
+		p.AtList = cp
+	}
+	p.ContentAttributes = deepCloneMap(p.ContentAttributes)
+	return p
 }
 
 // ---- Events ----
@@ -406,28 +538,25 @@ func (s *Store) ClearLogs() {
 func (s *Store) GetAgentConfig() model.AgentConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cp := s.agentConfig
-	cp.Examples = make([]model.AgentExample, len(s.agentConfig.Examples))
-	copy(cp.Examples, s.agentConfig.Examples)
-	return cp
+	return cloneAgentConfig(s.agentConfig)
 }
 
 func (s *Store) SaveAgentConfig(updated model.AgentConfig) model.AgentConfig {
-	norm := normalizeAgentConfig(updated)
+	norm := NormalizeAgentConfig(updated)
 	s.mu.Lock()
-	s.agentConfig = norm
+	s.agentConfig = cloneAgentConfig(norm)
 	s.saveLocked()
 	s.addEventLocked("OK", "AGENT", "", fmt.Sprintf("已更新后端 Agent 配置（总开关=%s / 模式=%s / 主模型=%s / 生图=%s / 语音=%s）",
 		boolLabel(norm.Enabled, "开", "关"), norm.ReplyMode, norm.LlmModel,
 		boolLabel(norm.ImageGenEnabled, "开", "关"), boolLabel(norm.TtsEnabled, norm.TtsProviderMode, "关")), "")
 	s.mu.Unlock()
-	return norm
+	return cloneAgentConfig(norm)
 }
 
 func (s *Store) AddAgentLog(rec model.AgentExecutionRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.agentLogs = append([]model.AgentExecutionRecord{rec}, s.agentLogs...)
+	s.agentLogs = append([]model.AgentExecutionRecord{cloneAgentExecutionRecord(rec)}, s.agentLogs...)
 	if len(s.agentLogs) > 200 {
 		s.agentLogs = s.agentLogs[:200]
 	}
@@ -458,7 +587,8 @@ func (s *Store) CreateOrg(name, note, customKey string) *model.OrgRecord {
 	s.orgs[key] = org
 	s.saveLocked()
 	s.addEventLocked("OK", "ORG", "", fmt.Sprintf("签发机构 License：%s（%s）", org.OrgName, org.OrgLicense), "")
-	return org
+	cp := *org
+	return &cp
 }
 
 // closeSessionAsync terminates an evicted WS connection completely outside store.mu so stalled sockets
@@ -522,8 +652,9 @@ func (s *Store) DeleteOrg(orgLicense string) bool {
 	}
 	removedLics := 0
 	for key, lic := range s.licenses {
-		if strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
+		if lic != nil && strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
 			delete(s.licenses, key)
+			delete(s.pendingDownlinks, key)
 			removedLics++
 		}
 	}
@@ -659,6 +790,7 @@ func (s *Store) DeletePersonalLicense(personalLicense string) bool {
 		victim = sess.WS
 		delete(s.sessions, personalLicense)
 	}
+	delete(s.pendingDownlinks, personalLicense)
 	delete(s.licenses, personalLicense)
 	s.saveLocked()
 	s.addEventLocked("WARN", "LICENSE", "", fmt.Sprintf("已删除个人 License：%s", personalLicense), "")
@@ -812,6 +944,9 @@ func (s *Store) BindLicense(orgLicense, personalLicense, platform, userID, displ
 // ---- Sessions, Messages, Contacts, Groups, Files ----
 
 func (s *Store) RegisterSession(sess *model.LiveSession) {
+	if sess == nil {
+		return
+	}
 	var oldWS *ws.Conn
 	var notifyReplaced bool
 
@@ -848,6 +983,9 @@ func (s *Store) RegisterSession(sess *model.LiveSession) {
 }
 
 func (s *Store) UnregisterSession(sess *model.LiveSession) {
+	if sess == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, ok := s.sessions[sess.PersonalLicense]; ok && cur == sess {
@@ -880,7 +1018,7 @@ func (s *Store) GetLicenseByKey(personalLicense string) (*model.PersonalLicenseR
 	return &cp, true
 }
 
-func (s *Store) EnqueuePendingDownlink(item model.PendingDownlink, maxPerLicense int) *model.PendingDownlink {
+func (s *Store) enqueuePendingDownlinkLocked(item model.PendingDownlink, maxPerLicense int) *model.PendingDownlink {
 	key := strings.TrimSpace(item.PersonalLicense)
 	if key == "" {
 		return nil
@@ -891,9 +1029,7 @@ func (s *Store) EnqueuePendingDownlink(item model.PendingDownlink, maxPerLicense
 	if item.QueuedAt.IsZero() {
 		item.QueuedAt = time.Now()
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	item = clonePendingDownlink(item)
 	// Deduplicate by MsgID so retries / resends never queue duplicate copies of the same message
 	q := s.pendingDownlinks[key]
 	replaced := false
@@ -909,12 +1045,123 @@ func (s *Store) EnqueuePendingDownlink(item model.PendingDownlink, maxPerLicense
 	}
 	var dropped *model.PendingDownlink
 	if len(q) > maxPerLicense {
-		d := q[0]
+		d := clonePendingDownlink(q[0])
 		dropped = &d
 		q = q[1:]
 	}
 	s.pendingDownlinks[key] = q
 	return dropped
+}
+
+func (s *Store) EnqueuePendingDownlink(item model.PendingDownlink, maxPerLicense int) *model.PendingDownlink {
+	if strings.TrimSpace(item.PersonalLicense) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.enqueuePendingDownlinkLocked(item, maxPerLicense)
+}
+
+// QueuePendingDownlink atomically records or updates a downlink message into "queued" status and
+// enqueues it into pendingDownlinks under a single store.mu lock (preventing concurrent Drain races).
+func (s *Store) QueuePendingDownlink(
+	item model.PendingDownlink,
+	maxPerLicense int,
+	recordNew bool,
+	reason string,
+	eventLevel, eventCat, eventSummary string,
+	expectedStatuses ...string,
+) (dropped *model.PendingDownlink, ok bool) {
+	if strings.TrimSpace(item.PersonalLicense) == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !recordNew {
+		matched := false
+		for i := range s.messages {
+			m := &s.messages[i]
+			if m.Direction == "downlink" && (m.ID == item.MsgID || m.ActiveDispatchID == item.MsgID) {
+				if len(expectedStatuses) > 0 {
+					allowed := false
+					for _, st := range expectedStatuses {
+						if m.Status == st {
+							allowed = true
+							break
+						}
+					}
+					if !allowed {
+						return nil, false
+					}
+				}
+				m.Status = "queued"
+				m.ErrorMessage = reason
+				m.NextRetryAt = 0
+				m.DispatchedAt = 0
+				m.RetryCount = item.RetryCount
+				if item.MaxRetries > 0 {
+					m.MaxRetries = item.MaxRetries
+				}
+				m.UpdatedAt = NowISO()
+				s.dirVersion++
+				matched = true
+				break
+			}
+		}
+		if !matched && len(expectedStatuses) > 0 {
+			return nil, false
+		}
+	} else {
+		nowISO := NowISO()
+		rec := model.MessageRecord{
+			ID:                item.MsgID,
+			Direction:         "downlink",
+			Platform:          item.Platform,
+			PersonalLicense:   strings.TrimSpace(item.PersonalLicense),
+			ThirdAccountID:    item.ThirdAccountID,
+			ExternalID:        item.ExternalID,
+			TargetType:        item.TargetType,
+			ContentType:       item.ContentType,
+			Content:           item.Content,
+			ContentAttributes: deepCloneMap(item.ContentAttributes),
+			AtList:            append([]string(nil), item.AtList...),
+			Status:            "queued",
+			ErrorMessage:      reason,
+			RetryCount:        item.RetryCount,
+			MaxRetries:        item.MaxRetries,
+			Timestamp:         nowISO,
+			UpdatedAt:         nowISO,
+		}
+		s.messages = append([]model.MessageRecord{rec}, s.messages...)
+		if len(s.messages) > 300 {
+			s.messages = s.messages[:300]
+		}
+		s.dirVersion++
+	}
+
+	dropped = s.enqueuePendingDownlinkLocked(item, maxPerLicense)
+	if dropped != nil {
+		for i := range s.messages {
+			if s.messages[i].Direction == "downlink" && (s.messages[i].ID == dropped.MsgID || s.messages[i].ActiveDispatchID == dropped.MsgID) {
+				s.messages[i].Status = "failed"
+				s.messages[i].ErrorMessage = "待补发队列已满，较早消息已淘汰"
+				s.messages[i].NextRetryAt = 0
+				s.messages[i].DispatchedAt = 0
+				s.messages[i].UpdatedAt = NowISO()
+				s.dirVersion++
+				break
+			}
+		}
+	}
+	if eventSummary != "" {
+		detail := item.MsgID
+		if !recordNew && item.ExternalID != "" {
+			detail = item.ExternalID
+		}
+		s.addEventLocked(eventLevel, eventCat, item.Platform, eventSummary, detail)
+	}
+	return dropped, true
 }
 
 func (s *Store) RemovePendingDownlink(personalLicense, msgID string) bool {
@@ -928,28 +1175,42 @@ func (s *Store) RemovePendingDownlink(personalLicense, msgID string) bool {
 	q := s.pendingDownlinks[key]
 	for i := range q {
 		if q[i].MsgID == id {
-			s.pendingDownlinks[key] = append(q[:i], q[i+1:]...)
+			q = append(q[:i], q[i+1:]...)
+			if len(q) == 0 {
+				delete(s.pendingDownlinks, key)
+			} else {
+				s.pendingDownlinks[key] = q
+			}
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Store) PrependPendingDownlinks(personalLicense string, items []model.PendingDownlink, maxPerLicense int) {
+func (s *Store) PrependPendingDownlinks(personalLicense string, items []model.PendingDownlink, maxPerLicense int) []model.PendingDownlink {
 	key := strings.TrimSpace(personalLicense)
 	if key == "" || len(items) == 0 {
-		return
+		return nil
 	}
 	if maxPerLicense <= 0 {
 		maxPerLicense = 30
 	}
+	cloned := make([]model.PendingDownlink, len(items))
+	for i, it := range items {
+		cloned[i] = clonePendingDownlink(it)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	combined := append(append([]model.PendingDownlink(nil), items...), s.pendingDownlinks[key]...)
+	combined := append(cloned, s.pendingDownlinks[key]...)
+	var dropped []model.PendingDownlink
 	if len(combined) > maxPerLicense {
-		combined = combined[len(combined)-maxPerLicense:]
+		cut := len(combined) - maxPerLicense
+		dropped = make([]model.PendingDownlink, cut)
+		copy(dropped, combined[:cut])
+		combined = combined[cut:]
 	}
 	s.pendingDownlinks[key] = combined
+	return dropped
 }
 
 func (s *Store) DrainPendingDownlinks(personalLicense string, maxAge time.Duration) (ready []model.PendingDownlink, expired []model.PendingDownlink) {
@@ -968,10 +1229,11 @@ func (s *Store) DrainPendingDownlinks(personalLicense string, maxAge time.Durati
 
 	now := time.Now()
 	for _, it := range q {
-		if maxAge > 0 && now.Sub(it.QueuedAt) > maxAge {
-			expired = append(expired, it)
+		cp := clonePendingDownlink(it)
+		if maxAge > 0 && now.Sub(cp.QueuedAt) > maxAge {
+			expired = append(expired, cp)
 		} else {
-			ready = append(ready, it)
+			ready = append(ready, cp)
 		}
 	}
 	return ready, expired
@@ -1036,6 +1298,46 @@ func (s *Store) MarkDownlinkDispatched(msgID, dispatchID string, retryCount, max
 			m.ActiveDispatchID = dispatchID
 			m.DispatchedAt = time.Now().UnixMilli()
 			m.NextRetryAt = 0
+			m.RetryCount = retryCount
+			if maxRetries > 0 {
+				m.MaxRetries = maxRetries
+			}
+			m.UpdatedAt = NowISO()
+			s.dirVersion++
+			return true
+		}
+	}
+	return false
+}
+
+// MarkDownlinkQueued atomically moves an eligible downlink (e.g. retrying) into "queued" status
+// without transiently entering "pending".
+func (s *Store) MarkDownlinkQueued(msgID, errMsg string, retryCount, maxRetries int, expectedStatuses ...string) bool {
+	id := strings.TrimSpace(msgID)
+	if id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		m := &s.messages[i]
+		if m.Direction == "downlink" && m.ID == id {
+			if len(expectedStatuses) > 0 {
+				allowed := false
+				for _, st := range expectedStatuses {
+					if m.Status == st {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return false
+				}
+			}
+			m.Status = "queued"
+			m.ErrorMessage = errMsg
+			m.NextRetryAt = 0
+			m.DispatchedAt = 0
 			m.RetryCount = retryCount
 			if maxRetries > 0 {
 				m.MaxRetries = maxRetries
@@ -1164,32 +1466,34 @@ func cloneMessageRecord(m model.MessageRecord) model.MessageRecord {
 		copy(cp, m.AtList)
 		m.AtList = cp
 	}
-	if m.ContentAttributes != nil {
-		cp := make(map[string]any, len(m.ContentAttributes))
-		for k, v := range m.ContentAttributes {
-			cp[k] = v
-		}
-		m.ContentAttributes = cp
-	}
+	m.ContentAttributes = deepCloneMap(m.ContentAttributes)
 	return m
 }
 
 func (s *Store) TouchHeartbeat(sess *model.LiveSession) {
+	if sess == nil {
+		return
+	}
+	now := NowISO()
 	s.mu.Lock()
-	sess.LastHeartbeatAt = NowISO()
+	if cur, ok := s.sessions[sess.PersonalLicense]; ok && cur != nil && (cur == sess || cur.ConnectorID == sess.ConnectorID) {
+		cur.LastHeartbeatAt = now
+	}
+	sess.LastHeartbeatAt = now
 	s.mu.Unlock()
 }
 
 func (s *Store) RecordMessage(rec model.MessageRecord, eventLevel, eventCat, eventSummary string) {
+	cloned := cloneMessageRecord(rec)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.messages = append([]model.MessageRecord{rec}, s.messages...)
+	s.messages = append([]model.MessageRecord{cloned}, s.messages...)
 	if len(s.messages) > 300 {
 		s.messages = s.messages[:300]
 	}
 	s.dirVersion++
 	if eventSummary != "" {
-		s.addEventLocked(eventLevel, eventCat, rec.Platform, eventSummary, rec.ID)
+		s.addEventLocked(eventLevel, eventCat, cloned.Platform, eventSummary, cloned.ID)
 	}
 }
 
@@ -1248,7 +1552,7 @@ func (s *Store) FindMessageByID(msgID string) (model.MessageRecord, bool) {
 	defer s.mu.RUnlock()
 	for _, m := range s.messages {
 		if m.ID == id {
-			return m, true
+			return cloneMessageRecord(m), true
 		}
 	}
 	return model.MessageRecord{}, false
@@ -1358,7 +1662,7 @@ func (s *Store) ListConversationMessages(platform, personalLicense, externalID s
 		if strings.EqualFold(m.Platform, platform) &&
 			strings.EqualFold(m.PersonalLicense, personalLicense) &&
 			strings.EqualFold(m.ExternalID, externalID) {
-			collected = append(collected, m)
+			collected = append(collected, cloneMessageRecord(m))
 			if len(collected) >= limit {
 				break
 			}
@@ -1456,8 +1760,15 @@ func (s *Store) UpsertContactsBatch(items []*model.ContactRecord) {
 }
 
 func (s *Store) UpdateSessionReady(sess *model.LiveSession, ready bool, reason string) {
+	if sess == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if cur, ok := s.sessions[sess.PersonalLicense]; ok && cur != nil && (cur == sess || cur.ConnectorID == sess.ConnectorID) {
+		cur.WeChatReady = ready
+		cur.ReadyReason = reason
+	}
 	sess.WeChatReady = ready
 	sess.ReadyReason = reason
 	lvl := "OK"
@@ -1470,15 +1781,26 @@ func (s *Store) UpdateSessionReady(sess *model.LiveSession, ready bool, reason s
 }
 
 func (s *Store) UpdateSessionProfile(sess *model.LiveSession, nick, avatar string) {
+	if sess == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if cur, ok := s.sessions[sess.PersonalLicense]; ok && cur != nil && (cur == sess || cur.ConnectorID == sess.ConnectorID) {
+		if nick != "" {
+			cur.DisplayName = nick
+		}
+		if avatar != "" {
+			cur.AvatarURL = mergeAvatarURL(cur.AvatarURL, avatar)
+		}
+	}
 	if nick != "" {
 		sess.DisplayName = nick
 	}
 	if avatar != "" {
 		sess.AvatarURL = mergeAvatarURL(sess.AvatarURL, avatar)
 	}
-	if lic, ok := s.licenses[sess.PersonalLicense]; ok {
+	if lic, ok := s.licenses[sess.PersonalLicense]; ok && lic != nil {
 		if nick != "" {
 			lic.BoundDisplayName = nick
 		}
@@ -1656,6 +1978,7 @@ func (s *Store) UpdateAvatarsBatch(sess *model.LiveSession, items []model.Avatar
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	updated := 0
+	licChanged := false
 	for _, it := range items {
 		extID := strings.TrimSpace(it.ExternalID)
 		url := strings.TrimSpace(it.AvatarURL)
@@ -1664,19 +1987,23 @@ func (s *Store) UpdateAvatarsBatch(sess *model.LiveSession, items []model.Avatar
 		}
 		key := fmt.Sprintf("%s|%d|%s", sess.Platform, sess.ThirdAccountID, extID)
 		if strings.EqualFold(it.TargetType, "group") {
-			if g, ok := s.groups[key]; ok {
+			if g, ok := s.groups[key]; ok && g != nil {
 				g.AvatarURL = url
 				updated++
 			}
 		} else {
-			if c, ok := s.contacts[key]; ok {
+			if c, ok := s.contacts[key]; ok && c != nil {
 				c.AvatarURL = url
 				updated++
 			}
 			if strings.EqualFold(extID, sess.UserID) {
+				if cur, ok := s.sessions[sess.PersonalLicense]; ok && cur != nil && (cur == sess || cur.ConnectorID == sess.ConnectorID) {
+					cur.AvatarURL = url
+				}
 				sess.AvatarURL = url
-				if lic, ok := s.licenses[sess.PersonalLicense]; ok {
+				if lic, ok := s.licenses[sess.PersonalLicense]; ok && lic != nil && lic.BoundAvatarURL != url {
 					lic.BoundAvatarURL = url
+					licChanged = true
 				}
 				updated++
 			}
@@ -1684,6 +2011,9 @@ func (s *Store) UpdateAvatarsBatch(sess *model.LiveSession, items []model.Avatar
 	}
 	if updated > 0 {
 		s.dirVersion++
+	}
+	if licChanged {
+		s.saveLocked()
 	}
 	return updated
 }
@@ -1782,16 +2112,16 @@ func (s *Store) GetProfileDetail(personalLicense, targetType, externalID string)
 		g, ok := s.groups[key]
 		if !ok || g == nil {
 			return map[string]any{
-				"success":        true,
-				"found":          false,
-				"target_type":    "group",
-				"platform":       platform,
-				"external_id":    extID,
-				"name":           extID,
-				"member_count":   0,
-				"my_nickname":    selfDisplayName,
-				"members":        []map[string]any{},
-				"self_user_id":   selfUserID,
+				"success":      true,
+				"found":        false,
+				"target_type":  "group",
+				"platform":     platform,
+				"external_id":  extID,
+				"name":         extID,
+				"member_count": 0,
+				"my_nickname":  selfDisplayName,
+				"members":      []map[string]any{},
+				"self_user_id": selfUserID,
 			}
 		}
 		members := s.enrichGroupMembersLocked(platform, acctID, g.Members)
@@ -1907,12 +2237,12 @@ func (s *Store) GetProfileDetail(personalLicense, targetType, externalID string)
 	}
 
 	return map[string]any{
-		"success":     true,
-		"found":       false,
-		"is_friend":   false,
-		"target_type": "person",
-		"platform":    platform,
-		"external_id": extID,
+		"success":      true,
+		"found":        false,
+		"is_friend":    false,
+		"target_type":  "person",
+		"platform":     platform,
+		"external_id":  extID,
 		"display_name": extID,
 	}
 }
@@ -1958,6 +2288,7 @@ func (s *Store) QueryDirectory(personalLicense, kind, query string, limit int) (
 
 	// Build live message recency map for this channel (latest message wins)
 	type liveInfo struct {
+		rawExt  string
 		preview string
 		ts      int64
 		name    string
@@ -1972,7 +2303,8 @@ func (s *Store) QueryDirectory(personalLicense, kind, query string, limit int) (
 		if ext == "" {
 			continue
 		}
-		if _, exists := liveByExt[ext]; exists {
+		extLower := strings.ToLower(ext)
+		if _, exists := liveByExt[extLower]; exists {
 			continue
 		}
 		pv := strings.TrimSpace(m.Content)
@@ -1991,7 +2323,8 @@ func (s *Store) QueryDirectory(personalLicense, kind, query string, limit int) (
 		}
 		// Synthetic high timestamp preserving message order (newest first)
 		ts := time.Now().Unix() + int64(len(s.messages)-i)
-		liveByExt[ext] = liveInfo{
+		liveByExt[extLower] = liveInfo{
+			rawExt:  ext,
 			preview: pv,
 			ts:      ts,
 			name:    m.ContactName,
@@ -2040,7 +2373,7 @@ func (s *Store) QueryDirectory(personalLicense, kind, query string, limit int) (
 			LastPreview:  c.LastMessageSummary,
 			LastActiveTs: c.LastActiveTs,
 		}
-		if lv, ok := liveByExt[c.ExternalID]; ok {
+		if lv, ok := liveByExt[strings.ToLower(c.ExternalID)]; ok {
 			item.HasLiveMsg = true
 			if lv.preview != "" {
 				item.LastPreview = lv.preview
@@ -2049,7 +2382,7 @@ func (s *Store) QueryDirectory(personalLicense, kind, query string, limit int) (
 				item.LastActiveTs = lv.ts
 			}
 		}
-		seen["person|"+c.ExternalID] = struct{}{}
+		seen["person|"+strings.ToLower(c.ExternalID)] = struct{}{}
 		matched = append(matched, item)
 	}
 
@@ -2078,7 +2411,7 @@ func (s *Store) QueryDirectory(personalLicense, kind, query string, limit int) (
 			LastPreview:   g.LastMessageSummary,
 			LastActiveTs:  g.LastActiveTs,
 		}
-		if lv, ok := liveByExt[g.ExternalID]; ok {
+		if lv, ok := liveByExt[strings.ToLower(g.ExternalID)]; ok {
 			item.HasLiveMsg = true
 			if lv.preview != "" {
 				item.LastPreview = lv.preview
@@ -2087,12 +2420,12 @@ func (s *Store) QueryDirectory(personalLicense, kind, query string, limit int) (
 				item.LastActiveTs = lv.ts
 			}
 		}
-		seen["group|"+g.ExternalID] = struct{}{}
+		seen["group|"+strings.ToLower(g.ExternalID)] = struct{}{}
 		matched = append(matched, item)
 	}
 
 	// 3. Any live conversation not yet synced into contacts/groups
-	for ext, lv := range liveByExt {
+	for extLower, lv := range liveByExt {
 		tt := lv.ttype
 		if tt != "group" {
 			tt = "person"
@@ -2100,15 +2433,15 @@ func (s *Store) QueryDirectory(personalLicense, kind, query string, limit int) (
 		if k != "all" && k != tt {
 			continue
 		}
-		if _, ok := seen[tt+"|"+ext]; ok {
+		if _, ok := seen[tt+"|"+extLower]; ok {
 			continue
 		}
-		display := FirstNonEmpty(lv.name, ext)
-		if !matchesQuery(display, ext) {
+		display := FirstNonEmpty(lv.name, lv.rawExt)
+		if !matchesQuery(display, lv.rawExt) {
 			continue
 		}
 		matched = append(matched, model.DirectoryItem{
-			ExternalID:   ext,
+			ExternalID:   lv.rawExt,
 			TargetType:   tt,
 			Platform:     platform,
 			Name:         display,
@@ -2157,11 +2490,12 @@ func (s *Store) SaveFileRecord(rec *model.UploadedFileRecord) {
 	if strings.HasPrefix(strings.ToLower(rec.OriginalFilename), "avatar_") {
 		return
 	}
+	cp := *rec
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.files[rec.FileID] = rec
+	s.files[cp.FileID] = &cp
 	s.saveLocked()
-	s.addEventLocked("OK", "FILE", "", fmt.Sprintf("文件已保存：%s（%d KB）", rec.OriginalFilename, (rec.FileSize+1023)/1024), rec.FileURL)
+	s.addEventLocked("OK", "FILE", "", fmt.Sprintf("文件已保存：%s（%d KB）", cp.OriginalFilename, (cp.FileSize+1023)/1024), cp.FileURL)
 }
 
 func (s *Store) snapshotSessionsLocked() []model.LiveSessionDTO {
@@ -2266,17 +2600,19 @@ func (s *Store) SnapshotOverview() map[string]any {
 	sort.Slice(files, func(i, j int) bool { return files[i].UploadTime > files[j].UploadTime })
 
 	msgs := make([]model.MessageRecord, len(s.messages))
-	copy(msgs, s.messages)
+	for i, m := range s.messages {
+		msgs[i] = cloneMessageRecord(m)
+	}
 
 	events := make([]model.EventLogRecord, len(s.events))
 	copy(events, s.events)
 
 	agentLogs := make([]model.AgentExecutionRecord, len(s.agentLogs))
-	copy(agentLogs, s.agentLogs)
+	for i, r := range s.agentLogs {
+		agentLogs[i] = cloneAgentExecutionRecord(r)
+	}
 
-	cfgCopy := s.agentConfig
-	cfgCopy.Examples = make([]model.AgentExample, len(s.agentConfig.Examples))
-	copy(cfgCopy.Examples, s.agentConfig.Examples)
+	cfgCopy := cloneAgentConfig(s.agentConfig)
 
 	return map[string]any{
 		"orgs":        orgs,

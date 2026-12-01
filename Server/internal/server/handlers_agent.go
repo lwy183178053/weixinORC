@@ -1,7 +1,11 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -45,22 +49,65 @@ func (app *App) handleAdminAgentVoices(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func overlayAgentConfig(base model.AgentConfig, rawCfg json.RawMessage) (model.AgentConfig, error) {
+	trimmed := bytes.TrimSpace(rawCfg)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return base, nil
+	}
+	if err := json.Unmarshal(trimmed, &base); err != nil {
+		return base, err
+	}
+	return store.NormalizeAgentConfig(base), nil
+}
+
+func readJSONBodyBytes(r *http.Request) ([]byte, error) {
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxJSONBodyBytes {
+		return nil, fmt.Errorf("请求体超过 %d MB 限制", maxJSONBodyBytes/(1024*1024))
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, io.EOF
+	}
+	return trimmed, nil
+}
+
 // POST /admin/api/agent/test-llm
 func (app *App) handleAdminAgentTestLLM(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
 		return
 	}
-	var wrapper struct {
-		Config *model.AgentConfig `json:"config,omitempty"`
-		model.AgentConfig
-	}
 	cfg := app.store.GetAgentConfig()
-	if err := decodeJSONBody(r, &wrapper); err == nil {
-		if wrapper.Config != nil && strings.TrimSpace(wrapper.Config.LlmBaseURL) != "" {
-			cfg = app.store.SaveAgentConfig(*wrapper.Config)
-		} else if strings.TrimSpace(wrapper.LlmBaseURL) != "" {
-			cfg = app.store.SaveAgentConfig(wrapper.AgentConfig)
+	raw, err := readJSONBodyBytes(r)
+	if err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的请求 JSON：" + err.Error()})
+		return
+	}
+	if len(raw) > 0 {
+		var wrapper struct {
+			Config json.RawMessage `json:"config,omitempty"`
+		}
+		if err := json.Unmarshal(raw, &wrapper); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的请求 JSON：" + err.Error()})
+			return
+		}
+		if rawCfg := bytes.TrimSpace(wrapper.Config); len(rawCfg) > 0 && string(rawCfg) != "null" {
+			cfg, err = overlayAgentConfig(cfg, rawCfg)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的配置 JSON：" + err.Error()})
+				return
+			}
+		} else {
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的配置 JSON：" + err.Error()})
+				return
+			}
+			cfg = store.NormalizeAgentConfig(cfg)
 		}
 	}
 	ok, elapsed, msg := app.agent.TestLLMConnection(r.Context(), cfg)
@@ -81,7 +128,10 @@ func (app *App) handleAdminAgentTestSearch(w http.ResponseWriter, r *http.Reques
 		Query string `json:"query"`
 		Limit int    `json:"limit"`
 	}
-	_ = decodeJSONBody(r, &req)
+	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的请求 JSON：" + err.Error()})
+		return
+	}
 	query := store.FirstNonEmpty(req.Query, "北京今天天气")
 	limit := req.Limit
 	if limit <= 0 {
@@ -124,26 +174,35 @@ func (app *App) handleAdminAgentTestVision(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		ImageURL string             `json:"image_url"`
-		Config   *model.AgentConfig `json:"config,omitempty"`
+		ImageURL string          `json:"image_url"`
+		Config   json.RawMessage `json:"config,omitempty"`
 	}
-	_ = decodeJSONBody(r, &req)
-	cfg := app.store.GetAgentConfig()
-	if req.Config != nil {
-		cfg = app.store.SaveAgentConfig(*req.Config)
+	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的请求 JSON：" + err.Error()})
+		return
+	}
+	cfg, err := overlayAgentConfig(app.store.GetAgentConfig(), req.Config)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的配置 JSON：" + err.Error()})
+		return
+	}
+	if !cfg.VisionEnabled {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":    false,
+			"latency_ms": int64(0),
+			"message":    "图像理解测试失败：图像理解开关已关闭",
+		})
+		return
 	}
 	imgURL := strings.TrimSpace(req.ImageURL)
-	if imgURL == "" {
-		// Use a fresh sample PNG so users can 1-click verify their vision model without manually uploading a file
-		sampleRec, err := app.SaveMediaBytes(app.requestBaseURL(r), "vision_test_"+store.RandomHex(3)+".png", media.BuildSamplePNG())
-		if err != nil {
-			writeJSON(w, http.StatusOK, map[string]any{"success": false, "message": "生成测试图失败：" + err.Error()})
-			return
-		}
-		imgURL = sampleRec.FileURL
-	}
 	start := time.Now()
-	desc, mdl, err := app.agent.DescribeImage(r.Context(), cfg, imgURL, "请简述这张测试图片里的视觉元素和文字")
+	var desc, mdl string
+	if imgURL == "" {
+		// In-memory sample PNG so 1-click Vision tests never pollute uploads/ or state.json
+		desc, mdl, err = app.agent.DescribeImageBytes(r.Context(), cfg, media.BuildSamplePNG(), "image/png", "请简述这张测试图片里的视觉元素和文字")
+	} else {
+		desc, mdl, err = app.agent.DescribeImage(r.Context(), cfg, imgURL, "请简述这张测试图片里的视觉元素和文字")
+	}
 	elapsed := time.Since(start).Milliseconds()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -168,26 +227,44 @@ func (app *App) handleAdminAgentTestSTT(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		AudioURL string             `json:"audio_url"`
-		Config   *model.AgentConfig `json:"config,omitempty"`
+		AudioURL string          `json:"audio_url"`
+		Config   json.RawMessage `json:"config,omitempty"`
 	}
-	_ = decodeJSONBody(r, &req)
+	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的请求 JSON：" + err.Error()})
+		return
+	}
 	cfg := app.store.GetAgentConfig()
-	if req.Config != nil {
-		cfg = app.store.SaveAgentConfig(*req.Config)
-	}
-	audioURL := strings.TrimSpace(req.AudioURL)
-	if audioURL == "" {
-		// Synthesize a quick Chinese test voice WAV via TTS and immediately run STT round-trip verification!
-		ttsRec, _, err := app.agent.SynthesizeVoice(r.Context(), cfg, "你好，测试语音转文字功能是否正常。")
-		if err != nil || ttsRec == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"success": false, "message": "生成测试语音失败：" + fmt.Sprint(err)})
+	if rawCfg := bytes.TrimSpace(req.Config); len(rawCfg) > 0 && string(rawCfg) != "null" {
+		if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的配置 JSON：" + err.Error()})
 			return
 		}
-		audioURL = ttsRec.FileURL
+		cfg = store.NormalizeAgentConfig(cfg)
 	}
-	start := time.Now()
-	text, engine, err := app.agent.TranscribeAudio(r.Context(), cfg, audioURL)
+	if !cfg.SttEnabled {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success":    false,
+			"latency_ms": int64(0),
+			"message":    "语音转文字失败：语音识别开关已关闭",
+		})
+		return
+	}
+	audioURL := strings.TrimSpace(req.AudioURL)
+	var (
+		start  time.Time
+		text   string
+		engine string
+		err    error
+	)
+	if audioURL != "" {
+		start = time.Now()
+		text, engine, err = app.agent.TranscribeAudio(r.Context(), cfg, audioURL)
+	} else {
+		testWAV := app.agent.SynthesizeTestSpeechWAV(r.Context(), cfg, "你好，测试语音转文字功能是否正常。")
+		start = time.Now()
+		text, engine, err = app.agent.TranscribeAudioBytes(r.Context(), cfg, testWAV, "stt_test.wav")
+	}
 	elapsed := time.Since(start).Milliseconds()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -201,6 +278,7 @@ func (app *App) handleAdminAgentTestSTT(w http.ResponseWriter, r *http.Request) 
 		"success":    true,
 		"latency_ms": elapsed,
 		"transcript": text,
+		"engine":     engine,
 		"message":    fmt.Sprintf("语音识别正常（%s，耗时 %d ms）：「%s」", engine, elapsed, text),
 	})
 }
@@ -212,16 +290,17 @@ func (app *App) handleAdminAgentTestImage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req struct {
-		Prompt string             `json:"prompt"`
-		Config *model.AgentConfig `json:"config,omitempty"`
+		Prompt string          `json:"prompt"`
+		Config json.RawMessage `json:"config,omitempty"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的请求 JSON：" + err.Error()})
 		return
 	}
-	cfg := app.store.GetAgentConfig()
-	if req.Config != nil {
-		cfg = app.store.SaveAgentConfig(*req.Config)
+	cfg, err := overlayAgentConfig(app.store.GetAgentConfig(), req.Config)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的配置 JSON：" + err.Error()})
+		return
 	}
 	prompt := store.FirstNonEmpty(req.Prompt, "一张清新现代风格的春天春日花艺海报，明亮柔和光线")
 	rec, detail, err := app.agent.GenerateImage(r.Context(), cfg, prompt)
@@ -243,16 +322,17 @@ func (app *App) handleAdminAgentTestTTS(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Text   string             `json:"text"`
-		Config *model.AgentConfig `json:"config,omitempty"`
+		Text   string          `json:"text"`
+		Config json.RawMessage `json:"config,omitempty"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的请求 JSON：" + err.Error()})
 		return
 	}
-	cfg := app.store.GetAgentConfig()
-	if req.Config != nil {
-		cfg = app.store.SaveAgentConfig(*req.Config)
+	cfg, err := overlayAgentConfig(app.store.GetAgentConfig(), req.Config)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效的配置 JSON：" + err.Error()})
+		return
 	}
 	text := store.FirstNonEmpty(req.Text, "您好，这里是智美 IM 服务端语音合成测试，当前语音通道运行正常。")
 	rec, detail, err := app.agent.SynthesizeVoice(r.Context(), cfg, text)

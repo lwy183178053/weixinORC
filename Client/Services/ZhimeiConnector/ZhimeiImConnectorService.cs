@@ -72,8 +72,7 @@ namespace Client.Services.ZhimeiConnector
 
         // Deduplication caches
         private readonly ConcurrentDictionary<string, DateTimeOffset> _processedDownlinkIds = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, DateTimeOffset> _outboundEchoFingerprints = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, ConcurrentQueue<DateTimeOffset>> _outboundMediaEchoTickets = new(StringComparer.OrdinalIgnoreCase);
+        private readonly OutboundEchoTracker _echoTracker = new();
         private readonly ConcurrentDictionary<string, string> _uploadedAvatarUrlCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> _avatarHydrationInFlight = new(StringComparer.OrdinalIgnoreCase);
         private readonly SemaphoreSlim _avatarHydrationGate = new(3, 3);
@@ -84,15 +83,18 @@ namespace Client.Services.ZhimeiConnector
         private readonly Dictionary<string, long> _wxSessionLocalIdWatermark = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _wxSessionSummaryWatermark = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, int> _wxSessionLagRetries = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _wxReportedExtIds = new(StringComparer.Ordinal);
+        private readonly BoundedDedupSet _wxReportedExtIds = new(maxEntries: 20_000, StringComparer.Ordinal);
         private readonly Dictionary<string, (string Name, HashSet<string> Members)> _wxGroupSnapshots = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, string> _wxSyncedContactSnapshots = new(StringComparer.OrdinalIgnoreCase);
         private long _wxConnectBaselineUnix;
         private bool _wxBaselineReady;
 
         private CancellationTokenSource? _runCts;
+        private Task? _mainLoopTask;
+        private string _stopReason = string.Empty;
         private ClientWebSocket? _activeSocket;
         private Channel<ImDownlinkMessage>? _downlinkChannel;
+        private Channel<WeComEvent>? _wecomEventChannel;
         private DateTimeOffset _lastPingSentUtc = DateTimeOffset.MinValue;
         private DateTimeOffset _lastPongReceivedUtc = DateTimeOffset.MinValue;
         private DateTimeOffset _lastReadySentUtc = DateTimeOffset.MinValue;
@@ -100,7 +102,7 @@ namespace Client.Services.ZhimeiConnector
         private bool _hasSentInitialReady;
         private bool _lastReportedReady;
         private string _lastReportedReadyReason = string.Empty;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         public string Platform { get; }
         public string PlatformDisplayName => Platform == "wechat_work" ? "企业微信" : "个人微信";
@@ -138,6 +140,7 @@ namespace Client.Services.ZhimeiConnector
         public long UpstreamSentCount { get; private set; }
         public long DownlinkExecutedCount { get; private set; }
         public long DownlinkFailedCount { get; private set; }
+        internal OutboundEchoTracker EchoTracker => _echoTracker;
 
         public string StateText => State switch
         {
@@ -206,9 +209,13 @@ namespace Client.Services.ZhimeiConnector
                 _wxSessionLagRetries.Clear();
                 _wxGroupSnapshots.Clear();
                 _wxSyncedContactSnapshots.Clear();
+                _echoTracker.Clear();
                 while (_pendingReceiptFrames.TryDequeue(out _)) { }
-                _runCts = new CancellationTokenSource();
-                var ct = _runCts.Token;
+                _stopReason = string.Empty;
+                PruneStaleDownlinkTempFiles();
+                var cts = new CancellationTokenSource();
+                _runCts = cts;
+                var ct = cts.Token;
 
                 if (Platform == "wechat_work")
                 {
@@ -221,46 +228,32 @@ namespace Client.Services.ZhimeiConnector
                 AddLog("INFO", "SYS",
                     $"启动{PlatformDisplayName}通道（个人 License={ConnectorConfigService.MaskSecret(Slot.PersonalLicense)}，机构={Config.OrgName}）");
 
-                _ = Task.Run(() => RunMainReconnectLoopAsync(ct), ct);
+                _mainLoopTask = Task.Run(() => RunMainReconnectLoopAsync(cts, ct));
             }
         }
 
         public void Stop(string reason = "connector_stopped")
         {
             CancellationTokenSource? cts;
-            ClientWebSocket? ws;
+            Channel<ImDownlinkMessage>? dlChan;
+            Channel<WeComEvent>? wcChan;
             lock (_lifecycleLock)
             {
                 if (Platform == "wechat_work")
                 {
                     AppServices.WeComSync.EventDetected -= OnWeComEventDetected;
                 }
+                _stopReason = reason;
                 cts = _runCts;
                 _runCts = null;
-                ws = _activeSocket;
-                _activeSocket = null;
+                dlChan = _downlinkChannel;
+                wcChan = _wecomEventChannel;
             }
             _avatarHydrationInFlight.Clear();
-
-            if (ws is not null && ws.State == WebSocketState.Open)
-            {
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        using var closeCts = new CancellationTokenSource(CloseTimeout);
-                        byte[] readyFalse = ZhimeiImProtocol.BuildWeChatReadyChanged(
-                            false, reason, BoundAccountId, ConnectorId, ActiveThirdAccountId);
-                        await SendWsFrameSafeAsync(ws, readyFalse, closeCts.Token);
-                        await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, reason, closeCts.Token);
-                    }
-                    catch { }
-                    finally { try { ws.Dispose(); } catch { } }
-                });
-            }
+            dlChan?.Writer.TryComplete();
+            wcChan?.Writer.TryComplete();
 
             try { cts?.Cancel(); } catch { }
-            try { cts?.Dispose(); } catch { }
 
             ConnectorId = string.Empty;
             LastPingRttMs = -1;
@@ -303,10 +296,16 @@ namespace Client.Services.ZhimeiConnector
         public void NotifyFriendsAutoAccepted(int acceptedCount)
         {
             if (Platform != "wechat" || acceptedCount <= 0) return;
-            var ws = _activeSocket;
-            if (ws is null || ws.State != WebSocketState.Open || State != ImConnectorState.Running) return;
+            ClientWebSocket? ws;
+            CancellationToken ct;
+            lock (_lifecycleLock)
+            {
+                ws = _activeSocket;
+                if (ws is null || ws.State != WebSocketState.Open || State != ImConnectorState.Running || _runCts is null)
+                    return;
+                ct = _runCts.Token;
+            }
 
-            var ct = _runCts?.Token ?? CancellationToken.None;
             _ = Task.Run(async () =>
             {
                 try
@@ -327,12 +326,15 @@ namespace Client.Services.ZhimeiConnector
         // Main Lifecycle & Exponential Backoff Reconnect Loop
         // =========================================================================
 
-        private async Task RunMainReconnectLoopAsync(CancellationToken ct)
+        private async Task RunMainReconnectLoopAsync(CancellationTokenSource runCts, CancellationToken ct)
         {
+            using var ownedCts = runCts;
             int attempt = 0;
             var rng = new Random();
 
-            while (!ct.IsCancellationRequested)
+            try
+            {
+                while (!ct.IsCancellationRequested)
             {
                 bool immediateReconnect = false;
                 try
@@ -491,6 +493,13 @@ namespace Client.Services.ZhimeiConnector
                         SingleReader = true,
                         SingleWriter = false
                     });
+                    _wecomEventChannel = Platform == "wechat_work"
+                        ? Channel.CreateUnbounded<WeComEvent>(new UnboundedChannelOptions
+                        {
+                            SingleReader = true,
+                            SingleWriter = false
+                        })
+                        : null;
 
                     SetState(ImConnectorState.Running);
                     AddLog("OK", "AUTH", $"智美 IM 认证通过（connector_id={ConnectorId}, account_id={ActiveThirdAccountId}, 账号={BoundAccountName}）");
@@ -509,6 +518,9 @@ namespace Client.Services.ZhimeiConnector
                         ? PersonalWeChatDeltaWatcherAsync(ws, sessionCts.Token)
                         : Task.Delay(Timeout.Infinite, sessionCts.Token);
                     var downlinkTask = DownlinkWorkerLoopAsync(ws, _downlinkChannel.Reader, sessionCts.Token);
+                    var wecomEventTask = _wecomEventChannel is not null
+                        ? WeComEventWorkerLoopAsync(ws, _wecomEventChannel.Reader, sessionCts.Token)
+                        : Task.CompletedTask;
 
                     await Task.WhenAny(recvTask, pingTask, healthTask, reconnectReason.Task);
 
@@ -520,6 +532,7 @@ namespace Client.Services.ZhimeiConnector
 
                     try { sessionCts.Cancel(); } catch { }
                     _downlinkChannel.Writer.TryComplete();
+                    _wecomEventChannel?.Writer.TryComplete();
                     try
                     {
                         await Task.WhenAll(
@@ -527,13 +540,16 @@ namespace Client.Services.ZhimeiConnector
                             SuppressCancelAsync(pingTask),
                             SuppressCancelAsync(healthTask),
                             SuppressCancelAsync(deltaTask),
-                            SuppressCancelAsync(downlinkTask));
+                            SuppressCancelAsync(downlinkTask),
+                            SuppressCancelAsync(wecomEventTask));
                     }
                     catch { }
 
                     lock (_lifecycleLock)
                     {
                         if (ReferenceEquals(_activeSocket, ws)) _activeSocket = null;
+                        _downlinkChannel = null;
+                        _wecomEventChannel = null;
                     }
 
                     if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
@@ -541,7 +557,14 @@ namespace Client.Services.ZhimeiConnector
                         try
                         {
                             using var closeCts = new CancellationTokenSource(CloseTimeout);
-                            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, stopTrigger, closeCts.Token);
+                            string closeReason = !string.IsNullOrEmpty(_stopReason) ? _stopReason : stopTrigger;
+                            if (ws.State == WebSocketState.Open && !string.IsNullOrEmpty(_stopReason) && !_disposed)
+                            {
+                                byte[] readyFalse = ZhimeiImProtocol.BuildWeChatReadyChanged(
+                                    false, closeReason, BoundAccountId, ConnectorId, ActiveThirdAccountId);
+                                await SendWsFrameSafeAsync(ws, readyFalse, closeCts.Token);
+                            }
+                            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, closeReason, closeCts.Token);
                         }
                         catch { }
                     }
@@ -561,14 +584,28 @@ namespace Client.Services.ZhimeiConnector
 
                 if (ct.IsCancellationRequested) break;
                 SetState(ImConnectorState.Reconnecting);
-                if (!immediateReconnect)
-                {
-                    int waitSec = ComputeBackoffSec(++attempt);
-                    await DelayWithJitterAsync(waitSec, rng, ct);
+                    if (!immediateReconnect)
+                    {
+                        int waitSec = ComputeBackoffSec(++attempt);
+                        await DelayWithJitterAsync(waitSec, rng, ct);
+                    }
+                    else
+                    {
+                        await Task.Delay(500, ct);
+                    }
                 }
-                else
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                lock (_lifecycleLock)
                 {
-                    await Task.Delay(500, ct);
+                    if (ReferenceEquals(_runCts, ownedCts))
+                    {
+                        _runCts = null;
+                    }
                 }
             }
         }
@@ -922,9 +959,29 @@ namespace Client.Services.ZhimeiConnector
 
                 await ExecuteInitialAndFullSyncAsync(ws, ct);
                 _lastFullSyncUtc = DateTimeOffset.UtcNow;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                AddLog("WARN", "HEALTH", $"健康巡检初始化异常（将继续周期巡检）：{ex.Message}");
+            }
 
-                using var timer = new PeriodicTimer(HealthPatrolInterval);
-                while (await timer.WaitForNextTickAsync(ct))
+            using var timer = new PeriodicTimer(HealthPatrolInterval);
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    if (!await timer.WaitForNextTickAsync(ct)) break;
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                try
                 {
                     await EvaluateHealthAndReportAsync(ws, ct, requestReconnect);
                     if (ct.IsCancellationRequested) return;
@@ -936,11 +993,14 @@ namespace Client.Services.ZhimeiConnector
                         _lastFullSyncUtc = DateTimeOffset.UtcNow;
                     }
                 }
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                AddLog("WARN", "HEALTH", $"健康巡检异常：{ex.Message}");
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    AddLog("WARN", "HEALTH", $"健康巡检异常（将继续下次巡检）：{ex.Message}");
+                }
             }
         }
 
@@ -1224,8 +1284,8 @@ namespace Client.Services.ZhimeiConnector
             else
             {
                 await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false, ct: ct);
-                var reader = AppServices.WeChat4Sync.ActiveReader;
-                var groups = (reader?.Groups ?? [])
+                var (reader, _, groupSnapshot) = AppServices.WeChat4Sync.GetActiveSnapshot();
+                var groups = groupSnapshot
                     .OrderByDescending(g => g.LastMessageTime)
                     .ThenByDescending(g => g.HasMessages)
                     .ThenBy(g => g.GroupName, StringComparer.CurrentCultureIgnoreCase)
@@ -1309,7 +1369,7 @@ namespace Client.Services.ZhimeiConnector
             }
             else
             {
-                var g = AppServices.WeChat4Sync.ActiveReader?.Groups
+                var g = AppServices.WeChat4Sync.GetActiveSnapshot().Groups
                     .FirstOrDefault(x => string.Equals(x.Username, groupExternalId, StringComparison.OrdinalIgnoreCase));
                 byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("group_info_result", BoundAccountId, w =>
                 {
@@ -1381,7 +1441,7 @@ namespace Client.Services.ZhimeiConnector
             else
             {
                 await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false, ct: ct);
-                var g = AppServices.WeChat4Sync.ActiveReader?.Groups
+                var g = AppServices.WeChat4Sync.GetActiveSnapshot().Groups
                     .FirstOrDefault(x => string.Equals(x.Username, groupExternalId, StringComparison.OrdinalIgnoreCase));
                 byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("group_members_sync_result", BoundAccountId, w =>
                 {
@@ -1456,7 +1516,7 @@ namespace Client.Services.ZhimeiConnector
             }
             else
             {
-                var g = AppServices.WeChat4Sync.ActiveReader?.Groups
+                var g = AppServices.WeChat4Sync.GetActiveSnapshot().Groups
                     .FirstOrDefault(x => string.Equals(x.Username, groupExternalId, StringComparison.OrdinalIgnoreCase));
                 byte[] frame = ZhimeiImProtocol.BuildPlatformEvent("group_member_names_result", BoundAccountId, w =>
                 {
@@ -1581,10 +1641,10 @@ namespace Client.Services.ZhimeiConnector
             else
             {
                 await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false, ct: ct);
-                var reader = AppServices.WeChat4Sync.ActiveReader;
+                var (reader, friendSnapshot, _) = AppServices.WeChat4Sync.GetActiveSnapshot();
                 if (reader is null) return;
 
-                var friends = reader.Friends
+                var friends = friendSnapshot
                     .OrderByDescending(f => f.LastMessageTime)
                     .ThenByDescending(f => f.HasMessages)
                     .ThenBy(f => f.DisplayName, StringComparer.CurrentCultureIgnoreCase)
@@ -1657,12 +1717,12 @@ namespace Client.Services.ZhimeiConnector
         {
             if (BoundPlatform != "wechat") return;
             var snap = await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true, ct: ct);
-            var reader = AppServices.WeChat4Sync.ActiveReader;
+            var (reader, friendSnapshot, _) = AppServices.WeChat4Sync.GetActiveSnapshot();
             if (!snap.Success || reader is null) return;
             if (!string.Equals(reader.SelfWxid, BoundAccountId, StringComparison.OrdinalIgnoreCase)) return;
 
             int sent = 0;
-            foreach (var f in reader.Friends)
+            foreach (var f in friendSnapshot)
             {
                 ct.ThrowIfCancellationRequested();
                 string fp = ComputeWeChatContactFingerprint(f);
@@ -1839,7 +1899,10 @@ namespace Client.Services.ZhimeiConnector
                     catch { }
                     finally
                     {
-                        if (entered) _avatarHydrationGate.Release();
+                        if (entered)
+                        {
+                            try { _avatarHydrationGate.Release(); } catch (ObjectDisposedException) { }
+                        }
                         _avatarHydrationInFlight.TryRemove(cacheKey, out _);
                     }
                 }, ct));
@@ -1939,7 +2002,7 @@ namespace Client.Services.ZhimeiConnector
 
         private async Task PersonalWeChatDeltaWatcherAsync(ClientWebSocket ws, CancellationToken ct)
         {
-            AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
+            AppServices.WeChat4Sync.EnsureFileWatcherForSignals();
             long seenGen = AppServices.WeChat4Sync.CurrentAnyDbChangeGen;
             bool firstPass = true;
             while (!ct.IsCancellationRequested)
@@ -1989,7 +2052,7 @@ namespace Client.Services.ZhimeiConnector
                     if (kv.Value.LastMsgLocalId > 0) _wxSessionLocalIdWatermark[kv.Key] = kv.Value.LastMsgLocalId;
                     _wxSessionSummaryWatermark[kv.Key] = kv.Value.Summary ?? string.Empty;
                 }
-                foreach (var g in reader.Groups)
+                foreach (var g in reader.GetGroupsSnapshot())
                 {
                     _wxGroupSnapshots[g.Username] = (g.GroupName, g.Members.Select(m => m.Username).ToHashSet(StringComparer.OrdinalIgnoreCase));
                 }
@@ -2068,10 +2131,10 @@ namespace Client.Services.ZhimeiConnector
                     if (m.CreateTime < effectiveFloorTs) continue;
                     if (m.IsSystemEvent || m.Kind is "system" or "friend_request") continue;
                     if (!_wxReportedExtIds.Add(m.ExternalId)) continue;
-                    if (_wxReportedExtIds.Count > 15000) _wxReportedExtIds.Clear();
 
                     string mappedContentType = MapWeChatKindToProtocolType(m.Kind);
-                    if (m.IsOutgoing && TryConsumeOutboundEcho("wechat", sessionKey, mappedContentType, m.Content))
+                    if (m.IsOutgoing &&
+                        _echoTracker.TrySuppressIncomingObservation("wechat", sessionKey, m.Shard, m.LocalId, mappedContentType, m.Content))
                     {
                         continue; // Anti-echo: suppress RPA-sent text/image/voice/file messages from looping back to AI
                     }
@@ -2097,7 +2160,7 @@ namespace Client.Services.ZhimeiConnector
             }
 
             // Detect group name & member diffs
-            foreach (var g in reader.Groups)
+            foreach (var g in reader.GetGroupsSnapshot())
             {
                 var curMembers = g.Members.Select(m => m.Username).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 if (_wxGroupSnapshots.TryGetValue(g.Username, out var prev))
@@ -2377,155 +2440,206 @@ namespace Client.Services.ZhimeiConnector
             {
                 return;
             }
-            var ws = _activeSocket;
-            if (ws is null || ws.State != WebSocketState.Open || State is not (ImConnectorState.Running or ImConnectorState.PausedByEnvironment))
-                return;
 
-            _ = Task.Run(async () =>
+            Channel<WeComEvent>? ch;
+            lock (_lifecycleLock)
             {
-                var ct = _runCts?.Token ?? CancellationToken.None;
+                var ws = _activeSocket;
+                if (ws is null || ws.State != WebSocketState.Open ||
+                    State is not (ImConnectorState.Running or ImConnectorState.PausedByEnvironment))
+                {
+                    return;
+                }
+                ch = _wecomEventChannel;
+            }
+            ch?.Writer.TryWrite(ev);
+        }
+
+        private Task WeComEventWorkerLoopAsync(ClientWebSocket ws, ChannelReader<WeComEvent> reader, CancellationToken ct) =>
+            RunWeComEventConsumerAsync(
+                reader,
+                (ev, token) => ProcessSingleWeComEventAsync(ws, ev, token),
+                ct,
+                ex => AddLog("WARN", "UP", $"上报企微事件失败：{ex.Message}"));
+
+        internal static async Task RunWeComEventConsumerAsync(
+            ChannelReader<WeComEvent> reader,
+            Func<WeComEvent, CancellationToken, Task> handler,
+            CancellationToken ct,
+            Action<Exception>? onError = null)
+        {
+            while (!ct.IsCancellationRequested)
+            {
                 try
                 {
-                    if (ev.EventKind == "message" && ev.Message is not null)
-                    {
-                        var m = ev.Message;
-                        if (m.Kind == "system" || (m.Kind == "unknown" && string.IsNullOrWhiteSpace(m.Content)))
-                        {
-                            return;
-                        }
-
-                        string contentType = MapWeComKindToProtocolType(m.Kind);
-                        string extId = m.IsGroup ? m.ConversationId : m.PeerId;
-                        if (m.IsOutgoing &&
-                            (TryConsumeOutboundEcho("wechat_work", m.ConversationId, contentType, m.Content) ||
-                             TryConsumeOutboundEcho("wechat_work", extId, contentType, m.Content)))
-                        {
-                            return; // Anti-echo
-                        }
-
-                        var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
-                        string contentValue = m.Content;
-                        ImUploadFileResult? uploaded = null;
-                        int durationSeconds = 0;
-
-                        if (contentType != "text")
-                        {
-                            string localPath = m.LocalFilePath;
-                            if ((string.IsNullOrWhiteSpace(localPath) || !File.Exists(localPath)) && reader is not null)
-                            {
-                                // WXWork often writes Cache\Image|File asynchronously right after message.db-wal commit
-                                for (int attempt = 0; attempt < 3; attempt++)
-                                {
-                                    await Task.Delay(400, ct);
-                                    string? located = reader.TryLocateLocalMediaFile(m.FileMd5, m.FileName, m.CdnKey, m.Kind);
-                                    if (!string.IsNullOrWhiteSpace(located) && File.Exists(located))
-                                    {
-                                        localPath = located;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (!string.IsNullOrWhiteSpace(localPath) && File.Exists(localPath))
-                            {
-                                long maxBytes = Math.Max(1, Config.Local.MaxUploadFileMb) * 1024L * 1024L;
-                                if (new FileInfo(localPath).Length <= maxBytes)
-                                {
-                                    byte[] bytes = await File.ReadAllBytesAsync(localPath, ct);
-                                    string uploadName = !string.IsNullOrWhiteSpace(m.FileName)
-                                        ? Path.GetFileName(m.FileName)
-                                        : Path.GetFileName(localPath);
-                                    string mime = ZhimeiImProtocol.GuessMimeType(uploadName, bytes);
-                                    if (string.IsNullOrWhiteSpace(Path.GetExtension(uploadName)))
-                                    {
-                                        uploadName += ZhimeiImProtocol.GuessExtensionFromMime(mime, contentType);
-                                    }
-                                    if (contentType == "audio")
-                                    {
-                                        durationSeconds = EstimateWavDurationSeconds(bytes);
-                                    }
-                                    uploaded = await UploadFileBytesAsync(bytes, uploadName, mime, ct);
-                                    if (uploaded.Success) contentValue = uploaded.FileUrl;
-                                }
-                            }
-                            else if (!string.IsNullOrWhiteSpace(m.MediaUrl) &&
-                                     (m.MediaUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                                      m.MediaUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
-                            {
-                                contentValue = m.MediaUrl;
-                            }
-                        }
-
-                        Action<Utf8JsonWriter>? writeContact = m.IsGroup ? null : BuildLocalContactInfoWriter("wechat_work", m.PeerId);
-
-                        byte[] frame = ZhimeiImProtocol.BuildUpstreamMessage(
-                            externalId: extId,
-                            targetType: m.IsGroup ? "group" : "person",
-                            content: contentValue,
-                            contentType: contentType,
-                            thirdPartyMsgId: m.ServerId > 0 ? m.ServerId.ToString() : m.MessageId.ToString(),
-                            senderType: m.IsOutgoing ? "user" : "customer",
-                            senderExternalId: m.IsGroup ? m.SenderId : null,
-                            atList: m.AtUserIds,
-                            timestamp: m.SentAtUtc,
-                            writeContactInfo: writeContact,
-                            writeContentAttributes: uploaded is null || !uploaded.Success
-                                ? null
-                                : w => ZhimeiImProtocol.WriteMediaContentAttributes(
-                                    w,
-                                    uploaded,
-                                    durationSeconds: durationSeconds,
-                                    originalMsgType: m.ContentType,
-                                    cdnKey: m.CdnKey,
-                                    aesKey: m.AesKey),
-                            writeExtra: w =>
-                            {
-                                w.WriteStartObject();
-                                w.WriteString("sender_name", m.SenderName);
-                                w.WriteString("conversation_id", m.ConversationId);
-                                w.WriteEndObject();
-                            },
-                            connectorId: ConnectorId,
-                            thirdAccountId: ActiveThirdAccountId);
-
-                        if (await SendWsFrameSafeAsync(ws, frame, ct))
-                        {
-                            UpstreamSentCount++;
-                            string mediaNote = uploaded is { Success: true } ? $" [已上传 {uploaded.OriginalFilename}]" : string.Empty;
-                            AddLog("INFO", "UP", $"上行企微{(m.IsGroup ? "群" : "私聊")}消息 ({contentType}){mediaNote} -> {extId}");
-                            StateChanged?.Invoke();
-                        }
-                    }
-                    else if (ev.EventKind == "group_name_changed")
-                    {
-                        await SendWsFrameSafeAsync(ws, ZhimeiImProtocol.BuildPlatformEvent("group_name_changed", BoundAccountId, w =>
-                        {
-                            w.WriteStartObject();
-                            w.WriteString("chat_room_id", ev.ConversationId);
-                            w.WriteString("old_name", ev.OldGroupName);
-                            w.WriteString("new_name", ev.NewGroupName);
-                            w.WriteEndObject();
-                        }, ConnectorId, ActiveThirdAccountId), ct);
-                    }
-                    else if (ev.EventKind is "group_member_joined" or "group_member_left")
-                    {
-                        await SendWsFrameSafeAsync(ws, ZhimeiImProtocol.BuildPlatformEvent(ev.EventKind, BoundAccountId, w =>
-                        {
-                            w.WriteStartObject();
-                            w.WriteString("chat_room_id", ev.ConversationId);
-                            w.WritePropertyName("member_list");
-                            w.WriteStartArray();
-                            foreach (string mid in ev.MemberIds) w.WriteStringValue(mid);
-                            w.WriteEndArray();
-                            w.WriteEndObject();
-                        }, ConnectorId, ActiveThirdAccountId), ct);
-                    }
+                    if (!await reader.WaitToReadAsync(ct)) break;
                 }
-                catch (Exception ex)
+                catch (OperationCanceledException)
                 {
-                    AddLog("WARN", "UP", $"上报企微事件失败：{ex.Message}");
+                    break;
                 }
-            });
+
+                while (reader.TryRead(out var ev))
+                {
+                    if (ct.IsCancellationRequested) break;
+                    try
+                    {
+                        await handler(ev, ct);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        onError?.Invoke(ex);
+                    }
+                }
+            }
+        }
+
+        private async Task ProcessSingleWeComEventAsync(ClientWebSocket ws, WeComEvent ev, CancellationToken ct)
+        {
+            if (ev.EventKind == "message" && ev.Message is not null)
+            {
+                var m = ev.Message;
+                if (m.Kind == "system" || (m.Kind == "unknown" && string.IsNullOrWhiteSpace(m.Content)))
+                {
+                    return;
+                }
+
+                string contentType = MapWeComKindToProtocolType(m.Kind);
+                string extId = m.IsGroup ? m.ConversationId : m.PeerId;
+                if (m.IsOutgoing &&
+                    _echoTracker.TrySuppressIncomingObservation(
+                        "wechat_work",
+                        m.ConversationId,
+                        0,
+                        m.MessageId,
+                        contentType,
+                        m.Content,
+                        secondaryTargetId: extId))
+                {
+                    return; // Anti-echo
+                }
+
+                var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
+                string contentValue = m.Content;
+                ImUploadFileResult? uploaded = null;
+                int durationSeconds = 0;
+
+                if (contentType != "text")
+                {
+                    string localPath = m.LocalFilePath;
+                    if ((string.IsNullOrWhiteSpace(localPath) || !File.Exists(localPath)) && reader is not null)
+                    {
+                        // WXWork often writes Cache\Image|File asynchronously right after message.db-wal commit
+                        for (int attempt = 0; attempt < 3; attempt++)
+                        {
+                            await Task.Delay(400, ct);
+                            string? located = reader.TryLocateLocalMediaFile(m.FileMd5, m.FileName, m.CdnKey, m.Kind);
+                            if (!string.IsNullOrWhiteSpace(located) && File.Exists(located))
+                            {
+                                localPath = located;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(localPath) && File.Exists(localPath))
+                    {
+                        long maxBytes = Math.Max(1, Config.Local.MaxUploadFileMb) * 1024L * 1024L;
+                        if (new FileInfo(localPath).Length <= maxBytes)
+                        {
+                            byte[] bytes = await File.ReadAllBytesAsync(localPath, ct);
+                            string uploadName = !string.IsNullOrWhiteSpace(m.FileName)
+                                ? Path.GetFileName(m.FileName)
+                                : Path.GetFileName(localPath);
+                            string mime = ZhimeiImProtocol.GuessMimeType(uploadName, bytes);
+                            if (string.IsNullOrWhiteSpace(Path.GetExtension(uploadName)))
+                            {
+                                uploadName += ZhimeiImProtocol.GuessExtensionFromMime(mime, contentType);
+                            }
+                            if (contentType == "audio")
+                            {
+                                durationSeconds = EstimateWavDurationSeconds(bytes);
+                            }
+                            uploaded = await UploadFileBytesAsync(bytes, uploadName, mime, ct);
+                            if (uploaded.Success) contentValue = uploaded.FileUrl;
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(m.MediaUrl) &&
+                             (m.MediaUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                              m.MediaUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        contentValue = m.MediaUrl;
+                    }
+                }
+
+                Action<Utf8JsonWriter>? writeContact = m.IsGroup ? null : BuildLocalContactInfoWriter("wechat_work", m.PeerId);
+
+                byte[] frame = ZhimeiImProtocol.BuildUpstreamMessage(
+                    externalId: extId,
+                    targetType: m.IsGroup ? "group" : "person",
+                    content: contentValue,
+                    contentType: contentType,
+                    thirdPartyMsgId: m.ServerId > 0 ? m.ServerId.ToString() : m.MessageId.ToString(),
+                    senderType: m.IsOutgoing ? "user" : "customer",
+                    senderExternalId: m.IsGroup ? m.SenderId : null,
+                    atList: m.AtUserIds,
+                    timestamp: m.SentAtUtc,
+                    writeContactInfo: writeContact,
+                    writeContentAttributes: uploaded is null || !uploaded.Success
+                        ? null
+                        : w => ZhimeiImProtocol.WriteMediaContentAttributes(
+                            w,
+                            uploaded,
+                            durationSeconds: durationSeconds,
+                            originalMsgType: m.ContentType,
+                            cdnKey: m.CdnKey,
+                            aesKey: m.AesKey),
+                    writeExtra: w =>
+                    {
+                        w.WriteStartObject();
+                        w.WriteString("sender_name", m.SenderName);
+                        w.WriteString("conversation_id", m.ConversationId);
+                        w.WriteEndObject();
+                    },
+                    connectorId: ConnectorId,
+                    thirdAccountId: ActiveThirdAccountId);
+
+                if (await SendWsFrameSafeAsync(ws, frame, ct))
+                {
+                    UpstreamSentCount++;
+                    string mediaNote = uploaded is { Success: true } ? $" [已上传 {uploaded.OriginalFilename}]" : string.Empty;
+                    AddLog("INFO", "UP", $"上行企微{(m.IsGroup ? "群" : "私聊")}消息 ({contentType}){mediaNote} -> {extId}");
+                    StateChanged?.Invoke();
+                }
+            }
+            else if (ev.EventKind == "group_name_changed")
+            {
+                await SendWsFrameSafeAsync(ws, ZhimeiImProtocol.BuildPlatformEvent("group_name_changed", BoundAccountId, w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteString("chat_room_id", ev.ConversationId);
+                    w.WriteString("old_name", ev.OldGroupName);
+                    w.WriteString("new_name", ev.NewGroupName);
+                    w.WriteEndObject();
+                }, ConnectorId, ActiveThirdAccountId), ct);
+            }
+            else if (ev.EventKind is "group_member_joined" or "group_member_left")
+            {
+                await SendWsFrameSafeAsync(ws, ZhimeiImProtocol.BuildPlatformEvent(ev.EventKind, BoundAccountId, w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteString("chat_room_id", ev.ConversationId);
+                    w.WritePropertyName("member_list");
+                    w.WriteStartArray();
+                    foreach (string mid in ev.MemberIds) w.WriteStringValue(mid);
+                    w.WriteEndArray();
+                    w.WriteEndObject();
+                }, ConnectorId, ActiveThirdAccountId), ct);
+            }
         }
 
         // =========================================================================
@@ -2596,69 +2710,89 @@ namespace Client.Services.ZhimeiConnector
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    DrainAndPrefetchUpcoming();
-                    if (localQueue.Count == 0)
-                    {
-                        if (!await reader.WaitToReadAsync(ct)) break;
-                        DrainAndPrefetchUpcoming();
-                        if (localQueue.Count == 0) continue;
-                    }
-
-                    var msg = localQueue.Dequeue();
-                    // Re-check queue & prefetch the next media item BEFORE RPA starts executing current message!
-                    DrainAndPrefetchUpcoming();
-
-                    Task<(bool Success, string LocalPath, string ErrorMessage)>? prefetchedTask = null;
-                    if (!string.IsNullOrWhiteSpace(msg.OriginalMessageId) &&
-                        prefetchedDownloads.Remove(msg.OriginalMessageId, out var existingTask))
-                    {
-                        prefetchedTask = existingTask;
-                    }
-
-                    if (IsDuplicateDownlink(msg.OriginalMessageId))
-                    {
-                        if (prefetchedTask is not null)
-                        {
-                            _ = CleanupUnusedPrefetchAsync(prefetchedTask);
-                        }
-                        AddLog("WARN", "DOWN", $"跳过重复下行任务：{msg.OriginalMessageId}");
-                        continue;
-                    }
-
-                    bool ok;
-                    string errMsg;
                     try
                     {
-                        (ok, errMsg) = await ExecuteSingleDownlinkAsync(msg, prefetchedTask, ct);
+                        DrainAndPrefetchUpcoming();
+                        if (localQueue.Count == 0)
+                        {
+                            bool hasItem;
+                            try
+                            {
+                                hasItem = await reader.WaitToReadAsync(ct);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                break;
+                            }
+                            if (!hasItem) break;
+                            DrainAndPrefetchUpcoming();
+                            if (localQueue.Count == 0) continue;
+                        }
+
+                        var msg = localQueue.Dequeue();
+                        // Re-check queue & prefetch the next media item BEFORE RPA starts executing current message!
+                        DrainAndPrefetchUpcoming();
+
+                        Task<(bool Success, string LocalPath, string ErrorMessage)>? prefetchedTask = null;
+                        if (!string.IsNullOrWhiteSpace(msg.OriginalMessageId) &&
+                            prefetchedDownloads.Remove(msg.OriginalMessageId, out var existingTask))
+                        {
+                            prefetchedTask = existingTask;
+                        }
+
+                        if (IsDuplicateDownlink(msg.OriginalMessageId))
+                        {
+                            if (prefetchedTask is not null)
+                            {
+                                _ = CleanupUnusedPrefetchAsync(prefetchedTask);
+                            }
+                            AddLog("WARN", "DOWN", $"跳过重复下行任务：{msg.OriginalMessageId}");
+                            continue;
+                        }
+
+                        bool ok;
+                        string errMsg;
+                        try
+                        {
+                            (ok, errMsg) = await ExecuteSingleDownlinkAsync(msg, prefetchedTask, ct);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            ok = false;
+                            errMsg = $"下行任务执行异常：{ex.Message}";
+                            AddLog("ERR", "DOWN", errMsg);
+                        }
+                        if (ok) DownlinkExecutedCount++;
+                        else DownlinkFailedCount++;
+
+                        byte[] receipt = ZhimeiImProtocol.BuildDownlinkReceipt(
+                            msg.OriginalMessageId, ok, errMsg, ConnectorId, ActiveThirdAccountId);
+                        bool receiptSent = await SendWsFrameSafeAsync(ws, receipt, CancellationToken.None);
+                        if (!receiptSent)
+                        {
+                            EnqueuePendingReceipt(receipt);
+                            AddLog("WARN", "RECEIPT",
+                                $"发送回执时连接中断，已缓存 id={msg.OriginalMessageId}（{(ok ? "sent" : "failed")}），重连后将自动补发。");
+                        }
+                        else
+                        {
+                            AddLog(ok ? "OK" : "ERR", "RECEIPT",
+                                $"回执 {(ok ? "message_connector_sent" : "message_connector_failed")} id={msg.OriginalMessageId} {(ok ? "" : $"reason={errMsg}")}");
+                        }
+                        StateChanged?.Invoke();
                     }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
-                        throw;
+                        break;
                     }
                     catch (Exception ex)
                     {
-                        ok = false;
-                        errMsg = $"下行任务执行异常：{ex.Message}";
-                        AddLog("ERR", "DOWN", errMsg);
+                        AddLog("ERR", "DOWN", $"下行工作循环单次处理异常（将继续监听）：{ex.Message}");
                     }
-                    if (ok) DownlinkExecutedCount++;
-                    else DownlinkFailedCount++;
-
-                    byte[] receipt = ZhimeiImProtocol.BuildDownlinkReceipt(
-                        msg.OriginalMessageId, ok, errMsg, ConnectorId, ActiveThirdAccountId);
-                    bool receiptSent = await SendWsFrameSafeAsync(ws, receipt, CancellationToken.None);
-                    if (!receiptSent)
-                    {
-                        EnqueuePendingReceipt(receipt);
-                        AddLog("WARN", "RECEIPT",
-                            $"发送回执时连接中断，已缓存 id={msg.OriginalMessageId}（{(ok ? "sent" : "failed")}），重连后将自动补发。");
-                    }
-                    else
-                    {
-                        AddLog(ok ? "OK" : "ERR", "RECEIPT",
-                            $"回执 {(ok ? "message_connector_sent" : "message_connector_failed")} id={msg.OriginalMessageId} {(ok ? "" : $"reason={errMsg}")}");
-                    }
-                    StateChanged?.Invoke();
                 }
             }
             finally
@@ -2705,6 +2839,8 @@ namespace Client.Services.ZhimeiConnector
             string contentType = ZhimeiImProtocol.NormalizeContentType(msg.ContentType);
             bool isWeCom = BoundPlatform == "wechat_work";
             string? tempFile = null;
+            long echoTicketId = 0;
+            bool ticketResolved = false;
             try
             {
                 // Download remote media if image/file/video/audio (Chapter 5.1) — reuse parallel prefetched file when ready!
@@ -2760,6 +2896,13 @@ namespace Client.Services.ZhimeiConnector
                 if (isWeCom)
                 {
                     string? convId = isGroup ? wwGrp?.ConversationId : wwUser?.ConversationId;
+                    if (string.IsNullOrWhiteSpace(convId) &&
+                        !isGroup &&
+                        wwReader is not null &&
+                        !msg.ExternalId.StartsWith("S:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        convId = wwReader.BuildSingleConversationId(msg.ExternalId);
+                    }
                     if (!string.IsNullOrWhiteSpace(convId) &&
                         !echoTargetIds.Contains(convId, StringComparer.OrdinalIgnoreCase))
                     {
@@ -2773,13 +2916,16 @@ namespace Client.Services.ZhimeiConnector
                     contentType == "audio" &&
                     settings.PreferNativeWeChatVoiceBubble &&
                     AppServices.VirtualAudio.HasVirtualCableInstalled(settings.VirtualAudioDeviceName);
-                string echoContentType = contentType == "audio" && !expectNativeVoice ? "file" : contentType;
-                RecordOutboundEcho(echoPlatform, echoTargetIds, echoContentType, textToSend);
-                // If native voice might fall back to audio file attachment at runtime, also pre-arm file echo ticket
-                if (expectNativeVoice)
-                {
-                    RecordOutboundEcho(echoPlatform, echoTargetIds, "file", textToSend);
-                }
+                IReadOnlyList<string> echoContentTypes = expectNativeVoice
+                    ? ["audio", "file"]
+                    : [contentType == "audio" && !expectNativeVoice ? "file" : contentType];
+                echoTicketId = _echoTracker.ArmTicket(
+                    echoPlatform,
+                    echoTargetIds,
+                    echoContentTypes,
+                    textToSend,
+                    hasAtMentions: isGroup && msg.AtList.Count > 0,
+                    downlinkMessageId: msg.OriginalMessageId);
 
                 bool isVoiceAudio = contentType == "audio" && !string.IsNullOrWhiteSpace(tempFile);
                 var result = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
@@ -2798,6 +2944,37 @@ namespace Client.Services.ZhimeiConnector
                     Priority = ImOutboundPriority.High,
                     CallerTag = "IM-DOWN"
                 }, ct);
+
+                if (result.Success && result.VerifiedWal)
+                {
+                    var confirmTargetIds = new List<string>(echoTargetIds.Count + 1);
+                    confirmTargetIds.AddRange(echoTargetIds);
+                    if (!string.IsNullOrWhiteSpace(result.ResolvedVerifyId) &&
+                        !confirmTargetIds.Contains(result.ResolvedVerifyId, StringComparer.OrdinalIgnoreCase))
+                    {
+                        confirmTargetIds.Add(result.ResolvedVerifyId);
+                    }
+
+                    var rows = result.ConfirmedRows.Select(r => (r.Shard, r.LocalId)).ToList();
+                    _echoTracker.ConfirmDelivery(
+                        echoTicketId,
+                        echoPlatform,
+                        confirmTargetIds,
+                        rows,
+                        result.EffectiveSentText);
+                    ticketResolved = true;
+                }
+                else if (!result.Success && !result.VerifiedWal &&
+                         result.Message.Contains("发送未确权", StringComparison.Ordinal))
+                {
+                    _echoTracker.DowngradeToShortGrace(echoTicketId, TimeSpan.FromSeconds(3));
+                    ticketResolved = true;
+                }
+                else
+                {
+                    _echoTracker.CancelTicket(echoTicketId);
+                    ticketResolved = true;
+                }
 
                 // Defense-in-depth receipt gate: NEVER emit message_connector_sent unless local DB/WAL confirmed the send!
                 if (result.Success && !result.VerifiedWal)
@@ -2825,12 +3002,20 @@ namespace Client.Services.ZhimeiConnector
 
                 return (result.Success, result.Success ? string.Empty : result.Message);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 return (false, $"执行下行发送异常：{ex.Message}");
             }
             finally
             {
+                if (echoTicketId > 0 && !ticketResolved)
+                {
+                    _echoTracker.CancelTicket(echoTicketId);
+                }
                 if (!string.IsNullOrWhiteSpace(tempFile))
                 {
                     try { File.Delete(tempFile); } catch { }
@@ -2880,6 +3065,79 @@ namespace Client.Services.ZhimeiConnector
             }
         }
 
+        private static string DefaultDownlinkTempDir => Path.Combine(Path.GetTempPath(), "ZhimeiConnectorDownloads");
+
+        internal static void PruneStaleDownlinkTempFiles(string? tempDir = null, TimeSpan? maxAge = null)
+        {
+            try
+            {
+                string dir = string.IsNullOrWhiteSpace(tempDir) ? DefaultDownlinkTempDir : tempDir;
+                if (!Directory.Exists(dir)) return;
+                DateTime cutoffUtc = DateTime.UtcNow - (maxAge ?? TimeSpan.FromHours(24));
+                foreach (string file in Directory.EnumerateFiles(dir))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) < cutoffUtc)
+                        {
+                            File.Delete(file);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        internal static async Task<(bool Success, string ErrorMessage)> CopyStreamToTempFileAsync(
+            Stream src,
+            string destPath,
+            long maxBytes,
+            CancellationToken ct)
+        {
+            long total = 0;
+            bool succeeded = false;
+            byte[] buffer = new byte[8192];
+            try
+            {
+                await using (var dst = File.Create(destPath))
+                {
+                    int n;
+                    while ((n = await src.ReadAsync(buffer, ct)) > 0)
+                    {
+                        total += n;
+                        if (total > maxBytes)
+                        {
+                            return (false, "超过下行媒体大小限制");
+                        }
+                        await dst.WriteAsync(buffer.AsMemory(0, n), ct);
+                    }
+                }
+
+                if (total <= 0 || !File.Exists(destPath))
+                {
+                    return (false, "下载的下行媒体文件为空");
+                }
+                succeeded = true;
+                return (true, string.Empty);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return (false, $"下载下行媒体异常：{ex.Message}");
+            }
+            finally
+            {
+                if (!succeeded)
+                {
+                    try { if (File.Exists(destPath)) File.Delete(destPath); } catch { }
+                }
+            }
+        }
+
         private async Task<(bool Success, string LocalPath, string ErrorMessage)> DownloadRemoteFileToTempAsync(
             string url,
             string preferredFileName,
@@ -2887,6 +3145,8 @@ namespace Client.Services.ZhimeiConnector
             CancellationToken ct)
         {
             long maxBytes = Math.Max(1, Config.Local.MaxUploadFileMb) * 1024L * 1024L;
+            string? destPath = null;
+            bool succeeded = false;
             try
             {
                 if (!Uri.TryCreate(url, UriKind.Absolute, out var remoteUri) ||
@@ -2915,7 +3175,7 @@ namespace Client.Services.ZhimeiConnector
                     ext = ZhimeiImProtocol.GuessExtensionFromMime(respMime, contentType);
                 }
 
-                string tempDir = Path.Combine(Path.GetTempPath(), "ZhimeiConnectorDownloads");
+                string tempDir = DefaultDownlinkTempDir;
                 Directory.CreateDirectory(tempDir);
                 string safeName = !string.IsNullOrWhiteSpace(preferredFileName)
                     ? string.Join("_", Path.GetFileName(preferredFileName).Split(Path.GetInvalidFileNameChars()))
@@ -2931,36 +3191,34 @@ namespace Client.Services.ZhimeiConnector
                     string stem = Path.GetFileNameWithoutExtension(safeName);
                     safeName = stem[..Math.Max(8, 80 - safeExt.Length)] + safeExt;
                 }
-                string destPath = Path.Combine(tempDir, $"{Guid.NewGuid():N}_{safeName}");
+                destPath = Path.Combine(tempDir, $"{Guid.NewGuid():N}_{safeName}");
 
-                long total = 0;
-                byte[] buffer = new byte[8192];
-                await using (var src = await resp.Content.ReadAsStreamAsync(ct))
-                await using (var dst = File.Create(destPath))
+                await using var src = await resp.Content.ReadAsStreamAsync(ct);
+                var (ok, copyErr) = await CopyStreamToTempFileAsync(src, destPath, maxBytes, ct);
+                if (!ok)
                 {
-                    int n;
-                    while ((n = await src.ReadAsync(buffer, ct)) > 0)
-                    {
-                        total += n;
-                        if (total > maxBytes)
-                        {
-                            dst.Close();
-                            try { File.Delete(destPath); } catch { }
-                            return (false, string.Empty, $"下行媒体超过大小限制（{Config.Local.MaxUploadFileMb} MB）");
-                        }
-                        await dst.WriteAsync(buffer.AsMemory(0, n), ct);
-                    }
+                    string errText = copyErr == "超过下行媒体大小限制"
+                        ? $"下行媒体超过大小限制（{Config.Local.MaxUploadFileMb} MB）"
+                        : copyErr;
+                    return (false, string.Empty, errText);
                 }
-
-                if (total <= 0 || !File.Exists(destPath))
-                {
-                    return (false, string.Empty, "下载的下行媒体文件为空");
-                }
+                succeeded = true;
                 return (true, destPath, string.Empty);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return (false, string.Empty, "已取消下载下行媒体");
             }
             catch (Exception ex)
             {
                 return (false, string.Empty, $"下载下行媒体异常：{ex.Message}");
+            }
+            finally
+            {
+                if (!succeeded && !string.IsNullOrWhiteSpace(destPath))
+                {
+                    try { if (File.Exists(destPath)) File.Delete(destPath); } catch { }
+                }
             }
         }
 
@@ -2970,11 +3228,13 @@ namespace Client.Services.ZhimeiConnector
 
         private async Task<bool> SendWsFrameSafeAsync(ClientWebSocket ws, byte[] utf8Payload, CancellationToken ct)
         {
-            if (ws.State != WebSocketState.Open) return false;
-            await _wsSendLock.WaitAsync(ct);
+            if (_disposed || ws.State != WebSocketState.Open) return false;
+            bool entered = false;
             try
             {
-                if (ws.State != WebSocketState.Open) return false;
+                await _wsSendLock.WaitAsync(ct);
+                entered = true;
+                if (_disposed || ws.State != WebSocketState.Open) return false;
                 await ws.SendAsync(new ArraySegment<byte>(utf8Payload), WebSocketMessageType.Text, endOfMessage: true, ct);
                 return true;
             }
@@ -2984,7 +3244,10 @@ namespace Client.Services.ZhimeiConnector
             }
             finally
             {
-                _wsSendLock.Release();
+                if (entered)
+                {
+                    try { _wsSendLock.Release(); } catch (ObjectDisposedException) { }
+                }
             }
         }
 
@@ -3016,129 +3279,6 @@ namespace Client.Services.ZhimeiConnector
                 }
             }
             return !_processedDownlinkIds.TryAdd(originalMessageId, now);
-        }
-
-        private void RecordOutboundEcho(string platform, IReadOnlyList<string> targetIds, string contentType, string textContent)
-        {
-            var now = DateTimeOffset.UtcNow;
-            string normType = ZhimeiImProtocol.NormalizeContentType(contentType);
-
-            foreach (string tid in targetIds)
-            {
-                if (string.IsNullOrWhiteSpace(tid)) continue;
-                string normTid = tid.Trim().ToLowerInvariant();
-                if (normType == "text")
-                {
-                    string key = BuildEchoKey(platform, normTid, textContent);
-                    if (!string.IsNullOrEmpty(key))
-                    {
-                        _outboundEchoFingerprints[key] = now;
-                    }
-                }
-                else
-                {
-                    string mediaKey = $"{platform}|{normTid}|{normType}";
-                    var q = _outboundMediaEchoTickets.GetOrAdd(mediaKey, _ => new ConcurrentQueue<DateTimeOffset>());
-                    q.Enqueue(now);
-                }
-            }
-        }
-
-        private bool TryConsumeOutboundEcho(string platform, string targetId, string contentType, string content)
-        {
-            if (string.IsNullOrWhiteSpace(targetId)) return false;
-            var now = DateTimeOffset.UtcNow;
-            string normTid = targetId.Trim().ToLowerInvariant();
-            string normType = ZhimeiImProtocol.NormalizeContentType(contentType);
-
-            if (normType == "text")
-            {
-                if (_outboundEchoFingerprints.Count > 500)
-                {
-                    foreach (var kv in _outboundEchoFingerprints)
-                    {
-                        if (now - kv.Value > TimeSpan.FromSeconds(75))
-                            _outboundEchoFingerprints.TryRemove(kv.Key, out _);
-                    }
-                }
-                string key = BuildEchoKey(platform, normTid, content);
-                if (!string.IsNullOrEmpty(key) &&
-                    _outboundEchoFingerprints.TryGetValue(key, out var ts) &&
-                    (now - ts) <= TimeSpan.FromSeconds(75))
-                {
-                    _outboundEchoFingerprints.TryRemove(key, out _);
-                    return true;
-                }
-
-                // Also match "@Nickname With Spaces <bodyText>" where an internal space inside the public nickname
-                // prevented StripLeadingAtMentionsForEcho from stripping the entire nickname prefix.
-                string trimmedContent = (content ?? string.Empty).TrimStart();
-                if (trimmedContent.StartsWith("@", StringComparison.Ordinal) || trimmedContent.StartsWith("＠", StringComparison.Ordinal))
-                {
-                    string prefix = $"{platform}|{normTid}|";
-                    string compactEcho = CollapseWhitespaceForEcho(trimmedContent).ToLowerInvariant();
-                    foreach (var kv in _outboundEchoFingerprints)
-                    {
-                        if ((now - kv.Value) > TimeSpan.FromSeconds(75)) continue;
-                        if (!kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
-                        string expectedBody = kv.Key[prefix.Length..];
-                        if (expectedBody.Length >= 2 && compactEcho.Contains(expectedBody, StringComparison.Ordinal))
-                        {
-                            _outboundEchoFingerprints.TryRemove(kv.Key, out _);
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-
-            // Consumable media-type echo ticket (60s window): accurately suppresses our own downlink image/voice/file/video!
-            string mediaKey = $"{platform}|{normTid}|{normType}";
-            if (_outboundMediaEchoTickets.TryGetValue(mediaKey, out var queue))
-            {
-                while (queue.TryDequeue(out var ts))
-                {
-                    if ((now - ts) <= TimeSpan.FromSeconds(60))
-                    {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
-        private static string BuildEchoKey(string platform, string targetId, string content)
-        {
-            string norm = StripLeadingAtMentionsForEcho(content);
-            if (norm.Length > 64) norm = norm[..64];
-            if (string.IsNullOrWhiteSpace(targetId) || string.IsNullOrWhiteSpace(norm)) return string.Empty;
-            return $"{platform}|{targetId.Trim().ToLowerInvariant()}|{norm.ToLowerInvariant()}";
-        }
-
-        /// <summary>
-        /// Strips leading group "@nickname " / "@nickname\u2005" prefixes and collapses whitespace so
-        /// downlink group texts with at_list match their echoed WAL body cleanly.
-        /// </summary>
-        private static string StripLeadingAtMentionsForEcho(string? raw)
-        {
-            string s = (raw ?? string.Empty).Trim();
-            while (s.StartsWith("@", StringComparison.Ordinal) || s.StartsWith("＠", StringComparison.Ordinal))
-            {
-                int sep = s.IndexOfAny([' ', '\u2005', '\u00A0', '\t', '\r', '\n']);
-                if (sep <= 0 || sep >= s.Length - 1) break;
-                s = s[(sep + 1)..].TrimStart();
-            }
-            return CollapseWhitespaceForEcho(s);
-        }
-
-        private static string CollapseWhitespaceForEcho(string s)
-        {
-            var sb = new StringBuilder(s.Length);
-            foreach (char c in s)
-            {
-                if (!char.IsWhiteSpace(c) && c != '\u2005' && c != '\u200B') sb.Append(c);
-            }
-            return sb.ToString();
         }
 
         private void AbortChannelForFatalAuth(int errCode, string reason)
@@ -3241,8 +3381,68 @@ namespace Client.Services.ZhimeiConnector
             if (_disposed) return;
             _disposed = true;
             Stop("app_exit");
-            _wsSendLock.Dispose();
-            _avatarHydrationGate.Dispose();
+            Task? mainTask;
+            lock (_lifecycleLock)
+            {
+                mainTask = _mainLoopTask;
+            }
+            if (mainTask is not null)
+            {
+                try { mainTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            }
+            try { _wsSendLock.Dispose(); } catch { }
+            try { _avatarHydrationGate.Dispose(); } catch { }
+        }
+    }
+
+    internal sealed class BoundedDedupSet
+    {
+        private readonly object _gate = new();
+        private readonly HashSet<string> _set;
+        private readonly Queue<string> _order = new();
+
+        public int MaxEntries { get; }
+
+        public BoundedDedupSet(int maxEntries = 20_000, IEqualityComparer<string>? comparer = null)
+        {
+            MaxEntries = Math.Max(1, maxEntries);
+            _set = new HashSet<string>(comparer ?? StringComparer.Ordinal);
+        }
+
+        public int Count
+        {
+            get
+            {
+                lock (_gate) return _set.Count;
+            }
+        }
+
+        public bool Add(string key)
+        {
+            lock (_gate)
+            {
+                if (!_set.Add(key)) return false;
+                _order.Enqueue(key);
+                while (_set.Count > MaxEntries && _order.TryDequeue(out string? oldest))
+                {
+                    _set.Remove(oldest);
+                }
+                return true;
+            }
+        }
+
+        public bool Contains(string key)
+        {
+            lock (_gate) return _set.Contains(key);
+        }
+
+        public void Clear()
+        {
+            lock (_gate)
+            {
+                _set.Clear();
+                _order.Clear();
+            }
         }
     }
 }

@@ -43,7 +43,8 @@ namespace Client.Services
             {
                 var reader = AppServices.WeChat4Sync.ActiveReader;
                 if (reader is null) return false;
-                foreach (var f in reader.Friends)
+                var friends = reader.GetFriendsSnapshot();
+                foreach (var f in friends)
                 {
                     if (!string.IsNullOrWhiteSpace(f.DisplayName) &&
                         OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetName, f.DisplayName) >= 0.85)
@@ -135,11 +136,13 @@ namespace Client.Services
                 var reader = AppServices.WeChat4Sync.ActiveReader;
                 if (reader is not null)
                 {
-                    foreach (var g in reader.Groups)
+                    var groups = reader.GetGroupsSnapshot();
+                    foreach (var g in groups)
                     {
                         Consider(g.Username, g.GroupName, candIsGroup: true, g.LastMessageTime);
                     }
-                    foreach (var f in reader.Friends)
+                    var friends = reader.GetFriendsSnapshot();
+                    foreach (var f in friends)
                     {
                         Consider(f.Username, f.DisplayName, candIsGroup: false, f.LastMessageTime);
                     }

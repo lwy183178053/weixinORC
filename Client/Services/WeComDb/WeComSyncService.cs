@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Text;
+
 namespace Client.Services.WeComDb
 {
     /// <summary>
@@ -19,6 +22,7 @@ namespace Client.Services.WeComDb
         private readonly Dictionary<string, WeComAccountSnapshot> _loadedSnapshots = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, long> _lastObservedMessageIdByAccount = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Dictionary<string, (string Name, HashSet<string> Members)>> _lastGroupSnapshotsByAccount = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, (long MessageId, long ServerId)> _lastVerifiedOutgoingByConv = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _liveProcessAccountIds = new(StringComparer.OrdinalIgnoreCase);
         private int _lastLiveScanPid;
 
@@ -26,7 +30,7 @@ namespace Client.Services.WeComDb
         private CancellationTokenSource? _watchCts;
         private CancellationTokenSource? _debounceCts;
         private bool _wasProcessRunning;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         public WeComAccountDir? ActiveAccount => _activeAccount;
         public WeComReader? ActiveReader => _activeReader;
@@ -68,7 +72,16 @@ namespace Client.Services.WeComDb
                 }
             }
         }
-        public bool IsWatcherRunning => _watchCts is not null && !_watchCts.IsCancellationRequested;
+        public bool IsWatcherRunning
+        {
+            get
+            {
+                lock (_watchLock)
+                {
+                    return _watchCts is not null && !_watchCts.IsCancellationRequested;
+                }
+            }
+        }
         public string StatusText { get; private set; } = "企业微信监听：未启动";
 
         public event Action<WeComEvent>? EventDetected;
@@ -400,11 +413,12 @@ namespace Client.Services.WeComDb
 
         /// <summary>
         /// Ensures WeCom FileSystemWatchers are active and captures the pre-send <c>MAX(message_id)</c> watermark
-        /// across loaded accounts for <paramref name="conversationId"/>.
+        /// across loaded accounts (or strictly <paramref name="accountId"/> when provided) for <paramref name="conversationId"/>.
         /// </summary>
         public async Task<(bool DbReady, long MaxMessageId, long DbChangeGen)> CaptureDeliveryWatermarkAsync(
             string conversationId,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            string? accountId = null)
         {
             StartWatching();
             long gen = CurrentMessageDbChangeGen;
@@ -415,14 +429,7 @@ namespace Client.Services.WeComDb
             {
                 await RefreshUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
                 await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
-                long maxId = 0;
-                bool anyReady = false;
-                foreach (var snap in LoadedAccounts)
-                {
-                    anyReady = true;
-                    long id = snap.Reader.GetLatestConversationMessageId(conversationId);
-                    if (id > maxId) maxId = id;
-                }
+                var (anyReady, maxId) = CaptureWatermarkFromLoadedAccounts(conversationId, accountId);
                 return (anyReady, maxId, CurrentMessageDbChangeGen);
             }
             catch (OperationCanceledException) { throw; }
@@ -434,6 +441,30 @@ namespace Client.Services.WeComDb
             {
                 _gate.Release();
             }
+        }
+
+        internal IReadOnlyList<WeComAccountSnapshot> GetScopedAccountsForVerification(string? accountId)
+        {
+            var all = LoadedAccounts;
+            if (string.IsNullOrWhiteSpace(accountId)) return all;
+            string clean = accountId.Trim();
+            return all.Where(a => string.Equals(a.AccountId, clean, StringComparison.OrdinalIgnoreCase)).ToList();
+        }
+
+        internal (bool DbReady, long MaxMessageId) CaptureWatermarkFromLoadedAccounts(
+            string conversationId,
+            string? accountId = null)
+        {
+            if (string.IsNullOrWhiteSpace(conversationId)) return (false, 0);
+            long maxId = 0;
+            bool anyReady = false;
+            foreach (var snap in GetScopedAccountsForVerification(accountId))
+            {
+                anyReady = true;
+                long id = snap.Reader.GetLatestConversationMessageId(conversationId);
+                if (id > maxId) maxId = id;
+            }
+            return (anyReady, maxId);
         }
 
         /// <summary>
@@ -450,19 +481,21 @@ namespace Client.Services.WeComDb
             long initialDbChangeGen = 0,
             Func<Task<bool>>? tryResendIfStuckAsync = null,
             int maxWaitMs = 5000,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            string? accountId = null)
         {
             if (string.IsNullOrWhiteSpace(conversationId))
             {
                 return (false, false, "缺少企微会话标识，无法进行本地聊天记录确权");
             }
 
+            _lastVerifiedOutgoingByConv.TryRemove(conversationId, out _);
             StartWatching();
             long minUnix = Math.Max(0, sentWindowStartUtc.ToUnixTimeSeconds() - (minExclusiveMessageId > 0 ? 3 : 5));
             var sw = System.Diagnostics.Stopwatch.StartNew();
             long seenGen = initialDbChangeGen > 0 ? initialDbChangeGen : CurrentMessageDbChangeGen;
             bool triedResend = false;
-            bool everReadable = minExclusiveMessageId > 0 || LoadedAccounts.Count > 0;
+            bool everReadable = minExclusiveMessageId > 0 || GetScopedAccountsForVerification(accountId).Count > 0;
             int deadlineMs = Math.Max(2000, maxWaitMs);
             int checkIndex = 0;
 
@@ -497,14 +530,13 @@ namespace Client.Services.WeComDb
                     {
                         await RefreshUnlockedAsync(forceRefresh: true, emitEvents: false, ct);
                         await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
-                        foreach (var snap in LoadedAccounts)
+                        var (matchedNow, hadAccountReader) = TryMatchOutgoingInLoadedAccounts(
+                            conversationId, expectedText, minUnix, minExclusiveMessageId, accountId);
+                        if (hadAccountReader) everReadable = true;
+                        if (matchedNow)
                         {
-                            everReadable = true;
-                            if (snap.Reader.HasRecentOutgoingMessageMatching(conversationId, expectedText, minUnix, minExclusiveMessageId))
-                            {
-                                string triggerSrc = wokeByFsw ? "文件监听即时唤醒" : "兜底复检";
-                                return (true, true, $"已通过企微本地聊天记录 DB 确权（{triggerSrc}，第 {checkIndex} 次，耗时 {sw.ElapsedMilliseconds} ms）");
-                            }
+                            string triggerSrc = wokeByFsw ? "文件监听即时唤醒" : "兜底复检";
+                            return (true, true, $"已通过企微本地聊天记录 DB 确权（{triggerSrc}，第 {checkIndex} 次，耗时 {sw.ElapsedMilliseconds} ms）");
                         }
                     }
                     finally
@@ -542,25 +574,131 @@ namespace Client.Services.WeComDb
                 : (false, false, "当前无法读取企微本地聊天记录数据库，未能完成发送落库确权");
         }
 
-        public void StartWatching()
+        public (long MessageId, long ServerId)? ConsumeLastVerifiedOutgoingRow(string? conversationId)
         {
-            lock (_watchLock)
+            if (string.IsNullOrWhiteSpace(conversationId)) return null;
+            return _lastVerifiedOutgoingByConv.TryRemove(conversationId, out var row) ? row : null;
+        }
+
+        internal (bool Matched, bool HadAccountReader) TryMatchOutgoingInLoadedAccounts(
+            string conversationId,
+            string expectedText,
+            long minUnix,
+            long minExclusiveMessageId,
+            string? accountId = null)
+        {
+            bool hadAccountReader = false;
+            foreach (var snap in GetScopedAccountsForVerification(accountId))
             {
-                if (IsWatcherRunning) return;
-                _watchCts = new CancellationTokenSource();
+                hadAccountReader = true;
+                if (snap.Reader.HasRecentOutgoingMessageMatching(conversationId, expectedText, minUnix, minExclusiveMessageId))
+                {
+                    var matched = FindEarliestMatchingWeComOutgoingMessage(
+                        snap.Reader, conversationId, expectedText, minUnix, minExclusiveMessageId);
+                    if (matched is not null)
+                    {
+                        _lastVerifiedOutgoingByConv[conversationId] = (matched.MessageId, matched.ServerId);
+                    }
+                    return (true, true);
+                }
+            }
+            return (false, hadAccountReader);
+        }
+
+        private static WeComMessage? FindEarliestMatchingWeComOutgoingMessage(
+            WeComReader reader,
+            string conversationId,
+            string expectedText,
+            long minUnix,
+            long minExclusiveMessageId)
+        {
+            string expectedNorm = NormalizeWeComTextForMatch(expectedText);
+            string probe = expectedNorm.Length > 24 ? expectedNorm[..24] : expectedNorm;
+            var convMsgs = reader.ReadConversationMessages(conversationId, 15);
+
+            foreach (var m in convMsgs)
+            {
+                if (!m.IsOutgoing) continue;
+                if (minExclusiveMessageId > 0)
+                {
+                    if (m.MessageId <= minExclusiveMessageId) continue;
+                }
+                else if (m.SendTime > 0 && m.SendTime < minUnix)
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(expectedNorm))
+                {
+                    if (m.Kind is "system" or "unknown") continue;
+                    return m;
+                }
+
+                string actualNorm = NormalizeWeComTextForMatch(m.Content);
+                if (actualNorm.Length == 0) continue;
+                if (actualNorm.Equals(expectedNorm, StringComparison.OrdinalIgnoreCase) ||
+                    (probe.Length >= 5 && actualNorm.Contains(probe, StringComparison.OrdinalIgnoreCase)) ||
+                    (expectedNorm.Length >= 8 && expectedNorm.Contains(actualNorm, StringComparison.OrdinalIgnoreCase) && actualNorm.Length >= Math.Min(12, expectedNorm.Length)))
+                {
+                    return m;
+                }
             }
 
-            var cts = _watchCts!;
+            return null;
+        }
+
+        private static string NormalizeWeComTextForMatch(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            var sb = new StringBuilder(text.Length);
+            foreach (char c in text)
+            {
+                if (!char.IsWhiteSpace(c)) sb.Append(char.ToLowerInvariant(c));
+            }
+            return sb.ToString();
+        }
+
+        public void StartWatching()
+        {
+            CancellationToken token;
+            lock (_watchLock)
+            {
+                if (_disposed || (_watchCts is not null && !_watchCts.IsCancellationRequested)) return;
+                var cts = new CancellationTokenSource();
+                _watchCts = cts;
+                token = cts.Token;
+            }
+
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await EnsureAllAccountsReadyAsync(forceRefresh: true, ct: cts.Token);
+                    await EnsureAllAccountsReadyAsync(forceRefresh: true, ct: token);
                     AttachFileWatcher();
                     _wasProcessRunning = WeComPaths.FindWXWorkProcesses().Count > 0;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    AppServices.Logs.Warn("WECOM", $"企业微信监听初始化异常（将继续周期巡检）：{ex.Message}");
+                }
 
-                    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
-                    while (await timer.WaitForNextTickAsync(cts.Token))
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+                while (!token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        if (!await timer.WaitForNextTickAsync(token)) break;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+
+                    try
                     {
                         bool runningNow = WeComPaths.FindWXWorkProcesses().Count > 0;
                         if (_wasProcessRunning && !runningNow)
@@ -586,11 +724,11 @@ namespace Client.Services.WeComDb
                         if (justRestarted)
                         {
                             // Wait briefly for WXWork to finish reopening its SQLite files after restart
-                            await Task.Delay(1500, cts.Token);
+                            await Task.Delay(1500, token);
                             _activeKey = null;
                         }
 
-                        await _gate.WaitAsync(cts.Token);
+                        await _gate.WaitAsync(token);
                         try
                         {
                             // Detect active account switch or unattached watcher
@@ -606,11 +744,11 @@ namespace Client.Services.WeComDb
                                 AttachFileWatcher();
                             }
 
-                            await RefreshUnlockedAsync(forceRefresh: justRestarted, emitEvents: !justRestarted, cts.Token);
+                            await RefreshUnlockedAsync(forceRefresh: justRestarted, emitEvents: !justRestarted, token);
                             bool extraUpdated = await LoadAllAccessibleAccountsUnlockedAsync(
                                 forceRefresh: justRestarted,
                                 emitEvents: !justRestarted,
-                                cts.Token);
+                                token);
                             if (justRestarted || extraUpdated)
                             {
                                 AttachFileWatcher();
@@ -622,13 +760,16 @@ namespace Client.Services.WeComDb
                             _gate.Release();
                         }
                     }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppServices.Logs.Warn("WECOM", $"企业微信监听巡检异常（将继续下次巡检）：{ex.Message}");
+                    }
                 }
-                catch (OperationCanceledException) { }
-                catch (Exception ex)
-                {
-                    AppServices.Logs.Warn("WECOM", $"企业微信监听巡检异常：{ex.Message}");
-                }
-            }, cts.Token);
+            }, token);
         }
 
         public void StopWatching()
@@ -822,25 +963,54 @@ namespace Client.Services.WeComDb
                     return (true, $"企业微信已就绪（{account.AccountId}）");
                 }
 
-                // Close reader handles before overwriting cache files
+                // Close ONLY message.db connection before overwriting cache files so metadata/avatar lookups
+                // remain valid during decryption, and clean up _loadedSnapshots if decryption fails or cancels.
                 var prevReader = _activeReader;
                 _activeReader = null;
-                try { prevReader?.Dispose(); } catch { }
+                prevReader?.CloseMessageConnectionForUpdate();
 
-                var dec = WeComDecryptor.DecryptIncremental(account.DataPath, _activeKey, cacheDir, retries: 3, ct: ct);
+                WeComDecryptor.DecryptResult dec;
+                try
+                {
+                    dec = WeComDecryptor.DecryptIncremental(account.DataPath, _activeKey, cacheDir, retries: 3, ct: ct);
+                }
+                catch
+                {
+                    RemoveSnapshotIfReaderMatches(account.AccountId, prevReader);
+                    try { prevReader?.Dispose(); } catch { }
+                    throw;
+                }
+
                 if (dec.TotalAvailable == 0)
                 {
+                    RemoveSnapshotIfReaderMatches(account.AccountId, prevReader);
+                    try { prevReader?.Dispose(); } catch { }
                     UpdateStatus("企业微信：解密本地数据库失败");
                     return (false, "企业微信本地数据库解密失败，请稍后重试。");
                 }
 
-                var reader = new WeComReader(cacheDir, account.AccountId, account.AccountPath);
+                WeComReader reader;
+                try
+                {
+                    reader = new WeComReader(cacheDir, account.AccountId, account.AccountPath);
+                }
+                catch
+                {
+                    RemoveSnapshotIfReaderMatches(account.AccountId, prevReader);
+                    try { prevReader?.Dispose(); } catch { }
+                    throw;
+                }
+
                 _activeReader = reader;
                 if (WeComPaths.GetPrimaryWXWorkPid() > 0 && dbChanged)
                 {
                     lock (_watchLock) _liveProcessAccountIds.Add(account.AccountId);
                 }
                 UpsertSnapshot(account, reader, isPrimary: true);
+                if (prevReader is not null && !ReferenceEquals(prevReader, reader))
+                {
+                    try { prevReader.Dispose(); } catch { }
+                }
                 StandaloneChatWindowPool.SyncLiveWindows(ImPlatform.WeCom, enforceCap: true);
 
                 EmitIncrementalChangesForReader(account.AccountId, reader, emitEvents);
@@ -852,7 +1022,7 @@ namespace Client.Services.WeComDb
             }, ct);
         }
 
-        private void EmitIncrementalChangesForReader(string accountId, WeComReader reader, bool emitEvents)
+        internal void EmitIncrementalChangesForReader(string accountId, WeComReader reader, bool emitEvents)
         {
             if (!_lastObservedMessageIdByAccount.TryGetValue(accountId, out long lastMsgId) || lastMsgId <= 0)
             {
@@ -967,7 +1137,21 @@ namespace Client.Services.WeComDb
             }, ct);
         }
 
-        private void UpsertSnapshot(WeComAccountDir account, WeComReader reader, bool isPrimary)
+        internal bool RemoveSnapshotIfReaderMatches(string accountId, WeComReader? expectedReader)
+        {
+            if (string.IsNullOrWhiteSpace(accountId)) return false;
+            lock (_watchLock)
+            {
+                if (_loadedSnapshots.TryGetValue(accountId, out var existing) &&
+                    (expectedReader is null || ReferenceEquals(existing.Reader, expectedReader)))
+                {
+                    return _loadedSnapshots.Remove(accountId);
+                }
+                return false;
+            }
+        }
+
+        internal void UpsertSnapshot(WeComAccountDir account, WeComReader reader, bool isPrimary)
         {
             lock (_watchLock)
             {
@@ -1065,16 +1249,28 @@ namespace Client.Services.WeComDb
             if (_disposed) return;
             _disposed = true;
             StopWatching();
-            lock (_watchLock)
+            bool acquired = false;
+            try { acquired = _gate.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            try
             {
-                foreach (var snap in _loadedSnapshots.Values)
+                lock (_watchLock)
                 {
-                    try { snap.Reader.Dispose(); } catch { }
+                    foreach (var snap in _loadedSnapshots.Values)
+                    {
+                        try { snap.Reader.Dispose(); } catch { }
+                    }
+                    _loadedSnapshots.Clear();
                 }
-                _loadedSnapshots.Clear();
+                _activeReader = null;
             }
-            _activeReader = null;
-            _gate.Dispose();
+            finally
+            {
+                if (acquired)
+                {
+                    try { _gate.Release(); } catch { }
+                }
+            }
+            try { _gate.Dispose(); } catch { }
         }
     }
 }

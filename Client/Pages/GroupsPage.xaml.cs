@@ -30,6 +30,7 @@ namespace Client.Pages
         private CancellationTokenSource? _chatImageHydrationCts;
         private CancellationTokenSource? _groupAvatarHydrationCts;
         private CancellationTokenSource? _memberAvatarHydrationCts;
+        private CancellationTokenSource? _voiceTranscribeCts;
         private bool _hasLoadedOnce;
         private long _handledSyncRevision = -1;
         private int _unreadNewMessagesCount;
@@ -85,6 +86,9 @@ namespace Client.Pages
             _memberAvatarHydrationCts?.Cancel();
             _memberAvatarHydrationCts?.Dispose();
             _memberAvatarHydrationCts = null;
+            _voiceTranscribeCts?.Cancel();
+            _voiceTranscribeCts?.Dispose();
+            _voiceTranscribeCts = null;
             StopLocalVoiceRecordingUi(cancelAudio: true);
         }
 
@@ -358,23 +362,30 @@ namespace Client.Pages
 
         private async void GroupsListView_ItemClick(object sender, ItemClickEventArgs e)
         {
-            if (e.ClickedItem is not GroupDto group) return;
-
-            if (_isGroupMultiSelectMode)
+            try
             {
-                if (!_selectedGroupIds.Add(group.Id))
-                {
-                    _selectedGroupIds.Remove(group.Id);
-                }
-                group.IsChecked = _selectedGroupIds.Contains(group.Id);
-                UpdateGroupMultiSelectSummary();
-                return;
-            }
+                if (e.ClickedItem is not GroupDto group) return;
 
-            if (_selectedGroup?.Id == group.Id) return;
-            _selectedGroup = group;
-            SyncGroupRowStates();
-            await ActivateSelectedGroupAsync(group);
+                if (_isGroupMultiSelectMode)
+                {
+                    if (!_selectedGroupIds.Add(group.Id))
+                    {
+                        _selectedGroupIds.Remove(group.Id);
+                    }
+                    group.IsChecked = _selectedGroupIds.Contains(group.Id);
+                    UpdateGroupMultiSelectSummary();
+                    return;
+                }
+
+                if (_selectedGroup?.Id == group.Id) return;
+                _selectedGroup = group;
+                SyncGroupRowStates();
+                await ActivateSelectedGroupAsync(group);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"选择群聊切换异常：{ex.Message}");
+            }
         }
 
         private async Task ActivateSelectedGroupAsync(GroupDto? selected)
@@ -476,15 +487,29 @@ namespace Client.Pages
 
         private async void DeleteGroupRowMenuItem_Click(object sender, RoutedEventArgs e)
         {
-            if ((sender as FrameworkElement)?.DataContext is not GroupDto group) return;
-            await ConfirmAndDeleteGroupsAsync([group]);
+            try
+            {
+                if ((sender as FrameworkElement)?.DataContext is not GroupDto group) return;
+                await ConfirmAndDeleteGroupsAsync([group]);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"删除群聊菜单操作异常：{ex.Message}");
+            }
         }
 
         private async void DeleteSelectedGroupsButton_Click(object sender, RoutedEventArgs e)
         {
-            var targets = _filteredGroups.Where(g => _selectedGroupIds.Contains(g.Id)).ToList();
-            if (targets.Count == 0) return;
-            await ConfirmAndDeleteGroupsAsync(targets);
+            try
+            {
+                var targets = _filteredGroups.Where(g => _selectedGroupIds.Contains(g.Id)).ToList();
+                if (targets.Count == 0) return;
+                await ConfirmAndDeleteGroupsAsync(targets);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"批量删除群聊异常：{ex.Message}");
+            }
         }
 
         private void UpdateSelectedGroupUi()
@@ -554,8 +579,15 @@ namespace Client.Pages
 
         private async void DeleteGroupButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_selectedGroup is null) return;
-            await ConfirmAndDeleteGroupsAsync([_selectedGroup]);
+            try
+            {
+                if (_selectedGroup is null) return;
+                await ConfirmAndDeleteGroupsAsync([_selectedGroup]);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"删除当前群聊异常：{ex.Message}");
+            }
         }
 
         private async Task ConfirmAndDeleteGroupsAsync(List<GroupDto> targets)
@@ -914,6 +946,10 @@ namespace Client.Pages
                 };
                 await dlg.ShowAsync();
             }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"查看群成员档案异常：{ex.Message}");
+            }
             finally
             {
                 AppServices.EndModalDialog();
@@ -1231,8 +1267,16 @@ namespace Client.Pages
 
         private async void ChatBubbleImage_Click(object sender, RoutedEventArgs e)
         {
-            if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
-            await ChatPageSharedHelper.OpenBubbleImageViewerAsync(item, _selectedGroup?.DisplayName, "群聊图片");
+            try
+            {
+                if ((sender as FrameworkElement)?.DataContext is not ChatBubbleItem item) return;
+                await ChatPageSharedHelper.OpenBubbleImageViewerAsync(item, _selectedGroup?.DisplayName, "群聊图片");
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"打开群聊图片查看器异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"打开图片失败：{ex.Message}", isError: true);
+            }
         }
 
         private void BubbleBorder_ContextRequested(UIElement sender, ContextRequestedEventArgs args) =>
@@ -1249,6 +1293,8 @@ namespace Client.Pages
         private async Task TranscribeVoiceBubbleAsync(ChatBubbleItem item)
         {
             var group = _selectedGroup;
+            _voiceTranscribeCts ??= new CancellationTokenSource();
+            var ct = _voiceTranscribeCts.Token;
             ComposerHintText.Text = "正在将语音转为文字...";
             WorkbenchPage.Current?.ShowToast("正在将语音转为文字...");
             string resultMsg = await ChatPageSharedHelper.TranscribeVoiceBubbleAsync(
@@ -1256,34 +1302,50 @@ namespace Client.Pages
                 group is not null
                     ? async mergedContent =>
                     {
-                        string dir = item.IsOutgoing ? "outgoing" : "incoming";
-                        string senderName = item.IsOutgoing
-                            ? (AppServices.Backend.CurrentEmployee?.DisplayName ?? "我")
-                            : item.SenderName;
-                        var patchRes = await AppServices.Backend.UpdateGroupMessageAsync(
-                            group.Id, item.Id, senderName, dir, mergedContent, item.ImageUrl);
+                        var patchRes = await AppServices.Backend.UpdateGroupMessageContentAsync(
+                            group.Id, item.Id, mergedContent, CancellationToken.None);
                         return patchRes.IsSuccess
                             ? (true, string.Empty)
                             : (false, patchRes.ErrorMessage);
                     }
-                    : null);
-            ComposerHintText.Text = resultMsg;
+                    : null,
+                DispatcherQueue,
+                ct);
+            if (ct.IsCancellationRequested) return;
+            if (_selectedGroup?.Id == group?.Id)
+            {
+                ComposerHintText.Text = resultMsg;
+            }
             WorkbenchPage.Current?.ShowToast(resultMsg, isError: !resultMsg.StartsWith("✓", StringComparison.Ordinal));
         }
 
         private async void MessageInputBox_KeyDown(object sender, KeyRoutedEventArgs e)
         {
-            if (e.Key != VirtualKey.Enter) return;
-            var shiftState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift);
-            if ((shiftState & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down) return;
+            try
+            {
+                if (e.Key != VirtualKey.Enter) return;
+                var shiftState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift);
+                if ((shiftState & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down) return;
 
-            e.Handled = true;
-            await SendCurrentGroupMessageAsync();
+                e.Handled = true;
+                await SendCurrentGroupMessageAsync();
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"回车发送群消息异常：{ex.Message}");
+            }
         }
 
         private async void SendMessageButton_Click(object sender, RoutedEventArgs e)
         {
-            await SendCurrentGroupMessageAsync();
+            try
+            {
+                await SendCurrentGroupMessageAsync();
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("UI", $"点击发送群消息异常：{ex.Message}");
+            }
         }
 
         private void SetPendingChatImage(PendingChatImage? image)
@@ -1409,6 +1471,11 @@ namespace Client.Pages
                     try { File.Delete(wavPath); } catch { }
                 }
             }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("VOICE", $"结束群录音并发送异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"发送语音失败：{ex.Message}", isError: true);
+            }
             finally
             {
                 _isFinishingVoiceRecord = false;
@@ -1417,11 +1484,19 @@ namespace Client.Pages
 
         private async void SendAudioFileVoiceMenuItem_Click(object sender, RoutedEventArgs e)
         {
-            var target = _selectedGroup;
-            if (target is null) return;
-            string? path = Win32WindowHelper.PickAudioFilePath(AppServices.MainWindowHandle);
-            if (string.IsNullOrWhiteSpace(path)) return;
-            await SendVoiceToGroupAsync(target, path, Path.GetFileName(path));
+            try
+            {
+                var target = _selectedGroup;
+                if (target is null) return;
+                string? path = Win32WindowHelper.PickAudioFilePath(AppServices.MainWindowHandle);
+                if (string.IsNullOrWhiteSpace(path)) return;
+                await SendVoiceToGroupAsync(target, path, Path.GetFileName(path));
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("VOICE", $"选择并发送群音频文件异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"发送音频文件失败：{ex.Message}", isError: true);
+            }
         }
 
         private async Task SendVoiceToGroupAsync(GroupDto target, string audioPath, string label)

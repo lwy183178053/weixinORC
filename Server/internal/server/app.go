@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -51,10 +53,13 @@ func New(addr string, st *store.Store) *App {
 	return app
 }
 
-// Close stops background watchdog timers cleanly.
+// Close stops background watchdog timers and Agent jobs cleanly.
 func (app *App) Close() {
 	app.stopOnce.Do(func() {
 		close(app.stopCh)
+		if app.agent != nil {
+			app.agent.Close()
+		}
 	})
 }
 
@@ -265,11 +270,18 @@ func buildDownlinkEnvelope(sess *model.LiveSession, msgID, externalID, targetTyp
 	}
 }
 
-func (app *App) enqueueDownlinkItem(req agent.DownlinkRequest, msgID, platform string, thirdAccountID int, reason string, recordNew bool, retryCount, maxRetries int) {
+func (app *App) enqueueDownlinkItem(req agent.DownlinkRequest, msgID, platform string, thirdAccountID int, reason string, recordNew bool, retryCount, maxRetries int, expectedStatuses ...string) bool {
 	if maxRetries <= 0 {
 		maxRetries = defaultDownlinkMaxRetries
 	}
-	dropped := app.store.EnqueuePendingDownlink(model.PendingDownlink{
+	level := "WARN"
+	cat := "DOWNLINK"
+	summary := fmt.Sprintf("客户端暂未就绪，已入队待补发[%s/%s] → %s（%s）", req.TargetType, req.ContentType, req.ExternalID, reason)
+	if !recordNew {
+		cat = "RETRY"
+		summary = fmt.Sprintf("客户端暂未就绪，自动重试消息已入队待补发：%s（%s）", msgID, reason)
+	}
+	_, ok := app.store.QueuePendingDownlink(model.PendingDownlink{
 		MsgID:             msgID,
 		Platform:          platform,
 		PersonalLicense:   strings.TrimSpace(req.PersonalLicense),
@@ -283,38 +295,8 @@ func (app *App) enqueueDownlinkItem(req agent.DownlinkRequest, msgID, platform s
 		RetryCount:        retryCount,
 		MaxRetries:        maxRetries,
 		QueuedAt:          time.Now(),
-	}, pendingDownlinkMaxPerLicense)
-	if dropped != nil {
-		app.store.UpdateDownlinkRecordStatus(dropped.MsgID, "failed", "待补发队列已满，较早消息已淘汰")
-	}
-
-	if recordNew {
-		rec := model.MessageRecord{
-			ID:                msgID,
-			Direction:         "downlink",
-			Platform:          platform,
-			PersonalLicense:   strings.TrimSpace(req.PersonalLicense),
-			ThirdAccountID:    thirdAccountID,
-			ExternalID:        req.ExternalID,
-			TargetType:        req.TargetType,
-			ContentType:       req.ContentType,
-			Content:           req.Content,
-			ContentAttributes: req.ContentAttributes,
-			AtList:            req.AtList,
-			Status:            "queued",
-			ErrorMessage:      reason,
-			RetryCount:        retryCount,
-			MaxRetries:        maxRetries,
-			Timestamp:         store.NowISO(),
-			UpdatedAt:         store.NowISO(),
-		}
-		app.store.RecordMessage(rec, "WARN", "DOWNLINK",
-			fmt.Sprintf("客户端暂未就绪，已入队待补发[%s/%s] → %s（%s）", req.TargetType, req.ContentType, req.ExternalID, reason))
-	} else {
-		app.store.UpdateDownlinkRecordStatus(msgID, "queued", reason)
-		app.store.AddEvent("WARN", "RETRY", platform,
-			fmt.Sprintf("客户端暂未就绪，自动重试消息已入队待补发：%s（%s）", msgID, reason), req.ExternalID)
-	}
+	}, pendingDownlinkMaxPerLicense, recordNew, reason, level, cat, summary, expectedStatuses...)
+	return ok
 }
 
 // DispatchDownlink pushes a single standard downlink message frame to an online connector session.
@@ -384,7 +366,7 @@ func (app *App) DispatchDownlink(req agent.DownlinkRequest) (string, error) {
 	env := buildDownlinkEnvelope(sess, msgID, req.ExternalID, req.TargetType, req.ContentType, req.Content, req.ContentAttributes, req.AtList)
 	if err := store.SendEnvelope(sess.WS, env); err != nil {
 		if req.QueueIfUnavailable {
-			app.enqueueDownlinkItem(req, msgID, sess.Platform, sess.ThirdAccountID, "WS 下发中断，等待重连自动补发", false, 0, defaultDownlinkMaxRetries)
+			app.enqueueDownlinkItem(req, msgID, sess.Platform, sess.ThirdAccountID, "WS 下发中断，等待重连自动补发", false, 0, defaultDownlinkMaxRetries, "pending")
 			return msgID, nil
 		}
 		app.store.MarkDownlinkFailedIfPending(msgID, msgID, sess.Platform, "WS 下发失败："+err.Error())
@@ -411,11 +393,10 @@ func (app *App) ResendDownlinkInPlace(orig model.MessageRecord) (string, error) 
 	if maxRetries <= 0 {
 		maxRetries = defaultDownlinkMaxRetries
 	}
-	app.store.RemovePendingDownlink(orig.PersonalLicense, orig.ID)
 
 	if !sess.WeChatReady {
 		reason := store.FirstNonEmpty(sess.ReadyReason, "客户端环境暂未就绪，等待恢复自动补发")
-		app.enqueueDownlinkItem(agent.DownlinkRequest{
+		if !app.enqueueDownlinkItem(agent.DownlinkRequest{
 			PersonalLicense:   orig.PersonalLicense,
 			ExternalID:        orig.ExternalID,
 			TargetType:        orig.TargetType,
@@ -423,7 +404,9 @@ func (app *App) ResendDownlinkInPlace(orig model.MessageRecord) (string, error) 
 			Content:           orig.Content,
 			ContentAttributes: orig.ContentAttributes,
 			AtList:            orig.AtList,
-		}, orig.ID, sess.Platform, sess.ThirdAccountID, reason, false, 0, maxRetries)
+		}, orig.ID, sess.Platform, sess.ThirdAccountID, reason, false, 0, maxRetries, "failed", "retrying", "queued") {
+			return "", fmt.Errorf("该消息状态已变更，无需重发")
+		}
 		return orig.ID, nil
 	}
 
@@ -433,6 +416,7 @@ func (app *App) ResendDownlinkInPlace(orig model.MessageRecord) (string, error) 
 	if !app.store.MarkDownlinkDispatched(orig.ID, dispatchID, 0, maxRetries, "failed", "retrying", "queued") {
 		return "", fmt.Errorf("该消息状态已变更，无需重发")
 	}
+	app.store.RemovePendingDownlink(orig.PersonalLicense, orig.ID)
 	env := buildDownlinkEnvelope(sess, dispatchID, orig.ExternalID, orig.TargetType, orig.ContentType, orig.Content, orig.ContentAttributes, orig.AtList)
 	if err := store.SendEnvelope(sess.WS, env); err != nil {
 		app.store.MarkDownlinkFailedIfPending(orig.ID, dispatchID, sess.Platform, "WS 重新下发失败："+err.Error())
@@ -510,10 +494,7 @@ func (app *App) executeAutoRetry(msgID string, expectedAttempt, maxRetries int) 
 		if online && sess != nil && strings.TrimSpace(sess.ReadyReason) != "" {
 			reason = sess.ReadyReason
 		}
-		// Only transition to queued if still in expected retrying state
-		if !app.store.MarkDownlinkDispatched(rec.ID, rec.ActiveDispatchID, expectedAttempt, maxRetries, "retrying") {
-			return
-		}
+		// Atomically transition retrying -> queued and enqueue under store.mu (no transient "pending" window).
 		app.enqueueDownlinkItem(agent.DownlinkRequest{
 			PersonalLicense:   rec.PersonalLicense,
 			ExternalID:        rec.ExternalID,
@@ -522,7 +503,7 @@ func (app *App) executeAutoRetry(msgID string, expectedAttempt, maxRetries int) 
 			Content:           rec.Content,
 			ContentAttributes: rec.ContentAttributes,
 			AtList:            rec.AtList,
-		}, rec.ID, rec.Platform, rec.ThirdAccountID, reason, false, expectedAttempt, maxRetries)
+		}, rec.ID, rec.Platform, rec.ThirdAccountID, reason, false, expectedAttempt, maxRetries, "retrying")
 		return
 	}
 
@@ -543,7 +524,7 @@ func (app *App) executeAutoRetry(msgID string, expectedAttempt, maxRetries int) 
 			Content:           rec.Content,
 			ContentAttributes: rec.ContentAttributes,
 			AtList:            rec.AtList,
-		}, rec.ID, rec.Platform, rec.ThirdAccountID, "自动重试时 WS 写入中断，等待重连补发", false, expectedAttempt, maxRetries)
+		}, rec.ID, rec.Platform, rec.ThirdAccountID, "自动重试时 WS 写入中断，等待重连补发", false, expectedAttempt, maxRetries, "pending")
 		return
 	}
 
@@ -588,7 +569,10 @@ func (app *App) DrainPendingDownlinksForSession(sess *model.LiveSession) {
 		env := buildDownlinkEnvelope(liveSess, dispatchID, item.ExternalID, item.TargetType, item.ContentType, item.Content, item.ContentAttributes, item.AtList)
 		if err := store.SendEnvelope(liveSess.WS, env); err != nil {
 			app.store.UpdateDownlinkRecordStatus(item.MsgID, "queued", "补发中断，等待重连自动补发")
-			app.store.PrependPendingDownlinks(liveSess.PersonalLicense, ready[i:], pendingDownlinkMaxPerLicense)
+			dropped := app.store.PrependPendingDownlinks(liveSess.PersonalLicense, ready[i:], pendingDownlinkMaxPerLicense)
+			for _, d := range dropped {
+				app.store.UpdateDownlinkRecordStatus(d.MsgID, "failed", "待补发队列已满，较早消息已淘汰")
+			}
 			app.store.AddEvent("WARN", "DOWNLINK", liveSess.Platform,
 				fmt.Sprintf("自动补发排队消息中断（已补 %d/%d 条），剩余将继续等待重连", sentCount, len(ready)), err.Error())
 			return
@@ -620,7 +604,19 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+const maxJSONBodyBytes = 2 * 1024 * 1024 // 2 MB
+
 func decodeJSONBody(r *http.Request, dst any) error {
 	defer r.Body.Close()
-	return json.NewDecoder(r.Body).Decode(dst)
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxJSONBodyBytes {
+		return fmt.Errorf("请求体超过 %d MB 限制", maxJSONBodyBytes/(1024*1024))
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return io.EOF
+	}
+	return json.NewDecoder(bytes.NewReader(raw)).Decode(dst)
 }

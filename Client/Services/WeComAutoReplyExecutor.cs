@@ -377,6 +377,10 @@ namespace Client.Services
                 AppServices.Logs.Error("WECOM-RPA", $"打开企微会话异常：{ex.Message}");
                 return (false, $"打开企微会话异常：{ex.Message}");
             }
+            finally
+            {
+                await clipScope.RestoreAsync(delayMs: 100);
+            }
         }
 
         public async Task<(bool Success, bool VerifiedWal, string Message)> SendMessageAsync(
@@ -390,7 +394,8 @@ namespace Client.Services
             string? targetCorpName = null,
             IReadOnlyList<string>? extraFilePaths = null,
             bool autoSend = true,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            string? targetAccountId = null)
         {
             var sw = Stopwatch.StartNew();
             string cleanKey = (searchKey ?? string.Empty).Trim();
@@ -484,7 +489,7 @@ namespace Client.Services
                 long preSendDbGen = AppServices.WeComSync.CurrentMessageDbChangeGen;
                 if (needWalVerify)
                 {
-                    (_, preSendMaxMsgId, preSendDbGen) = await AppServices.WeComSync.CaptureDeliveryWatermarkAsync(verifyConversationId!, ct);
+                    (_, preSendMaxMsgId, preSendDbGen) = await AppServices.WeComSync.CaptureDeliveryWatermarkAsync(verifyConversationId!, ct, targetAccountId);
                 }
 
                 DateTimeOffset sentWindowStartUtc = DateTimeOffset.UtcNow;
@@ -608,7 +613,8 @@ namespace Client.Services
                         initialDbChangeGen: preSendDbGen,
                         tryResendIfStuckAsync: tryResendIfStuckAsync,
                         maxWaitMs: 5000 + slowPad * 4,
-                        ct: ct);
+                        ct: ct,
+                        accountId: targetAccountId);
                     walConfirmed = okWal;
                     walDetail = detailWal;
 
@@ -636,6 +642,10 @@ namespace Client.Services
             {
                 AppServices.Logs.Error("WECOM-RPA", $"企微发送异常：{ex.Message}");
                 return (false, false, $"企业微信发送异常：{ex.Message}");
+            }
+            finally
+            {
+                await clipScope.RestoreAsync(delayMs: 100);
             }
         }
 

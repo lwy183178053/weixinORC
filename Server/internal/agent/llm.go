@@ -7,12 +7,32 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"zhimei-mock-im-server/internal/model"
 )
+
+func validateHTTPURL(raw string) error {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return fmt.Errorf("接口地址不能为空")
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return fmt.Errorf("接口地址格式无效：%s", u)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("不支持的接口协议（仅允许 http:// 或 https://）：%s", u)
+	}
+	if strings.TrimSpace(parsed.Host) == "" {
+		return fmt.Errorf("接口地址格式无效：%s", u)
+	}
+	return nil
+}
 
 var thinkTagRe = regexp.MustCompile(`(?is)<think>[\s\S]*?</think>`)
 
@@ -151,6 +171,9 @@ func (s *Service) callChatCompletionWithTools(
 	}
 	if strings.TrimSpace(cfg.LlmBaseURL) == "" || strings.TrimSpace(cfg.LlmAPIKey) == "" || strings.TrimSpace(cfg.LlmModel) == "" {
 		return chatCompletionResult{}, fmt.Errorf("尚未配置主对话大模型（请填写 Base URL、API Key 与模型名称）")
+	}
+	if err := validateHTTPURL(cfg.LlmBaseURL); err != nil {
+		return chatCompletionResult{}, err
 	}
 	if maxTokens < 256 {
 		maxTokens = 1024

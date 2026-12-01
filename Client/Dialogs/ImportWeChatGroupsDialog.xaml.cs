@@ -91,7 +91,7 @@ namespace Client.Dialogs
                     .Where(s => !string.IsNullOrEmpty(s))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase)!;
 
-                _allGroups = reader.Groups.ToList();
+                _allGroups = reader.GetGroupsSnapshot();
                 foreach (var g in _allGroups)
                 {
                     g.IsAlreadyImported = existingGroupKeys.Contains(g.Username);
@@ -142,28 +142,39 @@ namespace Client.Dialogs
             _avatarCts?.Dispose();
             var cts = new CancellationTokenSource();
             _avatarCts = cts;
+            CancellationToken token = cts.Token;
             var reader = AppServices.WeChat4Sync.ActiveReader;
             if (reader is null) return;
 
             _ = Task.Run(async () =>
             {
-                foreach (var g in batch)
+                try
                 {
-                    if (cts.IsCancellationRequested) return;
-                    if (g.AvatarImage is not null) continue;
-                    byte[]? bytes = await reader.TryGetGroupAvatarOrCollageBytesAsync(g.Username, cts.Token);
-                    if (bytes is null || cts.IsCancellationRequested) continue;
-                    DispatcherQueue.TryEnqueue(async () =>
+                    foreach (var g in batch)
                     {
-                        if (cts.IsCancellationRequested) return;
-                        var img = await AvatarImageService.BytesToBitmapImageAsync(bytes);
-                        if (img is not null && !cts.IsCancellationRequested)
+                        if (token.IsCancellationRequested) return;
+                        if (g.AvatarImage is not null) continue;
+                        byte[]? bytes = await reader.TryGetGroupAvatarOrCollageBytesAsync(g.Username, token);
+                        if (bytes is null || token.IsCancellationRequested) continue;
+                        DispatcherQueue.TryEnqueue(async () =>
                         {
-                            g.AvatarImage = img;
-                        }
-                    });
+                            try
+                            {
+                                if (token.IsCancellationRequested) return;
+                                var img = await AvatarImageService.BytesToBitmapImageAsync(bytes);
+                                if (img is not null && !token.IsCancellationRequested)
+                                {
+                                    g.AvatarImage = img;
+                                }
+                            }
+                            catch (OperationCanceledException) { }
+                            catch { }
+                        });
+                    }
                 }
-            }, cts.Token);
+                catch (OperationCanceledException) { }
+                catch { }
+            }, token);
         }
 
         private void GroupSearchBox_TextChanged(object sender, TextChangedEventArgs e) => RefreshVisibleGroups();

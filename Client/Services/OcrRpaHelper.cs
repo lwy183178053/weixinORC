@@ -48,40 +48,50 @@ namespace Client.Services
         internal sealed class ClipboardBackupScope : IDisposable
         {
             private readonly bool _shouldRestore;
+            private readonly Func<string, bool> _setClipboardText;
             private readonly string? _savedText;
             private bool _touched;
-            private bool _restored;
+            private int _restored;
 
             public ClipboardBackupScope(bool shouldRestore)
+                : this(shouldRestore, Win32WindowHelper.TryGetClipboardUnicodeText, Win32WindowHelper.SetClipboardUnicodeText)
+            {
+            }
+
+            internal ClipboardBackupScope(
+                bool shouldRestore,
+                Func<string?> getClipboardText,
+                Func<string, bool> setClipboardText)
             {
                 _shouldRestore = shouldRestore;
-                _savedText = shouldRestore ? Win32WindowHelper.TryGetClipboardUnicodeText() : null;
+                _setClipboardText = setClipboardText;
+                _savedText = shouldRestore ? getClipboardText() : null;
             }
 
             public void MarkTouched() => _touched = true;
 
             public async Task RestoreAsync(int delayMs = 0)
             {
-                if (_restored || !_touched || !_shouldRestore || _savedText is null) return;
-                _restored = true;
+                if (!_touched || !_shouldRestore || _savedText is null) return;
+                if (Interlocked.Exchange(ref _restored, 1) != 0) return;
                 try
                 {
                     if (delayMs > 0)
                     {
                         await Task.Delay(delayMs, CancellationToken.None);
                     }
-                    _ = Win32WindowHelper.SetClipboardUnicodeText(_savedText);
+                    _ = _setClipboardText(_savedText);
                 }
                 catch { }
             }
 
             public void Dispose()
             {
-                if (_restored || !_touched || !_shouldRestore || _savedText is null) return;
-                _restored = true;
+                if (!_touched || !_shouldRestore || _savedText is null) return;
+                if (Interlocked.Exchange(ref _restored, 1) != 0) return;
                 try
                 {
-                    _ = Win32WindowHelper.SetClipboardUnicodeText(_savedText);
+                    _ = _setClipboardText(_savedText);
                 }
                 catch { }
             }

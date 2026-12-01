@@ -134,6 +134,14 @@ namespace Client.Services
                 return dto is not null ? ApiResult<MessageDto>.Ok(dto) : ApiResult<MessageDto>.Fail("未找到该消息。", HttpStatusCode.NotFound);
             }, ct);
 
+        public Task<ApiResult<MessageDto>> UpdateCustomerMessageContentAsync(
+            long customerId, long messageId, string content, CancellationToken ct = default) =>
+            Task.Run(() =>
+            {
+                var dto = Store.UpdateCustomerMessageContent(customerId, messageId, content.Trim());
+                return dto is not null ? ApiResult<MessageDto>.Ok(dto) : ApiResult<MessageDto>.Fail("未找到该消息。", HttpStatusCode.NotFound);
+            }, ct);
+
         // ---- Groups ----
 
         public Task<ApiResult<GroupListResponse>> ListGroupsAsync(int limit = 100, long cursor = 0, CancellationToken ct = default) =>
@@ -189,6 +197,26 @@ namespace Client.Services
                 var dto = Store.UpdateGroupMessage(groupId, messageId, senderName.Trim(), direction, content.Trim(), imageUrl?.Trim() ?? string.Empty);
                 return dto is not null ? ApiResult<GroupMessageDto>.Ok(dto) : ApiResult<GroupMessageDto>.Fail("未找到群消息。", HttpStatusCode.NotFound);
             }, ct);
+
+        public Task<ApiResult<GroupMessageDto>> UpdateGroupMessageContentAsync(
+            long groupId, long messageId, string content, CancellationToken ct = default) =>
+            Task.Run(() =>
+            {
+                var dto = Store.UpdateGroupMessageContent(groupId, messageId, content.Trim());
+                return dto is not null ? ApiResult<GroupMessageDto>.Ok(dto) : ApiResult<GroupMessageDto>.Fail("未找到群消息。", HttpStatusCode.NotFound);
+            }, ct);
+
+        public Task<ApiResult<bool>> SaveWeComVoiceTranscriptAsync(
+            string accountId, string conversationId, long messageId, string content, CancellationToken ct = default) =>
+            Task.Run(() =>
+            {
+                Store.SaveWeComVoiceTranscript(accountId, conversationId, messageId, content.Trim());
+                return ApiResult<bool>.Ok(true);
+            }, ct);
+
+        public Task<Dictionary<long, string>> LoadWeComVoiceTranscriptsAsync(
+            string accountId, string conversationId, CancellationToken ct = default) =>
+            Task.Run(() => Store.LoadWeComVoiceTranscripts(accountId, conversationId), ct);
 
         // ---- WeChat Accounts & 4.x Direct Local Batch Sync ----
 

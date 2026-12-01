@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -44,6 +43,9 @@ func isTtsReady(cfg model.AgentConfig) bool {
 // SynthesizeVoice turns text into an audio file saved in the server media store
 // using either Windows built-in offline TTS or OpenAI-compatible /audio/speech API.
 func (s *Service) SynthesizeVoice(ctx context.Context, cfg model.AgentConfig, text string) (*model.UploadedFileRecord, string, error) {
+	if !cfg.TtsEnabled {
+		return nil, "", fmt.Errorf("语音合成开关已关闭")
+	}
 	clean := strings.TrimSpace(text)
 	if clean == "" {
 		return nil, "", fmt.Errorf("待合成语音文本为空")
@@ -66,6 +68,9 @@ func (s *Service) synthesizeOpenAITTS(ctx context.Context, cfg model.AgentConfig
 	baseURL, apiKey := resolveTtsCredentials(cfg)
 	if baseURL == "" || apiKey == "" || strings.TrimSpace(cfg.TtsModel) == "" {
 		return nil, "", fmt.Errorf("语音合成 API 配置不完整（请检查接口地址、API Key 与模型名）")
+	}
+	if err := validateHTTPURL(baseURL); err != nil {
+		return nil, "", err
 	}
 
 	start := time.Now()
@@ -90,7 +95,10 @@ func (s *Service) synthesizeOpenAITTS(ctx context.Context, cfg model.AgentConfig
 			"response_format": fmtName,
 			"speed":           speed,
 		}
-		payloadBytes, _ := json.Marshal(reqObj)
+		payloadBytes, err := json.Marshal(reqObj)
+		if err != nil {
+			return nil, "", err
+		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
@@ -117,7 +125,7 @@ func (s *Service) synthesizeOpenAITTS(ctx context.Context, cfg model.AgentConfig
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			lastErr = fmt.Errorf("HTTP %d：%s", resp.StatusCode, extractAPIError(body))
-			if fmtName == "wav" && resp.StatusCode == http.StatusBadRequest {
+			if fmtName == "wav" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
 				continue
 			}
 			return nil, "", lastErr
@@ -151,15 +159,26 @@ func (s *Service) synthesizeWindowsOfflineTTS(ctx context.Context, cfg model.Age
 	}
 
 	start := time.Now()
-	tmpDir := os.TempDir()
-	tmpTxt := filepath.Join(tmpDir, "zhimei_tts_"+store.RandomHex(6)+".txt")
-	tmpWav := filepath.Join(tmpDir, "zhimei_tts_"+store.RandomHex(6)+".wav")
-	defer os.Remove(tmpTxt)
-	defer os.Remove(tmpWav)
-
-	if err := os.WriteFile(tmpTxt, []byte(text), 0o600); err != nil {
+	tmpTxtFile, err := os.CreateTemp("", "zhimei_tts_*.txt")
+	if err != nil {
 		return nil, "", err
 	}
+	tmpTxt := tmpTxtFile.Name()
+	if _, wErr := tmpTxtFile.WriteString(text); wErr != nil {
+		_ = tmpTxtFile.Close()
+		_ = os.Remove(tmpTxt)
+		return nil, "", wErr
+	}
+	_ = tmpTxtFile.Close()
+	defer os.Remove(tmpTxt)
+
+	tmpWavFile, err := os.CreateTemp("", "zhimei_tts_*.wav")
+	if err != nil {
+		return nil, "", err
+	}
+	tmpWav := tmpWavFile.Name()
+	_ = tmpWavFile.Close()
+	defer os.Remove(tmpWav)
 
 	// Map speed 0.5..2.0 -> SAPI Rate -5..+5
 	rate := int((cfg.TtsSpeed - 1.0) * 6.0)
@@ -175,36 +194,65 @@ func (s *Service) synthesizeWindowsOfflineTTS(ctx context.Context, cfg model.Age
 	wavEsc := strings.ReplaceAll(tmpWav, "'", "''")
 
 	ps := fmt.Sprintf(`
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Speech
-$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$voiceName = '%s'
-$chosen = $null
-if (-not [string]::IsNullOrWhiteSpace($voiceName)) {
-    $chosen = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -eq $voiceName } | Select-Object -First 1
+$s = $null
+try {
+    Add-Type -AssemblyName System.Speech
+    $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    $voiceName = '%s'
+    $chosen = $null
+    if (-not [string]::IsNullOrWhiteSpace($voiceName)) {
+        $chosen = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -eq $voiceName } | Select-Object -First 1
+    }
+    if ($null -eq $chosen) {
+        $chosen = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'zh*' } | Select-Object -First 1
+    }
+    if ($null -ne $chosen) {
+        $s.SelectVoice($chosen.VoiceInfo.Name)
+    }
+    $s.Rate = %d
+    $s.SetOutputToWaveFile('%s')
+    $txt = [IO.File]::ReadAllText('%s', [Text.Encoding]::UTF8)
+    $s.Speak($txt)
+    $s.SetOutputToNull()
+    $nameOut = if ($null -ne $chosen) { $chosen.VoiceInfo.Name } else { '系统默认语音' }
+    Write-Output $nameOut
+} catch {
+    $msg = $_.Exception.Message
+    if ($null -ne $_.Exception.InnerException -and -not [string]::IsNullOrWhiteSpace($_.Exception.InnerException.Message)) {
+        $msg = $_.Exception.InnerException.Message
+    }
+    if ([string]::IsNullOrWhiteSpace($msg)) {
+        $msg = $_.ToString()
+    }
+    [Console]::Error.WriteLine($msg)
+    exit 1
+} finally {
+    if ($null -ne $s) {
+        try { $s.SetOutputToNull() } catch {}
+        $s.Dispose()
+    }
 }
-if ($null -eq $chosen) {
-    $chosen = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'zh*' } | Select-Object -First 1
-}
-if ($null -ne $chosen) {
-    $s.SelectVoice($chosen.VoiceInfo.Name)
-}
-$s.Rate = %d
-$s.SetOutputToWaveFile('%s')
-$txt = [IO.File]::ReadAllText('%s', [Text.Encoding]::UTF8)
-$s.Speak($txt)
-$s.SetOutputToNull()
-$nameOut = if ($null -ne $chosen) { $chosen.VoiceInfo.Name } else { '系统默认语音' }
-$s.Dispose()
-Write-Output $nameOut
 `, voiceName, rate, wavEsc, txtEsc)
 
 	runCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodeUTF16LEBase64(ps))
-	outBytes, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, "", fmt.Errorf("Windows 本地语音合成失败：%s", strings.TrimSpace(string(outBytes)))
+	cmd := exec.CommandContext(runCtx, "powershell.exe",
+		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+		"-OutputFormat", "Text", "-EncodedCommand", encodeUTF16LEBase64(ps))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errMsg := sanitizePowerShellStderr(stderr.String())
+		if errMsg == "" {
+			errMsg = sanitizePowerShellStderr(stdout.String())
+		}
+		if errMsg == "" {
+			errMsg = err.Error()
+		}
+		return nil, "", fmt.Errorf("Windows 本地语音合成失败：%s", errMsg)
 	}
 
 	wavBytes, err := os.ReadFile(tmpWav)
@@ -216,7 +264,7 @@ Write-Output $nameOut
 	if err != nil {
 		return nil, "", err
 	}
-	vLabel := strings.TrimSpace(string(outBytes))
+	vLabel := strings.TrimSpace(stdout.String())
 	if vLabel == "" {
 		vLabel = "Windows 离线语音"
 	}
@@ -232,21 +280,30 @@ func ListWindowsVoices(ctx context.Context) []string {
 		return []string{}
 	}
 	ps := `
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Speech
-$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$voices = $s.GetInstalledVoices() | Where-Object { $_.Enabled } | Sort-Object @{Expression={$_.VoiceInfo.Culture.Name -like 'zh*'}; Descending=$true}, @{Expression={$_.VoiceInfo.Name}} | ForEach-Object { $_.VoiceInfo.Name }
-$s.Dispose()
-$voices | ForEach-Object { Write-Output $_ }
+$s = $null
+try {
+    Add-Type -AssemblyName System.Speech
+    $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    $voices = $s.GetInstalledVoices() | Where-Object { $_.Enabled } | Sort-Object @{Expression={$_.VoiceInfo.Culture.Name -like 'zh*'}; Descending=$true}, @{Expression={$_.VoiceInfo.Name}} | ForEach-Object { $_.VoiceInfo.Name }
+    $voices | ForEach-Object { Write-Output $_ }
+} finally {
+    if ($null -ne $s) { $s.Dispose() }
+}
 `
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodeUTF16LEBase64(ps))
-	out, err := cmd.Output()
-	if err != nil {
+	cmd := exec.CommandContext(runCtx, "powershell.exe",
+		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+		"-OutputFormat", "Text", "-EncodedCommand", encodeUTF16LEBase64(ps))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
 		return []string{}
 	}
-	lines := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
+	lines := strings.Split(strings.ReplaceAll(stdout.String(), "\r\n", "\n"), "\n")
 	res := make([]string, 0, len(lines))
 	for _, l := range lines {
 		l = strings.TrimSpace(l)

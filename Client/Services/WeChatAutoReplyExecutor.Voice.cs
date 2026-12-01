@@ -85,10 +85,8 @@ namespace Client.Services
                         AppServices.Logs.Info("VOICE",
                             $"微信录音已就绪（绿钮=({greenX},{greenY})），正通过「{virtualDev.Name}」灌流第 {ci + 1}/{chunks.Count} 段语音（{chunk.DurationSeconds:F1} 秒）...");
 
-                        var (streamOk, streamErr) = await AppServices.VirtualAudio.StreamChunkToDeviceAsync(virtualDev.DeviceId, chunk, ct);
-                        if (!streamOk)
+                        void CancelActiveVoiceRecording()
                         {
-                            // Safely cancel recording via × button (or ESC) so partial noise is never sent
                             if (cancelX > 0 && cancelY > 0)
                             {
                                 Win32WindowHelper.LeftClickAt(cancelX, cancelY, hwnd, "取消微信语音录制", skipReactivate: true);
@@ -97,13 +95,33 @@ namespace Client.Services
                             {
                                 Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
                             }
-                            return (false, false, $"虚拟声卡灌流中止：{streamErr}");
                         }
 
-                        await Task.Delay(120 + slowPad / 2, ct);
-                        Win32WindowHelper.LeftClickAt(greenX, greenY, hwnd, "点击微信绿色发送语音按钮", skipReactivate: true);
-                        sentChunks++;
-                        await Task.Delay(380 + slowPad, ct);
+                        try
+                        {
+                            var (streamOk, streamErr) = await AppServices.VirtualAudio.StreamChunkToDeviceAsync(virtualDev.DeviceId, chunk, ct);
+                            if (!streamOk)
+                            {
+                                // Safely cancel recording via × button (or ESC) so partial noise is never sent
+                                CancelActiveVoiceRecording();
+                                return (false, false, $"虚拟声卡灌流中止：{streamErr}");
+                            }
+
+                            await Task.Delay(120 + slowPad / 2, ct);
+                            if (!ShouldSendRecordedVoice(ct.IsCancellationRequested, Win32WindowHelper.IsEscapePressed(), CancelActiveVoiceRecording))
+                            {
+                                return (false, false, "用户按下 ESC 或取消任务，已中止发送微信语音。");
+                            }
+
+                            Win32WindowHelper.LeftClickAt(greenX, greenY, hwnd, "点击微信绿色发送语音按钮", skipReactivate: true);
+                            sentChunks++;
+                            await Task.Delay(380 + slowPad, ct);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            CancelActiveVoiceRecording();
+                            throw;
+                        }
                     }
 
                     if (sentChunks == chunks.Count)
@@ -137,6 +155,16 @@ namespace Client.Services
                 await Task.Delay(180 + slowPad, ct);
             }
             return (true, false, "已以音频文件方式发送。");
+        }
+
+        internal static bool ShouldSendRecordedVoice(bool isCancelRequested, bool isEscPressed, Action cancelRecording)
+        {
+            if (isCancelRequested || isEscPressed)
+            {
+                cancelRecording();
+                return false;
+            }
+            return true;
         }
 
         /// <summary>

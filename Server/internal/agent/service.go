@@ -75,6 +75,7 @@ type PlanRequest struct {
 	TriggerMessage    string
 	TriggerMediaURL   string
 	TriggerTranscript string
+	TriggerImages     []model.MessageRecord
 	TriggerQuoted     *QuotedMessageInfo
 	History           []model.MessageRecord
 }
@@ -96,10 +97,12 @@ type PlanResult struct {
 
 type burstBatch struct {
 	key       string
-	sess      *model.LiveSession
+	sess      model.LiveSession
 	msgs      []model.MessageRecord
 	startedAt time.Time
+	updatedAt time.Time
 	timer     *time.Timer
+	timerGen  uint64
 }
 
 // Service runs the backend multimodal AI Agent (migrated out of the WinUI client).
@@ -109,6 +112,8 @@ type Service struct {
 	sendDown     DownlinkSender
 	sendPreWarm  PreWarmSender
 	httpClient   *http.Client
+	ctx          context.Context
+	cancel       context.CancelFunc
 	mu           sync.Mutex
 	lastReplyAt  map[string]time.Time
 	pendingMedia map[string]chan struct{}
@@ -116,15 +121,36 @@ type Service struct {
 }
 
 func NewService(st *store.Store, saveMedia MediaSaver, sendDown DownlinkSender) *Service {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		store:        st,
 		saveMedia:    saveMedia,
 		sendDown:     sendDown,
 		httpClient:   &http.Client{Timeout: 160 * time.Second},
+		ctx:          ctx,
+		cancel:       cancel,
 		lastReplyAt:  make(map[string]time.Time),
 		pendingMedia: make(map[string]chan struct{}),
 		burstPending: make(map[string]*burstBatch),
 	}
+}
+
+// Close cancels background Agent operations and stops any pending burst-debounce timers.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.mu.Lock()
+	for k, b := range s.burstPending {
+		if b != nil && b.timer != nil {
+			b.timer.Stop()
+		}
+		delete(s.burstPending, k)
+	}
+	s.mu.Unlock()
 }
 
 // SetPreWarmSender wires an optional callback invoked right before LLM generation starts
@@ -195,10 +221,17 @@ func (s *Service) eagerIndexIncomingMedia(msg model.MessageRecord, cfg model.Age
 		return
 	}
 
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return
+	}
 	done := s.beginPendingMedia(msg.ID)
 	go func() {
 		defer done()
-		bgCtx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		parentCtx := s.ctx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		bgCtx, cancel := context.WithTimeout(parentCtx, 40*time.Second)
 		defer cancel()
 
 		if ct == "audio" {
@@ -234,7 +267,7 @@ func (s *Service) eagerIndexIncomingMedia(msg model.MessageRecord, cfg model.Age
 //     so even in mention-gated group chats, a user can send a voice/image first and then @ the bot separately!
 //   - If Agent auto-reply rules match, runs the multimodal Agent asynchronously and dispatches replies via IM downlink.
 func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.MessageRecord) {
-	if sess == nil {
+	if sess == nil || (s.ctx != nil && s.ctx.Err() != nil) {
 		return
 	}
 	// Only react to customer-originated messages (never echo our own outgoing messages)
@@ -245,6 +278,15 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 	if (ct != "text" && ct != "image" && ct != "audio") || strings.TrimSpace(msg.Content) == "" {
 		return
 	}
+
+	// Snapshot LiveSession by value so async Agent goroutines never alias store.sessions pointers.
+	sessSnap := *sess
+	if s.store != nil && strings.TrimSpace(sess.PersonalLicense) != "" {
+		if latest, ok := s.store.GetSession(sess.PersonalLicense); ok && latest != nil {
+			sessSnap = *latest
+		}
+	}
+	sessSnap.WS = nil
 
 	cfg := s.store.GetAgentConfig()
 
@@ -262,8 +304,8 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 		s.store.AddAgentLog(model.AgentExecutionRecord{
 			ID:              "ag_" + store.RandomHex(4),
 			Time:            time.Now().Format("15:04:05"),
-			Platform:        sess.Platform,
-			PersonalLicense: sess.PersonalLicense,
+			Platform:        sessSnap.Platform,
+			PersonalLicense: sessSnap.PersonalLicense,
 			TargetType:      msg.TargetType,
 			ExternalID:      msg.ExternalID,
 			ContactName:     store.FirstNonEmpty(msg.ContactName, msg.ExternalID),
@@ -275,11 +317,11 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 		})
 	}
 
-	if strings.EqualFold(sess.Platform, "wechat") && !cfg.ReplyWeChat {
+	if strings.EqualFold(sessSnap.Platform, "wechat") && !cfg.ReplyWeChat {
 		recordSkip("规则跳过", "未在「Agent 配置 → 触发与话术」中勾选「个人微信」")
 		return
 	}
-	if strings.EqualFold(sess.Platform, "wechat_work") && !cfg.ReplyWeCom {
+	if strings.EqualFold(sessSnap.Platform, "wechat_work") && !cfg.ReplyWeCom {
 		recordSkip("规则跳过", "未在「Agent 配置 → 触发与话术」中勾选「企业微信」")
 		return
 	}
@@ -302,8 +344,8 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 			recordSkip("已入库待@", fmt.Sprintf("群聊开启了「仅 @ 触发」，已后台解析该%s存入上下文，对方随后 @ 机器人即可连贯回复", mapMediaKindCN(ct)))
 			return
 		}
-		if !matchesGroupMention(msg, sess, cfg.ExtraTriggerNames) {
-			recordSkip("群聊未@", fmt.Sprintf("群聊开启了「仅 @ 触发」，未检测到 @%s 或触发别名", store.FirstNonEmpty(sess.DisplayName, sess.UserID)))
+		if !matchesGroupMention(msg, sessSnap, cfg.ExtraTriggerNames) {
+			recordSkip("群聊未@", fmt.Sprintf("群聊开启了「仅 @ 触发」，未检测到 @%s 或触发别名", store.FirstNonEmpty(sessSnap.DisplayName, sessSnap.UserID)))
 			return
 		}
 	}
@@ -320,12 +362,12 @@ func (s *Service) HandleUplinkMessage(sess *model.LiveSession, msg model.Message
 	// When BurstMergeMs > 0, rapid consecutive messages from the same sender (e.g. "在吗" + "明天几点" + "带什么")
 	// are aggregated within the debounce window (capped at max 4.5s) into ONE coherent Agent turn, and cooldown
 	// is applied once on the merged burst instead of dropping fragments #2 and #3!
-	burstKey := strings.ToLower(fmt.Sprintf("%s|%s|%s|%s", sess.Platform, sess.PersonalLicense, msg.ExternalID, msg.SenderExternalID))
-	s.enqueueBurstOrRun(sess, msg, cfg, burstKey, recordSkip)
+	burstKey := strings.ToLower(fmt.Sprintf("%s|%s|%s|%s", sessSnap.Platform, sessSnap.PersonalLicense, msg.ExternalID, msg.SenderExternalID))
+	s.enqueueBurstOrRun(sessSnap, msg, cfg, burstKey, recordSkip)
 }
 
 func (s *Service) enqueueBurstOrRun(
-	sess *model.LiveSession,
+	sess model.LiveSession,
 	msg model.MessageRecord,
 	cfg model.AgentConfig,
 	burstKey string,
@@ -333,6 +375,10 @@ func (s *Service) enqueueBurstOrRun(
 ) {
 	now := time.Now()
 	s.mu.Lock()
+	if s.ctx != nil && s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
 	if len(s.lastReplyAt) > 512 {
 		for k, t := range s.lastReplyAt {
 			if now.Sub(t) > time.Hour {
@@ -345,6 +391,9 @@ func (s *Service) enqueueBurstOrRun(
 	if existing, ok := s.burstPending[burstKey]; ok && existing != nil {
 		existing.sess = sess
 		existing.msgs = append(existing.msgs, msg)
+		existing.updatedAt = now
+		existing.timerGen++
+		gen := existing.timerGen
 		if existing.timer != nil {
 			existing.timer.Stop()
 		}
@@ -367,7 +416,7 @@ func (s *Service) enqueueBurstOrRun(
 			wait = remain
 		}
 		existing.timer = time.AfterFunc(wait, func() {
-			s.flushBurstBatch(burstKey, existing)
+			s.flushBurstBatch(burstKey, existing, gen)
 		})
 		s.mu.Unlock()
 		return
@@ -399,18 +448,25 @@ func (s *Service) enqueueBurstOrRun(
 		sess:      sess,
 		msgs:      []model.MessageRecord{msg},
 		startedAt: now,
+		updatedAt: now,
+		timerGen:  1,
 	}
 	s.burstPending[burstKey] = batch
+	gen := batch.timerGen
 	batch.timer = time.AfterFunc(time.Duration(cfg.BurstMergeMs)*time.Millisecond, func() {
-		s.flushBurstBatch(burstKey, batch)
+		s.flushBurstBatch(burstKey, batch, gen)
 	})
 	s.mu.Unlock()
 }
 
-func (s *Service) flushBurstBatch(burstKey string, expected *burstBatch) {
+func (s *Service) flushBurstBatch(burstKey string, expected *burstBatch, expectedGen uint64) {
 	s.mu.Lock()
+	if s.ctx != nil && s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
 	cur, ok := s.burstPending[burstKey]
-	if !ok || cur != expected {
+	if !ok || cur != expected || cur.timerGen != expectedGen {
 		s.mu.Unlock()
 		return
 	}
@@ -436,20 +492,44 @@ func (s *Service) NotifyMessageRecalled(platform, personalLicense, externalID, r
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if rid == "" {
+		// When recall notice has no message ID, strip only from the single most recently active batch
+		// in this conversation instead of stripping every sender's batch in a group chat.
+		var latestKey string
+		var latestBatch *burstBatch
+		for k, batch := range s.burstPending {
+			if !strings.HasPrefix(k, prefix) || batch == nil || len(batch.msgs) == 0 {
+				continue
+			}
+			if latestBatch == nil || batch.updatedAt.After(latestBatch.updatedAt) {
+				latestKey = k
+				latestBatch = batch
+			}
+		}
+		if latestBatch == nil {
+			return
+		}
+		if len(latestBatch.msgs) <= 1 {
+			if latestBatch.timer != nil {
+				latestBatch.timer.Stop()
+			}
+			delete(s.burstPending, latestKey)
+			s.store.AddEvent("INFO", "AGENT", platform,
+				fmt.Sprintf("待合并消息已被对方撤回，已取消自动回复（%s）", externalID), "")
+		} else {
+			latestBatch.msgs = latestBatch.msgs[:len(latestBatch.msgs)-1]
+		}
+		return
+	}
+
 	for k, batch := range s.burstPending {
 		if !strings.HasPrefix(k, prefix) || batch == nil || len(batch.msgs) == 0 {
 			continue
 		}
 		kept := make([]model.MessageRecord, 0, len(batch.msgs))
 		removed := 0
-		for i, m := range batch.msgs {
-			isMatch := false
-			if rid != "" {
-				isMatch = m.ID == rid || strings.HasSuffix(m.ID, ":"+rid)
-			} else if i == len(batch.msgs)-1 {
-				isMatch = true
-			}
-			if isMatch {
+		for _, m := range batch.msgs {
+			if m.ID == rid || strings.HasSuffix(m.ID, ":"+rid) {
 				removed++
 				continue
 			}
@@ -471,11 +551,15 @@ func (s *Service) NotifyMessageRecalled(platform, personalLicense, externalID, r
 	}
 }
 
-func (s *Service) runAutoReplyFlowBatch(sess *model.LiveSession, msgs []model.MessageRecord) {
-	if sess == nil || len(msgs) == 0 {
+func (s *Service) runAutoReplyFlowBatch(sess model.LiveSession, msgs []model.MessageRecord) {
+	if len(msgs) == 0 || (s.ctx != nil && s.ctx.Err() != nil) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	parentCtx := s.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 150*time.Second)
 	defer cancel()
 
 	// Filter out any message already marked recalled in store before running
@@ -546,6 +630,7 @@ func (s *Service) runAutoReplyFlowBatch(sess *model.LiveSession, msgs []model.Me
 		textParts         []string
 		triggerMediaURL   string
 		triggerTranscript string
+		triggerImages     []model.MessageRecord
 		triggerQuoted     *QuotedMessageInfo
 		hasImageInBurst   bool
 		hasAudioInBurst   bool
@@ -600,6 +685,13 @@ func (s *Service) runAutoReplyFlowBatch(sess *model.LiveSession, msgs []model.Me
 			triggerMediaURL = strings.TrimSpace(bm.Content)
 			if strings.TrimSpace(bm.Transcript) != "" {
 				triggerTranscript = strings.TrimSpace(bm.Transcript)
+			}
+			if triggerMediaURL != "" {
+				triggerImages = append(triggerImages, model.MessageRecord{
+					ID:         bm.ID,
+					Content:    triggerMediaURL,
+					Transcript: strings.TrimSpace(bm.Transcript),
+				})
 			}
 		default:
 			hasTextInBurst = true
@@ -689,6 +781,7 @@ func (s *Service) runAutoReplyFlowBatch(sess *model.LiveSession, msgs []model.Me
 		TriggerMessage:    triggerText,
 		TriggerMediaURL:   triggerMediaURL,
 		TriggerTranscript: triggerTranscript,
+		TriggerImages:     triggerImages,
 		TriggerQuoted:     triggerQuoted,
 		History:           history,
 	})
@@ -852,6 +945,9 @@ func collectRecentRelevantImages(req PlanRequest) []model.MessageRecord {
 		})
 	}
 
+	for _, img := range req.TriggerImages {
+		addIfNew(img)
+	}
 	if req.TriggerType == "image" && strings.TrimSpace(req.TriggerMediaURL) != "" {
 		addIfNew(model.MessageRecord{
 			ID:         req.TriggerMessageID,
@@ -862,6 +958,7 @@ func collectRecentRelevantImages(req PlanRequest) []model.MessageRecord {
 
 	// Scan backwards through the most recent messages before any bot reply
 	wantsImageContext := req.TriggerType == "image" ||
+		len(req.TriggerImages) > 0 ||
 		strings.TrimSpace(req.TriggerMessage) == "" ||
 		mentionsImageReference(req.TriggerMessage)
 
@@ -932,7 +1029,7 @@ func (s *Service) RunPlan(ctx context.Context, req PlanRequest) PlanResult {
 		}
 	}
 
-	if !forceVoice && !isBareAtTrigger && req.TriggerType != "image" {
+	if !forceVoice && !isBareAtTrigger && req.TriggerType != "image" && len(req.TriggerImages) == 0 {
 		for _, ex := range enabledExamples {
 			if !ex.DirectMatch {
 				continue
@@ -1385,7 +1482,7 @@ func buildZeroConfigMockReply(question string, examples []model.AgentExample, al
 	return reply
 }
 
-func matchesGroupMention(msg model.MessageRecord, sess *model.LiveSession, extraNames string) bool {
+func matchesGroupMention(msg model.MessageRecord, sess model.LiveSession, extraNames string) bool {
 	for _, id := range msg.AtList {
 		if strings.EqualFold(strings.TrimSpace(id), strings.TrimSpace(sess.UserID)) {
 			return true

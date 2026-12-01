@@ -179,6 +179,12 @@ namespace Client.Services
         public string CallerTag { get; init; } = "OUTBOUND";
     }
 
+    public readonly record struct ImConfirmedRow(
+        int Shard,
+        long LocalId,
+        long SortSeq,
+        string ServerId);
+
     public sealed class ImOutboundResult
     {
         public bool Success { get; init; }
@@ -189,6 +195,8 @@ namespace Client.Services
         public bool WasSkippedByDraft { get; init; }
         public string ResolvedDisplayName { get; init; } = string.Empty;
         public string ResolvedVerifyId { get; init; } = string.Empty;
+        public string EffectiveSentText { get; init; } = string.Empty;
+        public IReadOnlyList<ImConfirmedRow> ConfirmedRows { get; init; } = [];
         public string Message { get; init; } = string.Empty;
         public long ElapsedMs { get; init; }
         public PreparedGroupSession? UpdatedWeChatSession { get; init; }
@@ -238,7 +246,7 @@ namespace Client.Services
 
                 if (resolvedIsGroup)
                 {
-                    var grp = reader?.Groups.FirstOrDefault(g =>
+                    var grp = reader?.GetGroupsSnapshot().FirstOrDefault(g =>
                         string.Equals(g.Username, cleanTargetId, StringComparison.OrdinalIgnoreCase));
                     CachedWeChatGroupTarget? cachedGrp = null;
                     if (grp is null) AppServices.WeChat4Sync.TryGetCachedGroupTarget(cleanTargetId, out cachedGrp);
@@ -254,7 +262,7 @@ namespace Client.Services
                 else
                 {
                     var friend = reader?.FindContact(cleanTargetId) ??
-                                 reader?.Friends.FirstOrDefault(f =>
+                                 reader?.GetFriendsSnapshot().FirstOrDefault(f =>
                                      string.Equals(f.Username, cleanTargetId, StringComparison.OrdinalIgnoreCase));
                     string alias = string.Empty;
                     if (friend is not null)
@@ -507,7 +515,7 @@ namespace Client.Services
             if (isGroup)
             {
                 var grp = !string.IsNullOrWhiteSpace(req.TargetId)
-                    ? reader?.Groups.FirstOrDefault(g => string.Equals(g.Username, req.TargetId, StringComparison.OrdinalIgnoreCase))
+                    ? reader?.GetGroupsSnapshot().FirstOrDefault(g => string.Equals(g.Username, req.TargetId, StringComparison.OrdinalIgnoreCase))
                     : null;
                 CachedWeChatGroupTarget? cachedGrp = null;
                 if (grp is null && !string.IsNullOrWhiteSpace(req.TargetId))
@@ -520,7 +528,7 @@ namespace Client.Services
                 {
                     await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: false, ct: ct);
                     reader = AppServices.WeChat4Sync.ActiveReader;
-                    grp = reader?.Groups.FirstOrDefault(g => string.Equals(g.Username, req.TargetId, StringComparison.OrdinalIgnoreCase));
+                    grp = reader?.GetGroupsSnapshot().FirstOrDefault(g => string.Equals(g.Username, req.TargetId, StringComparison.OrdinalIgnoreCase));
                     if (grp is null)
                     {
                         AppServices.WeChat4Sync.TryGetCachedGroupTarget(req.TargetId, out cachedGrp);
@@ -543,7 +551,7 @@ namespace Client.Services
                 {
                     await AppServices.WeChat4Sync.EnsureSnapshotReadyAsync(forceReload: true, ct: ct);
                     reader = AppServices.WeChat4Sync.ActiveReader;
-                    grp = reader?.Groups.FirstOrDefault(g => string.Equals(g.Username, req.TargetId, StringComparison.OrdinalIgnoreCase));
+                    grp = reader?.GetGroupsSnapshot().FirstOrDefault(g => string.Equals(g.Username, req.TargetId, StringComparison.OrdinalIgnoreCase));
                     AppServices.WeChat4Sync.TryGetCachedGroupTarget(req.TargetId, out cachedGrp);
                     resolvedGroupName =
                         !string.IsNullOrWhiteSpace(grp?.GroupName) ? grp.GroupName :
@@ -633,7 +641,7 @@ namespace Client.Services
                     if (string.IsNullOrWhiteSpace(targetId)) return (name, alias);
 
                     var friend = r?.FindContact(targetId) ??
-                                 r?.Friends.FirstOrDefault(f => string.Equals(f.Username, targetId, StringComparison.OrdinalIgnoreCase));
+                                 r?.GetFriendsSnapshot().FirstOrDefault(f => string.Equals(f.Username, targetId, StringComparison.OrdinalIgnoreCase));
                     if (friend is not null)
                     {
                         if (!IsRawUnsearchableId(friend.DisplayName)) name = friend.DisplayName.Trim();
@@ -643,7 +651,8 @@ namespace Client.Services
                     if (string.IsNullOrWhiteSpace(name) && r is not null)
                     {
                         // Also check group member profiles (handles newly-added friends from a shared group before IsFriend refreshes)
-                        foreach (var g in r.Groups)
+                        var groups = r.GetGroupsSnapshot();
+                        foreach (var g in groups)
                         {
                             var gm = g.Members.FirstOrDefault(m => string.Equals(m.Username, targetId, StringComparison.OrdinalIgnoreCase));
                             if (gm is not null)
@@ -743,6 +752,14 @@ namespace Client.Services
                 res.Session.UiEpoch = nextEpoch;
             }
 
+            string effectiveText = isGroup && !string.IsNullOrWhiteSpace(req.Text) && resolvedAtNames.Count > 0
+                ? OcrTextMatcher.PrependAtMentionText(req.Text, resolvedAtNames)
+                : (req.Text ?? string.Empty).Trim();
+            var verifiedRows = AppServices.WeChat4Sync.ConsumeLastVerifiedOutgoingRows(verifyKey);
+            IReadOnlyList<ImConfirmedRow> confirmedRows = res.VerifiedWal && verifiedRows.Count > 0
+                ? verifiedRows.Select(m => new ImConfirmedRow(m.Shard, m.LocalId, m.SortSeq, m.ServerId)).ToList()
+                : [];
+
             totalSw.Stop();
             return new ImOutboundResult
             {
@@ -754,6 +771,8 @@ namespace Client.Services
                 WasSkippedByDraft = res.WasSkippedByDraft,
                 ResolvedDisplayName = displayName,
                 ResolvedVerifyId = verifyKey,
+                EffectiveSentText = effectiveText,
+                ConfirmedRows = confirmedRows,
                 Message = res.Message,
                 ElapsedMs = totalSw.ElapsedMilliseconds,
                 UpdatedWeChatSession = res.Session
@@ -886,6 +905,10 @@ namespace Client.Services
             string? primaryFile = allFiles.Count > 0 ? allFiles[0] : null;
             IReadOnlyList<string>? extraFiles = allFiles.Count > 1 ? allFiles.Skip(1).ToList() : null;
 
+            string resolvedAccountId = !string.IsNullOrWhiteSpace(req.AccountId)
+                ? req.AccountId.Trim()
+                : (reader?.AccountId ?? string.Empty);
+
             var (ok, walConfirmed, msg) = await _weComExecutor.SendMessageAsync(
                 searchKey: searchKey,
                 expectedDisplayName: displayName,
@@ -897,7 +920,16 @@ namespace Client.Services
                 targetCorpName: corpName,
                 extraFilePaths: extraFiles,
                 autoSend: req.AutoSend,
-                ct: ct);
+                ct: ct,
+                targetAccountId: string.IsNullOrWhiteSpace(resolvedAccountId) ? null : resolvedAccountId);
+
+            string effectiveText = isGroup && !string.IsNullOrWhiteSpace(req.Text) && resolvedAtNames.Count > 0
+                ? OcrTextMatcher.PrependAtMentionText(req.Text, resolvedAtNames)
+                : (req.Text ?? string.Empty).Trim();
+            var verifiedRow = AppServices.WeComSync.ConsumeLastVerifiedOutgoingRow(verifyConvId);
+            IReadOnlyList<ImConfirmedRow> confirmedRows = walConfirmed && verifiedRow is { MessageId: > 0 } vr
+                ? [new ImConfirmedRow(0, vr.MessageId, 0, vr.ServerId.ToString(System.Globalization.CultureInfo.InvariantCulture))]
+                : [];
 
             totalSw.Stop();
             return new ImOutboundResult
@@ -908,6 +940,8 @@ namespace Client.Services
                 UsedNativeVoiceBubble = false,
                 ResolvedDisplayName = displayName,
                 ResolvedVerifyId = verifyConvId,
+                EffectiveSentText = effectiveText,
+                ConfirmedRows = confirmedRows,
                 Message = msg,
                 ElapsedMs = totalSw.ElapsedMilliseconds
             };

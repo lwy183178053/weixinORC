@@ -38,24 +38,41 @@ namespace Client.Pages
 
         private async void ConnectorBridgePage_Loaded(object sender, RoutedEventArgs e)
         {
-            UnsubscribeEvents();
-            SubscribeEvents();
-
-            _isInitializingUi = true;
-            MinimizeToTrayCheck.IsChecked = AppServices.ZhimeiConnector.Config.Local.MinimizeToTrayOnClose;
-            _isInitializingUi = false;
-
-            RefreshOrgBanner();
-            RefreshAllCards();
-            await DetectBothLocalLoginsAsync(allowHeavyRefresh: false);
-
-            if (_loginPollTimer is null)
+            try
             {
-                _loginPollTimer = DispatcherQueue.CreateTimer();
-                _loginPollTimer.Interval = TimeSpan.FromSeconds(4);
-                _loginPollTimer.Tick += async (_, _) => await DetectBothLocalLoginsAsync(allowHeavyRefresh: false);
+                UnsubscribeEvents();
+                SubscribeEvents();
+
+                _isInitializingUi = true;
+                MinimizeToTrayCheck.IsChecked = AppServices.ZhimeiConnector.Config.Local.MinimizeToTrayOnClose;
+                _isInitializingUi = false;
+
+                RefreshOrgBanner();
+                RefreshAllCards();
+                await DetectBothLocalLoginsAsync(allowHeavyRefresh: false);
+
+                if (_loginPollTimer is null)
+                {
+                    _loginPollTimer = DispatcherQueue.CreateTimer();
+                    _loginPollTimer.Interval = TimeSpan.FromSeconds(4);
+                    _loginPollTimer.Tick += async (_, _) =>
+                    {
+                        try
+                        {
+                            await DetectBothLocalLoginsAsync(allowHeavyRefresh: false);
+                        }
+                        catch (Exception ex)
+                        {
+                            AppServices.Logs.Warn("IM", $"定时检测本地登录状态异常：{ex.Message}");
+                        }
+                    };
+                }
+                _loginPollTimer.Start();
             }
-            _loginPollTimer.Start();
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("IM", $"连接器页面加载异常：{ex.Message}");
+            }
         }
 
         private void ConnectorBridgePage_Unloaded(object sender, RoutedEventArgs e)
@@ -163,11 +180,18 @@ namespace Client.Pages
 
         private async void WcEnterpriseComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_isUpdatingWeComCombo) return;
-            if (WcEnterpriseComboBox.SelectedItem is ComboBoxItem item && item.Tag is string accId)
+            try
             {
-                _selectedWeComAccountId = accId;
-                await DetectBothLocalLoginsAsync(allowHeavyRefresh: false);
+                if (_isUpdatingWeComCombo) return;
+                if (WcEnterpriseComboBox.SelectedItem is ComboBoxItem item && item.Tag is string accId)
+                {
+                    _selectedWeComAccountId = accId;
+                    await DetectBothLocalLoginsAsync(allowHeavyRefresh: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("IM", $"切换企微企业下拉检测异常：{ex.Message}");
             }
         }
 
@@ -611,12 +635,26 @@ namespace Client.Pages
 
         private async void WxActivateButton_Click(object sender, RoutedEventArgs e)
         {
-            await HandleActivateSlotAsync("wechat", WxLicenseInputBox.Text);
+            try
+            {
+                await HandleActivateSlotAsync("wechat", WxLicenseInputBox.Text);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("IM", $"激活个微 License 异常：{ex.Message}");
+            }
         }
 
         private async void WcActivateButton_Click(object sender, RoutedEventArgs e)
         {
-            await HandleActivateSlotAsync("wechat_work", WcLicenseInputBox.Text);
+            try
+            {
+                await HandleActivateSlotAsync("wechat_work", WcLicenseInputBox.Text);
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("IM", $"激活企微 License 异常：{ex.Message}");
+            }
         }
 
         private async Task HandleActivateSlotAsync(string platform, string rawKey)
@@ -814,8 +852,31 @@ namespace Client.Pages
             RefreshAllCards();
         }
 
-        private async void WxSyncNowButton_Click(object sender, RoutedEventArgs e) => await TriggerChannelSyncAsync("wechat");
-        private async void WcSyncNowButton_Click(object sender, RoutedEventArgs e) => await TriggerChannelSyncAsync("wechat_work");
+        private async void WxSyncNowButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                await TriggerChannelSyncAsync("wechat");
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("IM", $"个微立即同步异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"同步失败：{ex.Message}", isError: true);
+            }
+        }
+
+        private async void WcSyncNowButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                await TriggerChannelSyncAsync("wechat_work");
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("IM", $"企微立即同步异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"同步失败：{ex.Message}", isError: true);
+            }
+        }
 
         private async Task TriggerChannelSyncAsync(string platform)
         {
@@ -823,8 +884,31 @@ namespace Client.Pages
             WorkbenchPage.Current?.ShowToast(ok ? $"✓ {msg}" : msg, isError: !ok);
         }
 
-        private async void WxChangeLicenseButton_Click(object sender, RoutedEventArgs e) => await ConfirmClearSlotAsync("wechat");
-        private async void WcChangeLicenseButton_Click(object sender, RoutedEventArgs e) => await ConfirmClearSlotAsync("wechat_work");
+        private async void WxChangeLicenseButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                await ConfirmClearSlotAsync("wechat");
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("IM", $"更换个微 License 异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"操作失败：{ex.Message}", isError: true);
+            }
+        }
+
+        private async void WcChangeLicenseButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                await ConfirmClearSlotAsync("wechat_work");
+            }
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("IM", $"更换企微 License 异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"操作失败：{ex.Message}", isError: true);
+            }
+        }
 
         private async Task ConfirmClearSlotAsync(string platform)
         {
@@ -864,12 +948,20 @@ namespace Client.Pages
 
         private async void RefreshDetectionButton_Click(object sender, RoutedEventArgs e)
         {
-            if (Client.Services.WeComDb.WeComPaths.GetPrimaryWXWorkPid() > 0)
+            try
             {
-                await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: true);
+                if (Client.Services.WeComDb.WeComPaths.GetPrimaryWXWorkPid() > 0)
+                {
+                    await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: true);
+                }
+                await DetectBothLocalLoginsAsync(allowHeavyRefresh: true);
+                WorkbenchPage.Current?.ShowToast("已刷新本机微信与企业微信登录状态。");
             }
-            await DetectBothLocalLoginsAsync(allowHeavyRefresh: true);
-            WorkbenchPage.Current?.ShowToast("已刷新本机微信与企业微信登录状态。");
+            catch (Exception ex)
+            {
+                AppServices.Logs.Warn("IM", $"刷新登录状态检测异常：{ex.Message}");
+                WorkbenchPage.Current?.ShowToast($"刷新检测失败：{ex.Message}", isError: true);
+            }
         }
 
         private void MinimizeToTrayCheck_Changed(object sender, RoutedEventArgs e)

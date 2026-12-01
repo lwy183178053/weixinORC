@@ -93,11 +93,18 @@ namespace Client.Pages
 
             DispatcherQueue.TryEnqueue(async () =>
             {
-                if (_isAuthenticated || _isVerifying || !_lastFailedByNetwork) return;
-                await Task.Delay(1200);
-                if (_isAuthenticated || _isVerifying || !_lastFailedByNetwork) return;
-                AppServices.Logs.Info("IM", "检测到网络恢复，自动重新发起机构认证...");
-                _ = RunVerifyAsync(isAutoRetry: true);
+                try
+                {
+                    if (_isAuthenticated || _isVerifying || !_lastFailedByNetwork) return;
+                    await Task.Delay(1200);
+                    if (_isAuthenticated || _isVerifying || !_lastFailedByNetwork) return;
+                    AppServices.Logs.Info("IM", "检测到网络恢复，自动重新发起机构认证...");
+                    _ = RunVerifyAsync(isAutoRetry: true);
+                }
+                catch (Exception ex)
+                {
+                    AppServices.Logs.Warn("IM", $"网络恢复自动重试异常：{ex.Message}");
+                }
             });
         }
 
@@ -110,6 +117,7 @@ namespace Client.Pages
 
             var cts = new CancellationTokenSource();
             _verifyCts = cts;
+            CancellationToken token = cts.Token;
 
             ShowVerifyingState(isAutoRetry);
 
@@ -120,9 +128,9 @@ namespace Client.Pages
                     cfg.ImHttpBaseUrl,
                     cfg.OrgLicense,
                     cfg.ConnectorVersion,
-                    cts.Token);
+                    token);
 
-                if (cts.IsCancellationRequested) return;
+                if (token.IsCancellationRequested) return;
 
                 if (result.Success)
                 {
@@ -133,8 +141,8 @@ namespace Client.Pages
                     AppServices.Logs.Success("IM", $"启动机构认证通过：{cfg.OrgName}（{ConnectorConfigService.MaskSecret(cfg.OrgLicense)}）。");
                     ShowSuccessState();
 
-                    await Task.Delay(320, cts.Token);
-                    if (!cts.IsCancellationRequested)
+                    await Task.Delay(320, token);
+                    if (!token.IsCancellationRequested)
                     {
                         MainWindow.Instance?.OnOrgAuthenticatedAndEnterWorkbench();
                     }

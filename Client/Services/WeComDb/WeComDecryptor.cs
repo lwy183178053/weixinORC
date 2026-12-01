@@ -154,16 +154,14 @@ namespace Client.Services.WeComDb
                         try
                         {
                             string snap = CopySnapshot(src, snapDir);
-                            string postBaseFp = ComputeBaseDbFingerprint(src);
-                            string postFp = ComputeFingerprint(src) + "|" + keyPrefix;
                             var (pageSize, walState) = DecryptSingleFileStreaming(snap, tmpDst, rawKey16, ct);
                             if (QuickCheck(tmpDst))
                             {
                                 File.Move(tmpDst, dst, overwrite: true);
                                 manifest[dbName] = new WeComManifestEntry
                                 {
-                                    Fingerprint = postFp,
-                                    BaseDbFingerprint = postBaseFp,
+                                    Fingerprint = fp,
+                                    BaseDbFingerprint = baseDbFp,
                                     KeyPrefix = keyPrefix,
                                     PageSize = pageSize,
                                     WalSalt1 = walState.Salt1,

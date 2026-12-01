@@ -34,6 +34,9 @@ func isImageGenReady(cfg model.AgentConfig) bool {
 // GenerateImage calls the configured OpenAI-compatible /images/generations endpoint,
 // saves the resulting image into the server media store, and returns its accessible HTTP URL.
 func (s *Service) GenerateImage(ctx context.Context, cfg model.AgentConfig, prompt string) (*model.UploadedFileRecord, string, error) {
+	if !cfg.ImageGenEnabled {
+		return nil, "", fmt.Errorf("AI 生图开关已关闭")
+	}
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return nil, "", fmt.Errorf("生图提示词不能为空")
@@ -41,6 +44,9 @@ func (s *Service) GenerateImage(ctx context.Context, cfg model.AgentConfig, prom
 	baseURL, apiKey := resolveImageCredentials(cfg)
 	if baseURL == "" || apiKey == "" || strings.TrimSpace(cfg.ImageGenModel) == "" {
 		return nil, "", fmt.Errorf("生图 API 配置不完整（请检查接口地址、API Key 与模型名称）")
+	}
+	if err := validateHTTPURL(baseURL); err != nil {
+		return nil, "", err
 	}
 
 	start := time.Now()
@@ -121,6 +127,9 @@ func (s *Service) GenerateImage(ctx context.Context, cfg model.AgentConfig, prom
 			ext = g
 		}
 	} else if imgURL != "" {
+		if err := validateHTTPURL(imgURL); err != nil {
+			return nil, "", fmt.Errorf("生成图片地址无效：%w", err)
+		}
 		dlReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, imgURL, nil)
 		if err != nil {
 			return nil, "", err

@@ -19,11 +19,17 @@ namespace Client.Services
         public string DatabasePath { get; }
         public string MediaRootDir { get; }
 
-        public LocalWorkbenchStore()
+        public LocalWorkbenchStore() : this(null)
         {
-            DataRootDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "weixinORC");
+        }
+
+        public LocalWorkbenchStore(string? dataRootDir)
+        {
+            DataRootDir = !string.IsNullOrWhiteSpace(dataRootDir)
+                ? dataRootDir
+                : Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "weixinORC");
             Directory.CreateDirectory(DataRootDir);
 
             DatabasePath = Path.Combine(DataRootDir, "workbench.db");
@@ -158,6 +164,15 @@ namespace Client.Services
                         created_at TEXT NOT NULL DEFAULT '',
                         updated_at TEXT NOT NULL DEFAULT ''
                     );
+
+                    CREATE TABLE IF NOT EXISTS wecom_voice_transcripts (
+                        account_id TEXT NOT NULL,
+                        conversation_id TEXT NOT NULL,
+                        message_id INTEGER NOT NULL,
+                        content TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY(account_id, conversation_id, message_id)
+                    );
                 ");
             }
         }
@@ -187,7 +202,20 @@ namespace Client.Services
             string fullPath = Path.Combine(dir, fileName);
             if (!File.Exists(fullPath))
             {
-                File.WriteAllBytes(fullPath, bytes);
+                string tmpPath = fullPath + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(tmpPath, bytes);
+                    File.Move(tmpPath, fullPath, overwrite: false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && File.Exists(fullPath))
+                {
+                    // Another concurrent writer persisted the identical content-addressed file first.
+                }
+                finally
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
             }
             return $"local://media/{category}/{fileName}";
         }
@@ -348,6 +376,38 @@ namespace Client.Services
                 cmd.Parameters.AddWithValue("@dir", direction);
                 cmd.Parameters.AddWithValue("@content", content);
                 cmd.Parameters.AddWithValue("@img", imageUrl);
+                cmd.Parameters.AddWithValue("@mid", messageId);
+                cmd.Parameters.AddWithValue("@cid", customerId);
+                if (cmd.ExecuteNonQuery() == 0) return null;
+
+                using var sel = _conn.CreateCommand();
+                sel.CommandText = "SELECT id, customer_id, direction, content, image_url, audio_url, video_url, sent_at FROM customer_messages WHERE id = @mid";
+                sel.Parameters.AddWithValue("@mid", messageId);
+                using var r = sel.ExecuteReader();
+                if (!r.Read()) return null;
+                return new MessageDto
+                {
+                    Id = r.GetInt64(0),
+                    CustomerId = r.GetInt64(1),
+                    Direction = SafeStr(r, 2),
+                    Content = SafeStr(r, 3),
+                    ImageUrl = SafeStr(r, 4),
+                    AudioUrl = SafeStr(r, 5),
+                    VideoUrl = SafeStr(r, 6),
+                    SentAt = SafeStr(r, 7)
+                };
+            }
+        }
+
+        public MessageDto? UpdateCustomerMessageContent(long customerId, long messageId, string content)
+        {
+            lock (_dbLock)
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = @"
+                    UPDATE customer_messages SET content = @content
+                    WHERE id = @mid AND customer_id = @cid";
+                cmd.Parameters.AddWithValue("@content", content ?? string.Empty);
                 cmd.Parameters.AddWithValue("@mid", messageId);
                 cmd.Parameters.AddWithValue("@cid", customerId);
                 if (cmd.ExecuteNonQuery() == 0) return null;
@@ -554,6 +614,96 @@ namespace Client.Services
                     VideoUrl = SafeStr(r, 7),
                     SentAt = SafeStr(r, 8)
                 };
+            }
+        }
+
+        public GroupMessageDto? UpdateGroupMessageContent(long groupId, long messageId, string content)
+        {
+            lock (_dbLock)
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = @"
+                    UPDATE group_messages SET content = @content
+                    WHERE id = @mid AND group_id = @gid";
+                cmd.Parameters.AddWithValue("@content", content ?? string.Empty);
+                cmd.Parameters.AddWithValue("@mid", messageId);
+                cmd.Parameters.AddWithValue("@gid", groupId);
+                if (cmd.ExecuteNonQuery() == 0) return null;
+
+                using var sel = _conn.CreateCommand();
+                sel.CommandText = "SELECT id, group_id, sender_name, direction, content, image_url, audio_url, video_url, sent_at FROM group_messages WHERE id = @mid";
+                sel.Parameters.AddWithValue("@mid", messageId);
+                using var r = sel.ExecuteReader();
+                if (!r.Read()) return null;
+                return new GroupMessageDto
+                {
+                    Id = r.GetInt64(0),
+                    GroupId = r.GetInt64(1),
+                    SenderName = SafeStr(r, 2),
+                    Direction = SafeStr(r, 3),
+                    Content = SafeStr(r, 4),
+                    ImageUrl = SafeStr(r, 5),
+                    AudioUrl = SafeStr(r, 6),
+                    VideoUrl = SafeStr(r, 7),
+                    SentAt = SafeStr(r, 8)
+                };
+            }
+        }
+
+        // =========================================================================
+        // WeCom Voice Transcripts Persistence
+        // =========================================================================
+
+        public void SaveWeComVoiceTranscript(string accountId, string conversationId, long messageId, string content)
+        {
+            if (string.IsNullOrWhiteSpace(accountId) || string.IsNullOrWhiteSpace(conversationId) || messageId <= 0)
+            {
+                return;
+            }
+            lock (_dbLock)
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = @"
+                    INSERT INTO wecom_voice_transcripts(account_id, conversation_id, message_id, content, updated_at)
+                    VALUES(@aid, @cid, @mid, @content, @now)
+                    ON CONFLICT(account_id, conversation_id, message_id) DO UPDATE SET
+                        content = excluded.content,
+                        updated_at = excluded.updated_at";
+                cmd.Parameters.AddWithValue("@aid", accountId.Trim());
+                cmd.Parameters.AddWithValue("@cid", conversationId.Trim());
+                cmd.Parameters.AddWithValue("@mid", messageId);
+                cmd.Parameters.AddWithValue("@content", content ?? string.Empty);
+                cmd.Parameters.AddWithValue("@now", NowIso());
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        public Dictionary<long, string> LoadWeComVoiceTranscripts(string accountId, string conversationId)
+        {
+            var map = new Dictionary<long, string>();
+            if (string.IsNullOrWhiteSpace(accountId) || string.IsNullOrWhiteSpace(conversationId))
+            {
+                return map;
+            }
+            lock (_dbLock)
+            {
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = @"
+                    SELECT message_id, content FROM wecom_voice_transcripts
+                    WHERE account_id = @aid AND conversation_id = @cid";
+                cmd.Parameters.AddWithValue("@aid", accountId.Trim());
+                cmd.Parameters.AddWithValue("@cid", conversationId.Trim());
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    long mid = r.GetInt64(0);
+                    string content = SafeStr(r, 1);
+                    if (mid > 0 && !string.IsNullOrWhiteSpace(content))
+                    {
+                        map[mid] = content;
+                    }
+                }
+                return map;
             }
         }
 

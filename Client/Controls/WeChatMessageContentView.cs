@@ -785,12 +785,21 @@ namespace Client.Controls
                 string targetAudioUrl = audioUrl;
                 playBtn.Click += async (_, _) =>
                 {
-                    stateText.Text = "加载中...";
-                    var (ok, err) = await VoicePlaybackService.Shared.TogglePlayAsync(targetAudioUrl);
-                    if (!ok && !string.IsNullOrEmpty(err))
+                    try
                     {
+                        stateText.Text = "加载中...";
+                        var (ok, err) = await VoicePlaybackService.Shared.TogglePlayAsync(targetAudioUrl);
+                        if (!ok && !string.IsNullOrEmpty(err))
+                        {
+                            stateText.Text = "播放失败";
+                            ToolTipService.SetToolTip(playBtn, err);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppServices.Logs.Warn("AUDIO", $"语音播放点击异常：{ex.Message}");
                         stateText.Text = "播放失败";
-                        ToolTipService.SetToolTip(playBtn, err);
+                        ToolTipService.SetToolTip(playBtn, ex.Message);
                     }
                 };
             }

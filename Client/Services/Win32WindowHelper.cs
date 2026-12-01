@@ -1984,25 +1984,6 @@ namespace Client.Services
             int y1,
             int rop);
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct LASTINPUTINFO
-        {
-            public uint cbSize;
-            public uint dwTime;
-        }
-
-        [DllImport("user32.dll")]
-        private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
-
-        internal static long GetUserIdleMilliseconds()
-        {
-            var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
-            if (!GetLastInputInfo(ref info)) return 0;
-            uint nowTick = unchecked((uint)Environment.TickCount);
-            uint diff = unchecked(nowTick - info.dwTime);
-            return diff;
-        }
-
         internal static RECT GetVirtualDesktopRect()
         {
             int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);

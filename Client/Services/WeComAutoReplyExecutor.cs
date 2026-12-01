@@ -44,7 +44,7 @@ namespace Client.Services
 
             return await ActivateStandaloneWeComHwndAsync(
                 found.Value.Hwnd, cleanTitle, found.Value.Title, found.Value.ClassName,
-                isGroup, verifyConversationId, openedByUs: found.Value.OpenedByUs, slowPad, ct);
+                isGroup, verifyConversationId, slowPad, ct);
         }
 
         private static async Task<(bool Found, nint Hwnd, Win32WindowHelper.RECT Rect, double Scale, string Title)> ActivateStandaloneWeComHwndAsync(
@@ -54,7 +54,6 @@ namespace Client.Services
             string className,
             bool isGroup,
             string? verifyConversationId,
-            bool openedByUs,
             int slowPad,
             CancellationToken ct)
         {
@@ -110,7 +109,6 @@ namespace Client.Services
                 (verifyConversationId ?? cleanTitle).Trim(),
                 effectiveTitle,
                 isGroup,
-                openedByUs,
                 AppServices.Settings.Current.RpaMaxPopoutWindows);
 
             AppServices.Logs.Success("WECOM-RPA",
@@ -899,7 +897,7 @@ namespace Client.Services
                             : popped.Title;
                         var act = await ActivateStandaloneWeComHwndAsync(
                             popped.Hwnd, targetTitle, resolvedTitle, popped.ClassName,
-                            isGroup, verifyConversationId, openedByUs: true, slowPad, ct);
+                            isGroup, verifyConversationId, slowPad, ct);
                         if (act.Found)
                         {
                             return (true, act.Hwnd, act.Rect, act.Scale, true);

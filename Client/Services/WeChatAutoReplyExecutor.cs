@@ -100,7 +100,7 @@ namespace Client.Services
 
             return await BuildStandaloneSessionFromHwndAsync(
                 found.Value.Hwnd, cleanTarget, found.Value.Title, found.Value.ClassName, isGroup,
-                verifySessionKey, openedByUs: found.Value.OpenedByUs, slowPad, ct);
+                verifySessionKey, slowPad, ct);
         }
 
         private static async Task<PreparedGroupSession?> BuildStandaloneSessionFromHwndAsync(
@@ -110,7 +110,6 @@ namespace Client.Services
             string className,
             bool isGroup,
             string? verifySessionKey,
-            bool openedByUs,
             int slowPad,
             CancellationToken ct)
         {
@@ -167,7 +166,6 @@ namespace Client.Services
                 (verifySessionKey ?? cleanTarget).Trim(),
                 effectiveTitle,
                 isGroup,
-                openedByUs,
                 AppServices.Settings.Current.RpaMaxPopoutWindows);
 
             AppServices.Logs.Success("AUTO",
@@ -435,7 +433,7 @@ namespace Client.Services
                         {
                             var poppedSession = await BuildStandaloneSessionFromHwndAsync(
                                 poppedHwnd, cleanGroup, directHeader, Win32WindowHelper.GetWindowClassName(poppedHwnd),
-                                isGroup: true, verifySessionKey, openedByUs: true, slowPad, ct);
+                                isGroup: true, verifySessionKey, slowPad, ct);
                             if (poppedSession is not null)
                             {
                                 sw.Stop();
@@ -581,7 +579,7 @@ namespace Client.Services
                         {
                             var poppedSession = await BuildStandaloneSessionFromHwndAsync(
                                 listPoppedHwnd, cleanGroup, listHeader, Win32WindowHelper.GetWindowClassName(listPoppedHwnd),
-                                isGroup: true, verifySessionKey, openedByUs: true, slowPad, ct);
+                                isGroup: true, verifySessionKey, slowPad, ct);
                             if (poppedSession is not null)
                             {
                                 sw.Stop();
@@ -1389,7 +1387,7 @@ namespace Client.Services
                         {
                             var poppedSession = await BuildStandaloneSessionFromHwndAsync(
                                 poppedHwnd, cleanTitle, directHeader, Win32WindowHelper.GetWindowClassName(poppedHwnd),
-                                isGroup: false, verifySessionKey, openedByUs: true, slowPad, ct);
+                                isGroup: false, verifySessionKey, slowPad, ct);
                             if (poppedSession is not null)
                             {
                                 var pRect = new Win32WindowHelper.RECT
@@ -1509,7 +1507,7 @@ namespace Client.Services
                     {
                         var poppedSession = await BuildStandaloneSessionFromHwndAsync(
                             listPoppedHwnd, cleanTitle, listHeader, Win32WindowHelper.GetWindowClassName(listPoppedHwnd),
-                            isGroup: false, verifySessionKey, openedByUs: true, slowPad, ct);
+                            isGroup: false, verifySessionKey, slowPad, ct);
                         if (poppedSession is not null)
                         {
                             var pRect = new Win32WindowHelper.RECT

@@ -201,49 +201,15 @@ namespace Client.Services
         private readonly WeChatAutoReplyExecutor _weChatExecutor = new();
         private readonly WeComAutoReplyExecutor _weComExecutor = new();
         private long _weChatUiMutationEpoch;
-        private long _lastRpaCompletedTickMs;
 
         public bool IsDesktopRpaBusy => _desktopRpaGate.IsBusy;
         public bool HasPendingHighPriority => _desktopRpaGate.HasPendingHighPriority;
         public long CurrentWeChatUiEpoch => Volatile.Read(ref _weChatUiMutationEpoch);
 
-        private bool IsWithinRecentOwnRpaBurst(long windowMs = 1200)
-        {
-            long last = Volatile.Read(ref _lastRpaCompletedTickMs);
-            return last > 0 && (Environment.TickCount64 - last) < windowMs;
-        }
-
-        /// <summary>
-        /// Human-Idle Guard: prevents automated background RPA replies from yanking window focus while the operator
-        /// is mid-keystroke or dragging the mouse. Skips automatically during back-to-back RPA bursts (our own SendInput
-        /// updates GetLastInputInfo) and yields up to <paramref name="maxYieldMs"/> waiting for a brief pause.
-        /// </summary>
-        private async Task WaitForHumanIdleWindowAsync(int guardMs, int maxYieldMs, string callerTag, CancellationToken ct)
-        {
-            if (guardMs <= 0 || IsWithinRecentOwnRpaBurst()) return;
-
-            long idleMs = Win32WindowHelper.GetUserIdleMilliseconds();
-            if (idleMs >= guardMs) return;
-
-            int targetPauseMs = Math.Min(guardMs, 700);
-            AppServices.Logs.Info(callerTag,
-                $"检测到人工正在操作键鼠（空闲 {idleMs} ms），智能礼让最多 {maxYieldMs} ms 等待操作间隙...");
-
-            var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < maxYieldMs && !ct.IsCancellationRequested)
-            {
-                await Task.Delay(150, ct);
-                if (Win32WindowHelper.GetUserIdleMilliseconds() >= targetPauseMs)
-                {
-                    break;
-                }
-            }
-        }
-
         /// <summary>
         /// Speculatively pre-warms a personal WeChat chat window while the backend Agent LLM is still thinking.
-        /// Strictly non-disruptive: skips immediately if RPA is busy, human is active (&lt;2.5s idle), desktop is locked,
-        /// or target is already ready via RecentActiveSession or an open standalone pop-out window.
+        /// Skips immediately if RPA is busy, desktop is locked, or target is already ready via RecentActiveSession
+        /// or an open standalone pop-out window.
         /// </summary>
         public async Task<bool> TryPreWarmWeChatTargetAsync(string targetId, bool isGroup, CancellationToken ct = default)
         {
@@ -251,12 +217,6 @@ namespace Client.Services
             if (string.IsNullOrWhiteSpace(cleanTargetId) || ct.IsCancellationRequested) return false;
             if (_desktopRpaGate.IsBusy || _desktopRpaGate.HasPendingHighPriority) return false;
             if (!WindowsSessionGuard.CheckInteractiveStatus().IsInteractive) return false;
-
-            // Never pop or switch windows while human operator is actively using the computer
-            if (!IsWithinRecentOwnRpaBurst() && Win32WindowHelper.GetUserIdleMilliseconds() < 2500)
-            {
-                return false;
-            }
 
             try
             {
@@ -334,7 +294,6 @@ namespace Client.Services
                 }
                 finally
                 {
-                    Volatile.Write(ref _lastRpaCompletedTickMs, Environment.TickCount64);
                     _desktopRpaGate.Release();
                 }
             }
@@ -408,15 +367,6 @@ namespace Client.Services
                 }
             }
 
-            // Human-Idle Guard: for automated downlink / auto-reply dispatches, politely yield up to 2.5s if the
-            // human operator is actively typing or dragging the mouse so we never yank focus mid-sentence!
-            bool isAutomatedCaller = request.CallerTag is "IM-DOWN" or "AUTO-REPLY";
-            int idleGuardMs = AppServices.Settings.Current.RpaHumanIdleGuardMs;
-            if (isAutomatedCaller && idleGuardMs > 0)
-            {
-                await WaitForHumanIdleWindowAsync(idleGuardMs, maxYieldMs: 2500, request.CallerTag, ct);
-            }
-
             await _desktopRpaGate.WaitAsync(request.Priority, ct);
             try
             {
@@ -450,7 +400,6 @@ namespace Client.Services
             }
             finally
             {
-                Volatile.Write(ref _lastRpaCompletedTickMs, Environment.TickCount64);
                 _desktopRpaGate.Release();
             }
         }

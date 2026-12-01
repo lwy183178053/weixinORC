@@ -2480,6 +2480,7 @@ namespace Client.Services.WeChat4Db
 
             PublishDirectoryTargetCache(newReader);
             PublishLiveSessionStates(newReader);
+            StandaloneChatWindowPool.SyncLiveWindows(ImPlatform.WeChat, enforceCap: true);
 
             AppServices.Settings.Current.WeChatSyncAccountDir = account.AccountPath;
             AppServices.Settings.Save();

@@ -840,6 +840,7 @@ namespace Client.Services.WeComDb
                     lock (_watchLock) _liveProcessAccountIds.Add(account.AccountId);
                 }
                 UpsertSnapshot(account, reader, isPrimary: true);
+                StandaloneChatWindowPool.SyncLiveWindows(ImPlatform.WeCom, enforceCap: true);
 
                 EmitIncrementalChangesForReader(account.AccountId, reader, emitEvents);
 

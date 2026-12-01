@@ -177,10 +177,9 @@ namespace Client.Services
                     _lastFriendTicketFingerprint = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
                         refreshIfChanged: false, ct: cts.Token) ?? string.Empty;
 
-                    // Persistent pending flag across ticks so idle guard / busy RPA / cooldown NEVER drops a detected request!
+                    // Persistent pending flag across ticks so busy RPA / cooldown NEVER drops a detected request!
                     bool pendingPass = runInitialPass;
                     string pendingReason = runInitialPass ? "手动开启自动同意首次检测" : string.Empty;
-                    bool idleDeferredLogged = false;
 
                     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
                     DateTimeOffset lastRunUtc = DateTimeOffset.MinValue;
@@ -326,22 +325,6 @@ namespace Client.Services
                             continue;
                         }
 
-                        // Respect idle guard in automatic background mode (3s idle), KEEPING pendingPass=true so it runs as soon as mouse stops!
-                        if (cfg.AutoAcceptOnlyWhenIdle)
-                        {
-                            long idleMs = Win32WindowHelper.GetUserIdleMilliseconds();
-                            if (idleMs < 3000)
-                            {
-                                if (!idleDeferredLogged)
-                                {
-                                    idleDeferredLogged = true;
-                                    AppServices.Logs.Info("FRIEND", $"{pendingReason}，等待键鼠短暂空闲（3 秒）后自动通过好友...");
-                                }
-                                continue;
-                            }
-                        }
-
-                        idleDeferredLogged = false;
                         if (!string.IsNullOrWhiteSpace(pendingReason))
                         {
                             AppServices.Logs.Info("FRIEND", $"{pendingReason}，开始执行自动通过好友。");

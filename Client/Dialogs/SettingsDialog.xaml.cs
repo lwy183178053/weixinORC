@@ -77,7 +77,6 @@ namespace Client.Dialogs
                 AutoAcceptCountPillText.Text = $"累计通过 {cfg.AutoAcceptTotalAcceptedCount} 人";
                 AutoAcceptRemarkPrefixBox.Text = cfg.AutoAcceptRemarkPrefix ?? string.Empty;
                 AutoAcceptKeywordFilterBox.Text = cfg.AutoAcceptKeywordFilter ?? string.Empty;
-                AutoAcceptOnlyWhenIdleCheck.IsChecked = cfg.AutoAcceptOnlyWhenIdle;
                 AutoAcceptChatOnlyPermissionCheck.IsChecked = cfg.AutoAcceptChatOnlyPermission;
                 AutoAcceptReturnToChatTabCheck.IsChecked = cfg.AutoAcceptReturnToChatTab;
                 AutoAcceptIncludeExpiredCheck.IsChecked = cfg.AutoAcceptIncludeExpired;
@@ -86,8 +85,6 @@ namespace Client.Dialogs
 
                 AutoPopoutChatsToggle.IsOn = cfg.RpaAutoPopoutActiveChats;
                 MaxPopoutWindowsBox.Value = cfg.RpaMaxPopoutWindows;
-                MaxPopoutWindowsBox.IsEnabled = cfg.RpaAutoPopoutActiveChats;
-                HumanIdleGuardToggle.IsOn = cfg.RpaHumanIdleGuardMs > 0;
                 RefreshPopoutPoolStatusPill();
 
                 ShowOcrOverlayToggle.IsOn = cfg.RpaShowOcrOverlay;
@@ -167,10 +164,26 @@ namespace Client.Dialogs
 
         private void RefreshPopoutPoolStatusPill()
         {
-            var (total, wx, wc) = StandaloneChatWindowPool.GetLiveAutoOpenedCounts();
+            var (total, wx, wc, bound, items) = StandaloneChatWindowPool.GetLiveManagedSnapshot();
             PopoutPoolCountPillText.Text = total > 0
-                ? $"自动托管 {total} 个（个微 {wx} · 企微 {wc}）"
-                : "自动托管 0 个";
+                ? $"在线托管 {total} 个（个微 {wx} · 企微 {wc}）"
+                : "在线托管 0 个";
+
+            if (total == 0)
+            {
+                PopoutPoolSummaryText.Text = "当前未检测到已打开的微信/企微独立聊天窗口。";
+                return;
+            }
+
+            string preview = string.Join("、", items.Take(8).Select(e =>
+            {
+                string plat = e.Platform == ImPlatform.WeCom ? "企微" : "个微";
+                string kind = e.IsGroup ? "群" : "私聊";
+                string bindTag = e.BoundToDb ? "" : "/待同步DB";
+                return $"[{plat}]{e.Title}({kind}{bindTag})";
+            }));
+            if (items.Count > 8) preview += $" 等 {items.Count} 个";
+            PopoutPoolSummaryText.Text = $"已关联本地聊天记录 {bound}/{total} 个：{preview}";
         }
 
         private void AutoAcceptFriendToggle_Toggled(object sender, RoutedEventArgs e)
@@ -188,7 +201,6 @@ namespace Client.Dialogs
             cfg.AutoAcceptTriggerMode = mode;
             cfg.AutoAcceptRemarkPrefix = (AutoAcceptRemarkPrefixBox.Text ?? string.Empty).Trim();
             cfg.AutoAcceptKeywordFilter = (AutoAcceptKeywordFilterBox.Text ?? string.Empty).Trim();
-            cfg.AutoAcceptOnlyWhenIdle = AutoAcceptOnlyWhenIdleCheck.IsChecked == true;
             cfg.AutoAcceptChatOnlyPermission = AutoAcceptChatOnlyPermissionCheck.IsChecked == true;
             cfg.AutoAcceptReturnToChatTab = AutoAcceptReturnToChatTabCheck.IsChecked == true;
             cfg.AutoAcceptIncludeExpired = AutoAcceptIncludeExpiredCheck.IsChecked == true;
@@ -221,12 +233,11 @@ namespace Client.Dialogs
             if (_isLoadingGeneralUi) return;
             var cfg = AppServices.Settings.Current;
             cfg.RpaAutoPopoutActiveChats = AutoPopoutChatsToggle.IsOn;
-            MaxPopoutWindowsBox.IsEnabled = cfg.RpaAutoPopoutActiveChats;
             AppServices.Settings.Save();
             AppServices.Logs.Info("SYS",
                 cfg.RpaAutoPopoutActiveChats
-                    ? $"已开启独立聊天窗口自动常驻（最大 {cfg.RpaMaxPopoutWindows} 个）。"
-                    : "已关闭自动双击弹出独立窗（仍会自动 0.05ms 复用人工手动打开的独立窗）。");
+                    ? $"已开启独立聊天窗口自动弹窗常驻（最大 {cfg.RpaMaxPopoutWindows} 个）。"
+                    : "已关闭自动双击弹出新独立窗（已打开的所有独立窗仍会继续统一托管与 0.05ms 直发）。");
         }
 
         private void MaxPopoutWindowsBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
@@ -236,28 +247,28 @@ namespace Client.Dialogs
             if (AppServices.Settings.Current.RpaMaxPopoutWindows == val) return;
             AppServices.Settings.Current.RpaMaxPopoutWindows = val;
             AppServices.Settings.Save();
-            AppServices.Logs.Info("SYS", $"已更新最大常驻自动独立窗口数：{val} 个（超限将自动关闭最久未用的程序独立窗）。");
+            if (val > 0)
+            {
+                StandaloneChatWindowPool.EnforceCapNow(val);
+            }
+            RefreshPopoutPoolStatusPill();
+            AppServices.Logs.Info("SYS", $"已更新最大常驻独立窗口数：{val} 个（所有独立窗超限将自动关闭最久未用窗口）。");
         }
 
-        private void CloseAutoPopoutWindows_Click(object sender, RoutedEventArgs e)
+        private void SyncPopoutWindows_Click(object sender, RoutedEventArgs e)
         {
-            int closed = StandaloneChatWindowPool.CloseAllAutoOpenedWindows();
+            StandaloneChatWindowPool.SyncLiveWindows(filterPlatform: null, enforceCap: true);
+            RefreshPopoutPoolStatusPill();
+        }
+
+        private void CloseAllPopoutWindows_Click(object sender, RoutedEventArgs e)
+        {
+            int closed = StandaloneChatWindowPool.CloseAllManagedWindows();
             RefreshPopoutPoolStatusPill();
             if (closed == 0)
             {
-                AppServices.Logs.Info("SYS", "当前没有需要清理的程序自动独立聊天窗口。");
+                AppServices.Logs.Info("SYS", "当前没有已打开的微信/企微独立聊天窗口。");
             }
-        }
-
-        private void HumanIdleGuardToggle_Toggled(object sender, RoutedEventArgs e)
-        {
-            if (_isLoadingGeneralUi) return;
-            AppServices.Settings.Current.RpaHumanIdleGuardMs = HumanIdleGuardToggle.IsOn ? 900 : 0;
-            AppServices.Settings.Save();
-            AppServices.Logs.Info("SYS",
-                HumanIdleGuardToggle.IsOn
-                    ? "已开启防人机抢焦点智能礼让（检测到人工操作键鼠时自动礼让最多 2.5s）。"
-                    : "已关闭防人机抢焦点礼让。");
         }
 
         private void VisualOverlayToggle_Toggled(object sender, RoutedEventArgs e)

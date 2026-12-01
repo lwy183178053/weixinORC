@@ -30,7 +30,6 @@ namespace Client.Services
         public string AutoAcceptAutoTag { get; set; } = string.Empty;
         public string AutoAcceptKeywordFilter { get; set; } = string.Empty;
         public bool AutoAcceptChatOnlyPermission { get; set; } = false;
-        public bool AutoAcceptOnlyWhenIdle { get; set; } = true;
         public bool AutoAcceptReturnToChatTab { get; set; } = true;
         public bool AutoAcceptShowClickOverlay { get; set; } = true;
         public bool AutoAcceptIncludeExpired { get; set; } = false;
@@ -45,7 +44,6 @@ namespace Client.Services
         public bool RpaRestoreClipboardAfterSend { get; set; } = true;
         public bool RpaAutoPopoutActiveChats { get; set; } = true;
         public int RpaMaxPopoutWindows { get; set; } = 15;
-        public int RpaHumanIdleGuardMs { get; set; } = 900;
     }
 
     public sealed class AppSettingsService
@@ -128,7 +126,6 @@ namespace Client.Services
             Current.AutoAcceptKeywordFilter ??= string.Empty;
             if (Current.AutoAcceptTotalAcceptedCount < 0) Current.AutoAcceptTotalAcceptedCount = 0;
             Current.RpaMaxPopoutWindows = Math.Clamp(Current.RpaMaxPopoutWindows, 0, 30);
-            Current.RpaHumanIdleGuardMs = Math.Clamp(Current.RpaHumanIdleGuardMs, 0, 3000);
 
             // One-time upgrade so auto-sync (chat/images/avatars) & friend auto-accept OCR default ON out of the box
             if (!Current.AutoAcceptDefaultMigrated)

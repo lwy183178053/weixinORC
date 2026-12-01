@@ -273,52 +273,6 @@ namespace Client.Services
             }
         }
 
-        public CustomerDto? UpdateCustomer(long id, CreateCustomerRequest req)
-        {
-            lock (_dbLock)
-            {
-                using var cmd = _conn.CreateCommand();
-                cmd.CommandText = @"
-                    UPDATE customers SET
-                        wechat_remark = @remark,
-                        wechat_name = @name,
-                        wechat_account = @acct,
-                        gender = @gender,
-                        description = @desc,
-                        tags = @tags,
-                        follow_status = @follow,
-                        local_key = CASE WHEN @lkey != '' THEN @lkey ELSE local_key END,
-                        native_id = CASE WHEN @nid != '' THEN @nid ELSE native_id END,
-                        note = @note,
-                        region = @region,
-                        phone = @phone,
-                        signature = @sig,
-                        source = @src,
-                        added_date = @added,
-                        updated_at = @now
-                    WHERE id = @id";
-                cmd.Parameters.AddWithValue("@remark", req.WechatRemark ?? string.Empty);
-                cmd.Parameters.AddWithValue("@name", req.WechatName ?? string.Empty);
-                cmd.Parameters.AddWithValue("@acct", req.WechatAccount ?? string.Empty);
-                cmd.Parameters.AddWithValue("@gender", req.Gender ?? string.Empty);
-                cmd.Parameters.AddWithValue("@desc", req.Description ?? string.Empty);
-                cmd.Parameters.AddWithValue("@tags", req.Tags ?? string.Empty);
-                cmd.Parameters.AddWithValue("@follow", req.FollowStatus ?? string.Empty);
-                cmd.Parameters.AddWithValue("@lkey", req.LocalKey ?? string.Empty);
-                cmd.Parameters.AddWithValue("@nid", req.NativeId ?? string.Empty);
-                cmd.Parameters.AddWithValue("@note", req.Note ?? string.Empty);
-                cmd.Parameters.AddWithValue("@region", req.Region ?? string.Empty);
-                cmd.Parameters.AddWithValue("@phone", req.Phone ?? string.Empty);
-                cmd.Parameters.AddWithValue("@sig", req.Signature ?? string.Empty);
-                cmd.Parameters.AddWithValue("@src", req.Source ?? string.Empty);
-                cmd.Parameters.AddWithValue("@added", req.AddedDate ?? string.Empty);
-                cmd.Parameters.AddWithValue("@now", NowIso());
-                cmd.Parameters.AddWithValue("@id", id);
-                if (cmd.ExecuteNonQuery() == 0) return null;
-                return GetCustomer(id);
-            }
-        }
-
         public bool DeleteCustomer(long id)
         {
             lock (_dbLock)
@@ -380,36 +334,6 @@ namespace Client.Services
                     nextCursor = items[^1].Id;
                 }
                 return new MessageListResponse { Items = items, NextCursor = nextCursor };
-            }
-        }
-
-        public MessageDto CreateCustomerMessage(long customerId, string direction, string content, string imageUrl, string? sentAtIso)
-        {
-            lock (_dbLock)
-            {
-                string ts = string.IsNullOrWhiteSpace(sentAtIso) ? NowIso() : sentAtIso.Trim();
-                using var cmd = _conn.CreateCommand();
-                cmd.CommandText = @"
-                    INSERT INTO customer_messages(customer_id, external_id, direction, content, image_url, audio_url, video_url, sent_at)
-                    VALUES(@cid, '', @dir, @content, @img, '', '', @ts);
-                    SELECT last_insert_rowid();";
-                cmd.Parameters.AddWithValue("@cid", customerId);
-                cmd.Parameters.AddWithValue("@dir", direction);
-                cmd.Parameters.AddWithValue("@content", content);
-                cmd.Parameters.AddWithValue("@img", imageUrl);
-                cmd.Parameters.AddWithValue("@ts", ts);
-                long newId = Convert.ToInt64(cmd.ExecuteScalar() ?? 0L);
-
-                TouchCustomerLastMessage(customerId, content, ts);
-                return new MessageDto
-                {
-                    Id = newId,
-                    CustomerId = customerId,
-                    Direction = direction,
-                    Content = content,
-                    ImageUrl = imageUrl,
-                    SentAt = ts
-                };
             }
         }
 
@@ -485,67 +409,6 @@ namespace Client.Services
                 cmd.Parameters.AddWithValue("@id", id);
                 using var r = cmd.ExecuteReader();
                 return r.Read() ? ReadGroup(r) : null;
-            }
-        }
-
-        public GroupDto? UpdateGroup(long id, CreateGroupRequest req)
-        {
-            lock (_dbLock)
-            {
-                using var cmd = _conn.CreateCommand();
-                cmd.CommandText = @"
-                    UPDATE groups SET
-                        group_name = CASE WHEN @name != '' THEN @name ELSE group_name END,
-                        group_key = CASE WHEN @gkey != '' THEN @gkey ELSE group_key END,
-                        my_nickname = @mynick,
-                        member_count = CASE WHEN @mcnt > 0 THEN @mcnt ELSE member_count END,
-                        members_text = CASE WHEN @mtext != '' THEN @mtext ELSE members_text END,
-                        announcement = COALESCE(@ann, announcement),
-                        note = @note,
-                        welcome_enabled = COALESCE(@wen, welcome_enabled),
-                        welcome_template = COALESCE(@wtpl, welcome_template),
-                        updated_at = @now
-                    WHERE id = @id";
-                cmd.Parameters.AddWithValue("@name", req.GroupName ?? string.Empty);
-                cmd.Parameters.AddWithValue("@gkey", req.GroupKey ?? string.Empty);
-                cmd.Parameters.AddWithValue("@mynick", req.MyNickname ?? string.Empty);
-                cmd.Parameters.AddWithValue("@mcnt", req.MemberCount);
-                cmd.Parameters.AddWithValue("@mtext", req.MembersText ?? string.Empty);
-                cmd.Parameters.AddWithValue("@ann", req.Announcement is null ? DBNull.Value : req.Announcement);
-                cmd.Parameters.AddWithValue("@note", req.Note ?? string.Empty);
-                cmd.Parameters.AddWithValue("@wen", req.WelcomeEnabled is null ? DBNull.Value : (req.WelcomeEnabled.Value ? 1 : 0));
-                cmd.Parameters.AddWithValue("@wtpl", req.WelcomeTemplate is null ? DBNull.Value : req.WelcomeTemplate);
-                cmd.Parameters.AddWithValue("@now", NowIso());
-                cmd.Parameters.AddWithValue("@id", id);
-                if (cmd.ExecuteNonQuery() == 0) return null;
-                return GetGroup(id);
-            }
-        }
-
-        public GroupDto? SetGroupAutoReply(long id, bool enabled)
-        {
-            lock (_dbLock)
-            {
-                using var cmd = _conn.CreateCommand();
-                cmd.CommandText = "UPDATE groups SET auto_reply_enabled = @en, updated_at = @now WHERE id = @id";
-                cmd.Parameters.AddWithValue("@en", enabled ? 1 : 0);
-                cmd.Parameters.AddWithValue("@now", NowIso());
-                cmd.Parameters.AddWithValue("@id", id);
-                return cmd.ExecuteNonQuery() > 0 ? GetGroup(id) : null;
-            }
-        }
-
-        public GroupDto? SetGroupWelcome(long id, bool enabled, string template)
-        {
-            lock (_dbLock)
-            {
-                using var cmd = _conn.CreateCommand();
-                cmd.CommandText = "UPDATE groups SET welcome_enabled = @en, welcome_template = @tpl, updated_at = @now WHERE id = @id";
-                cmd.Parameters.AddWithValue("@en", enabled ? 1 : 0);
-                cmd.Parameters.AddWithValue("@tpl", template ?? string.Empty);
-                cmd.Parameters.AddWithValue("@now", NowIso());
-                cmd.Parameters.AddWithValue("@id", id);
-                return cmd.ExecuteNonQuery() > 0 ? GetGroup(id) : null;
             }
         }
 
@@ -655,38 +518,6 @@ namespace Client.Services
                     nextCursor = items[^1].Id;
                 }
                 return new GroupMessageListResponse { Items = items, NextCursor = nextCursor };
-            }
-        }
-
-        public GroupMessageDto CreateGroupMessage(long groupId, string senderName, string direction, string content, string imageUrl, string? sentAtIso)
-        {
-            lock (_dbLock)
-            {
-                string ts = string.IsNullOrWhiteSpace(sentAtIso) ? NowIso() : sentAtIso.Trim();
-                using var cmd = _conn.CreateCommand();
-                cmd.CommandText = @"
-                    INSERT INTO group_messages(group_id, external_id, sender_name, direction, content, image_url, audio_url, video_url, sent_at)
-                    VALUES(@gid, '', @sender, @dir, @content, @img, '', '', @ts);
-                    SELECT last_insert_rowid();";
-                cmd.Parameters.AddWithValue("@gid", groupId);
-                cmd.Parameters.AddWithValue("@sender", senderName);
-                cmd.Parameters.AddWithValue("@dir", direction);
-                cmd.Parameters.AddWithValue("@content", content);
-                cmd.Parameters.AddWithValue("@img", imageUrl);
-                cmd.Parameters.AddWithValue("@ts", ts);
-                long newId = Convert.ToInt64(cmd.ExecuteScalar() ?? 0L);
-
-                TouchGroupLastMessage(groupId, content, ts);
-                return new GroupMessageDto
-                {
-                    Id = newId,
-                    GroupId = groupId,
-                    SenderName = senderName,
-                    Direction = direction,
-                    Content = content,
-                    ImageUrl = imageUrl,
-                    SentAt = ts
-                };
             }
         }
 

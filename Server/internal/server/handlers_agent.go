@@ -351,13 +351,3 @@ func (app *App) handleAdminAgentTestChat(w http.ResponseWriter, r *http.Request)
 		"message": detail,
 	})
 }
-
-// POST /admin/api/agent/clear-logs
-func (app *App) handleAdminAgentClearLogs(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false})
-		return
-	}
-	app.store.ClearAgentLogs()
-	writeJSON(w, http.StatusOK, map[string]any{"success": true})
-}

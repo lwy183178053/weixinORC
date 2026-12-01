@@ -106,7 +106,7 @@ namespace Client.Services
             StandaloneChatWindowPool.TrackAndEnforceLru(
                 ImPlatform.WeCom,
                 standaloneHwnd,
-                (verifyConversationId ?? cleanTitle).Trim(),
+                (verifyConversationId ?? string.Empty).Trim(),
                 effectiveTitle,
                 isGroup,
                 AppServices.Settings.Current.RpaMaxPopoutWindows);
@@ -520,6 +520,12 @@ namespace Client.Services
                 // then let the local DB/WAL FileSystemWatcher (Step 5) act as the single source of truth & recovery trigger.
                 if (!string.IsNullOrWhiteSpace(cleanText))
                 {
+                    if (hasFiles)
+                    {
+                        // Re-focus input box after media send so clicking Send for files never steals editor focus
+                        Win32WindowHelper.LeftClickAt(inputX, inputY, hwnd, "发完媒体后重聚企微输入框", skipReactivate: true);
+                        await Task.Delay(120 + slowPad, ct);
+                    }
                     // Ctrl+A guarantees a clean slate (atomically replaces any stray draft and can never double-paste)
                     Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
                     await Task.Delay(25, ct);

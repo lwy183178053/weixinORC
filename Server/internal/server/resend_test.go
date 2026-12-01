@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ func TestHandleAdminResendDownlinkValidation(t *testing.T) {
 		t.Fatalf("store.New failed: %v", err)
 	}
 	app := New(":18080", st)
+	defer app.Close()
 	h := app.Handler()
 
 	// 1. Unknown message_id -> 404
@@ -63,6 +66,7 @@ func TestPendingDownlinkOutboxQueueAndExpiry(t *testing.T) {
 		t.Fatalf("store.New failed: %v", err)
 	}
 	app := New(":18080", st)
+	defer app.Close()
 
 	// 1. Offline + QueueIfUnavailable=true -> queued cleanly with status="queued" instead of erroring
 	msgID, err := app.DispatchDownlink(agent.DownlinkRequest{
@@ -136,6 +140,7 @@ func TestAutoRetryReceiptStateMachineAndStaleIgnore(t *testing.T) {
 		t.Fatalf("store.New failed: %v", err)
 	}
 	app := New(":18080", st)
+	defer app.Close()
 	sess := &model.LiveSession{
 		ConnectorID:     "conn_retry_1",
 		PersonalLicense: store.DefaultWeChatLicense,
@@ -211,6 +216,7 @@ func TestHandleAdminProfileContactAndGroup(t *testing.T) {
 		t.Fatalf("store.New failed: %v", err)
 	}
 	app := New(":18080", st)
+	defer app.Close()
 	h := app.Handler()
 
 	st.RegisterSession(&model.LiveSession{
@@ -270,5 +276,74 @@ func TestHandleAdminProfileContactAndGroup(t *testing.T) {
 	_ = json.Unmarshal(rrP.Body.Bytes(), &pResp)
 	if rrP.Code != http.StatusOK || pResp["display_name"] != "return" || pResp["found"] != true {
 		t.Fatalf("unexpected non-friend member profile response: %d %s", rrP.Code, rrP.Body.String())
+	}
+}
+
+func TestProtocolFixesAndSecurityHardening(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	app := New(":18080", st)
+	defer app.Close()
+	h := app.Handler()
+
+	// 1. Standard SDK auth: InspectLicense with empty org_license resolves org from connector_key
+	errCode, errMsg, orgRec, licRec := st.InspectLicense("", store.DefaultWeChatLicense)
+	if errCode != 0 || orgRec == nil || licRec == nil || orgRec.OrgLicense != store.DefaultOrgLicense {
+		t.Fatalf("expected InspectLicense without org_license to succeed, got code=%d msg=%q org=%v", errCode, errMsg, orgRec)
+	}
+
+	// 2. buildDownlinkEnvelope marshals empty at_list as [] (never null)
+	env := buildDownlinkEnvelope(&model.LiveSession{ThirdAccountID: 1001, Platform: "wechat"}, "msg_1", "wxid_c1", "group", "text", "hello", nil, nil)
+	rawEnv, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope failed: %v", err)
+	}
+	if !strings.Contains(string(rawEnv), `"at_list":[]`) {
+		t.Fatalf("expected at_list to marshal as [], got: %s", string(rawEnv))
+	}
+
+	// 3. handleFileServe blocks directories & forces attachment + nosniff on .html/.svg
+	if err := os.MkdirAll(filepath.Join(st.UploadsDir(), "subdir"), 0o755); err != nil {
+		t.Fatalf("mkdir subdir failed: %v", err)
+	}
+	rrDir := httptest.NewRecorder()
+	h.ServeHTTP(rrDir, httptest.NewRequest(http.MethodGet, "/files/subdir", nil))
+	if rrDir.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for directory serve, got %d", rrDir.Code)
+	}
+	if err := os.WriteFile(filepath.Join(st.UploadsDir(), "xss.html"), []byte("<script>alert(1)</script>"), 0o644); err != nil {
+		t.Fatalf("write xss.html failed: %v", err)
+	}
+	rrHtml := httptest.NewRecorder()
+	h.ServeHTTP(rrHtml, httptest.NewRequest(http.MethodGet, "/files/xss.html", nil))
+	if rrHtml.Code != http.StatusOK || rrHtml.Header().Get("X-Content-Type-Options") != "nosniff" || rrHtml.Header().Get("Content-Disposition") != "attachment" {
+		t.Fatalf("expected nosniff+attachment on html, got code=%d ct=%q nosniff=%q cd=%q",
+			rrHtml.Code, rrHtml.Header().Get("Content-Type"), rrHtml.Header().Get("X-Content-Type-Options"), rrHtml.Header().Get("Content-Disposition"))
+	}
+
+	// 4. ResendDownlinkInPlace rejects already-sent or actively-pending downlinks
+	sentRec := model.MessageRecord{
+		ID: "dl_sent_1", Direction: "downlink", Platform: "wechat", PersonalLicense: store.DefaultWeChatLicense,
+		ExternalID: "wxid_c1", TargetType: "person", ContentType: "text", Content: "done", Status: "sent",
+	}
+	st.RecordMessage(sentRec, "OK", "DOWNLINK", "")
+	if _, err := app.ResendDownlinkInPlace(sentRec); err == nil || !strings.Contains(err.Error(), "已发送成功") {
+		t.Fatalf("expected ResendDownlinkInPlace to reject already-sent message, got: %v", err)
+	}
+
+	// 5. MergeGroupMemberNames updates member nicknames cleanly (§3.6 group_member_names_result)
+	st.UpsertGroup("wechat", 1001, "room_1@chatroom", "研发群", "", 1, 0, "", []map[string]any{
+		{"external_id": "wxid_u1", "display_name": "wxid_u1"},
+	})
+	updated := st.MergeGroupMemberNames("wechat", 1001, "room_1@chatroom", []map[string]any{
+		{"external_id": "wxid_u1", "display_name": "张三（研发）"},
+	})
+	if updated != 1 {
+		t.Fatalf("expected MergeGroupMemberNames to update 1 member, got %d", updated)
+	}
+	if got := st.GetGroupMemberName("wechat", 1001, "room_1@chatroom", "wxid_u1"); got != "张三（研发）" {
+		t.Fatalf("expected MergeGroupMemberNames to update display_name, got %q", got)
 	}
 }

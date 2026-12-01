@@ -21,7 +21,8 @@ namespace Client.Services
             bool hasSendBtn,
             string audioFilePath,
             int slowPad,
-            CancellationToken ct)
+            CancellationToken ct,
+            OcrRpaHelper.ClipboardBackupScope? clipScope = null)
         {
             var audioCfg = AppServices.Settings.Current;
             var virtualDev = audioCfg.PreferNativeWeChatVoiceBubble
@@ -120,6 +121,7 @@ namespace Client.Services
             // Fallback: send synthesized audio as file attachment via CF_HDROP
             Win32WindowHelper.LeftClickAt(inputX, inputY, hwnd, "点击微信输入框(音频文件)", skipReactivate: true);
             await Task.Delay(120 + slowPad, ct);
+            clipScope?.MarkTouched();
             if (!Win32WindowHelper.SetClipboardFileDropList(audioFilePath))
             {
                 return (false, false, $"音频文件写入剪贴板失败：{audioFilePath}");

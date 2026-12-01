@@ -9,7 +9,7 @@ using Windows.Graphics.Imaging;
 
 namespace Client.Services
 {
-    public sealed class RapidOcrEngine : IOcrEngine, IDisposable
+    public sealed class RapidOcrEngine : IDisposable
     {
         private static readonly int OptimalIntraOpThreads = Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
         private static readonly int OptimalRecParallelism = Math.Clamp(Environment.ProcessorCount / 6, 2, 3);

@@ -26,6 +26,7 @@ func main() {
 	}
 
 	app := server.New(*addr, st)
+	defer app.Close()
 
 	fmt.Println("============================================================")
 	fmt.Println("  智美 IM & Agent 模拟服务端（Go / internal 架构）已启动")

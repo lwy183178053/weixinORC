@@ -243,58 +243,6 @@ namespace Client.Models
         public long NextCursor { get; set; }
     }
 
-    public sealed class CreateCustomerRequest
-    {
-        [JsonPropertyName("wechat_remark")]
-        public string WechatRemark { get; set; } = string.Empty;
-
-        [JsonPropertyName("wechat_name")]
-        public string WechatName { get; set; } = string.Empty;
-
-        [JsonPropertyName("wechat_account")]
-        public string WechatAccount { get; set; } = string.Empty;
-
-        [JsonPropertyName("gender")]
-        public string Gender { get; set; } = string.Empty;
-
-        [JsonPropertyName("description")]
-        public string Description { get; set; } = string.Empty;
-
-        [JsonPropertyName("tags")]
-        public string Tags { get; set; } = string.Empty;
-
-        [JsonPropertyName("follow_status")]
-        public string FollowStatus { get; set; } = string.Empty;
-
-        [JsonPropertyName("local_key")]
-        public string LocalKey { get; set; } = string.Empty;
-
-        [JsonPropertyName("native_id")]
-        public string NativeId { get; set; } = string.Empty;
-
-        [JsonPropertyName("note")]
-        public string Note { get; set; } = string.Empty;
-
-        [JsonPropertyName("region")]
-        public string Region { get; set; } = string.Empty;
-
-        [JsonPropertyName("phone")]
-        public string Phone { get; set; } = string.Empty;
-
-        [JsonPropertyName("signature")]
-        public string Signature { get; set; } = string.Empty;
-
-        [JsonPropertyName("source")]
-        public string Source { get; set; } = string.Empty;
-
-        [JsonPropertyName("added_date")]
-        public string AddedDate { get; set; } = string.Empty;
-
-        [JsonPropertyName("allow_duplicate")]
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-        public bool AllowDuplicate { get; set; }
-    }
-
     public sealed class MessageDto
     {
         [JsonPropertyName("id")]
@@ -603,39 +551,6 @@ namespace Client.Models
         public long NextCursor { get; set; }
     }
 
-    public sealed class CreateGroupRequest
-    {
-        [JsonPropertyName("group_name")]
-        public string GroupName { get; set; } = string.Empty;
-
-        [JsonPropertyName("group_key")]
-        public string GroupKey { get; set; } = string.Empty;
-
-        [JsonPropertyName("my_nickname")]
-        public string MyNickname { get; set; } = string.Empty;
-
-        [JsonPropertyName("member_count")]
-        public int MemberCount { get; set; }
-
-        [JsonPropertyName("members_text")]
-        public string MembersText { get; set; } = string.Empty;
-
-        [JsonPropertyName("announcement")]
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public string? Announcement { get; set; }
-
-        [JsonPropertyName("note")]
-        public string Note { get; set; } = string.Empty;
-
-        [JsonPropertyName("welcome_enabled")]
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public bool? WelcomeEnabled { get; set; }
-
-        [JsonPropertyName("welcome_template")]
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public string? WelcomeTemplate { get; set; }
-    }
-
     public sealed class GroupMemberDto : INotifyPropertyChanged
     {
         private ImageSource? _avatarImage;
@@ -795,32 +710,6 @@ namespace Client.Models
 
         [JsonPropertyName("next_cursor")]
         public long NextCursor { get; set; }
-    }
-
-    // ---- Direct Local AI DTOs (Group Auto-Reply & Voice Transcription) ----
-
-    public sealed class AiTranscribeResponse
-    {
-        [JsonPropertyName("text")]
-        public string Text { get; set; } = string.Empty;
-
-        [JsonPropertyName("engine")]
-        public string Engine { get; set; } = string.Empty;
-
-        [JsonPropertyName("latency_ms")]
-        public long LatencyMs { get; set; }
-    }
-
-    public sealed class AiChatResponse
-    {
-        [JsonPropertyName("reply")]
-        public string Reply { get; set; } = string.Empty;
-
-        [JsonPropertyName("model")]
-        public string Model { get; set; } = string.Empty;
-
-        [JsonPropertyName("latency_ms")]
-        public long LatencyMs { get; set; }
     }
 
     // ---- WeChat 4.x Direct DB Batch Sync DTOs ----

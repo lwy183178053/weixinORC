@@ -71,7 +71,7 @@ namespace Client.Services.ZhimeiConnector
             string version,
             string connectorInstanceId,
             string? orgLicence = null,
-            string orgLicenceFieldName = "org_licence",
+            string orgLicenceFieldName = "org_license",
             string? avatarUrl = null,
             string avatarFieldName = "avatar_url")
         {
@@ -94,7 +94,7 @@ namespace Client.Services.ZhimeiConnector
             }
             if (!string.IsNullOrWhiteSpace(orgLicence))
             {
-                string key = string.IsNullOrWhiteSpace(orgLicenceFieldName) ? "org_licence" : orgLicenceFieldName.Trim();
+                string key = string.IsNullOrWhiteSpace(orgLicenceFieldName) ? "org_license" : orgLicenceFieldName.Trim();
                 qp.Add($"{Uri.EscapeDataString(key)}={Uri.EscapeDataString(orgLicence.Trim())}");
             }
             if (!string.IsNullOrWhiteSpace(avatarUrl))
@@ -500,11 +500,12 @@ namespace Client.Services.ZhimeiConnector
             }
 
             if (cmdName is not ("sync_account_profile" or "sync_contacts" or "sync_group_list"
-                or "get_group_info" or "sync_group_members" or "get_group_member_names"
+                or "get_group_info" or "sync_group_members" or "get_group_member_names" or "sync_group_member_names"
                 or "sync_avatar" or "sync_avatars" or "sync_all" or "prepare_chat"))
             {
                 return null;
             }
+            if (cmdName == "sync_group_member_names") cmdName = "get_group_member_names";
 
             string groupId = GetStr(data, "group_external_id",
                 GetStr(data, "chat_room_id",

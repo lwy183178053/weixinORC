@@ -74,7 +74,6 @@
   .btn-danger:hover:not(:disabled) { background: var(--red-soft); }
   .btn-sm { height: 27px; padding: 0 9px; font-size: 12px; }
   .btn-xs { height: 24px; padding: 0 7px; font-size: 11.5px; }
-  .btn.recording { background: var(--red); border-color: var(--red); color: #fff; animation: pulse 1.2s infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .72; } }
 
   .input, .select, .textarea { width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); outline: none; transition: border-color .12s, box-shadow .12s; }
@@ -226,7 +225,6 @@
   .tool-sep { width: 1px; height: 14px; background: var(--border); margin: 0 4px; }
   .tool-select { height: 24px; max-width: 170px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--ink-2); font-size: 11.5px; outline: none; cursor: pointer; }
   .tool-select:focus { border-color: var(--accent); }
-  .mic-meter { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 99px; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; font-size: 11.5px; font-variant-numeric: tabular-nums; }
   .mic-live-panel { display: none; align-items: center; gap: 10px; padding: 8px 12px; margin-bottom: 6px; border-radius: 10px; background: linear-gradient(90deg, #fff5f5 0%, #fef2f2 45%, #f8fafc 100%); border: 1px solid #fecaca; box-shadow: 0 2px 8px rgba(239,68,68,0.08); }
   .mic-live-panel.open { display: flex; }
   .mic-rec-dot { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; flex-shrink: 0; animation: micPulse 1.1s ease-in-out infinite; }
@@ -959,8 +957,6 @@
 <script>
 // ==================== State ====================
 let activeView = 'chat';
-let activeAgentTab = 'models';
-let activeLogTab = 'events';
 
 let summary = { sessions: [], messages: [], counts: {}, dir_version: -1, agent_brief: {}, server_http_base: '', server_ws_url: '' };
 let overview = { orgs: [], licenses: [], files: [], events: [], agent: null, agent_logs: [] };
@@ -978,6 +974,8 @@ let dirContactsCount = 0;
 let dirGroupsCount = 0;
 let lastDirVersion = -1;
 let dirSearchTimer = null;
+let dirReqSeq = 0;
+let pollInFlight = false;
 
 let groupMembersCache = {}; // key -> [{ external_id, display_name }]
 let selectedAtIds = new Set();
@@ -992,6 +990,8 @@ let infoInspectMember = null; // { external_id, fallback } when clicking a group
 let infoMemberProfile = null; // Loaded /admin/api/profile for inspected group member
 let infoMemberQuery = '';
 let infoLoadSeq = 0;
+let memberProfReqSeq = 0;
+let lastInfoProfileSig = '';
 let fastPollTimer = null;
 
 let selectedOrgLicense = '';
@@ -999,9 +999,9 @@ let licFilter = 'all';
 let agentFormHydrated = false;
 let localExamples = [];
 
-let isRecording = false, recStream = null, recCtx = null, recSource = null, recAnalyser = null, recProc = null, recMuteGain = null;
+let isRecording = false, isStartingRec = false, recStream = null, recCtx = null, recSource = null, recAnalyser = null, recProc = null, recMuteGain = null;
 let recMediaRecorder = null, recMediaBlobs = [], recChunks = [], recNativeRate = 48000;
-let recActiveMicLabel = '', recStartedAt = 0, recMeterRaf = 0, recMaxLiveLevel = 0;
+let recActiveMicLabel = '', recStartedAt = 0, recMeterRaf = 0;
 let preferredMicDeviceId = '';
 
 // ==================== Helpers ====================
@@ -1099,13 +1099,11 @@ function switchView(v) {
   if (v !== 'chat') refreshOverview();
 }
 function switchAgentTab(t) {
-  activeAgentTab = t;
   document.querySelectorAll('#ag-tab-seg button').forEach(b => b.classList.toggle('active', b.dataset.t === t));
   document.getElementById('ag-pane-models').style.display = t === 'models' ? 'block' : 'none';
   document.getElementById('ag-pane-rules').style.display = t === 'rules' ? 'block' : 'none';
 }
 function switchLogTab(t) {
-  activeLogTab = t;
   document.querySelectorAll('#log-tab-seg button').forEach(b => b.classList.toggle('active', b.dataset.t === t));
   for (const k of ['events', 'agent', 'files', 'api']) {
     document.getElementById('log-pane-' + k).style.display = k === t ? 'block' : 'none';
@@ -1114,6 +1112,8 @@ function switchLogTab(t) {
 
 // ==================== Polling & Data Sync ====================
 async function pollSummary() {
+  if (pollInFlight) return;
+  pollInFlight = true;
   try {
     const data = await api('/admin/api/summary');
     summary = data;
@@ -1125,12 +1125,15 @@ async function pollSummary() {
       lastDirVersion = data.dir_version;
       await fetchDirectory();
       if (selectedTarget && infoPaneOpen && !globalStreamMode) {
-        loadInfoProfile(false);
+        const searchFocused = document.activeElement && document.activeElement.id === 'info-member-search';
+        if (!searchFocused) loadInfoProfile(false);
       }
     }
     renderChatArea();
     syncFastPollState();
-  } catch {}
+  } catch {} finally {
+    pollInFlight = false;
+  }
 }
 
 function syncFastPollState() {
@@ -1258,16 +1261,18 @@ function loadMoreDirectory() {
 }
 
 async function fetchDirectory() {
-  if (!selectedSessionKey) return;
+  const sessKey = selectedSessionKey;
+  if (!sessKey) return;
+  const reqSeq = ++dirReqSeq;
   try {
     const qs = new URLSearchParams({
-      personal_license: selectedSessionKey,
+      personal_license: sessKey,
       kind: dirKind,
       q: dirQuery,
       limit: String(dirLimit)
     });
     const res = await api('/admin/api/directory?' + qs.toString());
-    if (!res.success) return;
+    if (!res.success || reqSeq !== dirReqSeq || sessKey !== selectedSessionKey) return;
     dirItems = res.items || [];
     dirTotal = res.total || 0;
     dirContactsCount = res.contacts_count || 0;
@@ -1476,8 +1481,10 @@ function toggleInfoPane() {
 }
 
 async function loadInfoProfile(forceRefreshClient = false) {
-  if (!selectedSessionKey || !selectedTarget || globalStreamMode) {
+  const sessKey = selectedSessionKey;
+  if (!sessKey || !selectedTarget || globalStreamMode) {
     infoProfile = null;
+    lastInfoProfileSig = '';
     renderInfoPane();
     return;
   }
@@ -1486,37 +1493,42 @@ async function loadInfoProfile(forceRefreshClient = false) {
   const targetType = selectedTarget.target_type || 'person';
   try {
     const qs = new URLSearchParams({
-      personal_license: selectedSessionKey,
+      personal_license: sessKey,
       target_type: targetType,
       external_id: targetExt
     });
     const res = await api('/admin/api/profile?' + qs.toString());
-    if (seq !== infoLoadSeq) return;
+    if (seq !== infoLoadSeq || sessKey !== selectedSessionKey) return;
     if (res && res.success) {
       infoProfile = res;
       if (targetType === 'group' && Array.isArray(res.members) && res.members.length > 0) {
-        groupMembersCache[selectedSessionKey + '|' + targetExt] = res.members;
+        groupMembersCache[sessKey + '|' + targetExt] = res.members;
         renderAtBar();
         requestMissingMemberAvatars(res.members);
       }
-      renderInfoPane();
+      const nextSig = JSON.stringify([res.external_id, res.name, res.avatar_url, res.member_count, res.my_nickname, res.announcement, (res.members || []).length, res.updated_at, !!infoInspectMember]);
+      if (forceRefreshClient || nextSig !== lastInfoProfileSig) {
+        lastInfoProfileSig = nextSig;
+        renderInfoPane();
+      }
     }
   } catch {}
 
+  if (seq !== infoLoadSeq || sessKey !== selectedSessionKey) return;
   if (forceRefreshClient && targetType === 'group') {
     await Promise.all([
-      api('/admin/api/command', { personal_license: selectedSessionKey, command: 'sync_group_info', group_external_id: targetExt, quiet: true }).catch(() => {}),
-      api('/admin/api/command', { personal_license: selectedSessionKey, command: 'sync_group_members', group_external_id: targetExt, quiet: true }).catch(() => {})
+      api('/admin/api/command', { personal_license: sessKey, command: 'get_group_info', group_external_id: targetExt, quiet: true }).catch(() => {}),
+      api('/admin/api/command', { personal_license: sessKey, command: 'sync_group_members', group_external_id: targetExt, quiet: true }).catch(() => {})
     ]);
     toast('已请求刷新群资料与成员');
     setTimeout(() => {
-      if (selectedTarget && selectedTarget.external_id === targetExt) loadInfoProfile(false);
+      if (selectedSessionKey === sessKey && selectedTarget && selectedTarget.external_id === targetExt) loadInfoProfile(false);
     }, 950);
   } else if (forceRefreshClient && targetType === 'person') {
-    await api('/admin/api/command', { personal_license: selectedSessionKey, command: 'sync_avatar', external_id: targetExt, target_type: 'person', quiet: true }).catch(() => {});
+    await api('/admin/api/command', { personal_license: sessKey, command: 'sync_avatar', external_id: targetExt, target_type: 'person', quiet: true }).catch(() => {});
     toast('已请求刷新联系人头像');
     setTimeout(() => {
-      if (selectedTarget && selectedTarget.external_id === targetExt) loadInfoProfile(false);
+      if (selectedSessionKey === sessKey && selectedTarget && selectedTarget.external_id === targetExt) loadInfoProfile(false);
     }, 900);
   }
 }
@@ -1546,20 +1558,22 @@ function requestMissingMemberAvatars(members) {
 }
 
 async function openMemberProfile(memberExtId) {
-  if (!memberExtId || !selectedSessionKey) return;
-  const members = (infoProfile && infoProfile.members) || groupMembersCache[selectedSessionKey + '|' + (selectedTarget?.external_id || '')] || [];
+  const sessKey = selectedSessionKey;
+  if (!memberExtId || !sessKey) return;
+  const reqSeq = ++memberProfReqSeq;
+  const members = (infoProfile && infoProfile.members) || groupMembersCache[sessKey + '|' + (selectedTarget?.external_id || '')] || [];
   const fallback = members.find(m => (m.external_id || m.wx_id || m.user_id) === memberExtId) || { external_id: memberExtId };
   infoInspectMember = { external_id: memberExtId, fallback };
   infoMemberProfile = null;
   renderInfoPane();
   try {
     const qs = new URLSearchParams({
-      personal_license: selectedSessionKey,
+      personal_license: sessKey,
       target_type: 'person',
       external_id: memberExtId
     });
     const res = await api('/admin/api/profile?' + qs.toString());
-    if (infoInspectMember && infoInspectMember.external_id === memberExtId && res && res.success) {
+    if (reqSeq === memberProfReqSeq && sessKey === selectedSessionKey && infoInspectMember && infoInspectMember.external_id === memberExtId && res && res.success) {
       infoMemberProfile = res;
       renderInfoPane();
     }
@@ -1660,7 +1674,7 @@ function renderPersonProfileHtml(p, fallbackTarget) {
     rows.push(['备注姓名', remark || '-']);
     rows.push(['姓名', name || '-']);
     rows.push(['账号', wechat || '-']);
-    rows.push(['企微 ID', extId ? `<span class="mono" style="font-size:11.5px;cursor:pointer;" title="点击复制" onclick="copyText('${esc(extId)}','已复制 ID')">${esc(extId)}</span>` : '-', true]);
+    rows.push(['企微 ID', extId ? `<span class="mono" style="font-size:11.5px;cursor:pointer;" title="点击复制" data-copy="${esc(extId)}" onclick="copyText(this.dataset.copy,'已复制 ID')">${esc(extId)}</span>` : '-', true]);
     rows.push(['性别', gender.plain]);
     if (company) rows.push(['企业/公司', company]);
     rows.push(['手机邮箱', [phone, email].filter(Boolean).join(' / ') || '-']);
@@ -1670,7 +1684,7 @@ function renderPersonProfileHtml(p, fallbackTarget) {
     rows.push(['微信昵称', name || '-']);
     if (groupNick && groupNick !== name) rows.push(['群内昵称', groupNick]);
     rows.push(['微信号', wechat || '-']);
-    rows.push(['微信 ID', extId ? `<span class="mono" style="font-size:11.5px;cursor:pointer;" title="点击复制" onclick="copyText('${esc(extId)}','已复制微信 ID')">${esc(extId)}</span>` : '-', true]);
+    rows.push(['微信 ID', extId ? `<span class="mono" style="font-size:11.5px;cursor:pointer;" title="点击复制" data-copy="${esc(extId)}" onclick="copyText(this.dataset.copy,'已复制微信 ID')">${esc(extId)}</span>` : '-', true]);
     rows.push(['性别', gender.plain]);
     rows.push(['地区', region || '-']);
     rows.push(['电话', phone || '-']);
@@ -1769,7 +1783,7 @@ function renderInfoPane() {
     const disp = (mp && mp.display_name) || fb.display_name || fb.group_nickname || fb.remark || fb.name || extId;
     const av = (mp && mp.avatar_url) || fb.avatar_url || '';
     const plat = (mp && mp.platform) || (selectedTarget?.platform || 'wechat');
-    actsEl.innerHTML = `<button class="btn btn-xs" onclick="startChatWithMember('${esc(extId)}','${esc(disp)}','${esc(av)}','${esc(plat)}')">私聊</button>`;
+    actsEl.innerHTML = `<button class="btn btn-xs" data-ext="${esc(extId)}" data-disp="${esc(disp)}" data-av="${esc(av)}" data-plat="${esc(plat)}" onclick="startChatWithMember(this.dataset.ext,this.dataset.disp,this.dataset.av,this.dataset.plat)">私聊</button>`;
     bodyEl.innerHTML = renderPersonProfileHtml(mp, fb);
     return;
   }
@@ -1806,7 +1820,7 @@ function renderInfoPane() {
       <div class="row-inline" style="gap:6px;">
         ${platTag(g.platform || selectedTarget.platform)}
         <span class="tag">${esc(catLbl)}</span>
-        <span class="mono" style="font-size:11px;color:var(--muted);cursor:pointer;overflow:hidden;text-overflow:ellipsis;" title="点击复制群 ID" onclick="copyText('${esc(selectedTarget.external_id)}','已复制群 ID')">${esc(selectedTarget.external_id)}</span>
+        <span class="mono" style="font-size:11px;color:var(--muted);cursor:pointer;overflow:hidden;text-overflow:ellipsis;" title="点击复制群 ID" data-copy="${esc(selectedTarget.external_id)}" onclick="copyText(this.dataset.copy,'已复制群 ID')">${esc(selectedTarget.external_id)}</span>
       </div>
       ${noticeHtml}
       <div class="info-div"></div>
@@ -1950,7 +1964,8 @@ function renderMessageContent(m) {
 
 function renderMessageBodyWithRecall(m) {
   const inner = renderMessageContent(m);
-  if (m.recalled && (m.content_type === 'image' || m.content_type === 'audio' || m.content_type === 'file')) {
+  const isMediaUrl = (m.content_type === 'image' || m.content_type === 'audio' || m.content_type === 'file') && /^https?:\/\//i.test(m.content || '');
+  if (m.recalled && isMediaUrl) {
     return `<div style="opacity:0.5;filter:grayscale(60%);">${inner}</div><div style="margin-top:4px;"><span class="tag">↩ 对方已撤回</span></div>`;
   }
   return inner;
@@ -1959,8 +1974,8 @@ function renderMessageBodyWithRecall(m) {
 function renderStreamStatusTag(m) {
   if (m.direction !== 'downlink') return '';
   if (m.status === 'sent') return `<span class="tag green">发送成功</span>`;
-  if (m.status === 'failed') return `<span class="tag red">发送失败</span><button class="retry-btn" onclick="event.stopPropagation();resendFailedMessage('${esc(m.id)}',this)">重试</button>`;
-  if (m.status === 'retrying') return `<span class="tag amber">重试中 (${m.retry_count || 1}/${m.max_retries || 2})</span><button class="retry-btn" onclick="event.stopPropagation();resendFailedMessage('${esc(m.id)}',this)">立即重试</button>`;
+  if (m.status === 'failed') return `<span class="tag red">发送失败</span><button class="retry-btn" data-mid="${esc(m.id)}" onclick="event.stopPropagation();resendFailedMessage(this.dataset.mid,this)">重试</button>`;
+  if (m.status === 'retrying') return `<span class="tag amber">重试中 (${m.retry_count || 1}/${m.max_retries || 2})</span><button class="retry-btn" data-mid="${esc(m.id)}" onclick="event.stopPropagation();resendFailedMessage(this.dataset.mid,this)">立即重试</button>`;
   if (m.status === 'queued') return `<span class="tag amber">排队补发中</span>`;
   return `<span class="tag indigo">正在发送</span>`;
 }
@@ -1974,13 +1989,13 @@ function renderBubbleDownlinkStatus(m) {
     const maxR = m.max_retries || 2;
     const curR = m.retry_count || 1;
     const prevErr = m.error_message ? `（${esc(m.error_message)}）` : '';
-    return `<div class="bubble-status warn"><span class="spin-dot amber"></span>自动重试中 ${curR}/${maxR}${prevErr} <button class="retry-btn" onclick="resendFailedMessage('${esc(m.id)}',this)">立即重试</button></div>`;
+    return `<div class="bubble-status warn"><span class="spin-dot amber"></span>自动重试中 ${curR}/${maxR}${prevErr} <button class="retry-btn" data-mid="${esc(m.id)}" onclick="resendFailedMessage(this.dataset.mid,this)">立即重试</button></div>`;
   }
   if (m.status === 'queued') {
     return `<div class="bubble-status warn"><span class="spin-dot amber"></span>等待客户端就绪自动补发（${esc(m.error_message || '暂未就绪')}）…</div>`;
   }
   if (m.status === 'failed') {
-    return `<div class="bubble-status err">✕ 发送失败：${esc(m.error_message || '发送异常')} <button class="retry-btn" onclick="resendFailedMessage('${esc(m.id)}',this)">重试</button></div>`;
+    return `<div class="bubble-status err">✕ 发送失败：${esc(m.error_message || '发送异常')} <button class="retry-btn" data-mid="${esc(m.id)}" onclick="resendFailedMessage(this.dataset.mid,this)">重试</button></div>`;
   }
   const attemptNote = m.retry_count > 0 ? `（第 ${m.retry_count}/${m.max_retries || 2} 次重试）` : '';
   return `<div class="bubble-status sending"><span class="spin-dot"></span>正在发送${attemptNote}…</div>`;
@@ -2031,7 +2046,7 @@ function renderChatArea(force = false) {
 
   const sess = getActiveSession();
   const list = allMsgs.filter(m =>
-    (!sess || m.platform === sess.platform) &&
+    (!sess || (m.platform === sess.platform && (!m.personal_license || m.personal_license === sess.personal_license))) &&
     String(m.external_id || '').toLowerCase() === String(selectedTarget.external_id || '').toLowerCase()
   ).slice().reverse();
 
@@ -2083,13 +2098,16 @@ async function resendFailedMessage(msgId, btn) {
   }
 }
 
-function jumpFromStream(idx) {
+async function jumpFromStream(idx) {
   const m = (summary.messages || [])[idx];
   if (!m) return;
-  if (m.personal_license && (summary.sessions || []).some(s => s.personal_license === m.personal_license)) {
+  let switchedSess = false;
+  if (m.personal_license && m.personal_license !== selectedSessionKey && (summary.sessions || []).some(s => s.personal_license === m.personal_license)) {
     selectedSessionKey = m.personal_license;
     lastSessRenderSig = '';
     renderSessionPills();
+    switchedSess = true;
+    await fetchDirectory();
   }
   const found = dirItems.find(x => x.external_id.toLowerCase() === (m.external_id || '').toLowerCase());
   globalStreamMode = false;
@@ -2105,10 +2123,15 @@ function jumpFromStream(idx) {
   infoInspectMember = null;
   infoMemberProfile = null;
   infoMemberQuery = '';
+  lastInfoProfileSig = '';
   selectedAtIds.clear();
-  renderDirectoryList();
+  if (!switchedSess) renderDirectoryList();
   renderChatHeader();
-  renderAtBar();
+  if (selectedTarget.target_type === 'group') {
+    await loadGroupMembers(selectedTarget.external_id, false);
+  } else {
+    renderAtBar();
+  }
   renderChatArea(true);
   loadInfoProfile(false);
 }
@@ -2407,7 +2430,6 @@ function startRecMeter() {
         sumSq += s * s;
       }
       const rms = Math.sqrt(sumSq / timeBuf.length);
-      if (peak > recMaxLiveLevel) recMaxLiveLevel = peak;
 
       // Perceptually scaled loudness [0..1] combining RMS body + peak transients
       const rawNorm = Math.min(1, Math.pow(Math.min(1, rms * 4.8 + peak * 0.65), 0.65));
@@ -2464,10 +2486,12 @@ function cleanupRecResources() {
 async function toggleMic() {
   const btn = document.getElementById('btn-mic');
   if (!isRecording) {
+    if (isStartingRec) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       toast('浏览器限制非 localhost 的 HTTP 页面访问麦克风，请用 http://127.0.0.1:18080 打开或点「语音」上传音频', true);
       return;
     }
+    isStartingRec = true;
     try {
       recStream = await openBestMicStream();
       const track = recStream.getAudioTracks()[0];
@@ -2492,7 +2516,6 @@ async function toggleMic() {
 
       recChunks = [];
       recMediaBlobs = [];
-      recMaxLiveLevel = 0;
       recProc.onaudioprocess = e => {
         if (!isRecording) return;
         const ch0 = e.inputBuffer.getChannelData(0);
@@ -2530,6 +2553,8 @@ async function toggleMic() {
     } catch (e) {
       cleanupRecResources();
       toast('无法访问麦克风：' + (e.message || e.name || '权限被拒绝'), true);
+    } finally {
+      isStartingRec = false;
     }
   } else {
     isRecording = false;
@@ -2873,10 +2898,13 @@ async function loadWindowsVoices() {
   try {
     const res = await api('/admin/api/agent/voices');
     const sel = document.getElementById('ag-tts-win-voice');
-    const cur = sel.value;
+    const cur = sel.value || (overview.agent && overview.agent.windows_tts_voice_name) || '';
     let html = '<option value="">默认中文音色</option>';
     for (const v of (res.voices || [])) {
-      html += `<option value="${esc(v.name)}">${esc(v.name)} (${esc(v.culture)})</option>`;
+      const name = typeof v === 'string' ? v : (v.name || '');
+      if (!name) continue;
+      const label = (typeof v === 'object' && v && v.culture) ? `${name} (${v.culture})` : name;
+      html += `<option value="${esc(name)}">${esc(label)}</option>`;
     }
     sel.innerHTML = html;
     if (cur) sel.value = cur;

@@ -27,6 +27,7 @@ func (app *App) handlePlatformWS(w http.ResponseWriter, r *http.Request) {
 	thirdPartyUserID := strings.TrimSpace(q.Get("third_party_user_id"))
 	platform := strings.ToLower(strings.TrimSpace(q.Get("platform")))
 	version := store.FirstNonEmpty(q.Get("version"), "1.3.0")
+	connectorType := store.FirstNonEmpty(q.Get("connector_type"), "windows")
 	instanceID := strings.TrimSpace(q.Get("connector_instance_id"))
 	avatarURL := strings.TrimSpace(q.Get("avatar_url"))
 
@@ -62,8 +63,9 @@ func (app *App) handlePlatformWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if thirdAccountIDStr != "" {
-		if parsedID, err := strconv.Atoi(thirdAccountIDStr); err == nil && parsedID > 0 && parsedID != lic.ThirdAccountID {
-			sendAuthFailed(2002, fmt.Sprintf("third_account_id（%d）与该 License 所属账号（%d）不匹配", parsedID, lic.ThirdAccountID))
+		parsedID, err := strconv.Atoi(thirdAccountIDStr)
+		if err != nil || parsedID <= 0 || parsedID != lic.ThirdAccountID {
+			sendAuthFailed(2002, fmt.Sprintf("third_account_id（%s）无效或与该 License 所属账号（%d）不匹配", thirdAccountIDStr, lic.ThirdAccountID))
 			return
 		}
 	}
@@ -86,6 +88,7 @@ func (app *App) handlePlatformWS(w http.ResponseWriter, r *http.Request) {
 		DisplayName:     boundLic.BoundDisplayName,
 		AvatarURL:       boundLic.BoundAvatarURL,
 		Version:         version,
+		ConnectorType:   connectorType,
 		InstanceID:      instanceID,
 		ConnectedAt:     store.NowISO(),
 		LastHeartbeatAt: store.NowISO(),
@@ -159,6 +162,21 @@ func (app *App) handleIncomingWSFrame(sess *model.LiveSession, raw string) {
 		targetType := store.FirstNonEmpty(strVal(env.Data["target_type"]), "person")
 		contentType := store.FirstNonEmpty(strVal(env.Data["content_type"]), "text")
 		content := strVal(env.Data["content"])
+		if extID == "" || content == "" {
+			_ = store.SendEnvelope(sess.WS, model.WSEnvelope{
+				Type:           "message_failed",
+				MessageID:      fmt.Sprintf("ack_%d", time.Now().UnixMilli()),
+				Timestamp:      store.NowISO(),
+				ConnectorID:    sess.ConnectorID,
+				ThirdAccountID: sess.ThirdAccountID,
+				Data: map[string]any{
+					"original_message_id": origID,
+					"status":              "failed",
+					"error_message":       "缺少必填字段 external_id 或 content",
+				},
+			})
+			return
+		}
 		senderType := store.FirstNonEmpty(strVal(env.Data["sender_type"]), "customer")
 		senderExtID := strVal(env.Data["sender_external_id"])
 		contactName := ""
@@ -406,13 +424,28 @@ func (app *App) handlePlatformEvent(sess *model.LiveSession, evType string, extr
 		}
 		app.store.AddEvent("OK", "EVENT", sess.Platform, fmt.Sprintf("获取群详情完成：%s", gid), "")
 
+	case "logout":
+		app.store.UpdateSessionReady(sess, false, "客户端已退出微信登录")
+
 	case "group_members_sync_result":
 		gid := strVal(extra["group_external_id"])
 		items := sliceOfMaps(extra["items"])
-		if gid != "" {
-			app.store.UpsertGroup(sess.Platform, sess.ThirdAccountID, gid, "", "", len(items), 0, "", items)
+		isFull := true
+		if b, ok := extra["is_full_snapshot"].(bool); ok {
+			isFull = b
 		}
-		app.store.AddEvent("OK", "EVENT", sess.Platform, fmt.Sprintf("同步群成员完成：%s（%d 人）", gid, len(items)), "")
+		if gid != "" {
+			app.store.UpsertGroupMembers(sess.Platform, sess.ThirdAccountID, gid, items, isFull)
+		}
+		app.store.AddEvent("OK", "EVENT", sess.Platform, fmt.Sprintf("同步群成员完成：%s（%d 人，%s）", gid, len(items), map[bool]string{true: "全量", false: "增量"}[isFull]), "")
+
+	case "group_member_names_result":
+		gid := strVal(extra["group_external_id"])
+		items := sliceOfMaps(extra["items"])
+		if gid != "" && len(items) > 0 {
+			updated := app.store.MergeGroupMemberNames(sess.Platform, sess.ThirdAccountID, gid, items)
+			app.store.AddEvent("OK", "EVENT", sess.Platform, fmt.Sprintf("群成员昵称补查完成：%s（更新 %d 人）", gid, updated), "")
+		}
 
 	case "message_recalled":
 		convID := strVal(extra["external_id"])

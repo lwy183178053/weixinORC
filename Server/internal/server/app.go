@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"zhimei-mock-im-server/internal/agent"
@@ -18,10 +19,12 @@ import (
 )
 
 type App struct {
-	addr         string
 	publicOrigin string
 	store        *store.Store
 	agent        *agent.Service
+	drainMu      sync.Mutex
+	stopOnce     sync.Once
+	stopCh       chan struct{}
 }
 
 func New(addr string, st *store.Store) *App {
@@ -30,9 +33,9 @@ func New(addr string, st *store.Store) *App {
 		origin = "http://127.0.0.1" + addr
 	}
 	app := &App{
-		addr:         addr,
 		publicOrigin: origin,
 		store:        st,
+		stopCh:       make(chan struct{}),
 	}
 	app.agent = agent.NewService(
 		st,
@@ -46,6 +49,13 @@ func New(addr string, st *store.Store) *App {
 	app.agent.SetPreWarmSender(app.SendPrepareChatCommand)
 	go app.runPendingReceiptWatchdog()
 	return app
+}
+
+// Close stops background watchdog timers cleanly.
+func (app *App) Close() {
+	app.stopOnce.Do(func() {
+		close(app.stopCh)
+	})
 }
 
 func (app *App) Handler() http.Handler {
@@ -100,7 +110,6 @@ func (app *App) Handler() http.Handler {
 	mux.HandleFunc("/admin/api/agent/test-image", app.handleAdminAgentTestImage)
 	mux.HandleFunc("/admin/api/agent/test-tts", app.handleAdminAgentTestTTS)
 	mux.HandleFunc("/admin/api/agent/test-chat", app.handleAdminAgentTestChat)
-	mux.HandleFunc("/admin/api/agent/clear-logs", app.handleAdminAgentClearLogs)
 
 	return withCORS(mux)
 }
@@ -168,10 +177,15 @@ const (
 func (app *App) runPendingReceiptWatchdog() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		timedOut := app.store.FindTimedOutPendingDownlinks(pendingReceiptTimeout)
-		for _, rec := range timedOut {
-			app.handleDownlinkFailure(rec, "等待客户端回执超时（60s）")
+	for {
+		select {
+		case <-app.stopCh:
+			return
+		case <-ticker.C:
+			timedOut := app.store.FindTimedOutPendingDownlinks(pendingReceiptTimeout)
+			for _, rec := range timedOut {
+				app.handleDownlinkFailure(rec, "等待客户端回执超时（60s）")
+			}
 		}
 	}
 }
@@ -225,12 +239,16 @@ func (app *App) SendPrepareChatCommand(personalLicense, externalID, targetType s
 }
 
 func buildDownlinkEnvelope(sess *model.LiveSession, msgID, externalID, targetType, contentType, content string, attrs map[string]any, atList []string) model.WSEnvelope {
+	safeAt := atList
+	if safeAt == nil {
+		safeAt = []string{}
+	}
 	data := map[string]any{
 		"external_id":  externalID,
 		"target_type":  targetType,
 		"content":      content,
 		"content_type": contentType,
-		"at_list":      atList,
+		"at_list":      safeAt,
 		"message_id":   msgID,
 	}
 	if len(attrs) > 0 {
@@ -339,15 +357,7 @@ func (app *App) DispatchDownlink(req agent.DownlinkRequest) (string, error) {
 		return msgID, nil
 	}
 
-	env := buildDownlinkEnvelope(sess, msgID, req.ExternalID, req.TargetType, req.ContentType, req.Content, req.ContentAttributes, req.AtList)
-	if err := store.SendEnvelope(sess.WS, env); err != nil {
-		if req.QueueIfUnavailable {
-			app.enqueueDownlinkItem(req, msgID, sess.Platform, sess.ThirdAccountID, "WS 下发中断，等待重连自动补发", true, 0, defaultDownlinkMaxRetries)
-			return msgID, nil
-		}
-		return "", fmt.Errorf("WS 下发失败：%w", err)
-	}
-
+	// Record pending state BEFORE writing to wire so sub-millisecond localhost receipts can never race ahead!
 	rec := model.MessageRecord{
 		ID:                msgID,
 		Direction:         "downlink",
@@ -359,7 +369,7 @@ func (app *App) DispatchDownlink(req agent.DownlinkRequest) (string, error) {
 		ContentType:       req.ContentType,
 		Content:           req.Content,
 		ContentAttributes: req.ContentAttributes,
-		AtList:            req.AtList,
+		AtList:            append([]string(nil), req.AtList...),
 		Status:            "pending",
 		RetryCount:        0,
 		MaxRetries:        defaultDownlinkMaxRetries,
@@ -370,12 +380,28 @@ func (app *App) DispatchDownlink(req agent.DownlinkRequest) (string, error) {
 	}
 	app.store.RecordMessage(rec, "INFO", "DOWNLINK",
 		fmt.Sprintf("正在发送[%s/%s] → %s", req.TargetType, req.ContentType, req.ExternalID))
+
+	env := buildDownlinkEnvelope(sess, msgID, req.ExternalID, req.TargetType, req.ContentType, req.Content, req.ContentAttributes, req.AtList)
+	if err := store.SendEnvelope(sess.WS, env); err != nil {
+		if req.QueueIfUnavailable {
+			app.enqueueDownlinkItem(req, msgID, sess.Platform, sess.ThirdAccountID, "WS 下发中断，等待重连自动补发", false, 0, defaultDownlinkMaxRetries)
+			return msgID, nil
+		}
+		app.store.MarkDownlinkFailedIfPending(msgID, msgID, sess.Platform, "WS 下发失败："+err.Error())
+		return "", fmt.Errorf("WS 下发失败：%w", err)
+	}
 	return msgID, nil
 }
 
 // ResendDownlinkInPlace retries an existing downlink message in place using a fresh wire dispatch ID
 // (so client deduplication never drops it while the Web Console updates the exact same bubble!).
 func (app *App) ResendDownlinkInPlace(orig model.MessageRecord) (string, error) {
+	if orig.Status == "sent" {
+		return "", fmt.Errorf("该消息已发送成功，无需重复发送")
+	}
+	if orig.Status == "pending" {
+		return "", fmt.Errorf("该消息正在发送中，请等待客户端回执")
+	}
 	sess, ok := app.store.GetSession(orig.PersonalLicense)
 	if !ok || sess == nil {
 		return "", fmt.Errorf("目标连接器当前未在线，请先在客户端连接")
@@ -385,6 +411,8 @@ func (app *App) ResendDownlinkInPlace(orig model.MessageRecord) (string, error) 
 	if maxRetries <= 0 {
 		maxRetries = defaultDownlinkMaxRetries
 	}
+	app.store.RemovePendingDownlink(orig.PersonalLicense, orig.ID)
+
 	if !sess.WeChatReady {
 		reason := store.FirstNonEmpty(sess.ReadyReason, "客户端环境暂未就绪，等待恢复自动补发")
 		app.enqueueDownlinkItem(agent.DownlinkRequest{
@@ -401,11 +429,15 @@ func (app *App) ResendDownlinkInPlace(orig model.MessageRecord) (string, error) 
 
 	seq := app.store.NextDownlinkSeq()
 	dispatchID := fmt.Sprintf("%s_m%d", orig.ID, seq)
+	// Transition to pending BEFORE wire send so concurrent auto-retry timers or fast receipts cannot race!
+	if !app.store.MarkDownlinkDispatched(orig.ID, dispatchID, 0, maxRetries, "failed", "retrying", "queued") {
+		return "", fmt.Errorf("该消息状态已变更，无需重发")
+	}
 	env := buildDownlinkEnvelope(sess, dispatchID, orig.ExternalID, orig.TargetType, orig.ContentType, orig.Content, orig.ContentAttributes, orig.AtList)
 	if err := store.SendEnvelope(sess.WS, env); err != nil {
+		app.store.MarkDownlinkFailedIfPending(orig.ID, dispatchID, sess.Platform, "WS 重新下发失败："+err.Error())
 		return "", fmt.Errorf("WS 重新下发失败：%w", err)
 	}
-	app.store.MarkDownlinkDispatched(orig.ID, dispatchID, 0, maxRetries)
 	app.store.AddEvent("INFO", "RETRY", sess.Platform,
 		fmt.Sprintf("已手动重新下发下行消息：%s → %s（wire=%s）", orig.ID, orig.ExternalID, dispatchID), orig.ID)
 	return dispatchID, nil
@@ -447,17 +479,23 @@ func (app *App) handleDownlinkFailure(rec model.MessageRecord, errMsg string) {
 		nextAttempt := rec.RetryCount + 1
 		backoff := retryBackoffForAttempt(nextAttempt)
 		nextAt := time.Now().Add(backoff).UnixMilli()
-		if app.store.MarkDownlinkRetrying(rec.ID, nextAttempt, reason, nextAt) {
+		if app.store.MarkDownlinkRetrying(rec.ID, rec.ActiveDispatchID, nextAttempt, reason, nextAt) {
 			app.store.AddEvent("WARN", "RETRY", rec.Platform,
 				fmt.Sprintf("下行发送失败，%d 秒后自动第 %d/%d 次重试：%s（%s）", int(backoff.Seconds()), nextAttempt, maxRetries, rec.ID, reason), rec.ExternalID)
 			time.AfterFunc(backoff, func() {
-				app.executeAutoRetry(rec.ID, nextAttempt, maxRetries)
+				select {
+				case <-app.stopCh:
+					return
+				default:
+					app.executeAutoRetry(rec.ID, nextAttempt, maxRetries)
+				}
 			})
 			return
 		}
+		return
 	}
 
-	app.store.UpdateDownlinkStatus(rec.ID, rec.Platform, "failed", reason)
+	app.store.MarkDownlinkFailedIfPending(rec.ID, rec.ActiveDispatchID, rec.Platform, reason)
 }
 
 func (app *App) executeAutoRetry(msgID string, expectedAttempt, maxRetries int) {
@@ -471,6 +509,10 @@ func (app *App) executeAutoRetry(msgID string, expectedAttempt, maxRetries int) 
 		reason := "客户端暂离线/未就绪，等待恢复自动重试"
 		if online && sess != nil && strings.TrimSpace(sess.ReadyReason) != "" {
 			reason = sess.ReadyReason
+		}
+		// Only transition to queued if still in expected retrying state
+		if !app.store.MarkDownlinkDispatched(rec.ID, rec.ActiveDispatchID, expectedAttempt, maxRetries, "retrying") {
+			return
 		}
 		app.enqueueDownlinkItem(agent.DownlinkRequest{
 			PersonalLicense:   rec.PersonalLicense,
@@ -486,6 +528,11 @@ func (app *App) executeAutoRetry(msgID string, expectedAttempt, maxRetries int) 
 
 	seq := app.store.NextDownlinkSeq()
 	dispatchID := fmt.Sprintf("%s_r%d_%d", rec.ID, expectedAttempt, seq)
+	// Atomically claim retrying -> pending BEFORE wire write so manual retry cannot race!
+	if !app.store.MarkDownlinkDispatched(rec.ID, dispatchID, expectedAttempt, maxRetries, "retrying") {
+		return
+	}
+
 	env := buildDownlinkEnvelope(sess, dispatchID, rec.ExternalID, rec.TargetType, rec.ContentType, rec.Content, rec.ContentAttributes, rec.AtList)
 	if err := store.SendEnvelope(sess.WS, env); err != nil {
 		app.enqueueDownlinkItem(agent.DownlinkRequest{
@@ -500,17 +547,23 @@ func (app *App) executeAutoRetry(msgID string, expectedAttempt, maxRetries int) 
 		return
 	}
 
-	app.store.MarkDownlinkDispatched(rec.ID, dispatchID, expectedAttempt, maxRetries)
 	app.store.AddEvent("INFO", "RETRY", sess.Platform,
 		fmt.Sprintf("已下发第 %d/%d 次自动重试：%s → %s", expectedAttempt, maxRetries, rec.ID, rec.ExternalID), dispatchID)
 }
 
 // DrainPendingDownlinksForSession flushes queued automated downlinks FIFO once a connector reconnects or becomes ready.
 func (app *App) DrainPendingDownlinksForSession(sess *model.LiveSession) {
-	if sess == nil || !sess.WeChatReady {
+	if sess == nil {
 		return
 	}
-	ready, expired := app.store.DrainPendingDownlinks(sess.PersonalLicense, pendingDownlinkTTL)
+	app.drainMu.Lock()
+	defer app.drainMu.Unlock()
+
+	liveSess, ok := app.store.GetSession(sess.PersonalLicense)
+	if !ok || liveSess == nil || !liveSess.WeChatReady {
+		return
+	}
+	ready, expired := app.store.DrainPendingDownlinks(liveSess.PersonalLicense, pendingDownlinkTTL)
 	for _, exp := range expired {
 		app.store.UpdateDownlinkRecordStatus(exp.MsgID, "failed", "等待客户端恢复超时（超过 5 分钟）")
 		app.store.AddEvent("WARN", "DOWNLINK", exp.Platform,
@@ -524,24 +577,27 @@ func (app *App) DrainPendingDownlinksForSession(sess *model.LiveSession) {
 	for i, item := range ready {
 		seq := app.store.NextDownlinkSeq()
 		dispatchID := fmt.Sprintf("%s_q%d", item.MsgID, seq)
-		env := buildDownlinkEnvelope(sess, dispatchID, item.ExternalID, item.TargetType, item.ContentType, item.Content, item.ContentAttributes, item.AtList)
-		if err := store.SendEnvelope(sess.WS, env); err != nil {
-			// Put unsent items back at the front of the queue for the next reconnect
-			app.store.PrependPendingDownlinks(sess.PersonalLicense, ready[i:], pendingDownlinkMaxPerLicense)
-			app.store.AddEvent("WARN", "DOWNLINK", sess.Platform,
-				fmt.Sprintf("自动补发排队消息中断（已补 %d/%d 条），剩余将继续等待重连", sentCount, len(ready)), err.Error())
-			return
-		}
 		maxRetries := item.MaxRetries
 		if maxRetries <= 0 {
 			maxRetries = defaultDownlinkMaxRetries
 		}
-		app.store.MarkDownlinkDispatched(item.MsgID, dispatchID, item.RetryCount, maxRetries)
+		// Only dispatch if still queued (skip items already manually resent or delivered!)
+		if !app.store.MarkDownlinkDispatched(item.MsgID, dispatchID, item.RetryCount, maxRetries, "queued") {
+			continue
+		}
+		env := buildDownlinkEnvelope(liveSess, dispatchID, item.ExternalID, item.TargetType, item.ContentType, item.Content, item.ContentAttributes, item.AtList)
+		if err := store.SendEnvelope(liveSess.WS, env); err != nil {
+			app.store.UpdateDownlinkRecordStatus(item.MsgID, "queued", "补发中断，等待重连自动补发")
+			app.store.PrependPendingDownlinks(liveSess.PersonalLicense, ready[i:], pendingDownlinkMaxPerLicense)
+			app.store.AddEvent("WARN", "DOWNLINK", liveSess.Platform,
+				fmt.Sprintf("自动补发排队消息中断（已补 %d/%d 条），剩余将继续等待重连", sentCount, len(ready)), err.Error())
+			return
+		}
 		sentCount++
 	}
 	if sentCount > 0 {
-		app.store.AddEvent("OK", "DOWNLINK", sess.Platform,
-			fmt.Sprintf("客户端已恢复就绪，自动补发 %d 条排队下行消息", sentCount), sess.ConnectorID)
+		app.store.AddEvent("OK", "DOWNLINK", liveSess.Platform,
+			fmt.Sprintf("客户端已恢复就绪，自动补发 %d 条排队下行消息", sentCount), liveSess.ConnectorID)
 	}
 }
 

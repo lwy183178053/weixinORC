@@ -206,6 +206,7 @@ namespace Client.Services.ZhimeiConnector
                 _wxSessionLagRetries.Clear();
                 _wxGroupSnapshots.Clear();
                 _wxSyncedContactSnapshots.Clear();
+                while (_pendingReceiptFrames.TryDequeue(out _)) { }
                 _runCts = new CancellationTokenSource();
                 var ct = _runCts.Token;
 
@@ -414,11 +415,7 @@ namespace Client.Services.ZhimeiConnector
                         }
                         if (bindRes.ErrorCode is 2001 or 2002 or 2003 or 2005)
                         {
-                            SetState(ImConnectorState.AuthBlocked);
-                            if (bindRes.ErrorCode == 2001)
-                            {
-                                OrgRevoked?.Invoke(bindRes.Message);
-                            }
+                            AbortChannelForFatalAuth(bindRes.ErrorCode, bindRes.Message);
                             return;
                         }
                         await DelayWithJitterAsync(ComputeBackoffSec(++attempt), rng, ct);
@@ -465,11 +462,7 @@ namespace Client.Services.ZhimeiConnector
 
                         if (auth.IsFatalStop)
                         {
-                            SetState(ImConnectorState.AuthBlocked);
-                            if (auth.ErrorCode == 2001)
-                            {
-                                OrgRevoked?.Invoke(auth.Message);
-                            }
+                            AbortChannelForFatalAuth(auth.ErrorCode, auth.Message);
                             return;
                         }
 
@@ -842,12 +835,11 @@ namespace Client.Services.ZhimeiConnector
                     {
                         var data = root.TryGetProperty("data", out var d) ? d : root;
                         int errCode = ZhimeiImProtocol.GetInt(data, "error_code");
-                        string reason = ZhimeiImProtocol.GetStr(data, "reason", ZhimeiImProtocol.GetStr(data, "message", "机构授权已失效"));
+                        string reason = ZhimeiImProtocol.GetStr(data, "reason", ZhimeiImProtocol.GetStr(data, "message", "授权已失效"));
                         AddLog("ERR", "AUTH", $"服务端终止授权（code={errCode}）：{reason}");
-                        if (errCode == 2001)
+                        if (errCode is 2001 or 2002 or 2003 or 2005 or 2006 or 2008)
                         {
-                            SetState(ImConnectorState.AuthBlocked);
-                            OrgRevoked?.Invoke(reason);
+                            AbortChannelForFatalAuth(errCode, reason);
                         }
                         return;
                     }
@@ -960,10 +952,11 @@ namespace Client.Services.ZhimeiConnector
             // 1. Check if WeChat/WeCom exited
             if (!identity.Found)
             {
+                bool wasReady = _lastReportedReady;
                 EnvironmentStatusText = identity.Message;
                 SetState(ImConnectorState.PausedByEnvironment);
                 await EmitReadyStateIfNeededAsync(ws, ready: false, reason: "wechat_not_running", ct);
-                if (Platform == "wechat_work")
+                if (Platform == "wechat_work" && wasReady)
                 {
                     await SendWsFrameSafeAsync(ws,
                         ZhimeiImProtocol.BuildPlatformEvent("logout", BoundAccountId, w => { w.WriteStartObject(); w.WriteEndObject(); }, ConnectorId, ActiveThirdAccountId),
@@ -1165,9 +1158,11 @@ namespace Client.Services.ZhimeiConnector
                 w.WritePropertyName("profile");
                 w.WriteStartObject();
                 w.WriteString("third_party_user_id", id.ThirdPartyUserId);
+                if (BoundPlatform == "wechat_work") w.WriteString("user_id", id.ThirdPartyUserId);
                 w.WriteString("wx_id", id.ThirdPartyUserId);
                 w.WriteString("nick_name", id.DisplayName);
                 w.WriteString("avatar_url", avatarUrl);
+                if (!string.IsNullOrWhiteSpace(id.Phone)) w.WriteString("mobile", id.Phone);
                 w.WriteString("platform", BoundPlatform);
                 w.WriteEndObject();
                 w.WriteEndObject();
@@ -1296,7 +1291,9 @@ namespace Client.Services.ZhimeiConnector
                         w.WritePropertyName("item");
                         w.WriteStartObject();
                         w.WriteString("external_id", g.ConversationId);
+                        w.WriteString("chat_room_id", g.ConversationId);
                         w.WriteString("name", g.DisplayName);
+                        w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("group", g.ConversationId, g.AvatarUrl));
                         w.WriteString("announcement", g.Announcement);
                         w.WriteString("owner_id", g.OwnerUserId);
                         w.WriteNumber("member_count", g.Members.Count);
@@ -1324,7 +1321,9 @@ namespace Client.Services.ZhimeiConnector
                         w.WritePropertyName("item");
                         w.WriteStartObject();
                         w.WriteString("external_id", g.Username);
+                        w.WriteString("chat_room_id", g.Username);
                         w.WriteString("name", g.GroupName);
+                        w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("group", g.Username, g.AvatarUrl));
                         w.WriteString("my_nickname", g.MyNickname);
                         w.WriteString("announcement", g.Announcement);
                         w.WriteNumber("member_count", g.MemberCount);
@@ -1407,7 +1406,7 @@ namespace Client.Services.ZhimeiConnector
                             w.WriteString("group_nickname", m.GroupNickname);
                             w.WriteString("name", m.NickName);
                             w.WriteString("remark", m.Remark);
-                            w.WriteString("gender", m.Gender);
+                            w.WriteNumber("gender", m.Gender == "男" ? 1 : m.Gender == "女" ? 2 : 0);
                             w.WriteString("region", m.Region);
                             w.WriteString("signature", m.Signature);
                             w.WriteString("avatar_url", m.AvatarUrl);
@@ -1500,35 +1499,41 @@ namespace Client.Services.ZhimeiConnector
                     .ThenBy(u => u.DisplayName, StringComparer.CurrentCultureIgnoreCase)
                     .ToList();
 
-                // 1. Fast single-frame batch snapshot so test/modern IM servers populate all contacts in <50ms
-                byte[] batchFrame = ZhimeiImProtocol.BuildPlatformEvent("contact_list_sync_result", BoundAccountId, w =>
+                // 1. Chunked batch snapshots (<=200 contacts/frame) so large directories never exceed 1MB WS frame limits
+                const int contactBatchChunk = 200;
+                for (int offset = 0; offset < users.Count; offset += contactBatchChunk)
                 {
-                    w.WriteStartObject();
-                    w.WriteBoolean("success", true);
-                    w.WritePropertyName("items");
-                    w.WriteStartArray();
-                    foreach (var u in users)
+                    int take = Math.Min(contactBatchChunk, users.Count - offset);
+                    byte[] batchFrame = ZhimeiImProtocol.BuildPlatformEvent("contact_list_sync_result", BoundAccountId, w =>
                     {
                         w.WriteStartObject();
-                        w.WriteString("external_id", u.UserId);
-                        w.WriteString("name", u.Name);
-                        w.WriteString("remark_name", u.Remark);
-                        w.WriteString("notes", u.Description);
-                        w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("person", u.UserId, u.AvatarUrl));
-                        w.WriteString("phone", u.Phone);
-                        w.WriteString("wechat", u.Account);
-                        w.WriteNumber("gender", u.Gender);
-                        w.WriteNumber("last_active_ts", u.LastMessageTime);
-                        if (!string.IsNullOrWhiteSpace(u.LastMessageSummary)) w.WriteString("last_message_summary", u.LastMessageSummary);
-                        w.WriteString("contact_category", u.ContactCategory);
-                        w.WriteBoolean("is_external", u.IsExternal);
-                        w.WriteString("company", u.ExternalCorpName);
+                        w.WriteBoolean("success", true);
+                        w.WritePropertyName("items");
+                        w.WriteStartArray();
+                        for (int idx = offset; idx < offset + take; idx++)
+                        {
+                            var u = users[idx];
+                            w.WriteStartObject();
+                            w.WriteString("external_id", u.UserId);
+                            w.WriteString("name", u.Name);
+                            w.WriteString("remark_name", u.Remark);
+                            w.WriteString("notes", u.Description);
+                            w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("person", u.UserId, u.AvatarUrl));
+                            w.WriteString("phone", u.Phone);
+                            w.WriteString("wechat", u.Account);
+                            w.WriteNumber("gender", u.Gender);
+                            w.WriteNumber("last_active_ts", u.LastMessageTime);
+                            if (!string.IsNullOrWhiteSpace(u.LastMessageSummary)) w.WriteString("last_message_summary", u.LastMessageSummary);
+                            w.WriteString("contact_category", u.ContactCategory);
+                            w.WriteBoolean("is_external", u.IsExternal);
+                            w.WriteString("company", u.ExternalCorpName);
+                            w.WriteEndObject();
+                        }
+                        w.WriteEndArray();
                         w.WriteEndObject();
-                    }
-                    w.WriteEndArray();
-                    w.WriteEndObject();
-                }, ConnectorId, ActiveThirdAccountId);
-                await SendWsFrameSafeAsync(ws, batchFrame, ct);
+                    }, ConnectorId, ActiveThirdAccountId);
+                    if (!await SendWsFrameSafeAsync(ws, batchFrame, ct)) return;
+                }
 
                 foreach (var u in users.Take(36))
                 {
@@ -1585,39 +1590,45 @@ namespace Client.Services.ZhimeiConnector
                     .ThenBy(f => f.DisplayName, StringComparer.CurrentCultureIgnoreCase)
                     .ToList();
 
-                // 1. Fast single-frame batch snapshot so test/modern IM servers populate all contacts in <50ms
-                byte[] batchFrame = ZhimeiImProtocol.BuildPlatformEvent("contact_list_sync_result", BoundAccountId, w =>
+                // 1. Chunked batch snapshots (<=200 contacts/frame) so large directories (5000+ friends) never exceed 1MB WS frame limits
+                const int wxBatchChunk = 200;
+                for (int offset = 0; offset < friends.Count; offset += wxBatchChunk)
                 {
-                    w.WriteStartObject();
-                    w.WriteBoolean("success", true);
-                    w.WritePropertyName("items");
-                    w.WriteStartArray();
-                    foreach (var f in friends)
+                    int take = Math.Min(wxBatchChunk, friends.Count - offset);
+                    byte[] batchFrame = ZhimeiImProtocol.BuildPlatformEvent("contact_list_sync_result", BoundAccountId, w =>
                     {
-                        int gender = f.Gender == "男" ? 1 : f.Gender == "女" ? 2 : 0;
                         w.WriteStartObject();
-                        w.WriteString("external_id", f.Username);
-                        w.WriteString("name", f.NickName);
-                        w.WriteString("remark_name", f.Remark);
-                        w.WriteString("notes", f.Description);
-                        w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("person", f.Username, f.AvatarUrl));
-                        w.WriteString("phone", f.Phone);
-                        w.WriteString("wechat", f.Alias);
-                        w.WriteNumber("gender", gender);
-                        w.WriteNumber("last_active_ts", f.LastMessageTime);
-                        if (!string.IsNullOrWhiteSpace(f.LastMessageSummary)) w.WriteString("last_message_summary", f.LastMessageSummary);
-                        w.WriteString("contact_category", f.ContactCategory);
-                        w.WriteBoolean("is_wecom_contact", f.IsWeComContact);
-                        w.WriteString("region", f.Region);
-                        w.WriteString("signature", f.Signature);
-                        w.WriteString("tags", f.Tags);
-                        if (!string.IsNullOrWhiteSpace(f.AddedDate)) w.WriteString("added_date", f.AddedDate);
+                        w.WriteBoolean("success", true);
+                        w.WritePropertyName("items");
+                        w.WriteStartArray();
+                        for (int idx = offset; idx < offset + take; idx++)
+                        {
+                            var f = friends[idx];
+                            int gender = f.Gender == "男" ? 1 : f.Gender == "女" ? 2 : 0;
+                            w.WriteStartObject();
+                            w.WriteString("external_id", f.Username);
+                            w.WriteString("name", f.NickName);
+                            w.WriteString("remark_name", f.Remark);
+                            w.WriteString("notes", f.Description);
+                            w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("person", f.Username, f.AvatarUrl));
+                            w.WriteString("phone", f.Phone);
+                            w.WriteString("wechat", f.Alias);
+                            w.WriteNumber("gender", gender);
+                            w.WriteNumber("last_active_ts", f.LastMessageTime);
+                            if (!string.IsNullOrWhiteSpace(f.LastMessageSummary)) w.WriteString("last_message_summary", f.LastMessageSummary);
+                            w.WriteString("contact_category", f.ContactCategory);
+                            w.WriteBoolean("is_wecom_contact", f.IsWeComContact);
+                            w.WriteString("region", f.Region);
+                            w.WriteString("signature", f.Signature);
+                            w.WriteString("tags", f.Tags);
+                            if (!string.IsNullOrWhiteSpace(f.AddedDate)) w.WriteString("added_date", f.AddedDate);
+                            w.WriteEndObject();
+                        }
+                        w.WriteEndArray();
                         w.WriteEndObject();
-                    }
-                    w.WriteEndArray();
-                    w.WriteEndObject();
-                }, ConnectorId, ActiveThirdAccountId);
-                await SendWsFrameSafeAsync(ws, batchFrame, ct);
+                    }, ConnectorId, ActiveThirdAccountId);
+                    if (!await SendWsFrameSafeAsync(ws, batchFrame, ct)) return;
+                }
 
                 foreach (var f in friends.Take(36))
                 {
@@ -1931,14 +1942,13 @@ namespace Client.Services.ZhimeiConnector
             AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
             long seenGen = AppServices.WeChat4Sync.CurrentAnyDbChangeGen;
             bool firstPass = true;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                while (!ct.IsCancellationRequested)
+                try
                 {
                     if (!firstPass)
                     {
                         // Event-driven wakeup via FileSystemWatcher (~70ms latency!) with a 12s safety patrol cap
-                        // instead of a blind 3s polling loop.
                         bool wokeByFsw = await AppServices.WeChat4Sync.WaitForAnyDbChangeAsync(seenGen, maxWaitMs: 12_000, ct);
                         if (wokeByFsw)
                         {
@@ -1956,11 +1966,15 @@ namespace Client.Services.ZhimeiConnector
 
                     await ProcessWeChatDeltaAsync(ws, reader, ct);
                 }
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                AddLog("WARN", "UP", $"个人微信增量监听异常：{ex.Message}");
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    AddLog("WARN", "UP", $"个人微信增量监听异常（将自动继续）：{ex.Message}");
+                    try { await Task.Delay(1500, ct); } catch (OperationCanceledException) { return; }
+                }
             }
         }
 
@@ -2611,7 +2625,22 @@ namespace Client.Services.ZhimeiConnector
                         continue;
                     }
 
-                    var (ok, errMsg) = await ExecuteSingleDownlinkAsync(msg, prefetchedTask, ct);
+                    bool ok;
+                    string errMsg;
+                    try
+                    {
+                        (ok, errMsg) = await ExecuteSingleDownlinkAsync(msg, prefetchedTask, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        ok = false;
+                        errMsg = $"下行任务执行异常：{ex.Message}";
+                        AddLog("ERR", "DOWN", errMsg);
+                    }
                     if (ok) DownlinkExecutedCount++;
                     else DownlinkFailedCount++;
 
@@ -2746,6 +2775,11 @@ namespace Client.Services.ZhimeiConnector
                     AppServices.VirtualAudio.HasVirtualCableInstalled(settings.VirtualAudioDeviceName);
                 string echoContentType = contentType == "audio" && !expectNativeVoice ? "file" : contentType;
                 RecordOutboundEcho(echoPlatform, echoTargetIds, echoContentType, textToSend);
+                // If native voice might fall back to audio file attachment at runtime, also pre-arm file echo ticket
+                if (expectNativeVoice)
+                {
+                    RecordOutboundEcho(echoPlatform, echoTargetIds, "file", textToSend);
+                }
 
                 bool isVoiceAudio = contentType == "audio" && !string.IsNullOrWhiteSpace(tempFile);
                 var result = await AppServices.ImOutbound.SendAsync(new ImOutboundRequest
@@ -2834,6 +2868,10 @@ namespace Client.Services.ZhimeiConnector
 
                 using var resp = await UploadHttp.PostAsync(uploadUrl, form, ct);
                 string body = await resp.Content.ReadAsStringAsync(ct);
+                if (!resp.IsSuccessStatusCode && !body.TrimStart().StartsWith('{'))
+                {
+                    return new ImUploadFileResult { Success = false, ErrorMessage = $"上传文件失败：HTTP {(int)resp.StatusCode}" };
+                }
                 return ZhimeiImProtocol.ParseUploadResponse(body, (int)resp.StatusCode);
             }
             catch (Exception ex)
@@ -2851,7 +2889,12 @@ namespace Client.Services.ZhimeiConnector
             long maxBytes = Math.Max(1, Config.Local.MaxUploadFileMb) * 1024L * 1024L;
             try
             {
-                using var resp = await DownloadHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var remoteUri) ||
+                    (remoteUri.Scheme != Uri.UriSchemeHttp && remoteUri.Scheme != Uri.UriSchemeHttps))
+                {
+                    return (false, string.Empty, $"无效的下行媒体地址：{url}");
+                }
+                using var resp = await DownloadHttp.GetAsync(remoteUri, HttpCompletionOption.ResponseHeadersRead, ct);
                 if (!resp.IsSuccessStatusCode)
                 {
                     return (false, string.Empty, $"下载下行媒体失败：HTTP {(int)resp.StatusCode}");
@@ -2864,7 +2907,7 @@ namespace Client.Services.ZhimeiConnector
                 string ext = Path.GetExtension(preferredFileName);
                 if (string.IsNullOrWhiteSpace(ext))
                 {
-                    try { ext = Path.GetExtension(Uri.UnescapeDataString(new Uri(url).AbsolutePath)); } catch { }
+                    try { ext = Path.GetExtension(Uri.UnescapeDataString(remoteUri.AbsolutePath)); } catch { }
                 }
                 if (string.IsNullOrWhiteSpace(ext))
                 {
@@ -2880,6 +2923,13 @@ namespace Client.Services.ZhimeiConnector
                 if (string.IsNullOrWhiteSpace(Path.GetExtension(safeName)) && !string.IsNullOrWhiteSpace(ext))
                 {
                     safeName += ext;
+                }
+                // Clamp filename length to avoid Windows MAX_PATH errors
+                if (safeName.Length > 80)
+                {
+                    string safeExt = Path.GetExtension(safeName);
+                    string stem = Path.GetFileNameWithoutExtension(safeName);
+                    safeName = stem[..Math.Max(8, 80 - safeExt.Length)] + safeExt;
                 }
                 string destPath = Path.Combine(tempDir, $"{Guid.NewGuid():N}_{safeName}");
 
@@ -3091,6 +3141,21 @@ namespace Client.Services.ZhimeiConnector
             return sb.ToString();
         }
 
+        private void AbortChannelForFatalAuth(int errCode, string reason)
+        {
+            LastError = reason;
+            SetState(ImConnectorState.AuthBlocked);
+            lock (_lifecycleLock)
+            {
+                try { _runCts?.Cancel(); } catch { }
+                _runCts = null;
+            }
+            if (errCode == 2001)
+            {
+                OrgRevoked?.Invoke(reason);
+            }
+        }
+
         private Action<Utf8JsonWriter>? BuildLocalContactInfoWriter(string platform, string externalId)
         {
             if (platform == "wechat_work")
@@ -3102,7 +3167,7 @@ namespace Client.Services.ZhimeiConnector
                     w.WriteString("name", peer.Name);
                     w.WriteString("remark", peer.Remark);
                     w.WriteString("notes", peer.Description);
-                    w.WriteString("avatar_url", peer.AvatarUrl);
+                    w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("person", externalId, peer.AvatarUrl));
                     w.WriteString("phone", peer.Phone);
                     w.WriteNumber("gender", peer.Gender);
                     w.WriteEndObject();
@@ -3116,7 +3181,7 @@ namespace Client.Services.ZhimeiConnector
                 w.WriteString("name", wxPeer.NickName);
                 w.WriteString("remark", wxPeer.Remark);
                 w.WriteString("notes", wxPeer.Description);
-                w.WriteString("avatar_url", wxPeer.AvatarUrl);
+                w.WriteString("avatar_url", GetCachedOrRawAvatarUrl("person", externalId, wxPeer.AvatarUrl));
                 w.WriteString("phone", wxPeer.Phone);
                 w.WriteNumber("gender", wxPeer.Gender == "男" ? 1 : wxPeer.Gender == "女" ? 2 : 0);
                 w.WriteEndObject();

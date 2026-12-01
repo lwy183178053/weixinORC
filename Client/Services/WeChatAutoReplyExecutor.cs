@@ -67,6 +67,7 @@ namespace Client.Services
             int SendX,
             int SendY,
             bool HasSendButton,
+            long UiEpoch,
             DateTimeOffset LastSentUtc);
 
         private static readonly object RecentSessionLock = new();
@@ -163,7 +164,7 @@ namespace Client.Services
             StandaloneChatWindowPool.TrackAndEnforceLru(
                 ImPlatform.WeChat,
                 standaloneHwnd,
-                (verifySessionKey ?? cleanTarget).Trim(),
+                (verifySessionKey ?? string.Empty).Trim(),
                 effectiveTitle,
                 isGroup,
                 AppServices.Settings.Current.RpaMaxPopoutWindows);
@@ -205,6 +206,8 @@ namespace Client.Services
             if (recent is null) return null;
             if ((DateTimeOffset.UtcNow - recent.LastSentUtc).TotalSeconds > 8.0) return null;
             if (recent.IsGroup != isGroup) return null;
+            // Reject main-window reuse if FriendAutoAccept or another UI job mutated the WeChat main window!
+            if (!recent.IsStandaloneWindow && AppServices.ImOutbound.CurrentWeChatUiEpoch != recent.UiEpoch) return null;
 
             bool sameTarget = !string.IsNullOrWhiteSpace(verifySessionKey) && !string.IsNullOrWhiteSpace(recent.SessionKey)
                 ? string.Equals(recent.SessionKey, verifySessionKey.Trim(), StringComparison.OrdinalIgnoreCase)
@@ -274,6 +277,7 @@ namespace Client.Services
                     SendX: session.SendX,
                     SendY: session.SendY,
                     HasSendButton: session.HasSendButton,
+                    UiEpoch: AppServices.ImOutbound.CurrentWeChatUiEpoch,
                     LastSentUtc: DateTimeOffset.UtcNow);
             }
         }
@@ -1005,7 +1009,7 @@ namespace Client.Services
                         var voiceRes = await SendVoiceInCurrentWindowAsync(
                             session.Hwnd, sessionRect, winScale,
                             session.InputX, session.InputY, session.SendX, session.SendY, session.HasSendButton,
-                            voiceAudioPath, slowPad, ct);
+                            voiceAudioPath, slowPad, ct, clipScope);
                         if (voiceRes.Ok)
                         {
                             usedNativeVoice = voiceRes.UsedNativeBubble;
@@ -1037,7 +1041,7 @@ namespace Client.Services
                         else if (validFiles.Count > 0)
                         {
                             string ext = Path.GetExtension(validFiles[0]).ToLowerInvariant();
-                            expectedMediaBaseType = ext is ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp" or ".bmp"
+                            expectedMediaBaseType = ext is ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp" or ".bmp" or ".jfif" or ".heic" or ".avif"
                                 ? 3
                                 : ext is ".mp4" or ".mov" or ".avi" or ".webm"
                                     ? 43

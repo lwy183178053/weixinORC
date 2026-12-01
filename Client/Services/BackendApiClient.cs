@@ -74,13 +74,6 @@ namespace Client.Services
                 maxItems,
                 ct);
 
-        public Task<ApiResult<CustomerDto>> UpdateCustomerAsync(long customerId, CreateCustomerRequest payload, CancellationToken ct = default) =>
-            Task.Run(() =>
-            {
-                var updated = Store.UpdateCustomer(customerId, payload);
-                return updated is not null ? ApiResult<CustomerDto>.Ok(updated) : ApiResult<CustomerDto>.Fail("未找到该客户档案。", HttpStatusCode.NotFound);
-            }, ct);
-
         public Task<ApiResult<bool>> DeleteCustomerAsync(long customerId, CancellationToken ct = default) =>
             Task.Run(() => ApiResult<bool>.Ok(Store.DeleteCustomer(customerId)), ct);
 
@@ -90,14 +83,6 @@ namespace Client.Services
                 string url = Store.SaveMediaBytes("avatars", imageBytes);
                 _avatarCache.Set(url, imageBytes);
                 var dto = Store.SetCustomerAvatar(customerId, url);
-                return dto is not null ? ApiResult<CustomerDto>.Ok(dto) : ApiResult<CustomerDto>.Fail("未找到客户档案。", HttpStatusCode.NotFound);
-            }, ct);
-
-        public Task<ApiResult<CustomerDto>> DeleteCustomerAvatarAsync(long customerId, string? oldAvatarUrl = null, CancellationToken ct = default) =>
-            Task.Run(() =>
-            {
-                if (!string.IsNullOrWhiteSpace(oldAvatarUrl)) _avatarCache.Remove(oldAvatarUrl);
-                var dto = Store.SetCustomerAvatar(customerId, string.Empty);
                 return dto is not null ? ApiResult<CustomerDto>.Ok(dto) : ApiResult<CustomerDto>.Fail("未找到客户档案。", HttpStatusCode.NotFound);
             }, ct);
 
@@ -126,9 +111,6 @@ namespace Client.Services
         public Task<byte[]?> DownloadChatAudioBytesAsync(string? audioUrl, CancellationToken ct = default) =>
             ReadLocalMediaCachedAsync(audioUrl, _chatAudioCache, ct);
 
-        public Task<string?> DownloadChatVideoToTempFileAsync(string? videoUrl, CancellationToken ct = default) =>
-            Task.FromResult(Store.TryResolveMediaFilePath(videoUrl));
-
         private Task<byte[]?> ReadLocalMediaCachedAsync(string? mediaUrl, BoundedLruCache<string, byte[]> cache, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(mediaUrl)) return Task.FromResult<byte[]?>(null);
@@ -143,11 +125,6 @@ namespace Client.Services
 
         public Task<ApiResult<MessageListResponse>> ListCustomerMessagesAsync(long customerId, int limit = 100, long cursor = 0, CancellationToken ct = default) =>
             Task.Run(() => ApiResult<MessageListResponse>.Ok(Store.ListCustomerMessages(customerId, limit, cursor)), ct);
-
-        public Task<ApiResult<MessageDto>> CreateCustomerMessageAsync(
-            long customerId, string direction, string content, string? imageUrl = null, string? sentAtIso = null, CancellationToken ct = default) =>
-            Task.Run(() => ApiResult<MessageDto>.Ok(
-                Store.CreateCustomerMessage(customerId, direction, content.Trim(), imageUrl?.Trim() ?? string.Empty, sentAtIso)), ct);
 
         public Task<ApiResult<MessageDto>> UpdateCustomerMessageAsync(
             long customerId, long messageId, string direction, string content, string? imageUrl = null, CancellationToken ct = default) =>
@@ -179,27 +156,6 @@ namespace Client.Services
                 return dto is not null ? ApiResult<GroupDto>.Ok(dto) : ApiResult<GroupDto>.Fail("未找到群组档案。", HttpStatusCode.NotFound);
             }, ct);
 
-        public Task<ApiResult<GroupDto>> UpdateGroupAsync(long groupId, CreateGroupRequest payload, CancellationToken ct = default) =>
-            Task.Run(() =>
-            {
-                var dto = Store.UpdateGroup(groupId, payload);
-                return dto is not null ? ApiResult<GroupDto>.Ok(dto) : ApiResult<GroupDto>.Fail("未找到群组档案。", HttpStatusCode.NotFound);
-            }, ct);
-
-        public Task<ApiResult<GroupDto>> SetGroupAutoReplyAsync(long groupId, bool enabled, CancellationToken ct = default) =>
-            Task.Run(() =>
-            {
-                var dto = Store.SetGroupAutoReply(groupId, enabled);
-                return dto is not null ? ApiResult<GroupDto>.Ok(dto) : ApiResult<GroupDto>.Fail("未找到群组档案。", HttpStatusCode.NotFound);
-            }, ct);
-
-        public Task<ApiResult<GroupDto>> SetGroupWelcomeAsync(long groupId, bool enabled, string template, CancellationToken ct = default) =>
-            Task.Run(() =>
-            {
-                var dto = Store.SetGroupWelcome(groupId, enabled, template?.Trim() ?? string.Empty);
-                return dto is not null ? ApiResult<GroupDto>.Ok(dto) : ApiResult<GroupDto>.Fail("未找到群组档案。", HttpStatusCode.NotFound);
-            }, ct);
-
         public Task<ApiResult<bool>> DeleteGroupAsync(long groupId, CancellationToken ct = default) =>
             Task.Run(() => ApiResult<bool>.Ok(Store.DeleteGroup(groupId)), ct);
 
@@ -225,11 +181,6 @@ namespace Client.Services
 
         public Task<ApiResult<GroupMessageListResponse>> ListGroupMessagesAsync(long groupId, int limit = 100, long cursor = 0, CancellationToken ct = default) =>
             Task.Run(() => ApiResult<GroupMessageListResponse>.Ok(Store.ListGroupMessages(groupId, limit, cursor)), ct);
-
-        public Task<ApiResult<GroupMessageDto>> CreateGroupMessageAsync(
-            long groupId, string senderName, string direction, string content, string? imageUrl = null, string? sentAtIso = null, CancellationToken ct = default) =>
-            Task.Run(() => ApiResult<GroupMessageDto>.Ok(
-                Store.CreateGroupMessage(groupId, senderName.Trim(), direction, content.Trim(), imageUrl?.Trim() ?? string.Empty, sentAtIso)), ct);
 
         public Task<ApiResult<GroupMessageDto>> UpdateGroupMessageAsync(
             long groupId, long messageId, string senderName, string direction, string content, string? imageUrl = null, CancellationToken ct = default) =>

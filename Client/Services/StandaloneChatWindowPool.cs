@@ -215,13 +215,20 @@ namespace Client.Services
                             BoundToDb: matched,
                             LastUsedUtc: initialLastUsed);
                     },
-                    (_, existing) => existing with
+                    (_, existing) =>
                     {
-                        SessionKey = matched ? dbSessionKey : existing.SessionKey,
-                        Title = matched ? dbName : (!string.IsNullOrWhiteSpace(existing.Title) ? existing.Title : w.Title),
-                        OsTitle = w.Title,
-                        IsGroup = matched ? dbIsGroup : existing.IsGroup,
-                        BoundToDb = existing.BoundToDb || matched
+                        // Preserve explicit DB SessionKey once bound so homonymous contacts/groups never clobber each other!
+                        bool keepExistingKey = existing.BoundToDb && !string.IsNullOrWhiteSpace(existing.SessionKey);
+                        return existing with
+                        {
+                            SessionKey = keepExistingKey ? existing.SessionKey : (matched ? dbSessionKey : existing.SessionKey),
+                            Title = keepExistingKey
+                                ? (!string.IsNullOrWhiteSpace(existing.Title) ? existing.Title : (matched ? dbName : w.Title))
+                                : (matched ? dbName : (!string.IsNullOrWhiteSpace(existing.Title) ? existing.Title : w.Title)),
+                            OsTitle = w.Title,
+                            IsGroup = keepExistingKey ? existing.IsGroup : (matched ? dbIsGroup : existing.IsGroup),
+                            BoundToDb = existing.BoundToDb || matched
+                        };
                     });
             }
 

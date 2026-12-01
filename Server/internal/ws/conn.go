@@ -191,16 +191,40 @@ func (c *Conn) WriteText(text string) error {
 	return c.writeFrame(opText, []byte(text))
 }
 
-// CloseWithReason sends a close frame and closes the underlying TCP socket.
+// CloseWithReason sends a valid RFC 6455 close frame (<=125 bytes) and closes the underlying TCP socket atomically.
 func (c *Conn) CloseWithReason(code uint16, reason string) error {
-	payload := make([]byte, 2+len(reason))
+	if c == nil {
+		return nil
+	}
+	// RFC 6455 §5.5: control frames MUST have payload <= 125 bytes (2-byte status + <=123-byte UTF-8 reason).
+	reasonBytes := []byte(reason)
+	if len(reasonBytes) > 123 {
+		// Trim cleanly on UTF-8 rune boundary
+		for len(reasonBytes) > 123 {
+			reasonBytes = reasonBytes[:len(reasonBytes)-1]
+			for len(reasonBytes) > 0 && (reasonBytes[len(reasonBytes)-1]&0xC0) == 0x80 {
+				reasonBytes = reasonBytes[:len(reasonBytes)-1]
+			}
+		}
+	}
+	payload := make([]byte, 2+len(reasonBytes))
 	binary.BigEndian.PutUint16(payload[:2], code)
-	copy(payload[2:], reason)
-	_ = c.writeFrame(opClose, payload)
-	return c.Close()
+	copy(payload[2:], reasonBytes)
+
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if c.closed {
+		return nil
+	}
+	_ = c.writeFrameLocked(opClose, payload)
+	c.closed = true
+	return c.conn.Close()
 }
 
 func (c *Conn) Close() error {
+	if c == nil {
+		return nil
+	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	if c.closed {
@@ -211,37 +235,45 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) writeFrame(op byte, payload []byte) error {
+	if c == nil {
+		return net.ErrClosed
+	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	if c.closed {
 		return net.ErrClosed
 	}
+	return c.writeFrameLocked(op, payload)
+}
 
+func (c *Conn) writeFrameLocked(op byte, payload []byte) error {
 	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	n := len(payload)
-	var header [10]byte
-	header[0] = 0x80 | (op & 0x0F)
-	hdrLen := 2
+	var hdrLen int
 	switch {
 	case n < 126:
-		header[1] = byte(n)
+		hdrLen = 2
 	case n <= 65535:
-		header[1] = 126
-		binary.BigEndian.PutUint16(header[2:4], uint16(n))
 		hdrLen = 4
 	default:
-		header[1] = 127
-		binary.BigEndian.PutUint64(header[2:10], uint64(n))
 		hdrLen = 10
 	}
 
-	if _, err := c.conn.Write(header[:hdrLen]); err != nil {
-		return err
+	frame := make([]byte, hdrLen+n)
+	frame[0] = 0x80 | (op & 0x0F)
+	switch hdrLen {
+	case 2:
+		frame[1] = byte(n)
+	case 4:
+		frame[1] = 126
+		binary.BigEndian.PutUint16(frame[2:4], uint16(n))
+	default:
+		frame[1] = 127
+		binary.BigEndian.PutUint64(frame[2:10], uint64(n))
 	}
 	if n > 0 {
-		if _, err := c.conn.Write(payload); err != nil {
-			return err
-		}
+		copy(frame[hdrLen:], payload)
 	}
-	return nil
+	_, err := c.conn.Write(frame)
+	return err
 }

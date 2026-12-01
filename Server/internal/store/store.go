@@ -36,7 +36,6 @@ type persistedState struct {
 // live WebSocket sessions, messages, contacts, groups, uploaded media, events, and Agent settings.
 type Store struct {
 	mu               sync.RWMutex
-	dataDir          string
 	uploadsDir       string
 	statePath        string
 	nextAcctID       int
@@ -74,7 +73,6 @@ func New(dataDir string) (*Store, error) {
 	}
 
 	s := &Store{
-		dataDir:          dataDir,
 		uploadsDir:       uploadsDir,
 		statePath:        filepath.Join(dataDir, "state.json"),
 		nextAcctID:       1001,
@@ -151,7 +149,6 @@ func (s *Store) RestoreDefaults() (*model.OrgRecord, []*model.PersonalLicenseRec
 }
 
 func (s *Store) UploadsDir() string { return s.uploadsDir }
-func (s *Store) DataDir() string    { return s.dataDir }
 func (s *Store) NextDownlinkSeq() int64 {
 	return atomic.AddInt64(&s.downlinkSeq, 1)
 }
@@ -436,20 +433,6 @@ func (s *Store) AddAgentLog(rec model.AgentExecutionRecord) {
 	}
 }
 
-func (s *Store) ListAgentLogs() []model.AgentExecutionRecord {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]model.AgentExecutionRecord, len(s.agentLogs))
-	copy(out, s.agentLogs)
-	return out
-}
-
-func (s *Store) ClearAgentLogs() {
-	s.mu.Lock()
-	s.agentLogs = nil
-	s.mu.Unlock()
-}
-
 // ---- Organizations & Personal Licenses ----
 
 func (s *Store) CreateOrg(name, note, customKey string) *model.OrgRecord {
@@ -478,41 +461,63 @@ func (s *Store) CreateOrg(name, note, customKey string) *model.OrgRecord {
 	return org
 }
 
+// closeSessionAsync terminates an evicted WS connection completely outside store.mu so stalled sockets
+// can never block other sessions or HTTP requests.
+func closeSessionAsync(conn *ws.Conn, env *model.WSEnvelope, closeCode uint16, closeReason string) {
+	if conn == nil {
+		return
+	}
+	go func() {
+		if env != nil {
+			_ = SendEnvelope(conn, *env)
+			time.Sleep(120 * time.Millisecond)
+		}
+		_ = conn.CloseWithReason(closeCode, closeReason)
+	}()
+}
+
 func (s *Store) SetOrgDisabled(orgLicense string, disabled bool) bool {
+	var victims []*ws.Conn
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	org, ok := s.orgs[orgLicense]
 	if !ok {
+		s.mu.Unlock()
 		return false
 	}
 	org.Disabled = disabled
 	if disabled {
 		for key, sess := range s.sessions {
 			if strings.EqualFold(sess.OrgLicense, org.OrgLicense) {
-				_ = SendEnvelope(sess.WS, model.WSEnvelope{
-					Type:      "auth_failed",
-					MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
-					Timestamp: NowISO(),
-					Data: map[string]any{
-						"error_code": 2001,
-						"reason":     "所属机构授权已被停用，请联系管理员",
-					},
-				})
-				_ = sess.WS.CloseWithReason(4001, "organization disabled")
+				victims = append(victims, sess.WS)
 				delete(s.sessions, key)
 			}
 		}
 	}
 	s.saveLocked()
 	s.addEventLocked("WARN", "ORG", "", fmt.Sprintf("机构 %s（%s）%s", org.OrgName, org.OrgLicense, boolLabel(disabled, "已停用", "已启用")), "")
+	s.mu.Unlock()
+
+	for _, w := range victims {
+		env := model.WSEnvelope{
+			Type:      "auth_failed",
+			MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+			Timestamp: NowISO(),
+			Data: map[string]any{
+				"error_code": 2001,
+				"reason":     "所属机构授权已被停用，请联系管理员",
+			},
+		}
+		closeSessionAsync(w, &env, 4001, "organization disabled")
+	}
 	return true
 }
 
 func (s *Store) DeleteOrg(orgLicense string) bool {
+	var victims []*ws.Conn
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	org, ok := s.orgs[orgLicense]
 	if !ok {
+		s.mu.Unlock()
 		return false
 	}
 	removedLics := 0
@@ -524,22 +529,27 @@ func (s *Store) DeleteOrg(orgLicense string) bool {
 	}
 	for key, sess := range s.sessions {
 		if strings.EqualFold(sess.OrgLicense, org.OrgLicense) {
-			_ = SendEnvelope(sess.WS, model.WSEnvelope{
-				Type:      "auth_failed",
-				MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
-				Timestamp: NowISO(),
-				Data: map[string]any{
-					"error_code": 2001,
-					"reason":     "所属机构授权已被服务端删除，无法继续使用",
-				},
-			})
-			_ = sess.WS.CloseWithReason(4001, "organization deleted")
+			victims = append(victims, sess.WS)
 			delete(s.sessions, key)
 		}
 	}
 	delete(s.orgs, orgLicense)
 	s.saveLocked()
 	s.addEventLocked("WARN", "ORG", "", fmt.Sprintf("已删除机构 %s（%s）及其下属 %d 张个人 License", org.OrgName, org.OrgLicense, removedLics), "")
+	s.mu.Unlock()
+
+	for _, w := range victims {
+		env := model.WSEnvelope{
+			Type:      "auth_failed",
+			MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+			Timestamp: NowISO(),
+			Data: map[string]any{
+				"error_code": 2001,
+				"reason":     "所属机构授权已被服务端删除，无法继续使用",
+			},
+		}
+		closeSessionAsync(w, &env, 4001, "organization deleted")
+	}
 	return true
 }
 
@@ -572,37 +582,54 @@ func (s *Store) CreatePersonalLicense(orgLicense, label, customKey string) (*mod
 	s.licenses[key] = rec
 	s.saveLocked()
 	s.addEventLocked("OK", "LICENSE", "", fmt.Sprintf("签发个人 License：%s（%s / account_id=%d）", rec.Label, rec.PersonalLicense, rec.ThirdAccountID), org.OrgName)
-	return rec, nil
+	cp := *rec
+	return &cp, nil
 }
 
 func (s *Store) SetLicenseDisabled(personalLicense string, disabled bool) bool {
+	var victim *ws.Conn
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	lic, ok := s.licenses[personalLicense]
 	if !ok {
+		s.mu.Unlock()
 		return false
 	}
 	lic.Disabled = disabled
 	if disabled {
 		if sess, alive := s.sessions[personalLicense]; alive {
-			_ = sess.WS.CloseWithReason(4002, "license disabled")
+			victim = sess.WS
 			delete(s.sessions, personalLicense)
 		}
 	}
 	s.saveLocked()
 	s.addEventLocked("WARN", "LICENSE", lic.Platform, fmt.Sprintf("个人 License %s %s", personalLicense, boolLabel(disabled, "已停用", "已启用")), lic.Label)
+	s.mu.Unlock()
+
+	if victim != nil {
+		env := model.WSEnvelope{
+			Type:      "auth_failed",
+			MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+			Timestamp: NowISO(),
+			Data: map[string]any{
+				"error_code": 2002,
+				"reason":     "该个人 License 已被停用",
+			},
+		}
+		closeSessionAsync(victim, &env, 4002, "license disabled")
+	}
 	return true
 }
 
 func (s *Store) ResetLicenseBinding(personalLicense string) bool {
+	var victim *ws.Conn
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	lic, ok := s.licenses[personalLicense]
 	if !ok {
+		s.mu.Unlock()
 		return false
 	}
 	if sess, alive := s.sessions[personalLicense]; alive {
-		_ = sess.WS.CloseWithReason(4000, "binding reset by admin")
+		victim = sess.WS
 		delete(s.sessions, personalLicense)
 	}
 	lic.Bound = false
@@ -613,22 +640,42 @@ func (s *Store) ResetLicenseBinding(personalLicense string) bool {
 	lic.BoundAt = ""
 	s.saveLocked()
 	s.addEventLocked("WARN", "LICENSE", "", fmt.Sprintf("测试端已重置个人 License 绑定：%s", personalLicense), lic.Label)
+	s.mu.Unlock()
+
+	if victim != nil {
+		closeSessionAsync(victim, nil, 4000, "binding reset by admin")
+	}
 	return true
 }
 
 func (s *Store) DeletePersonalLicense(personalLicense string) bool {
+	var victim *ws.Conn
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if _, ok := s.licenses[personalLicense]; !ok {
+		s.mu.Unlock()
 		return false
 	}
 	if sess, alive := s.sessions[personalLicense]; alive {
-		_ = sess.WS.CloseWithReason(4002, "license deleted")
+		victim = sess.WS
 		delete(s.sessions, personalLicense)
 	}
 	delete(s.licenses, personalLicense)
 	s.saveLocked()
 	s.addEventLocked("WARN", "LICENSE", "", fmt.Sprintf("已删除个人 License：%s", personalLicense), "")
+	s.mu.Unlock()
+
+	if victim != nil {
+		env := model.WSEnvelope{
+			Type:      "auth_failed",
+			MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+			Timestamp: NowISO(),
+			Data: map[string]any{
+				"error_code": 2002,
+				"reason":     "该个人 License 已被删除",
+			},
+		}
+		closeSessionAsync(victim, &env, 4002, "license deleted")
+	}
 	return true
 }
 
@@ -643,10 +690,11 @@ func (s *Store) VerifyOrg(orgLicense string) (int, string, *model.OrgRecord) {
 	if !ok {
 		return 2001, "机构授权不存在或已被服务端删除，无法使用本客户端", nil
 	}
+	cp := *org
 	if org.Disabled {
-		return 2001, "所属机构授权已被停用，请联系管理员", org
+		return 2001, "所属机构授权已被停用，请联系管理员", &cp
 	}
-	return 0, "OK", org
+	return 0, "OK", &cp
 }
 
 func (s *Store) InspectLicense(orgLicense, personalLicense string) (int, string, *model.OrgRecord, *model.PersonalLicenseRecord) {
@@ -655,21 +703,31 @@ func (s *Store) InspectLicense(orgLicense, personalLicense string) (int, string,
 	orgKey := strings.TrimSpace(orgLicense)
 	licKey := strings.TrimSpace(personalLicense)
 
+	lic, licOk := s.licenses[licKey]
+	// Partner §3.1 SDK compatibility: when org_license is omitted on WS handshake, resolve org via connector_key.
+	if orgKey == "" && licOk && lic != nil {
+		orgKey = lic.OrgLicense
+	}
+
 	org, ok := s.orgs[orgKey]
 	if !ok {
+		if orgKey == "" {
+			return 2003, "连接器 Key 无效", nil, nil
+		}
 		return 2001, "机构 License 无效或未在服务端登记", nil, nil
 	}
+	orgCp := *org
 	if org.Disabled {
-		return 2001, "所属机构授权已停用，请联系管理员", org, nil
+		return 2001, "所属机构授权已停用，请联系管理员", &orgCp, nil
 	}
-	lic, ok := s.licenses[licKey]
-	if !ok || !strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
-		return 2003, "个人 License 无效或不属于当前机构", org, nil
+	if !licOk || !strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
+		return 2003, "个人 License 无效或不属于当前机构", &orgCp, nil
 	}
+	licCp := *lic
 	if lic.Disabled {
-		return 2002, "该个人 License 已被停用", org, lic
+		return 2002, "该个人 License 已被停用", &orgCp, &licCp
 	}
-	return 0, "OK", org, lic
+	return 0, "OK", &orgCp, &licCp
 }
 
 func (s *Store) BindLicense(orgLicense, personalLicense, platform, userID, displayName, avatarURL string) (int, string, *model.OrgRecord, *model.PersonalLicenseRecord) {
@@ -682,32 +740,50 @@ func (s *Store) BindLicense(orgLicense, personalLicense, platform, userID, displ
 	dname := strings.TrimSpace(displayName)
 	avatar := strings.TrimSpace(avatarURL)
 
+	lic, licOk := s.licenses[licKey]
+	if orgKey == "" && licOk && lic != nil {
+		orgKey = lic.OrgLicense
+	}
+
 	org, ok := s.orgs[orgKey]
 	if !ok || org.Disabled {
-		return 2001, "机构 License 无效或已停用", org, nil
+		if orgKey == "" {
+			return 2003, "连接器 Key 无效", nil, nil
+		}
+		var orgCp *model.OrgRecord
+		if org != nil {
+			c := *org
+			orgCp = &c
+		}
+		return 2001, "机构 License 无效或已停用", orgCp, nil
 	}
-	lic, ok := s.licenses[licKey]
-	if !ok || !strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
-		return 2003, "个人 License 无效或不属于当前机构", org, nil
+	orgCp := *org
+	if !licOk || !strings.EqualFold(lic.OrgLicense, org.OrgLicense) {
+		return 2003, "个人 License 无效或不属于当前机构", &orgCp, nil
 	}
 	if lic.Disabled {
-		return 2002, "该个人 License 已被停用", org, lic
+		licCp := *lic
+		return 2002, "该个人 License 已被停用", &orgCp, &licCp
 	}
 	if plat != "wechat" && plat != "wechat_work" {
-		return 2005, "不支持的平台类型，仅允许 wechat 或 wechat_work", org, lic
+		licCp := *lic
+		return 2005, "不支持的平台类型，仅允许 wechat 或 wechat_work", &orgCp, &licCp
 	}
 	if uid == "" {
-		return 2007, "未能获取到当前登录的微信/企微账号标识", org, lic
+		licCp := *lic
+		return 2007, "未能获取到当前登录的微信/企微账号标识", &orgCp, &licCp
 	}
 
 	if lic.Bound {
 		if !strings.EqualFold(lic.Platform, plat) {
+			licCp := *lic
 			return 2005, fmt.Sprintf("该个人 License 已永久绑定【%s：%s】，不可更换为%s",
-				PlatformLabel(lic.Platform), FirstNonEmpty(lic.BoundDisplayName, lic.BoundUserID), PlatformLabel(plat)), org, lic
+				PlatformLabel(lic.Platform), FirstNonEmpty(lic.BoundDisplayName, lic.BoundUserID), PlatformLabel(plat)), &orgCp, &licCp
 		}
 		if !strings.EqualFold(lic.BoundUserID, uid) {
+			licCp := *lic
 			return 2006, fmt.Sprintf("该个人 License 已绑定账号【%s（%s）】，与当前登录账号【%s（%s）】不一致，不可改绑",
-				FirstNonEmpty(lic.BoundDisplayName, lic.BoundUserID), lic.BoundUserID, FirstNonEmpty(dname, uid), uid), org, lic
+				FirstNonEmpty(lic.BoundDisplayName, lic.BoundUserID), lic.BoundUserID, FirstNonEmpty(dname, uid), uid), &orgCp, &licCp
 		}
 		if dname != "" {
 			lic.BoundDisplayName = dname
@@ -717,7 +793,8 @@ func (s *Store) BindLicense(orgLicense, personalLicense, platform, userID, displ
 		}
 		s.saveLocked()
 		s.addEventLocked("OK", "BIND", plat, fmt.Sprintf("已校验原绑定 License：%s → %s", lic.PersonalLicense, FirstNonEmpty(lic.BoundDisplayName, uid)), uid)
-		return 0, "校验通过（已保持原绑定）", org, lic
+		licCp := *lic
+		return 0, "校验通过（已保持原绑定）", &orgCp, &licCp
 	}
 
 	lic.Bound = true
@@ -728,30 +805,46 @@ func (s *Store) BindLicense(orgLicense, personalLicense, platform, userID, displ
 	lic.BoundAt = NowISO()
 	s.saveLocked()
 	s.addEventLocked("OK", "BIND", plat, fmt.Sprintf("首次永久绑定成功：%s → %s（%s）", lic.PersonalLicense, lic.BoundDisplayName, PlatformLabel(plat)), uid)
-	return 0, "首次绑定成功", org, lic
+	licCp := *lic
+	return 0, "首次绑定成功", &orgCp, &licCp
 }
 
 // ---- Sessions, Messages, Contacts, Groups, Files ----
 
 func (s *Store) RegisterSession(sess *model.LiveSession) {
+	var oldWS *ws.Conn
+	var notifyReplaced bool
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if old, exists := s.sessions[sess.PersonalLicense]; exists && old.WS != sess.WS {
-		_ = SendEnvelope(old.WS, model.WSEnvelope{
-			Type:      "auth_failed",
-			MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
-			Timestamp: NowISO(),
-			Data: map[string]any{
-				"error_code": 2008,
-				"reason":     "该个人 License 已被新连接实例接管",
-			},
-		})
-		_ = old.WS.CloseWithReason(4008, "replaced by new instance")
+	if old, exists := s.sessions[sess.PersonalLicense]; exists && old != nil && old.WS != sess.WS {
+		oldWS = old.WS
+		// §3.1: Only emit fatal 2008 when a DIFFERENT launcher instance replaces the connection;
+		// same connector_instance_id reconnecting after half-open drop closes old socket quietly.
+		sameInstance := old.InstanceID != "" && sess.InstanceID != "" && strings.EqualFold(old.InstanceID, sess.InstanceID)
+		notifyReplaced = !sameInstance
 	}
 	s.sessions[sess.PersonalLicense] = sess
 	s.addEventLocked("OK", "WS_CONN", sess.Platform,
 		fmt.Sprintf("%s 连接器认证成功（%s / account_id=%d）", PlatformLabel(sess.Platform), FirstNonEmpty(sess.DisplayName, sess.UserID), sess.ThirdAccountID),
 		sess.ConnectorID)
+	s.mu.Unlock()
+
+	if oldWS != nil {
+		if notifyReplaced {
+			env := model.WSEnvelope{
+				Type:      "auth_failed",
+				MessageID: fmt.Sprintf("srv_%d", time.Now().UnixMilli()),
+				Timestamp: NowISO(),
+				Data: map[string]any{
+					"error_code": 2008,
+					"reason":     "该个人 License 已被新连接实例接管",
+				},
+			}
+			closeSessionAsync(oldWS, &env, 4008, "replaced by new instance")
+		} else {
+			closeSessionAsync(oldWS, nil, 1000, "superseded by same instance reconnect")
+		}
+	}
 }
 
 func (s *Store) UnregisterSession(sess *model.LiveSession) {
@@ -769,7 +862,11 @@ func (s *Store) GetSession(personalLicense string) (*model.LiveSession, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	sess, ok := s.sessions[strings.TrimSpace(personalLicense)]
-	return sess, ok
+	if !ok || sess == nil {
+		return nil, false
+	}
+	cp := *sess
+	return &cp, true
 }
 
 func (s *Store) GetLicenseByKey(personalLicense string) (*model.PersonalLicenseRecord, bool) {
@@ -797,7 +894,19 @@ func (s *Store) EnqueuePendingDownlink(item model.PendingDownlink, maxPerLicense
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	q := append(s.pendingDownlinks[key], item)
+	// Deduplicate by MsgID so retries / resends never queue duplicate copies of the same message
+	q := s.pendingDownlinks[key]
+	replaced := false
+	for i := range q {
+		if q[i].MsgID == item.MsgID {
+			q[i] = item
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		q = append(q, item)
+	}
 	var dropped *model.PendingDownlink
 	if len(q) > maxPerLicense {
 		d := q[0]
@@ -806,6 +915,24 @@ func (s *Store) EnqueuePendingDownlink(item model.PendingDownlink, maxPerLicense
 	}
 	s.pendingDownlinks[key] = q
 	return dropped
+}
+
+func (s *Store) RemovePendingDownlink(personalLicense, msgID string) bool {
+	key := strings.TrimSpace(personalLicense)
+	id := strings.TrimSpace(msgID)
+	if key == "" || id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := s.pendingDownlinks[key]
+	for i := range q {
+		if q[i].MsgID == id {
+			s.pendingDownlinks[key] = append(q[:i], q[i+1:]...)
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) PrependPendingDownlinks(personalLicense string, items []model.PendingDownlink, maxPerLicense int) {
@@ -880,8 +1007,9 @@ func (s *Store) UpdateDownlinkRecordStatus(origID, status, errMsg string) {
 	}
 }
 
-// MarkDownlinkDispatched updates an existing downlink bubble in place when a queued/retrying/manual retry is sent on wire.
-func (s *Store) MarkDownlinkDispatched(msgID, dispatchID string, retryCount, maxRetries int) bool {
+// MarkDownlinkDispatched atomically updates an existing downlink bubble BEFORE wire transmission
+// (when expectedStatuses is non-empty, transitions only if current status matches one of them).
+func (s *Store) MarkDownlinkDispatched(msgID, dispatchID string, retryCount, maxRetries int, expectedStatuses ...string) bool {
 	id := strings.TrimSpace(msgID)
 	if id == "" {
 		return false
@@ -889,17 +1017,30 @@ func (s *Store) MarkDownlinkDispatched(msgID, dispatchID string, retryCount, max
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.messages {
-		if s.messages[i].Direction == "downlink" && s.messages[i].ID == id {
-			s.messages[i].Status = "pending"
-			s.messages[i].ErrorMessage = ""
-			s.messages[i].ActiveDispatchID = dispatchID
-			s.messages[i].DispatchedAt = time.Now().UnixMilli()
-			s.messages[i].NextRetryAt = 0
-			s.messages[i].RetryCount = retryCount
-			if maxRetries > 0 {
-				s.messages[i].MaxRetries = maxRetries
+		m := &s.messages[i]
+		if m.Direction == "downlink" && m.ID == id {
+			if len(expectedStatuses) > 0 {
+				allowed := false
+				for _, st := range expectedStatuses {
+					if m.Status == st {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return false
+				}
 			}
-			s.messages[i].UpdatedAt = NowISO()
+			m.Status = "pending"
+			m.ErrorMessage = ""
+			m.ActiveDispatchID = dispatchID
+			m.DispatchedAt = time.Now().UnixMilli()
+			m.NextRetryAt = 0
+			m.RetryCount = retryCount
+			if maxRetries > 0 {
+				m.MaxRetries = maxRetries
+			}
+			m.UpdatedAt = NowISO()
 			s.dirVersion++
 			return true
 		}
@@ -907,8 +1048,9 @@ func (s *Store) MarkDownlinkDispatched(msgID, dispatchID string, retryCount, max
 	return false
 }
 
-// MarkDownlinkRetrying moves a downlink into auto-retry backoff state in place so the UI shows countdown/attempt progress.
-func (s *Store) MarkDownlinkRetrying(msgID string, retryCount int, errMsg string, nextRetryAt int64) bool {
+// MarkDownlinkRetrying atomically moves a pending downlink into auto-retry backoff state in place.
+// Guards against reverting an already-sent message or an attempt superseded by a newer dispatchID.
+func (s *Store) MarkDownlinkRetrying(msgID, expectedDispatchID string, retryCount int, errMsg string, nextRetryAt int64) bool {
 	id := strings.TrimSpace(msgID)
 	if id == "" {
 		return false
@@ -916,14 +1058,51 @@ func (s *Store) MarkDownlinkRetrying(msgID string, retryCount int, errMsg string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.messages {
-		if s.messages[i].Direction == "downlink" && s.messages[i].ID == id {
-			s.messages[i].Status = "retrying"
-			s.messages[i].RetryCount = retryCount
-			s.messages[i].ErrorMessage = errMsg
-			s.messages[i].NextRetryAt = nextRetryAt
-			s.messages[i].DispatchedAt = 0
-			s.messages[i].UpdatedAt = NowISO()
+		m := &s.messages[i]
+		if m.Direction == "downlink" && m.ID == id {
+			if m.Status != "pending" {
+				return false
+			}
+			if expectedDispatchID != "" && m.ActiveDispatchID != "" && m.ActiveDispatchID != expectedDispatchID {
+				return false
+			}
+			m.Status = "retrying"
+			m.RetryCount = retryCount
+			m.ErrorMessage = errMsg
+			m.NextRetryAt = nextRetryAt
+			m.DispatchedAt = 0
+			m.UpdatedAt = NowISO()
 			s.dirVersion++
+			return true
+		}
+	}
+	return false
+}
+
+// MarkDownlinkFailedIfPending atomically marks a pending downlink as failed only if its active dispatch matches.
+func (s *Store) MarkDownlinkFailedIfPending(msgID, expectedDispatchID, platform, errMsg string) bool {
+	id := strings.TrimSpace(msgID)
+	if id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.messages {
+		m := &s.messages[i]
+		if m.Direction == "downlink" && m.ID == id {
+			if m.Status != "pending" {
+				return false
+			}
+			if expectedDispatchID != "" && m.ActiveDispatchID != "" && m.ActiveDispatchID != expectedDispatchID {
+				return false
+			}
+			m.Status = "failed"
+			m.ErrorMessage = errMsg
+			m.NextRetryAt = 0
+			m.DispatchedAt = 0
+			m.UpdatedAt = NowISO()
+			s.dirVersion++
+			s.addEventLocked("ERR", "RECEIPT", FirstNonEmpty(platform, m.Platform), fmt.Sprintf("下行消息发送失败：%s（%s）", m.ID, errMsg), errMsg)
 			return true
 		}
 	}
@@ -931,7 +1110,7 @@ func (s *Store) MarkDownlinkRetrying(msgID string, retryCount int, errMsg string
 }
 
 // ResolveDownlinkReceipt matches a client delivery receipt (dispatchID) back to its canonical downlink MessageRecord.
-// If the receipt belongs to an older superseded retry attempt, stale=true is returned so it is safely ignored.
+// If the receipt belongs to an older superseded attempt or non-pending message, stale=true is returned so it is safely ignored.
 func (s *Store) ResolveDownlinkReceipt(dispatchID, platform, status, errMsg string) (rec model.MessageRecord, matched bool, stale bool) {
 	id := strings.TrimSpace(dispatchID)
 	if id == "" {
@@ -944,13 +1123,12 @@ func (s *Store) ResolveDownlinkReceipt(dispatchID, platform, status, errMsg stri
 		if m.Direction != "downlink" {
 			continue
 		}
-		isMatch := m.ActiveDispatchID == id || m.ID == id
-		if !isMatch {
+		if m.ActiveDispatchID != id && m.ID != id {
 			continue
 		}
-		// Ignore stale receipts from earlier attempts after a newer retry was already dispatched
-		if m.ActiveDispatchID != "" && m.ActiveDispatchID != id {
-			return *m, true, true
+		// Ignore stale receipts from earlier attempts or already-settled messages
+		if (m.ActiveDispatchID != "" && m.ActiveDispatchID != id) || m.Status != "pending" {
+			return cloneMessageRecord(*m), true, true
 		}
 		if status == "sent" {
 			m.Status = "sent"
@@ -959,9 +1137,9 @@ func (s *Store) ResolveDownlinkReceipt(dispatchID, platform, status, errMsg stri
 			m.DispatchedAt = 0
 			m.UpdatedAt = NowISO()
 			s.dirVersion++
-			s.addEventLocked("OK", "RECEIPT", platform, fmt.Sprintf("下行消息发送成功：%s", m.ID), "")
+			s.addEventLocked("OK", "RECEIPT", FirstNonEmpty(platform, m.Platform), fmt.Sprintf("下行消息发送成功：%s", m.ID), "")
 		}
-		return *m, true, false
+		return cloneMessageRecord(*m), true, false
 	}
 	return model.MessageRecord{}, false, false
 }
@@ -974,10 +1152,26 @@ func (s *Store) FindTimedOutPendingDownlinks(timeout time.Duration) []model.Mess
 	var out []model.MessageRecord
 	for _, m := range s.messages {
 		if m.Direction == "downlink" && m.Status == "pending" && m.DispatchedAt > 0 && m.DispatchedAt <= cutoff {
-			out = append(out, m)
+			out = append(out, cloneMessageRecord(m))
 		}
 	}
 	return out
+}
+
+func cloneMessageRecord(m model.MessageRecord) model.MessageRecord {
+	if m.AtList != nil {
+		cp := make([]string, len(m.AtList))
+		copy(cp, m.AtList)
+		m.AtList = cp
+	}
+	if m.ContentAttributes != nil {
+		cp := make(map[string]any, len(m.ContentAttributes))
+		for k, v := range m.ContentAttributes {
+			cp[k] = v
+		}
+		m.ContentAttributes = cp
+	}
+	return m
 }
 
 func (s *Store) TouchHeartbeat(sess *model.LiveSession) {
@@ -1335,6 +1529,95 @@ func (s *Store) upsertGroupLocked(platform string, thirdAccountID int, gid, name
 		}
 	}
 	g.UpdatedAt = NowISO()
+}
+
+func (s *Store) UpsertGroupMembers(platform string, thirdAccountID int, gid string, members []map[string]any, isFullSnapshot bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := fmt.Sprintf("%s|%d|%s", platform, thirdAccountID, gid)
+	g, exists := s.groups[key]
+	if !exists {
+		g = &model.GroupRecord{
+			Key:            key,
+			Platform:       platform,
+			ThirdAccountID: thirdAccountID,
+			ExternalID:     gid,
+			Name:           gid,
+		}
+		s.groups[key] = g
+	}
+	if isFullSnapshot || len(g.Members) == 0 {
+		g.Members = members
+	} else {
+		// Partial snapshot (§3.6 is_full_snapshot=false): merge by member ID without wiping existing members!
+		idxByID := make(map[string]int, len(g.Members))
+		for i, existing := range g.Members {
+			if id := FirstNonEmpty(strFromMap(existing, "external_id"), strFromMap(existing, "wx_id"), strFromMap(existing, "user_id")); id != "" {
+				idxByID[strings.ToLower(id)] = i
+			}
+		}
+		for _, incoming := range members {
+			id := FirstNonEmpty(strFromMap(incoming, "external_id"), strFromMap(incoming, "wx_id"), strFromMap(incoming, "user_id"))
+			if id == "" {
+				continue
+			}
+			if pos, found := idxByID[strings.ToLower(id)]; found {
+				for k, v := range incoming {
+					if sv, ok := v.(string); ok && strings.TrimSpace(sv) == "" {
+						continue
+					}
+					g.Members[pos][k] = v
+				}
+			} else {
+				idxByID[strings.ToLower(id)] = len(g.Members)
+				g.Members = append(g.Members, incoming)
+			}
+		}
+	}
+	if len(g.Members) > g.MemberCount {
+		g.MemberCount = len(g.Members)
+	}
+	g.UpdatedAt = NowISO()
+	s.dirVersion++
+}
+
+// MergeGroupMemberNames merges resolved group nicknames from §3.6 group_member_names_result into existing group rosters.
+func (s *Store) MergeGroupMemberNames(platform string, thirdAccountID int, gid string, items []map[string]any) int {
+	if len(items) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := fmt.Sprintf("%s|%d|%s", platform, thirdAccountID, gid)
+	g, ok := s.groups[key]
+	if !ok || g == nil || len(g.Members) == 0 {
+		return 0
+	}
+	byID := make(map[string]map[string]any, len(items))
+	for _, it := range items {
+		id := FirstNonEmpty(strFromMap(it, "external_id"), strFromMap(it, "wx_id"), strFromMap(it, "user_id"))
+		if id != "" {
+			byID[strings.ToLower(id)] = it
+		}
+	}
+	updated := 0
+	for _, m := range g.Members {
+		id := FirstNonEmpty(strFromMap(m, "external_id"), strFromMap(m, "wx_id"), strFromMap(m, "user_id"))
+		if it, hit := byID[strings.ToLower(id)]; hit {
+			if gn := strFromMap(it, "group_nickname"); gn != "" {
+				m["group_nickname"] = gn
+			}
+			if dn := strFromMap(it, "display_name"); dn != "" {
+				m["display_name"] = dn
+			}
+			updated++
+		}
+	}
+	if updated > 0 {
+		g.UpdatedAt = NowISO()
+		s.dirVersion++
+	}
+	return updated
 }
 
 func (s *Store) UpsertGroup(platform string, thirdAccountID int, gid, name, avatarURL string, memberCount int, lastActiveTs int64, lastSummary string, members []map[string]any) {
@@ -1904,6 +2187,7 @@ func (s *Store) snapshotSessionsLocked() []model.LiveSessionDTO {
 			DisplayName:     sess.DisplayName,
 			AvatarURL:       sess.AvatarURL,
 			Version:         sess.Version,
+			ConnectorType:   sess.ConnectorType,
 			InstanceID:      sess.InstanceID,
 			ConnectedAt:     sess.ConnectedAt,
 			LastHeartbeatAt: sess.LastHeartbeatAt,
@@ -1926,7 +2210,9 @@ func (s *Store) SnapshotSummary() map[string]any {
 		msgLimit = 150
 	}
 	msgs := make([]model.MessageRecord, msgLimit)
-	copy(msgs, s.messages[:msgLimit])
+	for i := 0; i < msgLimit; i++ {
+		msgs[i] = cloneMessageRecord(s.messages[i])
+	}
 
 	return map[string]any{
 		"sessions":    sessions,
@@ -1948,12 +2234,6 @@ func (s *Store) SnapshotSummary() map[string]any {
 			"reply_mode": s.agentConfig.ReplyMode,
 			"llm_model":  s.agentConfig.LlmModel,
 			"has_key":    strings.TrimSpace(s.agentConfig.LlmAPIKey) != "",
-		},
-		"defaults": map[string]string{
-			"org_license":    DefaultOrgLicense,
-			"org_name":       DefaultOrgName,
-			"wechat_license": DefaultWeChatLicense,
-			"wecom_license":  DefaultWeComLicense,
 		},
 	}
 }

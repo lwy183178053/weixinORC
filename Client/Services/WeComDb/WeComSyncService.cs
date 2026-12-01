@@ -861,24 +861,28 @@ namespace Client.Services.WeComDb
                 return;
             }
 
+            if (!emitEvents)
+            {
+                // Do NOT advance _lastObservedMessageIdByAccount during silent refreshes (health checks / outbound WAL checks),
+                // otherwise incoming customer messages arriving in that window would be permanently swallowed!
+                return;
+            }
+
             var newMsgs = reader.ReadMessagesAfter(lastMsgId, 200);
             foreach (var m in newMsgs)
             {
                 if (m.MessageId > lastMsgId) lastMsgId = m.MessageId;
-                if (emitEvents)
+                EventDetected?.Invoke(new WeComEvent
                 {
-                    EventDetected?.Invoke(new WeComEvent
-                    {
-                        EventKind = "message",
-                        AccountId = accountId,
-                        Message = m,
-                        ConversationId = m.ConversationId,
-                        RoomId = m.IsGroup ? m.PeerId : string.Empty
-                    });
-                }
+                    EventKind = "message",
+                    AccountId = accountId,
+                    Message = m,
+                    ConversationId = m.ConversationId,
+                    RoomId = m.IsGroup ? m.PeerId : string.Empty
+                });
             }
             _lastObservedMessageIdByAccount[accountId] = lastMsgId;
-            CaptureGroupSnapshots(accountId, reader, emitDiffs: emitEvents);
+            CaptureGroupSnapshots(accountId, reader, emitDiffs: true);
         }
 
         private Task<bool> LoadAllAccessibleAccountsUnlockedAsync(bool forceRefresh, bool emitEvents, CancellationToken ct)

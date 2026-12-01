@@ -84,7 +84,7 @@ namespace Client.Services
 
             if (ct.CanBeCanceled)
             {
-                waiter.Reg = ct.Register(() =>
+                var reg = ct.Register(() =>
                 {
                     bool cancelled = false;
                     lock (_lock)
@@ -98,6 +98,16 @@ namespace Client.Services
                     }
                     if (cancelled) waiter.Tcs.TrySetCanceled(ct);
                 });
+                bool alreadyDone;
+                lock (_lock)
+                {
+                    waiter.Reg = reg;
+                    alreadyDone = waiter.Completed;
+                }
+                if (alreadyDone)
+                {
+                    try { reg.Dispose(); } catch { }
+                }
             }
 
             return waiter.Tcs.Task;

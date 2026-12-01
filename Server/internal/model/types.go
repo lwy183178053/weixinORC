@@ -53,6 +53,7 @@ type LiveSession struct {
 	DisplayName     string
 	AvatarURL       string
 	Version         string
+	ConnectorType   string
 	InstanceID      string
 	ConnectedAt     string
 	LastHeartbeatAt string
@@ -73,6 +74,7 @@ type LiveSessionDTO struct {
 	DisplayName     string `json:"display_name"`
 	AvatarURL       string `json:"avatar_url"`
 	Version         string `json:"version"`
+	ConnectorType   string `json:"connector_type,omitempty"`
 	InstanceID      string `json:"instance_id"`
 	ConnectedAt     string `json:"connected_at"`
 	LastHeartbeatAt string `json:"last_heartbeat_at"`

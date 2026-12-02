@@ -88,7 +88,7 @@ public sealed class Tier1FeatureTests
             Assert.That(msgs[0].ExternalId, Is.EqualTo($"wx4:l:0:101:{ts}"));
             Assert.That(msgs[0].IsOutgoing, Is.True);
 
-            var matches = readerPost.TryFindRecentOutgoingMessageMatches("wxid_cust1", "不是打回来叫你改吗", ts - 5, watermark: wm);
+            var matches = readerPost.TryFindRecentOutgoingMessageMatches("wxid_cust1", "不是打回来叫你改吗", ts - 5, expectedMediaBaseType: 0, watermark: wm);
             Assert.That(matches, Has.Count.EqualTo(1));
             Assert.That(matches[0].Shard, Is.EqualTo(0));
             Assert.That(matches[0].LocalId, Is.EqualTo(101));
@@ -177,7 +177,7 @@ public sealed class Tier1FeatureTests
 
         using (var rPost = db.OpenReader())
         {
-            var matches = rPost.TryFindRecentOutgoingMessageMatches("wxid_cust3", "你吃饭了吗", ts, watermark: wm);
+            var matches = rPost.TryFindRecentOutgoingMessageMatches("wxid_cust3", "你吃饭了吗", ts, expectedMediaBaseType: 0, watermark: wm);
             Assert.That(matches, Has.Count.EqualTo(1));
             Assert.That(matches[0].Shard, Is.EqualTo(0));
             Assert.That(matches[0].LocalId, Is.EqualTo(103));
@@ -206,7 +206,7 @@ public sealed class Tier1FeatureTests
         {
             var m1 = r1.ReadMessages("wxid_cust4").Single();
             Assert.That(m1.ExternalId, Is.EqualTo($"wx4:l:0:104:{t0}"));
-            var matched = r1.TryFindRecentOutgoingMessageMatches("wxid_cust4", "行", t0 - 5, watermark: wm);
+            var matched = r1.TryFindRecentOutgoingMessageMatches("wxid_cust4", "行", t0 - 5, expectedMediaBaseType: 0, watermark: wm);
             Assert.That(matched, Has.Count.EqualTo(1));
             Assert.That(matched[0].Shard, Is.EqualTo(0));
             Assert.That(matched[0].LocalId, Is.EqualTo(104));
@@ -295,7 +295,7 @@ public sealed class Tier1FeatureTests
             Assert.That(msgs[0].IsOutgoing, Is.True);
             Assert.That(msgs[0].AtUsernames, Contains.Item("wxid_zhangsan"));
 
-            var matches = reader.TryFindRecentOutgoingMessageMatches("12345@chatroom", "@张三 请查收", ts - 5, watermark: wm);
+            var matches = reader.TryFindRecentOutgoingMessageMatches("12345@chatroom", "@张三 请查收", ts - 5, expectedMediaBaseType: 0, watermark: wm);
             Assert.That(matches, Has.Count.EqualTo(1));
             Assert.That(matches[0].LocalId, Is.EqualTo(106));
         }
@@ -365,7 +365,7 @@ public sealed class Tier1FeatureTests
         Assert.That(all, Has.Count.EqualTo(2));
         Assert.That(all[0].LocalId, Is.EqualTo(202));
         Assert.That(all[1].LocalId, Is.EqualTo(203));
-        Assert.That(r2.HasRecentOutgoingMessageMatching("wxid_cust1", "吃啥", ts, watermark: wmAfterDownlink), Is.True);
+        Assert.That(r2.TryFindRecentOutgoingMessageMatches("wxid_cust1", "吃啥", ts, expectedMediaBaseType: 0, watermark: wmAfterDownlink).Count > 0, Is.True);
 
         byte[] phoneUp = ZhimeiImProtocol.BuildUpstreamMessage(
             "wxid_cust1", "person", all[1].Content, "text", all[1].ExternalId, "user", db.SelfWxid, null,
@@ -419,7 +419,7 @@ public sealed class Tier1FeatureTests
         db.InsertMessage("wxid_cust_l2s", "wxid_self_agent", "手机先发后回填", localType: 1, serverId: 9000205, localId: 205, sortSeq: 2005, createTime: ts + 2);
         using (var r3 = db.OpenReader())
         {
-            var nextMatches = r3.TryFindRecentOutgoingMessageMatches("wxid_cust_l2s", "手机先发后回填", ts, watermark: wmAfter204);
+            var nextMatches = r3.TryFindRecentOutgoingMessageMatches("wxid_cust_l2s", "手机先发后回填", ts, expectedMediaBaseType: 0, watermark: wmAfter204);
             Assert.That(nextMatches, Has.Count.EqualTo(1));
             Assert.That(nextMatches[0].LocalId, Is.EqualTo(205));
         }
@@ -584,7 +584,8 @@ public sealed class Tier1FeatureTests
 
             var fileMsg = r1.ReadMessages("wxid_fv").Single();
             Assert.That(fileMsg.Kind, Is.EqualTo("file"));
-            Assert.That(WeChat4Reader.ExtractFileNameFromFileMessage(fileMsg.Content), Is.EqualTo("quote.pdf"));
+            Assert.That(fileMsg.Content, Does.Contain("quote.pdf"));
+            Assert.That(fileMsg.MediaHints, Contains.Item("quote.pdf"));
             string? resolvedFile = r1.TryResolveMessageFilePath(fileMsg);
             Assert.That(resolvedFile, Is.Not.Null.And.EndsWith("quote.pdf"));
             wm1 = r1.GetSessionDeliveryWatermark("wxid_fv");
@@ -676,8 +677,10 @@ public sealed class Tier1FeatureTests
             Assert.That(wcReader.GetLatestMessageId(), Is.EqualTo(m1));
             var afterZero = wcReader.ReadMessagesAfter(0);
             Assert.That(afterZero, Has.Count.EqualTo(1));
+            Assert.That(afterZero[0].MessageId, Is.EqualTo(m1));
             Assert.That(afterZero[0].Content, Is.EqualTo("企微咨询消息"));
             Assert.That(afterZero[0].IsOutgoing, Is.False);
+            Assert.That(wcReader.ReadMessagesAfter(m1), Is.Empty);
         }
 
         await using var server = await ServerHarness.StartAsync();
@@ -754,7 +757,7 @@ public sealed class Tier1FeatureTests
         db.InsertMessage("wxid_fail_clean", "wxid_self_agent", "测试", localType: 1, serverId: 9000306, localId: 306, sortSeq: 3006, createTime: ts);
 
         using var r1 = db.OpenReader();
-        var matches = r1.TryFindRecentOutgoingMessageMatches("wxid_fail_clean", "测试", ts - 5, watermark: wm);
+        var matches = r1.TryFindRecentOutgoingMessageMatches("wxid_fail_clean", "测试", ts - 5, expectedMediaBaseType: 0, watermark: wm);
         Assert.That(matches, Has.Count.EqualTo(1));
         Assert.That(matches[0].LocalId, Is.EqualTo(306));
 

@@ -40,10 +40,24 @@ namespace Client.Pages
             MainWindow.Instance?.SetDragRegion(WorkbenchDragRegion);
             RefreshHeaderAndFooter();
             UpdateThemeToggleVisual(AppServices.Settings.IsDarkMode);
-            AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    AppServices.WeChat4Sync.StartAutoSyncIfConfigured();
+                }
+                catch (Exception ex)
+                {
+                    AppServices.Logs.Warn("WX4-WATCH", $"启动微信自动监听异常：{ex.Message}");
+                }
+            });
             AppServices.WeComSync.StartWatching();
             ClickVisualOverlay.IsEnabled = AppServices.Settings.Current.RpaShowClickOverlay;
             OcrVisualOverlay.IsEnabled = AppServices.Settings.Current.RpaShowOcrOverlay;
+            if (AppServices.Settings.Current.RpaAutoOcrRead && AppServices.Settings.Current.RpaShowOcrOverlay)
+            {
+                _ = Task.Run(OcrVisualOverlay.WarmUp);
+            }
             AppServices.FriendAutoAccept.StartIfConfigured();
             AppServices.ZhimeiConnector.StartIfConfigured();
             if (AppServices.Settings.Current.AutoBootstrapVirtualCableOnStartup &&
@@ -392,7 +406,7 @@ namespace Client.Pages
                 var dialog = new SettingsDialog(initialCategory)
                 {
                     XamlRoot = XamlRoot,
-                    RequestedTheme = AppServices.Settings.CurrentElementTheme
+                    RequestedTheme = AppThemeService.CurrentElementTheme
                 };
                 await dialog.ShowAsync();
                 RefreshHeaderAndFooter();

@@ -6,7 +6,6 @@ using Client.Services;
 using Client.Services.WeChat4Db;
 using Konata.Codec.Audio;
 using Konata.Codec.Audio.Codecs;
-using Microsoft.Data.Sqlite;
 using NUnit.Framework;
 
 namespace Client.Tests;
@@ -26,7 +25,6 @@ public sealed class VoiceTranscriptionServiceTests
     [TearDown]
     public void TearDown()
     {
-        SqliteConnection.ClearAllPools();
         try
         {
             if (Directory.Exists(_tempRoot))

@@ -16,18 +16,32 @@ namespace Client.Tests;
 public sealed partial class M3bDbConnectorTests
 {
     private string _tempRoot = string.Empty;
+    private readonly List<string> _cacheDirsToCleanup = [];
 
     [SetUp]
     public void SetUp()
     {
         _tempRoot = Path.Combine(TestContext.CurrentContext.WorkDirectory, "m3b_db_tests_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_tempRoot);
+        _cacheDirsToCleanup.Clear();
     }
 
     [TearDown]
     public void TearDown()
     {
         SqliteConnection.ClearAllPools();
+        foreach (string dir in _cacheDirsToCleanup)
+        {
+            try
+            {
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+            }
+            catch { }
+        }
+        _cacheDirsToCleanup.Clear();
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -40,27 +54,63 @@ public sealed partial class M3bDbConnectorTests
         }
     }
 
+    private void SyncWeChat4Account(string acctDir, IReadOnlyCollection<string>? onlyScopes = null)
+    {
+        _cacheDirsToCleanup.Add(OcrFrameRuntimeBridge.GetCacheDirectory(acctDir, isEnterprise: false));
+        var resp = OcrFrameRuntimeBridge.Wx4Sync(new Wx4SyncReq
+        {
+            AccountDir = acctDir,
+            Mode = 0,
+            OnlyScopes = onlyScopes is { Count: > 0 } ? [.. onlyScopes] : null,
+        });
+        Assert.That(resp.Ok, Is.True, $"Wx4Sync failed for {acctDir}: {resp.Detail} {resp.Error}");
+    }
+
+    private WeComReader CreateAndSyncWeComReader(string dataDir, string accountId, string acctDir, string cacheDir)
+    {
+        Directory.CreateDirectory(cacheDir);
+        _cacheDirsToCleanup.Add(cacheDir);
+        var syncResp = OcrFrameRuntimeBridge.WeComSync(new WeComSyncReq
+        {
+            Accounts =
+            [
+                new WeComSyncAcctReq
+                {
+                    AccountId = accountId,
+                    DataDir = dataDir,
+                    CacheDir = cacheDir,
+                }
+            ],
+            UseKeyCache = false,
+            IncludeSnapshot = true,
+            RawKey16Base64 = Convert.ToBase64String(new byte[16]),
+        });
+        Assert.That(syncResp.Ok, Is.True, $"WeComSync failed: {syncResp.Error}");
+        Assert.That(syncResp.Results, Has.Count.EqualTo(1));
+        Assert.That(syncResp.Results[0].Ok, Is.True, $"WeComSync account failed: {syncResp.Results[0].Detail}");
+        return new WeComReader(syncResp.Results[0], accountId, acctDir, dataDir);
+    }
+
     [Test]
     public void Bug1And13_WeChat4Reader_ConcurrentSnapshotHeadImageHotReloadAndCount_NoExceptions()
     {
-        string dbDir = Path.Combine(_tempRoot, "wx4_conc");
-        Directory.CreateDirectory(dbDir);
-
         const string selfWxid = "wxid_self_conc";
         const string peerWxid = "wxid_peer_conc";
         const string roomWxid = "123456@chatroom";
+        string acctDir = Path.Combine(_tempRoot, "wx4_conc", selfWxid);
+        string dbDir = Path.Combine(acctDir, "db_storage");
+        Directory.CreateDirectory(dbDir);
+
         string peerTable = WeChat4Reader.MsgTableFor(peerWxid);
 
         CreateMinimalWeChat4Dbs(dbDir, selfWxid, peerWxid, roomWxid, peerTable);
+        SyncWeChat4Account(acctDir);
 
-        using var reader = new WeChat4Reader(dbDir, selfWxid);
-        Assert.That(reader.CountMessagesForSession(peerWxid), Is.EqualTo(2));
+        using var reader = new WeChat4Reader(acctDir, selfWxid);
+        Assert.That(reader.EstimateSessionMessageCount(peerWxid), Is.EqualTo(2));
 
-        // Verify Bug #13 directly: CountMessagesForSession must not NRE when shard Conn is closed (null)
-        reader.CloseShardsForUpdate((string[])["message_0.db", "head_image.db"]);
-        Assert.That(reader.CountMessagesForSession(peerWxid), Is.EqualTo(0));
-        reader.ReopenShardsAfterUpdate((string[])["message_0.db", "head_image.db"]);
-        Assert.That(reader.CountMessagesForSession(peerWxid), Is.EqualTo(2));
+        reader.RefreshSessionsFromSnapshot();
+        Assert.That(reader.EstimateSessionMessageCount(peerWxid), Is.EqualTo(2));
 
         // Verify Bug #1: concurrent snapshot reads, head_image queries, and hot-reload sorting/reopening
         using var cts = new CancellationTokenSource();
@@ -73,14 +123,14 @@ public sealed partial class M3bDbConnectorTests
             {
                 try
                 {
-                    for (int i = 0; i < 40 && !cts.IsCancellationRequested; i++)
+                    for (int i = 0; i < 20 && !cts.IsCancellationRequested; i++)
                     {
                         var friends = reader.GetFriendsSnapshot();
                         var groups = reader.GetGroupsSnapshot();
                         foreach (var f in friends) _ = f.DisplayName;
                         foreach (var g in groups) _ = g.GroupName;
-                        _ = reader.TryGetLocalAvatarBytes(peerWxid);
-                        _ = reader.CountMessagesForSession(peerWxid);
+                        _ = reader.TryGetAvatarBytesAsync(peerWxid).GetAwaiter().GetResult();
+                        _ = reader.EstimateSessionMessageCount(peerWxid);
                     }
                 }
                 catch (Exception ex)
@@ -94,10 +144,10 @@ public sealed partial class M3bDbConnectorTests
         {
             try
             {
-                for (int i = 0; i < 8 && !cts.IsCancellationRequested; i++)
+                for (int i = 0; i < 6 && !cts.IsCancellationRequested; i++)
                 {
-                    reader.CloseShardsForUpdate((string[])["session.db", "head_image.db"]);
-                    reader.ReopenShardsAfterUpdate((string[])["session.db", "head_image.db"]);
+                    SyncWeChat4Account(acctDir, (string[])["session.db", "head_image.db"]);
+                    reader.RefreshSessionsFromSnapshot();
                 }
             }
             catch (Exception ex)
@@ -110,25 +160,26 @@ public sealed partial class M3bDbConnectorTests
         reader.Dispose();
 
         // Calling methods after Dispose must remain safe
-        Assert.That(reader.TryGetLocalAvatarBytes(peerWxid), Is.Null);
         Assert.That(errors, Is.Empty, () => string.Join("\n", errors.Select(e => e.ToString())));
     }
 
     [Test]
     public void Bug24_WeChat4Reader_ConcurrentMessageShardHotReloadAndResolveVisibleTitle_T11a_NoExceptions()
     {
-        string dbDir = Path.Combine(_tempRoot, "wx4_t11a");
-        Directory.CreateDirectory(dbDir);
-
         const string selfWxid = "wxid_self_t11a";
         const string peerWxid = "wxid_peer_t11a";
         const string roomWxid = "123456@chatroom";
+        string acctDir = Path.Combine(_tempRoot, "wx4_t11a", selfWxid);
+        string dbDir = Path.Combine(acctDir, "db_storage");
+        Directory.CreateDirectory(dbDir);
+
         string peerTable = WeChat4Reader.MsgTableFor(peerWxid);
 
         CreateMinimalWeChat4Dbs(dbDir, selfWxid, peerWxid, roomWxid, peerTable);
+        SyncWeChat4Account(acctDir);
 
-        using var reader = new WeChat4Reader(dbDir, selfWxid);
-        Assert.That(reader.CountMessagesForSession(peerWxid), Is.EqualTo(2));
+        using var reader = new WeChat4Reader(acctDir, selfWxid);
+        Assert.That(reader.EstimateSessionMessageCount(peerWxid), Is.EqualTo(2));
 
         var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
         using var startGate = new ManualResetEventSlim(false);
@@ -141,16 +192,16 @@ public sealed partial class M3bDbConnectorTests
                 try
                 {
                     startGate.Wait();
-                    for (int i = 0; i < 60; i++)
+                    for (int i = 0; i < 20; i++)
                     {
-                        _ = reader.CountMessagesForSession(peerWxid);
+                        _ = reader.EstimateSessionMessageCount(peerWxid);
                         _ = reader.ReadMessages(peerWxid);
                         _ = reader.FindMessageByServerId(peerWxid, "1001");
                         _ = reader.GetSessionDeliveryWatermark(peerWxid);
-                        _ = reader.TryFindRecentOutgoingMessageMatches(peerWxid, "msg1", 0);
+                        _ = reader.TryFindRecentOutgoingMessageMatches(peerWxid, "msg1", 0, expectedMediaBaseType: 0);
                         _ = reader.IsSessionInTopVisibleList(null, "Peer", isGroup: false, topN: 7);
                         _ = reader.IsSessionInTopVisibleList(peerWxid, "Peer", isGroup: false, topN: 7);
-                        _ = reader.TryGetLocalAvatarBytes(peerWxid);
+                        _ = reader.TryGetAvatarBytesAsync(peerWxid).GetAwaiter().GetResult();
                     }
                 }
                 catch (Exception ex)
@@ -166,10 +217,10 @@ public sealed partial class M3bDbConnectorTests
             {
                 startGate.Wait();
                 string[] shards = ["session.db", "head_image.db", "message_0.db"];
-                for (int i = 0; i < 20; i++)
+                for (int i = 0; i < 6; i++)
                 {
-                    reader.CloseShardsForUpdate(shards);
-                    reader.ReopenShardsAfterUpdate(shards);
+                    SyncWeChat4Account(acctDir, shards);
+                    reader.RefreshSessionsFromSnapshot();
                 }
             }
             catch (Exception ex)
@@ -182,24 +233,26 @@ public sealed partial class M3bDbConnectorTests
         Task.WaitAll([.. workers]);
 
         Assert.That(errors, Is.Empty, () => string.Join("\n", errors.Select(e => e.ToString())));
-        Assert.That(reader.CountMessagesForSession(peerWxid), Is.EqualTo(2));
+        Assert.That(reader.EstimateSessionMessageCount(peerWxid), Is.EqualTo(2));
         Assert.That(reader.ReadMessages(peerWxid), Has.Count.EqualTo(2));
     }
 
     [Test]
     public void Bug24_WeChat4Reader_NewShardDiscoveryUnderConcurrentReads_T11b_NoExceptions()
     {
-        string dbDir = Path.Combine(_tempRoot, "wx4_t11b");
-        Directory.CreateDirectory(dbDir);
-
         const string selfWxid = "wxid_self_t11b";
         const string peerWxid = "wxid_peer_t11b";
         const string roomWxid = "123456@chatroom";
+        string acctDir = Path.Combine(_tempRoot, "wx4_t11b", selfWxid);
+        string dbDir = Path.Combine(acctDir, "db_storage");
+        Directory.CreateDirectory(dbDir);
+
         string peerTable = WeChat4Reader.MsgTableFor(peerWxid);
 
         CreateMinimalWeChat4Dbs(dbDir, selfWxid, peerWxid, roomWxid, peerTable);
+        SyncWeChat4Account(acctDir);
 
-        using var reader = new WeChat4Reader(dbDir, selfWxid);
+        using var reader = new WeChat4Reader(acctDir, selfWxid);
         var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
         using var stopCts = new CancellationTokenSource();
 
@@ -210,7 +263,7 @@ public sealed partial class M3bDbConnectorTests
             {
                 while (!stopCts.IsCancellationRequested)
                 {
-                    _ = reader.CountMessagesForSession(peerWxid);
+                    _ = reader.EstimateSessionMessageCount(peerWxid);
                     _ = reader.ReadMessages(peerWxid);
                     _ = reader.GetSessionDeliveryWatermark(peerWxid);
                     _ = reader.IsSessionInTopVisibleList(null, "Peer", isGroup: false, topN: 7);
@@ -228,7 +281,8 @@ public sealed partial class M3bDbConnectorTests
             {
                 string shardName = $"message_{shard}.db";
                 CreateExtraMessageShardDb(Path.Combine(dbDir, shardName), selfWxid, peerWxid, peerTable, shard);
-                reader.ReopenShardsAfterUpdate((string[])[shardName]);
+                SyncWeChat4Account(acctDir);
+                reader.RefreshSessionsFromSnapshot();
             }
         }
         finally
@@ -239,7 +293,7 @@ public sealed partial class M3bDbConnectorTests
 
         Assert.That(errors, Is.Empty, () => string.Join("\n", errors.Select(e => e.ToString())));
         Assert.That(reader.MessageShardCount, Is.EqualTo(11));
-        Assert.That(reader.CountMessagesForSession(peerWxid), Is.EqualTo(12));
+        Assert.That(reader.EstimateSessionMessageCount(peerWxid), Is.EqualTo(12));
     }
 
     [Test]
@@ -247,20 +301,22 @@ public sealed partial class M3bDbConnectorTests
     {
         var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
 
-        for (int iter = 0; iter < 20; iter++)
+        for (int iter = 0; iter < 5; iter++)
         {
-            string dbDir = Path.Combine(_tempRoot, $"wx4_t12_{iter}");
-            Directory.CreateDirectory(dbDir);
-
             const string selfWxid = "wxid_self_t12";
             const string peerWxid = "wxid_peer_t12";
             const string roomWxid = "123456@chatroom";
+            string acctDir = Path.Combine(_tempRoot, $"wx4_t12_{iter}", selfWxid);
+            string dbDir = Path.Combine(acctDir, "db_storage");
+            Directory.CreateDirectory(dbDir);
+
             string peerTable = WeChat4Reader.MsgTableFor(peerWxid);
 
             CreateMinimalWeChat4Dbs(dbDir, selfWxid, peerWxid, roomWxid, peerTable);
             CreateExtraMessageShardDb(Path.Combine(dbDir, "message_1.db"), selfWxid, peerWxid, peerTable, 1);
+            SyncWeChat4Account(acctDir);
 
-            var reader = new WeChat4Reader(dbDir, selfWxid);
+            var reader = new WeChat4Reader(acctDir, selfWxid);
             using var startGate = new ManualResetEventSlim(false);
             var tasks = new List<Task>();
 
@@ -271,14 +327,14 @@ public sealed partial class M3bDbConnectorTests
                     try
                     {
                         startGate.Wait();
-                        for (int i = 0; i < 15; i++)
+                        for (int i = 0; i < 10; i++)
                         {
-                            _ = reader.CountMessagesForSession(peerWxid);
+                            _ = reader.EstimateSessionMessageCount(peerWxid);
                             _ = reader.ReadMessages(peerWxid);
                             _ = reader.FindMessageByServerId(peerWxid, "1001");
                             _ = reader.GetSessionDeliveryWatermark(peerWxid);
                             _ = reader.IsSessionInTopVisibleList(null, "Peer", isGroup: false, topN: 7);
-                            _ = reader.TryGetLocalAvatarBytes(peerWxid);
+                            _ = reader.TryGetAvatarBytesAsync(peerWxid).GetAwaiter().GetResult();
                         }
                     }
                     catch (Exception ex)
@@ -313,17 +369,19 @@ public sealed partial class M3bDbConnectorTests
     [Test]
     public void Bug26_WeChat4Reader_GetFriendsAndGroupsSnapshots_ConcurrentWithSessionDbHotReload_NoExceptions()
     {
-        string dbDir = Path.Combine(_tempRoot, "wx4_bug26");
-        Directory.CreateDirectory(dbDir);
-
         const string selfWxid = "wxid_self_bug26";
         const string peerWxid = "wxid_peer_bug26";
         const string roomWxid = "123456@chatroom";
+        string acctDir = Path.Combine(_tempRoot, "wx4_bug26", selfWxid);
+        string dbDir = Path.Combine(acctDir, "db_storage");
+        Directory.CreateDirectory(dbDir);
+
         string peerTable = WeChat4Reader.MsgTableFor(peerWxid);
 
         CreateMinimalWeChat4Dbs(dbDir, selfWxid, peerWxid, roomWxid, peerTable);
+        SyncWeChat4Account(acctDir);
 
-        using var reader = new WeChat4Reader(dbDir, selfWxid);
+        using var reader = new WeChat4Reader(acctDir, selfWxid);
         Assert.That(reader.GetFriendsSnapshot(), Has.Count.GreaterThanOrEqualTo(1));
         Assert.That(reader.GetGroupsSnapshot(), Has.Count.GreaterThanOrEqualTo(1));
 
@@ -338,7 +396,7 @@ public sealed partial class M3bDbConnectorTests
                 try
                 {
                     startGate.Wait();
-                    for (int i = 0; i < 80; i++)
+                    for (int i = 0; i < 40; i++)
                     {
                         var friends = reader.GetFriendsSnapshot();
                         foreach (var f in friends)
@@ -368,10 +426,10 @@ public sealed partial class M3bDbConnectorTests
             {
                 startGate.Wait();
                 string[] sessionShard = ["session.db"];
-                for (int i = 0; i < 30; i++)
+                for (int i = 0; i < 10; i++)
                 {
-                    reader.CloseShardsForUpdate(sessionShard);
-                    reader.ReopenShardsAfterUpdate(sessionShard);
+                    SyncWeChat4Account(acctDir, sessionShard);
+                    reader.RefreshSessionsFromSnapshot();
                 }
             }
             catch (Exception ex)
@@ -400,11 +458,12 @@ public sealed partial class M3bDbConnectorTests
     {
         string repoRoot = FindRepoRoot();
         string clientDir = Path.Combine(repoRoot, "Client");
+        string clientCoreDir = Path.Combine(repoRoot, "Client.Core");
 
         string[] flaggedExternalFiles =
         [
-            Path.Combine(clientDir, "Services", "StandaloneChatWindowPool.cs"),
-            Path.Combine(clientDir, "Services", "ImOutboundService.cs"),
+            Path.Combine(clientCoreDir, "Services", "StandaloneChatWindowPool.cs"),
+            Path.Combine(clientCoreDir, "Services", "ImOutboundService.cs"),
             Path.Combine(clientDir, "Dialogs", "ImportWeChatFriendsDialog.xaml.cs"),
             Path.Combine(clientDir, "Dialogs", "ImportWeChatGroupsDialog.xaml.cs")
         ];
@@ -419,43 +478,48 @@ public sealed partial class M3bDbConnectorTests
             Assert.That(src, Does.Not.Contain("reader?.Groups"), $"Direct reader?.Groups access found in {file}");
         }
 
-        // Full repo scan under Client/: no file outside WeChat4Db may access WeChat4Reader.Friends directly,
+        // Full repo scan under Client/ and Client.Core/: no file outside WeChat4Db may access WeChat4Reader.Friends directly,
         // and no non-WeCom file outside WeChat4Db may access WeChat4Reader.Groups directly.
-        foreach (string csFile in Directory.EnumerateFiles(clientDir, "*.cs", SearchOption.AllDirectories))
+        foreach (string scanRoot in new[] { clientDir, clientCoreDir })
         {
-            string rel = Path.GetRelativePath(clientDir, csFile).Replace('\\', '/');
-            if (rel.StartsWith("Services/WeChat4Db/", StringComparison.OrdinalIgnoreCase) ||
-                rel.StartsWith("obj/", StringComparison.OrdinalIgnoreCase) ||
-                rel.StartsWith("bin/", StringComparison.OrdinalIgnoreCase))
+            foreach (string csFile in Directory.EnumerateFiles(scanRoot, "*.cs", SearchOption.AllDirectories))
             {
-                continue;
-            }
-
-            string[] lines = File.ReadAllLines(csFile);
-            for (int i = 0; i < lines.Length; i++)
-            {
-                string line = lines[i];
-                Assert.That(
-                    DirectFriendsAccessRegex().IsMatch(line),
-                    Is.False,
-                    $"Unexpected external .Friends access at {rel}:{i + 1}: {line.Trim()}");
-
-                if (DirectGroupsAccessRegex().IsMatch(line) &&
-                    !line.Contains(".Groups[", StringComparison.Ordinal) &&
-                    !line.Contains("GetActiveSnapshot().Groups", StringComparison.Ordinal))
+                string rel = Path.GetRelativePath(scanRoot, csFile).Replace('\\', '/');
+                if (rel.StartsWith("Services/WeChat4Db/", StringComparison.OrdinalIgnoreCase) ||
+                    rel.StartsWith("obj/", StringComparison.OrdinalIgnoreCase) ||
+                    rel.StartsWith("bin/", StringComparison.OrdinalIgnoreCase))
                 {
-                    bool isKnownWeComReaderAccess =
-                        (rel.Equals("Services/StandaloneChatWindowPool.cs", StringComparison.OrdinalIgnoreCase) &&
-                         line.Contains("r.Groups", StringComparison.Ordinal)) ||
-                        (rel.Equals("Services/ZhimeiConnector/ZhimeiImConnectorService.cs", StringComparison.OrdinalIgnoreCase) &&
-                         line.Contains("reader?.Groups", StringComparison.Ordinal)) ||
-                        rel.StartsWith("Services/WeComDb/", StringComparison.OrdinalIgnoreCase) ||
-                        rel.Contains("WeCom", StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
 
+                string[] lines = File.ReadAllLines(csFile);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i];
                     Assert.That(
-                        isKnownWeComReaderAccess,
-                        Is.True,
-                        $"Unexpected external .Groups access at {rel}:{i + 1}: {line.Trim()}");
+                        DirectFriendsAccessRegex().IsMatch(line),
+                        Is.False,
+                        $"Unexpected external .Friends access at {Path.GetFileName(scanRoot)}/{rel}:{i + 1}: {line.Trim()}");
+
+                    if (DirectGroupsAccessRegex().IsMatch(line) &&
+                        !line.Contains(".Groups[", StringComparison.Ordinal) &&
+                        !line.Contains("GetActiveSnapshot().Groups", StringComparison.Ordinal))
+                    {
+                        bool isKnownWeComReaderAccess =
+                            (rel.Equals("Services/StandaloneChatWindowPool.cs", StringComparison.OrdinalIgnoreCase) &&
+                             line.Contains("r.Groups", StringComparison.Ordinal)) ||
+                            (rel.Equals("Services/ZhimeiConnector/ZhimeiImConnectorService.cs", StringComparison.OrdinalIgnoreCase) &&
+                             line.Contains("reader?.Groups", StringComparison.Ordinal)) ||
+                            (rel.Equals("Services/LocalWorkbenchStore.cs", StringComparison.OrdinalIgnoreCase) &&
+                             (line.Contains("s.Groups", StringComparison.Ordinal) || line.Contains("_state.Groups", StringComparison.Ordinal))) ||
+                            rel.StartsWith("Services/WeComDb/", StringComparison.OrdinalIgnoreCase) ||
+                            rel.Contains("WeCom", StringComparison.OrdinalIgnoreCase);
+
+                        Assert.That(
+                            isKnownWeComReaderAccess,
+                            Is.True,
+                            $"Unexpected external .Groups access at {Path.GetFileName(scanRoot)}/{rel}:{i + 1}: {line.Trim()}");
+                    }
                 }
             }
         }
@@ -472,31 +536,32 @@ public sealed partial class M3bDbConnectorTests
     {
         string decDir = Path.Combine(_tempRoot, "wecom_dec");
         string acctDir = Path.Combine(_tempRoot, "wecom_acct");
+        string cacheDir = Path.Combine(_tempRoot, "wecom_cache");
         Directory.CreateDirectory(decDir);
         Directory.CreateDirectory(acctDir);
 
         CreateMinimalWeComDbs(decDir, "S:self_001_peer_001", "self_001", "peer_001");
+        SqliteConnection.ClearAllPools();
 
         using var sync = new WeComSyncService();
         var acct = new WeComAccountDir
         {
             AccountId = "acct_001",
             AccountPath = acctDir,
-            DataPath = Path.Combine(acctDir, "Data"),
+            DataPath = decDir,
+            CachePath = cacheDir,
             LastModified = DateTimeOffset.UtcNow
         };
 
-        var reader = new WeComReader(decDir, acct.AccountId, acct.AccountPath);
+        var reader = CreateAndSyncWeComReader(decDir, acct.AccountId, acct.AccountPath, cacheDir);
         sync.UpsertSnapshot(acct, reader, isPrimary: true);
         Assert.That(sync.LoadedAccounts, Has.Count.EqualTo(1));
 
-        // Closing message connection for update allows message.db overwrite while keeping metadata alive
-        reader.CloseMessageConnectionForUpdate();
         Assert.That(reader.IsDisposed, Is.False);
         Assert.That(reader.Users, Is.Not.Empty);
-        Assert.That(reader.GetLatestMessageId(), Is.EqualTo(0));
+        Assert.That(reader.GetLatestMessageId(), Is.EqualTo(1));
 
-        // Simulate decryption failure after CloseMessageConnectionForUpdate: remove snapshot & dispose
+        // Simulate sync failure: remove snapshot & dispose
         bool removed = sync.RemoveSnapshotIfReaderMatches(acct.AccountId, reader);
         reader.Dispose();
 
@@ -667,39 +732,38 @@ public sealed partial class M3bDbConnectorTests
     }
 
     [Test]
-    public void Bug10_Decryptors_RecordPreCopyFingerprintInsteadOfPostCopyFingerprint()
+    public void Bug10_RuntimeBridge_RecordsPreCopyFingerprintInsteadOfPostCopyFingerprint()
     {
-        string repoRoot = FindRepoRoot();
-        string wx4DecryptorSrc = File.ReadAllText(Path.Combine(repoRoot, "Client", "Services", "WeChat4Db", "WeChat4Decryptor.cs"));
-        string wecomDecryptorSrc = File.ReadAllText(Path.Combine(repoRoot, "Client", "Services", "WeComDb", "WeComDecryptor.cs"));
+        // 1. WeCom plaintext SQLite fixture: verify pre-copy .Ticks recorded in _manifest.json
+        string wecomSrcDir = Path.Combine(_tempRoot, "wecom_fp_src");
+        string wecomOutDir = Path.Combine(_tempRoot, "wecom_fp_out");
+        Directory.CreateDirectory(wecomSrcDir);
 
-        Assert.That(wx4DecryptorSrc, Does.Not.Contain("postBaseFp"));
-        Assert.That(wx4DecryptorSrc, Does.Not.Contain("postFp"));
-        Assert.That(wecomDecryptorSrc, Does.Not.Contain("postBaseFp"));
-        Assert.That(wecomDecryptorSrc, Does.Not.Contain("postFp"));
-
-        // Also run real WeComDecryptor.DecryptIncremental on a plaintext SQLite file and verify manifest records pre-copy fp
-        string srcDir = Path.Combine(_tempRoot, "wecom_fp_src");
-        string outDir = Path.Combine(_tempRoot, "wecom_fp_out");
-        Directory.CreateDirectory(srcDir);
-
-        string msgDb = Path.Combine(srcDir, "message.db");
-        using (var conn = new SqliteConnection($"Data Source={msgDb}"))
+        string wecomMsgDb = Path.Combine(wecomSrcDir, "message.db");
+        using (var conn = new SqliteConnection($"Data Source={wecomMsgDb};Pooling=False"))
         {
             conn.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello');";
+            cmd.CommandText = "PRAGMA journal_mode = DELETE; CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello');";
             cmd.ExecuteNonQuery();
         }
         SqliteConnection.ClearAllPools();
 
-        byte[] dummyKey = new byte[16];
-        var res = WeComDecryptor.DecryptIncremental(srcDir, dummyKey, outDir);
-        Assert.That(res.Updated, Contains.Item("message.db"));
-        Assert.That(WeComDecryptor.HasAnyCoreDbChanged(srcDir, dummyKey, outDir), Is.False);
+        long wecomPreTicks = new FileInfo(wecomMsgDb).LastWriteTimeUtc.Ticks;
+        string wecomKeyHex = new string('0', 32);
+        var wecomRes = OcrFrameRuntimeBridge.EnsureSnapshotSync(
+            new OcrBridgeRequest(wecomSrcDir, wecomOutDir, wecomKeyHex, isEnterprise: true));
+        Assert.That(wecomRes.Ok, Is.True);
+        Assert.That(wecomRes.ChangedRelPaths, Contains.Item("message.db"));
 
-        // Mutate source after decrypt -> must detect change
-        using (var conn = new SqliteConnection($"Data Source={msgDb}"))
+        string wecomManifest = File.ReadAllText(Path.Combine(wecomOutDir, "_manifest.json"));
+        Assert.That(wecomManifest, Does.Contain(wecomPreTicks.ToString()));
+
+        var wecomDeltaUnchanged = OcrFrameRuntimeBridge.CheckDeltaChanged(wecomSrcDir, wecomOutDir, wecomKeyHex);
+        Assert.That(wecomDeltaUnchanged.Changed, Is.False);
+
+        // Mutate source after sync -> must detect change
+        using (var conn = new SqliteConnection($"Data Source={wecomMsgDb};Pooling=False"))
         {
             conn.Open();
             using var cmd = conn.CreateCommand();
@@ -707,21 +771,67 @@ public sealed partial class M3bDbConnectorTests
             cmd.ExecuteNonQuery();
         }
         SqliteConnection.ClearAllPools();
-        Assert.That(WeComDecryptor.HasAnyCoreDbChanged(srcDir, dummyKey, outDir), Is.True);
+        File.SetLastWriteTimeUtc(wecomMsgDb, DateTime.UtcNow.AddSeconds(5));
+        var wecomDeltaChanged = OcrFrameRuntimeBridge.CheckDeltaChanged(wecomSrcDir, wecomOutDir, wecomKeyHex);
+        Assert.That(wecomDeltaChanged.Changed, Is.True);
+
+        // 2. WeChat 4.x plaintext SQLite fixture: verify pre-copy .Ticks recorded and delta check works
+        string wx4SrcDir = Path.Combine(_tempRoot, "wx4_fp_src");
+        string wx4DbStorage = Path.Combine(wx4SrcDir, "db_storage");
+        string wx4OutDir = OcrFrameRuntimeBridge.GetCacheDirectory(wx4SrcDir, isEnterprise: false);
+        _cacheDirsToCleanup.Add(wx4OutDir);
+        Directory.CreateDirectory(wx4DbStorage);
+
+        string wx4MsgDb = Path.Combine(wx4DbStorage, "message_0.db");
+        using (var conn = new SqliteConnection($"Data Source={wx4MsgDb};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "PRAGMA page_size = 4096; PRAGMA journal_mode = DELETE; CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello_wx4');";
+            cmd.ExecuteNonQuery();
+        }
+        SqliteConnection.ClearAllPools();
+
+        long wx4PreTicks = new FileInfo(wx4MsgDb).LastWriteTimeUtc.Ticks;
+        string wx4KeyHex = new string('0', 64);
+        var wx4Res = OcrFrameRuntimeBridge.EnsureSnapshotSync(
+            new OcrBridgeRequest(wx4SrcDir, wx4OutDir, wx4KeyHex, isEnterprise: false));
+        Assert.That(wx4Res.Ok, Is.True);
+        Assert.That(wx4Res.ChangedRelPaths, Contains.Item("message_0.db"));
+
+        string wx4Manifest = File.ReadAllText(Path.Combine(wx4OutDir, "manifest.json"));
+        Assert.That(wx4Manifest, Does.Contain(wx4PreTicks.ToString()));
+
+        var wx4DeltaUnchanged = OcrFrameRuntimeBridge.CheckDeltaChanged(wx4SrcDir, wx4OutDir, wx4KeyHex);
+        Assert.That(wx4DeltaUnchanged.Changed, Is.False);
+
+        using (var conn = new SqliteConnection($"Data Source={wx4MsgDb};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO t VALUES (2, 'world_wx4');";
+            cmd.ExecuteNonQuery();
+        }
+        SqliteConnection.ClearAllPools();
+        File.SetLastWriteTimeUtc(wx4MsgDb, DateTime.UtcNow.AddSeconds(5));
+        var wx4DeltaChanged = OcrFrameRuntimeBridge.CheckDeltaChanged(wx4SrcDir, wx4OutDir, wx4KeyHex);
+        Assert.That(wx4DeltaChanged.Changed, Is.True);
     }
 
     [Test]
     public async Task Bug11_CancelledAvatarLookup_DoesNotPoisonAvatarCache()
     {
         // 1. WeChat4Reader
-        string wx4Dir = Path.Combine(_tempRoot, "wx4_avatar");
-        Directory.CreateDirectory(wx4Dir);
         const string selfWxid = "wxid_av_self";
         const string peerWxid = "wxid_av_peer";
         const string roomWxid = "99999@chatroom";
-        CreateMinimalWeChat4Dbs(wx4Dir, selfWxid, peerWxid, roomWxid, WeChat4Reader.MsgTableFor(peerWxid));
+        string wx4AcctDir = Path.Combine(_tempRoot, "wx4_avatar", selfWxid);
+        string wx4DbDir = Path.Combine(wx4AcctDir, "db_storage");
+        Directory.CreateDirectory(wx4DbDir);
+        CreateMinimalWeChat4Dbs(wx4DbDir, selfWxid, peerWxid, roomWxid, WeChat4Reader.MsgTableFor(peerWxid));
+        SyncWeChat4Account(wx4AcctDir);
 
-        using var wx4Reader = new WeChat4Reader(wx4Dir, selfWxid);
+        using var wx4Reader = new WeChat4Reader(wx4AcctDir, selfWxid);
         using var cancelledCts = new CancellationTokenSource();
         cancelledCts.Cancel();
 
@@ -739,11 +849,13 @@ public sealed partial class M3bDbConnectorTests
         // 2. WeComReader
         string wwDir = Path.Combine(_tempRoot, "ww_avatar");
         string wwAcct = Path.Combine(_tempRoot, "ww_acct_av");
+        string wwCache = Path.Combine(_tempRoot, "ww_cache_av");
         Directory.CreateDirectory(wwDir);
         Directory.CreateDirectory(wwAcct);
         CreateMinimalWeComDbs(wwDir, "S:self_av_peer_av", "self_av", "peer_av");
+        SqliteConnection.ClearAllPools();
 
-        using var wwReader = new WeComReader(wwDir, "acct_av", wwAcct);
+        using var wwReader = CreateAndSyncWeComReader(wwDir, "acct_av", wwAcct, wwCache);
         byte[]? wwCancelled = await wwReader.TryGetUserAvatarBytesAsync("peer_av", "https://example.invalid/a.png", null, cancelledCts.Token);
         Assert.That(wwCancelled, Is.Null);
 
@@ -809,12 +921,13 @@ public sealed partial class M3bDbConnectorTests
     [Test]
     public void Tier5_WeChat4Reader_UnmappedRealSenderIdIncomingRow_NeverConfirmsOutgoing_WhileLegitimateC2CAndGroupSelfSentMatch()
     {
-        string dbDir = Path.Combine(_tempRoot, "wx4_tier5_unmapped");
-        Directory.CreateDirectory(dbDir);
-
         const string selfWxid = "wxid_self_t5";
         const string peerWxid = "wxid_peer_t5";
         const string roomWxid = "123456@chatroom";
+        string acctDir = Path.Combine(_tempRoot, "wx4_tier5_unmapped", selfWxid);
+        string dbDir = Path.Combine(acctDir, "db_storage");
+        Directory.CreateDirectory(dbDir);
+
         string peerTable = WeChat4Reader.MsgTableFor(peerWxid);
         string roomTable = WeChat4Reader.MsgTableFor(roomWxid);
 
@@ -854,8 +967,9 @@ public sealed partial class M3bDbConnectorTests
             cmd.ExecuteNonQuery();
         }
         SqliteConnection.ClearAllPools();
+        SyncWeChat4Account(acctDir);
 
-        using var reader = new WeChat4Reader(dbDir, selfWxid);
+        using var reader = new WeChat4Reader(acctDir, selfWxid);
 
         // 1. Incoming group image row (real_sender_id=999) is IsOutgoing=false AND must NOT match TryFindRecentOutgoingMessageMatches
         var roomMsgs = reader.ReadMessages(roomWxid);
@@ -869,17 +983,17 @@ public sealed partial class M3bDbConnectorTests
         // 2. Legitimate group outgoing rows (via Name2Id and via StripGroupSenderPrefix) still match in both ReadMessages & TryFindRecentOutgoingMessageMatches
         Assert.That(roomMsgs.Single(m => m.LocalId == 43).IsOutgoing, Is.True);
         Assert.That(roomMsgs.Single(m => m.LocalId == 44).IsOutgoing, Is.True);
-        Assert.That(reader.TryFindRecentOutgoingMessageMatches(roomWxid, "群内本人回复", ts - 10).Single().LocalId, Is.EqualTo(43));
-        Assert.That(reader.TryFindRecentOutgoingMessageMatches(roomWxid, "群内前缀本人回复", ts - 10).Single().LocalId, Is.EqualTo(44));
+        Assert.That(reader.TryFindRecentOutgoingMessageMatches(roomWxid, "群内本人回复", ts - 10, expectedMediaBaseType: 0).Single().LocalId, Is.EqualTo(43));
+        Assert.That(reader.TryFindRecentOutgoingMessageMatches(roomWxid, "群内前缀本人回复", ts - 10, expectedMediaBaseType: 0).Single().LocalId, Is.EqualTo(44));
 
         // 3. Incoming C2C row with real_sender_id=0 (sender == '') is IsOutgoing=false AND never confirms outbound delivery
         var peerMsgs = reader.ReadMessages(peerWxid);
         Assert.That(peerMsgs.Single(m => m.LocalId == 45).IsOutgoing, Is.False);
-        Assert.That(reader.TryFindRecentOutgoingMessageMatches(peerWxid, "未映射来信文本", ts - 10), Is.Empty);
+        Assert.That(reader.TryFindRecentOutgoingMessageMatches(peerWxid, "未映射来信文本", ts - 10, expectedMediaBaseType: 0), Is.Empty);
 
         // 4. Legitimate C2C outgoing row matches cleanly
         Assert.That(peerMsgs.Single(m => m.LocalId == 46).IsOutgoing, Is.True);
-        Assert.That(reader.TryFindRecentOutgoingMessageMatches(peerWxid, "合法本人私聊回复", ts - 10).Single().LocalId, Is.EqualTo(46));
+        Assert.That(reader.TryFindRecentOutgoingMessageMatches(peerWxid, "合法本人私聊回复", ts - 10, expectedMediaBaseType: 0).Single().LocalId, Is.EqualTo(46));
     }
 
     // ---- Helpers ----

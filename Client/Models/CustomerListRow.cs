@@ -116,12 +116,12 @@ namespace Client.Models
         public string AvatarInitial => Customer?.AvatarInitial ?? "客";
         public string TimeShort => Customer?.TimeShort ?? string.Empty;
         public string PreviewLine => Customer?.PreviewLine ?? string.Empty;
-        public ImageSource? AvatarImage => Customer?.AvatarImage;
-        public Visibility AvatarImageVisibility => Customer?.AvatarImage is not null ? Visibility.Visible : Visibility.Collapsed;
-        public Visibility AvatarInitialVisibility => Customer?.AvatarImage is null ? Visibility.Visible : Visibility.Collapsed;
+        public ImageSource? AvatarImage => Customer.GetAvatarImage();
+        public Visibility AvatarImageVisibility => Customer.GetAvatarImage() is not null ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility AvatarInitialVisibility => Customer.GetAvatarImage() is null ? Visibility.Visible : Visibility.Collapsed;
         public string UnreadBadgeText => Customer?.UnreadBadgeText ?? string.Empty;
-        public Visibility UnreadBadgeVisibility => Customer?.UnreadBadgeVisibility ?? Visibility.Collapsed;
-        public Visibility PinnedBadgeVisibility => Customer?.PinnedBadgeVisibility ?? Visibility.Collapsed;
+        public Visibility UnreadBadgeVisibility => (Customer?.UnreadCount ?? 0) > 0 ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility PinnedBadgeVisibility => Customer?.IsPinned == true ? Visibility.Visible : Visibility.Collapsed;
 
         public void NotifyAvatarChanged()
         {

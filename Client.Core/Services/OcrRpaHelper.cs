@@ -1,0 +1,1998 @@
+using Client.Models;
+using Windows.Graphics;
+using Windows.Graphics.Imaging;
+
+namespace Client.Services
+{
+    /// <summary>
+    /// Shared desktop OCR-RPA runtime primitives used across Personal WeChat, Enterprise WeCom,
+    /// and Friend Auto-Accept executors:
+    /// - RAII overlay &amp; clipboard backup/restore scopes
+    /// - Screen/image coordinate mapping
+    /// - Unified cropped window BitBlt + RapidOCR + HUD overlay capture
+    /// - WeChat dual-divider pixel detector (vertical pane splitter + horizontal header divider)
+    /// - Dynamic pixel-driven UI change &amp; paste-guard polling helpers
+    /// </summary>
+    internal static class OcrRpaHelper
+    {
+        /// <summary>
+        /// Temporarily applies click/OCR desktop overlay visibility settings and guarantees restoring
+        /// the previous values on scope exit.
+        /// </summary>
+        internal readonly struct RpaOverlayScope : IDisposable
+        {
+            private readonly bool _prevClick;
+            private readonly bool _prevOcr;
+
+            public RpaOverlayScope(bool enableClickOverlay, bool enableOcrOverlay)
+            {
+                _prevClick = ClickVisualOverlay.IsEnabled;
+                _prevOcr = OcrVisualOverlay.IsEnabled;
+                ClickVisualOverlay.IsEnabled = enableClickOverlay;
+                OcrVisualOverlay.IsEnabled = enableOcrOverlay;
+            }
+
+            public static RpaOverlayScope FromSettings(AppSettingsData cfg, bool clickOverlayFactor = true) =>
+                new(cfg.RpaShowClickOverlay && clickOverlayFactor, cfg.RpaShowOcrOverlay);
+
+            public void Dispose()
+            {
+                ClickVisualOverlay.IsEnabled = _prevClick;
+                OcrVisualOverlay.IsEnabled = _prevOcr;
+            }
+        }
+
+        /// <summary>
+        /// Optionally snapshots the user's Unicode clipboard text at the start of an RPA flow and
+        /// restores it once the flow ends if the clipboard was touched.
+        /// </summary>
+        internal sealed class ClipboardBackupScope : IDisposable
+        {
+            private readonly bool _shouldRestore;
+            private readonly Func<string, bool> _setClipboardText;
+            private readonly string? _savedText;
+            private bool _touched;
+            private int _restored;
+
+            public ClipboardBackupScope(bool shouldRestore)
+                : this(shouldRestore, Win32WindowHelper.TryGetClipboardUnicodeText, Win32WindowHelper.SetClipboardUnicodeText)
+            {
+            }
+
+            internal ClipboardBackupScope(
+                bool shouldRestore,
+                Func<string?> getClipboardText,
+                Func<string, bool> setClipboardText)
+            {
+                _shouldRestore = shouldRestore;
+                _setClipboardText = setClipboardText;
+                _savedText = shouldRestore ? getClipboardText() : null;
+            }
+
+            public void MarkTouched() => _touched = true;
+
+            public async Task RestoreAsync(int delayMs = 0)
+            {
+                if (!_touched || !_shouldRestore || _savedText is null) return;
+                if (Interlocked.Exchange(ref _restored, 1) != 0) return;
+                try
+                {
+                    if (delayMs > 0)
+                    {
+                        await Task.Delay(delayMs, CancellationToken.None);
+                    }
+                    _ = _setClipboardText(_savedText);
+                }
+                catch { }
+            }
+
+            public void Dispose()
+            {
+                if (!_touched || !_shouldRestore || _savedText is null) return;
+                if (Interlocked.Exchange(ref _restored, 1) != 0) return;
+                try
+                {
+                    _ = _setClipboardText(_savedText);
+                }
+                catch { }
+            }
+        }
+
+        internal static (int ScreenX, int ScreenY) ImageToScreen(
+            Win32WindowHelper.RECT cropRect,
+            OcrRecognitionResult ocr,
+            double imgX,
+            double imgY)
+        {
+            double sxRatio = ocr.ImageWidth > 0 ? (double)cropRect.Width / ocr.ImageWidth : 1.0;
+            double syRatio = ocr.ImageHeight > 0 ? (double)cropRect.Height / ocr.ImageHeight : 1.0;
+            return (
+                cropRect.Left + (int)Math.Round(imgX * sxRatio),
+                cropRect.Top + (int)Math.Round(imgY * syRatio));
+        }
+
+        internal static (int ScreenX, int ScreenY) ImageCenterToScreen(
+            Win32WindowHelper.RECT cropRect,
+            OcrRecognitionResult ocr,
+            PixelRect bounds) =>
+            ImageToScreen(cropRect, ocr, bounds.X + bounds.Width * 0.5, bounds.Y + bounds.Height * 0.5);
+
+        /// <summary>
+        /// Resolves the freshest live window rectangle (preferring DWM extended visible bounds when requested)
+        /// with safe fallback to <paramref name="fallbackRect"/>.
+        /// </summary>
+        internal static Win32WindowHelper.RECT GetEffectiveWindowRect(
+            nint hwnd,
+            Win32WindowHelper.RECT fallbackRect,
+            bool preferVisibleBounds = true,
+            int minWidth = 300,
+            int minHeight = 250)
+        {
+            if (preferVisibleBounds &&
+                Win32WindowHelper.GetVisibleWindowRect(hwnd, out var visRect) &&
+                visRect.Width >= minWidth && visRect.Height >= minHeight)
+            {
+                return visRect;
+            }
+            if (Win32WindowHelper.GetWindowRect(hwnd, out var curRect) &&
+                curRect.Width >= minWidth && curRect.Height >= minHeight)
+            {
+                return curRect;
+            }
+            return fallbackRect;
+        }
+
+        /// <summary>
+        /// Hides click ripples, captures a fractional ROI over <paramref name="hwnd"/> via screen-composited BitBlt,
+        /// runs RapidOCR PP-OCRv5, and optionally displays the result on the desktop OCR HUD.
+        /// </summary>
+        internal static async Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureWindowCropAndOcrAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT fallbackRect,
+            double fracX,
+            double fracY,
+            double fracW,
+            double fracH,
+            string stageLabel,
+            CancellationToken ct,
+            int settleDelayMs = 0,
+            bool showOverlay = true,
+            bool preferVisibleBounds = false)
+        {
+            if (settleDelayMs > 0)
+            {
+                ClickVisualOverlay.HideImmediately();
+                await Task.Delay(settleDelayMs, ct);
+            }
+
+            var rawRect = GetEffectiveWindowRect(hwnd, fallbackRect, preferVisibleBounds);
+
+            int left = rawRect.Left + (int)Math.Floor(rawRect.Width * fracX);
+            int top = rawRect.Top + (int)Math.Floor(rawRect.Height * fracY);
+            int width = Math.Max(64, (int)Math.Ceiling(rawRect.Width * fracW));
+            int height = Math.Max(48, (int)Math.Ceiling(rawRect.Height * fracH));
+            if (left + width > rawRect.Right) width = Math.Max(64, rawRect.Right - left);
+            if (top + height > rawRect.Bottom) height = Math.Max(48, rawRect.Bottom - top);
+
+            var cropRect = new Win32WindowHelper.RECT
+            {
+                Left = left,
+                Top = top,
+                Right = left + width,
+                Bottom = top + height
+            };
+
+            using var bmp = await Task.Run(
+                () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(left, top, width, height),
+                ct);
+            if (bmp is null) return null;
+            var ocr = await AppServices.Ocr.RapidEngine.RecognizeAsync(bmp, ct);
+            if (showOverlay)
+            {
+                OcrVisualOverlay.ShowOcrResult(cropRect, ocr, stageLabel);
+            }
+            return (ocr, cropRect);
+        }
+
+        /// <summary>
+        /// Dynamically locates BOTH WeChat's vertical left/right pane splitter (<c>DividerX</c>) and
+        /// horizontal right-pane header divider (<c>HeaderBottomY</c>) directly from captured bitmap pixels.
+        /// Works identically on generous 17.5% upper strips AND 100% full-window captures across Light/Dark themes,
+        /// 100%~200% DPI, and narrow/wide user-dragged sidebars.
+        /// </summary>
+        internal static (int DividerX, int HeaderBottomY) DetectWeChatLayoutDividers(
+            SoftwareBitmap bmp,
+            OcrRecognitionResult ocr,
+            int fullWindowHeight,
+            double scale)
+        {
+            int w = bmp.PixelWidth;
+            int h = bmp.PixelHeight;
+            int winH = Math.Max(h, fullWindowHeight);
+            double s = scale > 0.4 ? scale : 1.0;
+            int fallbackX = (int)Math.Round(w * 0.26);
+            int fallbackHeaderY = Math.Clamp(
+                Math.Max((int)Math.Round(winH * 0.102), (int)Math.Round(56 * s)),
+                54,
+                Math.Max(54, h - 2));
+            if (w < 260 || h < 48) return (fallbackX, fallbackHeaderY);
+
+            var searchLine = ocr.Lines
+                .Where(l =>
+                    l.Bounds.X <= w * 0.36 &&
+                    l.Bounds.Y <= winH * 0.12 &&
+                    l.Text.Contains("搜索", StringComparison.Ordinal) &&
+                    !l.Text.Contains("网络", StringComparison.Ordinal))
+                .OrderBy(l => l.Bounds.Y)
+                .FirstOrDefault();
+
+            int railRight = DetectRailRightBoundary(bmp, scale);
+            double minAnchoredX = Math.Max(w * 0.20, railRight + 36.0 * scale);
+            if (searchLine is not null)
+            {
+                minAnchoredX = Math.Max(minAnchoredX, searchLine.Bounds.X + searchLine.Bounds.Width + 24 * scale);
+            }
+
+            int dividerX = fallbackX;
+            int headerBottomY = fallbackHeaderY;
+
+            try
+            {
+                byte[] pixels = CoreMediaImagingService.CopyBgraPixels(bmp);
+
+                // 1. Vertical pane splitter DividerX across x past left-rail boundary up to ~50%+ of width
+                int y0 = Math.Clamp((int)Math.Round(h * 0.15), 2, Math.Max(2, h - 10));
+                int y1 = Math.Clamp((int)Math.Round(h * 0.92), y0 + 8, h - 1);
+                int rows = y1 - y0;
+                // Also evaluate upper header sub-band alone so an overhanging open search dropdown doesn't pull DividerX right
+                int hdrSubY1 = Math.Clamp((int)Math.Round(winH * 0.095), y0 + 6, y1);
+
+                int x0 = Math.Clamp((int)Math.Round(minAnchoredX), (int)(w * 0.20), (int)(w * 0.46));
+                int minSearchRight = railRight + Math.Clamp((int)Math.Round(240 * scale), 160, w / 3) + 12;
+                int x1 = Math.Clamp(Math.Max((int)Math.Round(w * 0.50), minSearchRight), x0 + 8, w - 4);
+
+                int bestX = -1;
+                double bestXScore = 0;
+
+                if (rows >= 8)
+                {
+                    int yStep = rows > 240 ? Math.Max(1, rows / 160) : 1;
+                    for (int x = x0; x < x1; x++)
+                    {
+                        double sum = 0, sumSq = 0;
+                        int sampled = 0, sepHits = 0, stepHits = 0;
+                        int hdrSampled = 0, hdrSep = 0, hdrStep = 0;
+
+                        for (int y = y0; y < y1; y += yStep)
+                        {
+                            int rowBase = y * w * 4;
+                            int iC = rowBase + x * 4;
+                            int iL = rowBase + (x - 2) * 4;
+                            int iR = rowBase + (x + 2) * 4;
+
+                            double gC = (pixels[iC] + pixels[iC + 1] + pixels[iC + 2]) / 3.0;
+                            double gL = (pixels[iL] + pixels[iL + 1] + pixels[iL + 2]) / 3.0;
+                            double gR = (pixels[iR] + pixels[iR + 1] + pixels[iR + 2]) / 3.0;
+
+                            sampled++;
+                            sum += gC;
+                            sumSq += gC * gC;
+                            bool isSep = Math.Abs(gC - gL) >= 3.5 && Math.Abs(gC - gR) >= 3.5;
+                            bool isStep = Math.Abs(gL - gR) >= 4.5;
+                            if (isSep) sepHits++;
+                            if (isStep) stepHits++;
+
+                            if (y < hdrSubY1)
+                            {
+                                hdrSampled++;
+                                if (isSep) hdrSep++;
+                                if (isStep) hdrStep++;
+                            }
+                        }
+
+                        if (sampled == 0) continue;
+                        double mean = sum / sampled;
+                        double std = Math.Sqrt(Math.Max(0, sumSq / sampled - mean * mean));
+                        if (std > 22.0) continue;
+
+                        double fullSc = Math.Max(sepHits, stepHits) / (double)sampled;
+                        double hdrSc = hdrSampled >= 6 ? Math.Max(hdrSep, hdrStep) / (double)hdrSampled : 0;
+                        double combined = Math.Max(fullSc, hdrSc * 0.92);
+                        if (combined > bestXScore)
+                        {
+                            bestXScore = combined;
+                            bestX = x;
+                        }
+                    }
+
+                    if (bestX > 0 && bestXScore >= 0.45)
+                    {
+                        dividerX = bestX;
+                    }
+                    else
+                    {
+                        int minFbX = Math.Clamp((int)Math.Round(minAnchoredX), (int)(w * 0.21), (int)(w * 0.44));
+                        dividerX = Math.Clamp((int)Math.Round(Math.Max(fallbackX, minAnchoredX)), minFbX, (int)(w * 0.45));
+                    }
+                }
+
+                // 2. Horizontal header divider HeaderBottomY across the RIGHT pane (x in [dividerX+16 .. w-24])
+                int ry0 = Math.Clamp(Math.Min((int)Math.Round(winH * 0.080), (int)Math.Round(42 * s)), 20, Math.Max(20, h - 6));
+                int ry1 = Math.Clamp(Math.Max((int)Math.Round(winH * 0.132), (int)Math.Round(76 * s)), ry0 + 4, h - 3);
+                if (searchLine is not null)
+                {
+                    double searchCy = searchLine.Bounds.Y + searchLine.Bounds.Height * 0.5;
+                    int anchoredMinY = (int)Math.Round(searchCy + winH * 0.016);
+                    int anchoredMaxY = (int)Math.Round(searchCy + winH * 0.056);
+                    if (anchoredMinY < anchoredMaxY - 4)
+                    {
+                        ry0 = Math.Clamp(Math.Max(ry0, anchoredMinY), 20, Math.Max(20, h - 6));
+                        ry1 = Math.Clamp(Math.Min(ry1, anchoredMaxY), ry0 + 4, h - 3);
+                    }
+                }
+
+                int rx0 = Math.Clamp(dividerX + 16, 40, Math.Max(40, w - 40));
+                int rx1 = Math.Max(rx0 + 20, w - 24);
+                int cols = rx1 - rx0;
+                int xStep = cols > 260 ? Math.Max(1, cols / 180) : 1;
+
+                int bestY = -1;
+                double bestYScore = 0;
+                var rowDiffs = new List<double>(200);
+
+                for (int y = ry0; y < ry1; y++)
+                {
+                    int rowOff = y * w * 4;
+                    int aboveOff = (y - 2) * w * 4;
+                    int sampled = 0, lineHits = 0, diffHits = 0;
+                    double prevG = -1;
+                    rowDiffs.Clear();
+
+                    for (int x = rx0; x < rx1; x += xStep)
+                    {
+                        int iC = rowOff + x * 4;
+                        int iA = aboveOff + x * 4;
+                        double gC = (pixels[iC] + pixels[iC + 1] + pixels[iC + 2]) / 3.0;
+                        double gA = (pixels[iA] + pixels[iA + 1] + pixels[iA + 2]) / 3.0;
+
+                        if (prevG >= 0) rowDiffs.Add(Math.Abs(gC - prevG));
+                        prevG = gC;
+
+                        sampled++;
+                        if ((gA - gC) >= 2.5) lineHits++;
+                        if (Math.Abs(gC - gA) >= 3.0) diffHits++;
+                    }
+
+                    if (sampled < 12 || rowDiffs.Count < 8) continue;
+                    rowDiffs.Sort();
+                    double medianHorizGrad = rowDiffs[rowDiffs.Count / 2];
+                    // True horizontal header divider is crisp and horizontally smooth across the entire right pane
+                    if (medianHorizGrad > 2.2) continue;
+
+                    double sc = Math.Max(lineHits, diffHits) / (double)sampled;
+                    if (sc > bestYScore)
+                    {
+                        bestYScore = sc;
+                        bestY = y;
+                    }
+                }
+
+                if (bestY > 0 && bestYScore >= 0.55)
+                {
+                    headerBottomY = bestY;
+                }
+                else if (searchLine is not null)
+                {
+                    double searchCy = searchLine.Bounds.Y + searchLine.Bounds.Height * 0.5;
+                    headerBottomY = Math.Clamp((int)Math.Round(searchCy + winH * 0.032), ry0, ry1);
+                }
+            }
+            catch { }
+
+            return (dividerX, headerBottomY);
+        }
+
+        internal static int CountDifferingPixels(byte[] a, byte[] b, int threshold = 36, int stopAt = 32, int pixelStep = 1)
+        {
+            int len = Math.Min(a.Length, b.Length);
+            int byteStep = Math.Max(1, pixelStep) * 4;
+            int diffCount = 0;
+            for (int i = 0; i + 2 < len; i += byteStep)
+            {
+                int delta = Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]);
+                if (delta > threshold)
+                {
+                    diffCount++;
+                    if (diffCount >= stopAt) return diffCount;
+                }
+            }
+            return diffCount;
+        }
+
+        internal static int NextJitterMs(int minInclusive, int maxInclusive) =>
+            maxInclusive <= minInclusive
+                ? minInclusive
+                : Random.Shared.Next(minInclusive, maxInclusive + 1);
+
+        internal static Task DelayJitteredAsync(int minMs, int maxMs, CancellationToken ct = default)
+        {
+            int ms = NextJitterMs(minMs, maxMs);
+            return ms > 0 ? Task.Delay(ms, ct) : Task.CompletedTask;
+        }
+
+        internal static Win32WindowHelper.RECT ComputeUnionClampedToDesktop(
+            Win32WindowHelper.RECT a,
+            Win32WindowHelper.RECT b)
+        {
+            int left = Math.Min(a.Left, b.Left);
+            int top = Math.Min(a.Top, b.Top);
+            int right = Math.Max(a.Right, b.Right);
+            int bottom = Math.Max(a.Bottom, b.Bottom);
+
+            var desk = Win32WindowHelper.GetVirtualDesktopRect();
+            if (desk.Width >= 64 && desk.Height >= 64)
+            {
+                left = Math.Clamp(left, desk.Left, desk.Right - 64);
+                top = Math.Clamp(top, desk.Top, desk.Bottom - 64);
+                right = Math.Clamp(right, left + 64, desk.Right);
+                bottom = Math.Clamp(bottom, top + 64, desk.Bottom);
+            }
+
+            return new Win32WindowHelper.RECT
+            {
+                Left = left,
+                Top = top,
+                Right = Math.Max(left + 64, right),
+                Bottom = Math.Max(top + 64, bottom)
+            };
+        }
+
+        /// <summary>
+        /// Dynamically waits for a target screen region to visually change relative to <paramref name="baselineBgra"/>
+        /// and briefly settle (no longer mid-animation), instead of sleeping for a fixed blind delay.
+        /// Uses subsampled BGRA diffs (&lt;3ms per poll) so UI updates (search dropdown rendering, dropdown closing,
+        /// chat switching, paste rendering) are detected as soon as Qt6 / WXWork actually paints them.
+        /// </summary>
+        internal static async Task<(bool Changed, byte[]? LatestBgra, long ElapsedMs)> WaitForRegionVisualChangeAndSettleAsync(
+            Win32WindowHelper.RECT screenRect,
+            byte[]? baselineBgra,
+            int minDiffPixels,
+            int maxWaitMs,
+            int pollIntervalMs = 35,
+            int settleMs = 50,
+            int pixelStep = 2,
+            CancellationToken ct = default,
+            bool jitterTiming = false)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            if (baselineBgra is null || screenRect.Width <= 8 || screenRect.Height <= 8)
+            {
+                int fbBase = Math.Clamp(maxWaitMs / 3, 60, 220);
+                int fbDelay = jitterTiming
+                    ? NextJitterMs(Math.Max(50, fbBase - 20), Math.Min(260, fbBase + 35))
+                    : fbBase;
+                await Task.Delay(fbDelay, ct);
+                return (false, null, sw.ElapsedMilliseconds);
+            }
+
+            byte[]? latest = null;
+            bool changed = false;
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                int pollDelay = jitterTiming
+                    ? NextJitterMs(Math.Max(20, pollIntervalMs - 10), pollIntervalMs + 16)
+                    : pollIntervalMs;
+                await Task.Delay(pollDelay, ct);
+                if (Win32WindowHelper.IsEscapePressed())
+                {
+                    return (false, latest, sw.ElapsedMilliseconds);
+                }
+
+                latest = Win32WindowHelper.CaptureScreenRectBgra(
+                    screenRect.Left, screenRect.Top, screenRect.Width, screenRect.Height);
+                if (latest is null) continue;
+
+                int diff = CountDifferingPixels(baselineBgra, latest, threshold: 28, stopAt: minDiffPixels, pixelStep: pixelStep);
+                if (diff >= minDiffPixels)
+                {
+                    changed = true;
+                    break;
+                }
+            }
+
+            if (changed && settleMs > 0 && latest is not null)
+            {
+                // Brief settle check so mid-animation Qt6 frames finish painting before OCR reads them
+                int sDelay1 = jitterTiming
+                    ? NextJitterMs(Math.Max(25, settleMs - 15), settleMs + 30)
+                    : settleMs;
+                await Task.Delay(sDelay1, ct);
+                byte[]? settled = Win32WindowHelper.CaptureScreenRectBgra(
+                    screenRect.Left, screenRect.Top, screenRect.Width, screenRect.Height);
+                if (settled is not null)
+                {
+                    int animDiff = CountDifferingPixels(latest, settled, threshold: 28, stopAt: Math.Max(12, minDiffPixels / 2), pixelStep: pixelStep);
+                    latest = settled;
+                    if (animDiff >= Math.Max(12, minDiffPixels / 2))
+                    {
+                        int sDelay2 = jitterTiming
+                            ? NextJitterMs(Math.Max(25, settleMs - 15), settleMs + 30)
+                            : settleMs;
+                        await Task.Delay(sDelay2, ct);
+                        latest = Win32WindowHelper.CaptureScreenRectBgra(
+                            screenRect.Left, screenRect.Top, screenRect.Width, screenRect.Height) ?? latest;
+                    }
+                }
+            }
+
+            return (changed, latest, sw.ElapsedMilliseconds);
+        }
+
+        internal sealed record TopSessionRowTarget(
+            int ScreenX,
+            int ScreenY,
+            RectInt32 ScreenRect,
+            bool FoundRedBadge);
+
+        internal sealed record WeChatHeaderButtonsTarget(
+            int ChatHistoryX,
+            int ChatHistoryY,
+            RectInt32 ChatHistoryRect,
+            int MoreX,
+            int MoreY,
+            RectInt32 MoreRect,
+            bool MatchedOcrText);
+
+        internal static int DetectRailRightBoundary(SoftwareBitmap bmp, double scale)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int w = bmp.PixelWidth;
+            int h = bmp.PixelHeight;
+            int fallback = Math.Clamp((int)Math.Round(56 * s), 40, Math.Max(44, w / 4));
+            if (w < 120 || h < 120) return fallback;
+
+            try
+            {
+                byte[] pixels = CoreMediaImagingService.CopyBgraPixels(bmp);
+                int sampleX = Math.Clamp((int)Math.Round(5 * s), 2, Math.Max(2, w / 20));
+                int yStart = (int)(h * 0.25);
+                int yEnd = (int)(h * 0.75);
+                int step = Math.Max(1, (yEnd - yStart) / 48);
+
+                var bSamples = new List<byte>(64);
+                var gSamples = new List<byte>(64);
+                var rSamples = new List<byte>(64);
+                for (int y = yStart; y < yEnd; y += step)
+                {
+                    int idx = (y * w + sampleX) * 4;
+                    bSamples.Add(pixels[idx]);
+                    gSamples.Add(pixels[idx + 1]);
+                    rSamples.Add(pixels[idx + 2]);
+                }
+                bSamples.Sort();
+                gSamples.Sort();
+                rSamples.Sort();
+                byte bgB = bSamples[bSamples.Count / 2];
+                byte bgG = gSamples[gSamples.Count / 2];
+                byte bgR = rSamples[rSamples.Count / 2];
+
+                int minRailW = Math.Clamp((int)Math.Round(42 * s), 30, w / 5);
+                int maxRailW = Math.Clamp((int)Math.Round(78 * s), minRailW + 10, w / 4);
+                for (int x = minRailW; x <= maxRailW; x++)
+                {
+                    int diffRows = 0;
+                    int checkedRows = 0;
+                    for (int y = yStart; y < yEnd; y += step)
+                    {
+                        checkedRows++;
+                        int idx = (y * w + x) * 4;
+                        int diff = Math.Abs(pixels[idx] - bgB) + Math.Abs(pixels[idx + 1] - bgG) + Math.Abs(pixels[idx + 2] - bgR);
+                        if (diff > 14) diffRows++;
+                    }
+                    if (checkedRows > 0 && diffRows >= checkedRows * 0.72)
+                    {
+                        return x;
+                    }
+                }
+            }
+            catch { }
+            return fallback;
+        }
+
+        internal static TopSessionRowTarget LocateTopUnreadSessionRow(
+            Win32WindowHelper.RECT visRect,
+            SoftwareBitmap bmp,
+            int dividerX,
+            int headerBottomY,
+            double scale)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int w = bmp.PixelWidth;
+            int h = bmp.PixelHeight;
+            int railRight = DetectRailRightBoundary(bmp, s);
+            int safeDivider = Math.Clamp(dividerX, railRight + 80, Math.Max(railRight + 84, w - 80));
+
+            int rowLeft = railRight + 4;
+            int rowWidth = Math.Max(60, safeDivider - railRight - 8);
+            int rowHeight = Math.Clamp((int)Math.Round(58 * s), 38, Math.Max(40, h / 4));
+            int scanTop = Math.Clamp(headerBottomY + 2, (int)Math.Round(44 * s), Math.Max(46, h - rowHeight - 4));
+            int scanBottom = Math.Min(h - 4, scanTop + (int)Math.Round(200 * s));
+            int scanRight = Math.Min(safeDivider - 4, railRight + (int)Math.Round(78 * s));
+
+            int firstBadgeY = -1;
+            int redCount = 0;
+            try
+            {
+                byte[] pixels = CoreMediaImagingService.CopyBgraPixels(bmp);
+                int stride = w * 4;
+                for (int y = scanTop; y < scanBottom; y++)
+                {
+                    int rowOff = y * stride;
+                    for (int x = rowLeft; x < scanRight; x++)
+                    {
+                        int idx = rowOff + x * 4;
+                        byte b = pixels[idx];
+                        byte g = pixels[idx + 1];
+                        byte r = pixels[idx + 2];
+                        if (r >= 200 && g <= 105 && b <= 105 && (r - Math.Max(g, b)) >= 100)
+                        {
+                            if (firstBadgeY < 0) firstBadgeY = y;
+                            redCount++;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            bool foundRed = redCount >= 6 && firstBadgeY >= scanTop;
+            int rowTopLocal = foundRed
+                ? Math.Clamp(firstBadgeY - (int)Math.Round(10 * s), scanTop, Math.Max(scanTop, h - rowHeight - 4))
+                : scanTop + (int)Math.Round(2 * s);
+            int centerXLocal = railRight + Math.Max(20, (safeDivider - railRight) / 2);
+            int centerYLocal = Math.Clamp(rowTopLocal + rowHeight / 2, scanTop + 8, h - 12);
+
+            return new TopSessionRowTarget(
+                ScreenX: visRect.Left + centerXLocal,
+                ScreenY: visRect.Top + centerYLocal,
+                ScreenRect: new RectInt32(visRect.Left + rowLeft, visRect.Top + rowTopLocal, rowWidth, rowHeight),
+                FoundRedBadge: foundRed);
+        }
+
+        internal static (int ChatHistoryX, int ChatHistoryY, int MoreX, int MoreY) ComputeHeaderButtonTargets(
+            int visLeft,
+            int visTop,
+            int visWidth,
+            int headerBottomY,
+            double scale)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int minY = (int)Math.Round(30 * s);
+            int maxY = Math.Max(minY, headerBottomY - (int)Math.Round(8 * s));
+            int btnY = visTop + Math.Clamp((int)Math.Round(headerBottomY * 0.72), minY, maxY);
+            int chatHistoryX = visLeft + Math.Max(40, visWidth - (int)Math.Round(102 * s));
+            int moreX = visLeft + Math.Max(20, visWidth - (int)Math.Round(28 * s));
+            return (chatHistoryX, btnY, moreX, btnY);
+        }
+
+        private readonly record struct HeaderToken(
+            OcrLineResult Line,
+            string Text,
+            double WinLeft,
+            double WinRight,
+            double WinCenterY,
+            double WinWidth,
+            double WinHeight);
+
+        internal static async Task<WeChatHeaderButtonsTarget> LocateWeChatHeaderButtonsAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT visRect,
+            int dividerX,
+            int headerBottomY,
+            double scale,
+            CancellationToken ct,
+            bool? sidebarExpanded = null)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int stripH = Math.Clamp(headerBottomY + (int)Math.Round(10 * s), 48, Math.Min(Math.Max(60, visRect.Height / 4), 160));
+            int expandedPaneReserve = Math.Clamp((int)Math.Round(visRect.Width * 0.26), 180, Math.Min(360, Math.Max(180, visRect.Width / 2))) + (int)Math.Round(136 * s);
+            int cropStartX = Math.Min(dividerX, Math.Max((int)Math.Round(visRect.Width * 0.20), visRect.Width - expandedPaneReserve));
+            double fracX = Math.Clamp((double)cropStartX / Math.Max(1, visRect.Width), 0.15, 0.55);
+            double fracW = Math.Max(0.35, 1.0 - fracX);
+            double fracH = Math.Clamp((double)stripH / Math.Max(1, visRect.Height), 0.08, 0.25);
+
+            var cap = await CaptureWindowCropAndOcrAsync(
+                hwnd,
+                visRect,
+                fracX: fracX,
+                fracY: 0.0,
+                fracW: fracW,
+                fracH: fracH,
+                stageLabel: "定位聊天顶部按钮",
+                ct: ct,
+                settleDelayMs: 0,
+                showOverlay: false,
+                preferVisibleBounds: true);
+
+            bool? effectiveSidebarExpanded = sidebarExpanded
+                ?? DetectRightSidebarExpanded(visRect, dividerX, headerBottomY, s);
+
+            return LocateWeChatHeaderButtonsFromOcrCore(
+                cap?.Ocr,
+                cap?.CropRect ?? visRect,
+                visRect,
+                headerBottomY,
+                s,
+                dividerX,
+                effectiveSidebarExpanded);
+        }
+
+        internal static bool? DetectRightSidebarExpanded(
+            Win32WindowHelper.RECT visRect,
+            int dividerX,
+            int headerBottomY,
+            double scale)
+        {
+            int w = visRect.Width;
+            int h = visRect.Height;
+            if (w < 480 || h < 120) return null;
+
+            int sbWMock = Math.Clamp((int)Math.Round(w * 0.25), 180, 320);
+            int sbWRpa = Math.Clamp((int)Math.Round(w * 0.26), 180, Math.Min(360, Math.Max(180, w / 2)));
+            int xMin = Math.Max(dividerX + 24, w - Math.Max(sbWMock, sbWRpa) - 24);
+            int xMax = Math.Min(w - 140, w - Math.Min(sbWMock, sbWRpa) + 24);
+            if (xMax <= xMin + 4) return null;
+
+            const int pad = 4;
+            int capLeft = visRect.Left + Math.Max(0, xMin - pad);
+            int capRight = visRect.Left + Math.Min(w, xMax + pad);
+            int capW = capRight - capLeft;
+
+            int topRel = Math.Clamp(headerBottomY + 4, 24, Math.Max(24, h - 40));
+            int botRel = Math.Max(topRel + 24, h - 12);
+            int capTop = visRect.Top + topRel;
+            int capH = Math.Min(h - topRel, botRel - topRel);
+            if (capW < 12 || capH < 16) return null;
+
+            byte[]? pixels = Win32WindowHelper.CaptureScreenRectBgra(capLeft, capTop, capW, capH);
+            if (pixels is null || pixels.Length < capW * capH * 4) return null;
+
+            int localXStart = (visRect.Left + xMin) - capLeft;
+            int localXEnd = (visRect.Left + xMax) - capLeft;
+            return DetectRightSidebarExpandedFromBgra(pixels, capW, capH, localXStart, localXEnd, scale);
+        }
+
+        internal static bool? DetectRightSidebarExpandedFromBgra(
+            byte[] pixels,
+            int capW,
+            int capH,
+            int localXStart,
+            int localXEnd,
+            double scale)
+        {
+            if (pixels is null || capW < 8 || capH < 16 || pixels.Length < capW * capH * 4) return null;
+
+            double s = scale > 0.4 ? scale : 1.0;
+            int offset = s >= 1.75 ? 3 : 2;
+            int minValidX = offset;
+            int maxValidX = capW - 1 - offset;
+            if (minValidX > maxValidX) return null;
+
+            int x0 = Math.Max(minValidX, localXStart);
+            int x1 = Math.Min(maxValidX, localXEnd);
+            if (x1 < x0) return null;
+
+            int yStep = capH > 240 ? Math.Max(1, capH / 160) : 1;
+            int validLowStdCols = 0;
+            double bestSepScore = 0;
+            double bestStepScore = 0;
+            double bestStepMaxContig = 0;
+            double bestStepStdLeft = double.MaxValue;
+            double bestStepStdRight = double.MaxValue;
+
+            double sumAbsDx1 = 0;
+            int noiseSamples = 0;
+            int hvNoiseHits = 0;
+            int dxNoiseHits = 0;
+            int dyNoiseHits = 0;
+
+            for (int x = x0; x <= x1; x++)
+            {
+                double sumC = 0, sumSqC = 0;
+                double sumL = 0, sumSqL = 0;
+                double sumR = 0, sumSqR = 0;
+                int sampled = 0;
+                int posSepHits = 0, negSepHits = 0;
+                int posStepHits = 0, negStepHits = 0;
+                int posStepCur = 0, posStepMax = 0;
+                int negStepCur = 0, negStepMax = 0;
+
+                for (int y = 0; y < capH; y += yStep)
+                {
+                    int rowBase = y * capW * 4;
+                    int iC = rowBase + x * 4;
+                    int iL = rowBase + (x - offset) * 4;
+                    int iR = rowBase + (x + offset) * 4;
+
+                    double gC = (pixels[iC] + pixels[iC + 1] + pixels[iC + 2]) / 3.0;
+                    double gL = (pixels[iL] + pixels[iL + 1] + pixels[iL + 2]) / 3.0;
+                    double gR = (pixels[iR] + pixels[iR + 1] + pixels[iR + 2]) / 3.0;
+
+                    sampled++;
+                    sumC += gC;
+                    sumSqC += gC * gC;
+                    sumL += gL;
+                    sumSqL += gL * gL;
+                    sumR += gR;
+                    sumSqR += gR * gR;
+
+                    if ((gC - gL) >= 3.5 && (gC - gR) >= 3.5) posSepHits++;
+                    if ((gL - gC) >= 3.5 && (gR - gC) >= 3.5) negSepHits++;
+
+                    if ((gL - gR) >= 4.5)
+                    {
+                        posStepHits++;
+                        posStepCur++;
+                        if (posStepCur > posStepMax) posStepMax = posStepCur;
+                    }
+                    else
+                    {
+                        posStepCur = 0;
+                    }
+
+                    if ((gR - gL) >= 4.5)
+                    {
+                        negStepHits++;
+                        negStepCur++;
+                        if (negStepCur > negStepMax) negStepMax = negStepCur;
+                    }
+                    else
+                    {
+                        negStepCur = 0;
+                    }
+
+                    if (x >= 1 && y >= 1)
+                    {
+                        int iPrevX = rowBase + (x - 1) * 4;
+                        int iPrevY = (y - 1) * capW * 4 + x * 4;
+                        double gPrevX = (pixels[iPrevX] + pixels[iPrevX + 1] + pixels[iPrevX + 2]) / 3.0;
+                        double gPrevY = (pixels[iPrevY] + pixels[iPrevY + 1] + pixels[iPrevY + 2]) / 3.0;
+                        double dx1 = Math.Abs(gC - gPrevX);
+                        double dy1 = Math.Abs(gC - gPrevY);
+                        sumAbsDx1 += dx1;
+                        noiseSamples++;
+                        bool hasDx = dx1 >= 15.0;
+                        bool hasDy = dy1 >= 15.0;
+                        if (hasDx) dxNoiseHits++;
+                        if (hasDy) dyNoiseHits++;
+                        if (hasDx && hasDy) hvNoiseHits++;
+                    }
+                }
+
+                if (sampled == 0) continue;
+                double meanC = sumC / sampled;
+                double stdC = Math.Sqrt(Math.Max(0, sumSqC / sampled - meanC * meanC));
+                if (stdC > 24.0) continue;
+
+                validLowStdCols++;
+                double sepScore = Math.Max(posSepHits, negSepHits) / (double)sampled;
+                if (sepScore > bestSepScore) bestSepScore = sepScore;
+
+                double meanL = sumL / sampled;
+                double stdL = Math.Sqrt(Math.Max(0, sumSqL / sampled - meanL * meanL));
+                double meanR = sumR / sampled;
+                double stdR = Math.Sqrt(Math.Max(0, sumSqR / sampled - meanR * meanR));
+
+                if (stdL <= 24.0 && stdR <= 24.0)
+                {
+                    double colStepScore;
+                    double colStepMaxContig;
+                    if (posStepHits >= negStepHits)
+                    {
+                        colStepScore = posStepHits / (double)sampled;
+                        colStepMaxContig = posStepMax / (double)sampled;
+                    }
+                    else
+                    {
+                        colStepScore = negStepHits / (double)sampled;
+                        colStepMaxContig = negStepMax / (double)sampled;
+                    }
+
+                    if (colStepScore > bestStepScore ||
+                        (Math.Abs(colStepScore - bestStepScore) < 1e-9 && colStepMaxContig > bestStepMaxContig))
+                    {
+                        bestStepScore = colStepScore;
+                        bestStepMaxContig = colStepMaxContig;
+                        bestStepStdLeft = stdL;
+                        bestStepStdRight = stdR;
+                    }
+                }
+            }
+
+            if (bestSepScore >= 0.85) return true;
+            if (bestStepScore >= 0.90 &&
+                bestStepMaxContig >= 0.88 &&
+                bestStepStdLeft <= 24.0 &&
+                bestStepStdRight <= 24.0)
+            {
+                return true;
+            }
+
+            if (bestSepScore >= 0.35) return null;
+
+            if (validLowStdCols == 0)
+            {
+                double meanAbsDx1 = noiseSamples > 0 ? sumAbsDx1 / noiseSamples : 0;
+                double hvNoiseFrac = noiseSamples > 0 ? hvNoiseHits / (double)noiseSamples : 0;
+                double dxFrac = noiseSamples > 0 ? dxNoiseHits / (double)noiseSamples : 0;
+                double dyFrac = noiseSamples > 0 ? dyNoiseHits / (double)noiseSamples : 0;
+                if (meanAbsDx1 >= 18.0 && (hvNoiseFrac >= 0.20 || (dxFrac >= 0.30 && dyFrac >= 0.30)))
+                {
+                    return null;
+                }
+            }
+
+            return false;
+        }
+
+        internal static WeChatHeaderButtonsTarget LocateWeChatHeaderButtonsFromOcr(
+            OcrRecognitionResult? ocr,
+            Win32WindowHelper.RECT cropRect,
+            Win32WindowHelper.RECT visRect,
+            int headerBottomY,
+            double scale) =>
+            LocateWeChatHeaderButtonsFromOcrCore(
+                ocr,
+                cropRect,
+                visRect,
+                headerBottomY,
+                scale,
+                dividerX: null,
+                sidebarExpanded: null);
+
+        internal static WeChatHeaderButtonsTarget LocateWeChatHeaderButtonsFromOcrCore(
+            OcrRecognitionResult? ocr,
+            Win32WindowHelper.RECT cropRect,
+            Win32WindowHelper.RECT visRect,
+            int headerBottomY,
+            double scale,
+            int? dividerX,
+            bool? sidebarExpanded)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int w = visRect.Width;
+            int sbWMock = Math.Clamp((int)Math.Round(w * 0.25), 180, 320);
+            int sbWRpa = Math.Clamp((int)Math.Round(w * 0.26), 180, Math.Min(360, Math.Max(180, w / 2)));
+            double paneRightCollapsed = w;
+            double paneRightExpMin = w - Math.Max(sbWMock, sbWRpa);
+            double paneRightExpMax = w - Math.Min(sbWMock, sbWRpa);
+
+            bool allowCollapsed = sidebarExpanded != true;
+            bool allowExpanded = sidebarExpanded != false;
+            int fbWidth = sidebarExpanded == true ? (int)paneRightExpMax : w;
+
+            var (fbHistX, fbHistY, fbMoreX, fbMoreY) = ComputeHeaderButtonTargets(
+                visRect.Left, visRect.Top, fbWidth, headerBottomY, s);
+
+            int btnW = Math.Max(28, (int)Math.Round(68 * s));
+            int btnH = Math.Max(20, (int)Math.Round(28 * s));
+            int moreW = Math.Max(24, (int)Math.Round(34 * s));
+
+            bool IsAtRightEdgeOfPane(double x, double minDist, double maxDist, bool collapsedOk, bool expandedOk) =>
+                (collapsedOk && (paneRightCollapsed - x) >= minDist && (paneRightCollapsed - x) <= maxDist) ||
+                (expandedOk && (paneRightExpMax - x) >= minDist && (paneRightExpMin - x) <= maxDist);
+
+            if (ocr is not null)
+            {
+                double sxRatio = ocr.ImageWidth > 0 ? (double)cropRect.Width / ocr.ImageWidth : 1.0;
+                double syRatio = ocr.ImageHeight > 0 ? (double)cropRect.Height / ocr.ImageHeight : 1.0;
+                double minCenterY = 10.0 * s;
+                double maxCenterY = Math.Max(minCenterY + 2.0, headerBottomY - 8.0 * s);
+
+                var rowTokens = new List<HeaderToken>(ocr.Lines.Count);
+                foreach (var l in ocr.Lines)
+                {
+                    string t = l.Text.Trim();
+                    if (string.IsNullOrEmpty(t)) continue;
+                    double winLeft = (cropRect.Left - visRect.Left) + l.Bounds.X * sxRatio;
+                    double winWidth = l.Bounds.Width * sxRatio;
+                    double winHeight = l.Bounds.Height * syRatio;
+                    double winCenterY = (cropRect.Top - visRect.Top) + (l.Bounds.Y + l.Bounds.Height * 0.5) * syRatio;
+                    if (winCenterY < minCenterY || winCenterY > maxCenterY) continue;
+                    rowTokens.Add(new HeaderToken(l, t, winLeft, winLeft + winWidth, winCenterY, winWidth, winHeight));
+                }
+                rowTokens.Sort((a, b) =>
+                {
+                    int cmp = a.WinLeft.CompareTo(b.WinLeft);
+                    return cmp != 0 ? cmp : a.WinRight.CompareTo(b.WinRight);
+                });
+
+                bool IsSameRow(HeaderToken a, HeaderToken b) =>
+                    Math.Abs(a.WinCenterY - b.WinCenterY) <= Math.Max(14.0 * s, Math.Max(a.WinHeight, b.WinHeight) * 0.65);
+
+                bool IsWindowCaptionToken(HeaderToken tok) =>
+                    headerBottomY >= 48.0 * s &&
+                    tok.WinCenterY < Math.Max(24.0 * s, headerBottomY * 0.42) &&
+                    tok.WinLeft >= w - 160.0 * s &&
+                    tok.Text is "—" or "－" or "-" or "□" or "口" or "❐" or "×" or "✕" or "✖" or "_";
+
+                int FindImmediateLeftNeighbor(int idx, double maxGap, out bool tightlyLeftAdjacent)
+                {
+                    var cur = rowTokens[idx];
+                    int immediateIdx = -1;
+                    for (int j = idx - 1; j >= 0; j--)
+                    {
+                        var cand = rowTokens[j];
+                        if (!IsSameRow(cand, cur) || IsWindowCaptionToken(cand)) continue;
+                        if (cand.WinRight <= cur.WinLeft + 4.0 * s)
+                        {
+                            immediateIdx = j;
+                            break;
+                        }
+                    }
+                    tightlyLeftAdjacent = immediateIdx >= 0 && (cur.WinLeft - rowTokens[immediateIdx].WinRight) <= maxGap;
+                    return immediateIdx;
+                }
+
+                bool HasRightAdjacentNonMoreToken(int idx, int moreIdx)
+                {
+                    var cur = rowTokens[idx];
+                    for (int j = idx + 1; j < rowTokens.Count; j++)
+                    {
+                        if (j == moreIdx) continue;
+                        var r = rowTokens[j];
+                        if (!IsSameRow(cur, r) || IsWindowCaptionToken(r)) continue;
+                        if (r.WinLeft >= cur.WinRight - 4.0 * s && (r.WinLeft - cur.WinRight) <= 24.0 * s)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                // 1. Structurally grounded moreLine ("...") detection in visRect paneRight coordinates
+                HeaderToken? moreToken = null;
+                int moreTokenIdx = -1;
+                bool moreMatchesCollapsed = false;
+                bool moreMatchesExpanded = false;
+                for (int i = rowTokens.Count - 1; i >= 0; i--)
+                {
+                    var tok = rowTokens[i];
+                    if (!IsPureEllipsisMoreToken(tok.Text) || tok.WinWidth > 56.0 * s) continue;
+
+                    bool matchesCollapsed = allowCollapsed &&
+                        (paneRightCollapsed - tok.WinRight) >= -8.0 * s &&
+                        (paneRightCollapsed - tok.WinRight) <= 44.0 * s &&
+                        (paneRightCollapsed - tok.WinLeft) <= 74.0 * s;
+                    bool matchesExpanded = allowExpanded &&
+                        (paneRightExpMax - tok.WinRight) >= -8.0 * s &&
+                        (paneRightExpMin - tok.WinRight) <= 44.0 * s &&
+                        (paneRightExpMin - tok.WinLeft) <= 74.0 * s;
+                    if (!matchesCollapsed && !matchesExpanded) continue;
+
+                    bool hasRightContent = false;
+                    for (int j = i + 1; j < rowTokens.Count; j++)
+                    {
+                        var r = rowTokens[j];
+                        if (IsSameRow(tok, r) && !IsWindowCaptionToken(r) && r.WinLeft >= tok.WinRight - 2.0 * s)
+                        {
+                            hasRightContent = true;
+                            break;
+                        }
+                    }
+                    if (hasRightContent) continue;
+
+                    int lnIdx = FindImmediateLeftNeighbor(i, 22.0 * s, out bool tightlyLeftAdjacent);
+                    if (tightlyLeftAdjacent && lnIdx >= 0)
+                    {
+                        var ln = rowTokens[lnIdx];
+                        if (!TryParseHistoryOcrToken(ln.Text, out bool lnFull, out bool lnHasPrefix) || !lnFull || lnHasPrefix)
+                        {
+                            continue;
+                        }
+                        _ = FindImmediateLeftNeighbor(lnIdx, 22.0 * s, out bool lnChained);
+                        if (lnChained) continue;
+                    }
+
+                    moreToken = tok;
+                    moreTokenIdx = i;
+                    moreMatchesCollapsed = matchesCollapsed;
+                    moreMatchesExpanded = matchesExpanded;
+                    break;
+                }
+
+                // 2. Qualified history candidate selection
+                HeaderToken? histToken = null;
+                for (int i = rowTokens.Count - 1; i >= 0; i--)
+                {
+                    var c = rowTokens[i];
+                    if (!TryParseHistoryOcrToken(c.Text, out bool isFullToken, out bool hasWordPrefix) || !isFullToken)
+                    {
+                        continue;
+                    }
+                    if (HasRightAdjacentNonMoreToken(i, moreTokenIdx)) continue;
+
+                    _ = FindImmediateLeftNeighbor(i, 22.0 * s, out bool isWordSpaceChained);
+
+                    bool qualified = false;
+                    if (moreToken is { } m)
+                    {
+                        if (c.WinRight <= m.WinLeft + 6.0 * s)
+                        {
+                            double gapToMore = m.WinLeft - c.WinRight;
+                            double spanToMore = m.WinLeft - c.WinLeft;
+
+                            if (hasWordPrefix)
+                            {
+                                int prefixLen = GetHistoryPrefixLength(c.Text);
+                                qualified = prefixLen <= 7 &&
+                                            c.WinWidth >= 90.0 * s &&
+                                            gapToMore >= 6.0 * s && gapToMore <= 22.0 * s &&
+                                            IsAtRightEdgeOfPane(c.WinRight, 44.0 * s, 68.0 * s, moreMatchesCollapsed, moreMatchesExpanded);
+                            }
+                            else if (IsTruncatedHistoryToken(c.Text))
+                            {
+                                qualified = !isWordSpaceChained &&
+                                            gapToMore >= 6.0 * s && gapToMore <= 48.0 * s &&
+                                            spanToMore <= 150.0 * s &&
+                                            IsAtRightEdgeOfPane(c.WinRight, 58.0 * s, 88.0 * s, moreMatchesCollapsed, moreMatchesExpanded) &&
+                                            IsAtRightEdgeOfPane(c.WinLeft, 108.0 * s, 134.0 * s, moreMatchesCollapsed, moreMatchesExpanded);
+                            }
+                            else
+                            {
+                                double maxGap = isWordSpaceChained ? 20.0 * s : 32.0 * s;
+                                qualified = gapToMore >= 6.0 * s && gapToMore <= maxGap &&
+                                            spanToMore <= 150.0 * s &&
+                                            IsAtRightEdgeOfPane(c.WinRight, 42.0 * s, 68.0 * s, moreMatchesCollapsed, moreMatchesExpanded);
+                            }
+                        }
+                    }
+                    else if (!isWordSpaceChained)
+                    {
+                        if (hasWordPrefix)
+                        {
+                            int prefixLen = GetHistoryPrefixLength(c.Text);
+                            qualified = prefixLen <= 7 &&
+                                        c.WinWidth >= 100.0 * s &&
+                                        IsAtRightEdgeOfPane(c.WinRight, 50.0 * s, 60.0 * s, allowCollapsed, allowExpanded);
+                        }
+                        else if (IsTruncatedHistoryToken(c.Text))
+                        {
+                            qualified = c.WinWidth >= 32.0 * s && c.WinWidth <= 76.0 * s &&
+                                        IsAtRightEdgeOfPane(c.WinRight, 58.0 * s, 88.0 * s, allowCollapsed, allowExpanded) &&
+                                        IsAtRightEdgeOfPane(c.WinLeft, 108.0 * s, 134.0 * s, allowCollapsed, allowExpanded);
+                        }
+                        else
+                        {
+                            double collapsedMaxDistRight = Math.Max(68.0 * s, 0.095 * w);
+                            bool collapsedOk = allowCollapsed &&
+                                (paneRightCollapsed - c.WinRight) >= 42.0 * s &&
+                                (paneRightCollapsed - c.WinRight) <= collapsedMaxDistRight &&
+                                (paneRightCollapsed - c.WinLeft) >= 100.0 * s &&
+                                (paneRightCollapsed - c.WinLeft) <= 152.0 * s;
+                            bool expandedOk = allowExpanded &&
+                                (paneRightExpMax - c.WinRight) >= 42.0 * s &&
+                                (paneRightExpMin - c.WinRight) <= 70.0 * s &&
+                                (paneRightExpMax - c.WinLeft) >= 100.0 * s &&
+                                (paneRightExpMin - c.WinLeft) <= 134.0 * s;
+                            qualified = collapsedOk || expandedOk;
+                        }
+                    }
+
+                    if (qualified)
+                    {
+                        if (histToken is null ||
+                            (!IsTruncatedHistoryToken(c.Text) && IsTruncatedHistoryToken(histToken.Value.Text)))
+                        {
+                            histToken = c;
+                        }
+                        if (!IsTruncatedHistoryToken(c.Text)) break;
+                    }
+                }
+
+                if (histToken is { } hTok)
+                {
+                    var histLine = hTok.Line;
+                    var (hx, hy) = ImageCenterToScreen(cropRect, ocr, histLine.Bounds);
+                    _ = TryParseHistoryOcrToken(hTok.Text, out _, out bool histHasWordPrefix);
+                    bool isMergedWithTitle = hTok.WinWidth > 90.0 * s || histHasWordPrefix;
+                    if (isMergedWithTitle)
+                    {
+                        hx = (int)Math.Round(visRect.Left + hTok.WinRight - 20.0 * s);
+                    }
+
+                    var hRect = isMergedWithTitle
+                        ? new RectInt32(hx - btnW / 2, hy - btnH / 2, btnW, btnH)
+                        : new RectInt32(
+                            cropRect.Left + (int)Math.Round(histLine.Bounds.X * sxRatio),
+                            cropRect.Top + (int)Math.Round(histLine.Bounds.Y * syRatio),
+                            Math.Max(btnW, (int)Math.Round(hTok.WinWidth)),
+                            Math.Max(btnH, (int)Math.Round(hTok.WinHeight)));
+
+                    int mx = hx + (int)Math.Round(61 * s);
+                    int my = hy;
+                    var mRect = new RectInt32(mx - moreW / 2, my - btnH / 2, moreW, btnH);
+
+                    if (moreToken is { } mTok && mTok.WinLeft > hx - visRect.Left)
+                    {
+                        (mx, my) = ImageCenterToScreen(cropRect, ocr, mTok.Line.Bounds);
+                        mRect = new RectInt32(
+                            cropRect.Left + (int)Math.Round(mTok.Line.Bounds.X * sxRatio),
+                            cropRect.Top + (int)Math.Round(mTok.Line.Bounds.Y * syRatio),
+                            Math.Max(moreW, (int)Math.Round(mTok.WinWidth)),
+                            Math.Max(btnH, (int)Math.Round(mTok.WinHeight)));
+                    }
+
+                    return new WeChatHeaderButtonsTarget(hx, hy, hRect, mx, my, mRect, MatchedOcrText: true);
+                }
+
+                // 3. Icon-only header fallback: align Y to leftmost non-caption title token in visRect coords
+                double titleRightLimit = sidebarExpanded == true ? paneRightExpMax - 80.0 * s : w - 120.0 * s;
+                if (dividerX is { } divX && titleRightLimit < divX + 40.0 * s)
+                {
+                    titleRightLimit = divX + 40.0 * s;
+                }
+                foreach (var tok in rowTokens)
+                {
+                    if (IsWindowCaptionToken(tok) || tok.WinLeft >= titleRightLimit) continue;
+                    if (dividerX is { } dx && tok.WinLeft < dx - 4.0 * s) continue;
+                    int ty = visRect.Top + (int)Math.Round(tok.WinCenterY);
+                    if (ty >= visRect.Top + (int)Math.Round(22 * s) && ty <= visRect.Top + headerBottomY - (int)Math.Round(6 * s))
+                    {
+                        fbHistY = ty;
+                        fbMoreY = ty;
+                        break;
+                    }
+                }
+            }
+
+            return new WeChatHeaderButtonsTarget(
+                ChatHistoryX: fbHistX,
+                ChatHistoryY: fbHistY,
+                ChatHistoryRect: new RectInt32(fbHistX - btnW / 2, fbHistY - btnH / 2, btnW, btnH),
+                MoreX: fbMoreX,
+                MoreY: fbMoreY,
+                MoreRect: new RectInt32(fbMoreX - moreW / 2, fbMoreY - btnH / 2, moreW, btnH),
+                MatchedOcrText: false);
+        }
+
+        private static bool IsPureEllipsisMoreToken(string text)
+        {
+            string t = text.Trim();
+            if (t.Length is < 1 or > 7) return false;
+            int nonWsCount = 0;
+            bool hasEllipsisChar = false;
+            foreach (char ch in t)
+            {
+                if (char.IsWhiteSpace(ch)) continue;
+                if (ch == '…')
+                {
+                    hasEllipsisChar = true;
+                    nonWsCount++;
+                    continue;
+                }
+                if (ch is '.' or '·' or '•' or '∙' or '⋅')
+                {
+                    nonWsCount++;
+                    continue;
+                }
+                return false;
+            }
+            return hasEllipsisChar ? nonWsCount is >= 1 and <= 2 : nonWsCount is >= 2 and <= 6;
+        }
+
+        private static bool IsTruncatedHistoryToken(string text) =>
+            !text.Contains("聊天记录", StringComparison.Ordinal) &&
+            text.Contains("聊天记", StringComparison.Ordinal);
+
+        private static int GetHistoryPrefixLength(string text)
+        {
+            string trimmed = text.Trim();
+            int idx = trimmed.LastIndexOf("聊天记录", StringComparison.Ordinal);
+            if (idx < 0) idx = trimmed.LastIndexOf("聊天记", StringComparison.Ordinal);
+            return idx > 0 ? idx : 0;
+        }
+
+        private static bool TryParseHistoryOcrToken(string text, out bool isFullToken, out bool hasWordPrefix)
+        {
+            string t = text.Trim();
+            int tokenIdx = t.LastIndexOf("聊天记录", StringComparison.Ordinal);
+            int tokenLen = 4;
+            if (tokenIdx < 0)
+            {
+                tokenIdx = t.LastIndexOf("聊天记", StringComparison.Ordinal);
+                tokenLen = 3;
+            }
+
+            if (tokenIdx >= 0)
+            {
+                isFullToken = true;
+                int trailStart = tokenIdx + tokenLen;
+                if (trailStart < t.Length)
+                {
+                    if (t.IndexOf("..", trailStart, StringComparison.Ordinal) >= 0)
+                    {
+                        hasWordPrefix = false;
+                        return false;
+                    }
+
+                    int nonWsCount = 0;
+                    int dotCount = 0;
+                    for (int i = trailStart; i < t.Length; i++)
+                    {
+                        char ch = t[i];
+                        if (!IsAllowedHistoryTrailingChar(ch))
+                        {
+                            hasWordPrefix = false;
+                            return false;
+                        }
+                        if (!char.IsWhiteSpace(ch))
+                        {
+                            nonWsCount++;
+                            if (ch == '.') dotCount++;
+                        }
+                    }
+
+                    if (nonWsCount > 2 || dotCount > 1)
+                    {
+                        hasWordPrefix = false;
+                        return false;
+                    }
+                }
+
+                hasWordPrefix = false;
+                for (int i = 0; i < tokenIdx; i++)
+                {
+                    if (char.IsLetterOrDigit(t[i]))
+                    {
+                        hasWordPrefix = true;
+                        break;
+                    }
+                }
+                return true;
+            }
+
+            isFullToken = false;
+            hasWordPrefix = false;
+            return false;
+        }
+
+        private static bool IsHistoryButtonOcrText(string text, PixelRect bounds, int imageWidth)
+        {
+            if (!TryParseHistoryOcrToken(text, out bool isFullToken, out bool hasWordPrefix))
+            {
+                return false;
+            }
+            if (!isFullToken)
+            {
+                return false;
+            }
+
+            double rightRatio = imageWidth > 0 ? (bounds.X + bounds.Width) / (double)imageWidth : 1.0;
+            return hasWordPrefix
+                ? rightRatio >= 0.38
+                : rightRatio >= 0.22;
+        }
+
+        private static bool IsAllowedHistoryTrailingChar(char ch) =>
+            char.IsWhiteSpace(ch) ||
+            ch is '.' or '·' or '•' or '∙' or '⋅' or 'v' or 'V' or '⌄' or '∨' or '▾' or '▽' or '▼';
+
+        internal static Win32WindowHelper.TopLevelWindowRect? FindChatHistoryPopupWindow(int ownerPid, nint excludeMainHwnd)
+        {
+            if (ownerPid <= 0) return null;
+            var wins = Win32WindowHelper.EnumVisibleTopLevelWindowsForPid(ownerPid, excludeMainHwnd);
+            return wins
+                .Where(w => w.Rect.Width >= 240 && w.Rect.Height >= 200)
+                .OrderByDescending(w => w.Title.Contains("的聊天记录", StringComparison.Ordinal))
+                .ThenByDescending(w => w.Title.Contains("聊天记录", StringComparison.Ordinal))
+                .FirstOrDefault(w => w.Title.Contains("聊天记录", StringComparison.Ordinal));
+        }
+
+        internal static (int StartX, int StartY, int EndX, int EndY) ComputePopupDragPoints(
+            Win32WindowHelper.RECT popupRect,
+            double scale)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int dragX = popupRect.Left + (int)Math.Round(popupRect.Width * 0.48);
+            int minStartY = popupRect.Top + (int)Math.Round(66 * s);
+            int startY = Math.Max(minStartY, popupRect.Top + (int)Math.Round(popupRect.Height * 0.24));
+            int maxEndY = popupRect.Bottom - (int)Math.Round(68 * s);
+            int endY = Math.Min(maxEndY, popupRect.Top + (int)Math.Round(popupRect.Height * 0.78));
+            if (endY - startY < Math.Max(48, (int)Math.Round(48 * s)))
+            {
+                startY = popupRect.Top + Math.Max(20, (int)Math.Round(popupRect.Height * 0.22));
+                endY = popupRect.Top + Math.Min(popupRect.Height - 20, Math.Max(startY + 48, (int)Math.Round(popupRect.Height * 0.76)));
+            }
+            return (dragX, startY, dragX, endY);
+        }
+
+        internal static async Task<(int ScreenX, int ScreenY, RectInt32 ButtonRect, bool MatchedOcr)> LocatePopupCopyButtonAsync(
+            nint popupHwnd,
+            Win32WindowHelper.RECT popupRect,
+            double scale,
+            CancellationToken ct)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int btnW = Math.Max(44, (int)Math.Round(96 * s));
+            int btnH = Math.Max(22, (int)Math.Round(32 * s));
+            int fbX = popupRect.Left + popupRect.Width / 2;
+            int fbY = popupRect.Bottom - (int)Math.Round(28 * s);
+            var fbRect = new RectInt32(fbX - btnW / 2, fbY - btnH / 2, btnW, btnH);
+
+            var cap = await CaptureWindowCropAndOcrAsync(
+                popupHwnd,
+                popupRect,
+                fracX: 0.0,
+                fracY: 0.74,
+                fracW: 1.0,
+                fracH: 0.26,
+                stageLabel: "识别聊天记录底部复制按钮",
+                ct: ct,
+                settleDelayMs: 0,
+                showOverlay: false,
+                preferVisibleBounds: true);
+
+            if (cap is { } c)
+            {
+                var copyLine = c.Ocr.Lines
+                    .Where(l => l.Text.Contains("复制", StringComparison.Ordinal))
+                    .OrderByDescending(l => string.Equals(l.Text.Trim(), "复制", StringComparison.Ordinal))
+                    .ThenBy(l => Math.Abs((l.Bounds.X + l.Bounds.Width * 0.5) - c.Ocr.ImageWidth * 0.5))
+                    .FirstOrDefault();
+
+                if (copyLine is not null)
+                {
+                    var (cx, cy) = ImageCenterToScreen(c.CropRect, c.Ocr, copyLine.Bounds);
+                    double sxRatio = c.Ocr.ImageWidth > 0 ? (double)c.CropRect.Width / c.Ocr.ImageWidth : 1.0;
+                    double syRatio = c.Ocr.ImageHeight > 0 ? (double)c.CropRect.Height / c.Ocr.ImageHeight : 1.0;
+                    var bRect = new RectInt32(
+                        c.CropRect.Left + (int)Math.Round(copyLine.Bounds.X * sxRatio),
+                        c.CropRect.Top + (int)Math.Round(copyLine.Bounds.Y * syRatio),
+                        Math.Max(btnW / 2, (int)Math.Round(copyLine.Bounds.Width * sxRatio)),
+                        Math.Max(btnH, (int)Math.Round(copyLine.Bounds.Height * syRatio)));
+                    return (cx, cy, bRect, true);
+                }
+            }
+
+            return (fbX, fbY, fbRect, false);
+        }
+
+        internal static Win32WindowHelper.RECT ComputeRightSidebarRect(
+            Win32WindowHelper.RECT visRect,
+            int headerBottomY,
+            double scale)
+        {
+            double s = double.IsFinite(scale) && scale > 0.4 ? scale : 1.0;
+            int safeW = Math.Max(1, visRect.Width);
+            int safeH = Math.Max(1, visRect.Height);
+            int minSidebarW = Math.Min(180, safeW);
+            int maxSidebarW = Math.Min(360, Math.Max(minSidebarW, safeW / 2));
+            int sidebarW = Math.Clamp((int)Math.Round(safeW * 0.26), minSidebarW, maxSidebarW);
+            int maxTop = Math.Min(safeH - 1, Math.Max(50, safeH / 5));
+            int desiredMinTop = (int)Math.Min(int.MaxValue, Math.Round(48.0 * s));
+            int minTop = Math.Max(0, Math.Min(desiredMinTop, maxTop));
+            int topOffset = Math.Clamp(headerBottomY, minTop, maxTop);
+            return new Win32WindowHelper.RECT
+            {
+                Left = visRect.Right - sidebarW,
+                Top = visRect.Top + topOffset,
+                Right = visRect.Right,
+                Bottom = visRect.Bottom
+            };
+        }
+
+        internal static Task<(OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)?> CaptureRightSidebarAndOcrAsync(
+            nint mainHwnd,
+            Win32WindowHelper.RECT visRect,
+            int headerBottomY,
+            double scale,
+            CancellationToken ct)
+        {
+            var sbRect = ComputeRightSidebarRect(visRect, headerBottomY, scale);
+            double fracX = Math.Clamp((double)(sbRect.Left - visRect.Left) / Math.Max(1, visRect.Width), 0.5, 0.90);
+            double fracY = Math.Clamp((double)(sbRect.Top - visRect.Top) / Math.Max(1, visRect.Height), 0.04, 0.30);
+            double fracW = Math.Clamp((double)sbRect.Width / Math.Max(1, visRect.Width), 0.10, 0.50);
+            double fracH = Math.Clamp((double)sbRect.Height / Math.Max(1, visRect.Height), 0.50, 0.96);
+
+            return CaptureWindowCropAndOcrAsync(
+                mainHwnd,
+                visRect,
+                fracX: fracX,
+                fracY: fracY,
+                fracW: fracW,
+                fracH: fracH,
+                stageLabel: "识别群聊右侧信息栏",
+                ct: ct,
+                settleDelayMs: 0,
+                showOverlay: false,
+                preferVisibleBounds: true);
+        }
+
+        internal static (int ScreenX, int ScreenY, RectInt32 AvatarRect) ComputePrivateSidebarAvatarTarget(
+            Win32WindowHelper.RECT sbRect,
+            double scale,
+            byte[]? sbTopBgra,
+            int sbTopW,
+            int sbTopH,
+            OcrRecognitionResult? sbTopOcr)
+        {
+            double s = double.IsFinite(scale) && scale > 0.4 ? scale : 1.0;
+            int avSize = Math.Clamp((int)Math.Round(42 * s), 28, 92);
+
+            static bool TryDetectAvatarBoxInRoi(
+                byte[]? bgra, int imgW, int imgH,
+                int roiL, int roiT, int roiR, int roiB,
+                double sc,
+                out int cx, out int cy, out int boxW, out int boxH)
+            {
+                cx = 0; cy = 0; boxW = 0; boxH = 0;
+                if (bgra is null || imgW < 80 || imgH < 48 || bgra.Length < imgW * imgH * 4) return false;
+
+                int x0 = Math.Clamp(roiL, 0, imgW - 1);
+                int y0 = Math.Clamp(roiT, 0, imgH - 1);
+                int x1 = Math.Clamp(roiR, x0 + 1, imgW);
+                int y1 = Math.Clamp(roiB, y0 + 1, imgH);
+                if (x1 - x0 < 16 || y1 - y0 < 16) return false;
+
+                int bgX = Math.Clamp(imgW - (int)Math.Round(12 * sc), 0, imgW - 1);
+                int bgY = Math.Clamp((int)Math.Round(8 * sc), 0, imgH - 1);
+                int bgIdx = (bgY * imgW + bgX) * 4;
+                byte bgB = bgra[bgIdx];
+                byte bgG = bgra[bgIdx + 1];
+                byte bgR = bgra[bgIdx + 2];
+
+                int minDim = Math.Max(14, (int)Math.Round(20 * sc));
+                int maxDim = Math.Max(48, (int)Math.Round(66 * sc));
+                int minColFg = Math.Max(6, (int)Math.Round(10 * sc));
+                int maxInternalGap = Math.Max(2, (int)Math.Round(4 * sc));
+
+                // Scan column-by-column to isolate the leftmost horizontally-separated blob
+                // (skips 1-2px dividers and stops at the background gap before '+').
+                var colFg = new int[x1 - x0];
+                for (int x = x0; x < x1; x++)
+                {
+                    int cnt = 0;
+                    for (int y = y0; y < y1; y++)
+                    {
+                        int idx = (y * imgW + x) * 4;
+                        int delta = Math.Abs(bgra[idx] - bgB) + Math.Abs(bgra[idx + 1] - bgG) + Math.Abs(bgra[idx + 2] - bgR);
+                        if (delta > 28)
+                        {
+                            cnt++;
+                        }
+                    }
+                    colFg[x - x0] = cnt;
+                }
+
+                int bandL = -1;
+                int bandR = -1;
+                int i = 0;
+                while (i < colFg.Length)
+                {
+                    if (colFg[i] < minColFg)
+                    {
+                        i++;
+                        continue;
+                    }
+                    int start = i;
+                    int lastActive = i;
+                    int gap = 0;
+                    i++;
+                    while (i < colFg.Length)
+                    {
+                        if (colFg[i] >= minColFg)
+                        {
+                            lastActive = i;
+                            gap = 0;
+                        }
+                        else
+                        {
+                            gap++;
+                            if (gap > maxInternalGap) break;
+                        }
+                        i++;
+                    }
+                    int w = lastActive - start + 1;
+                    if (w >= minDim && w <= maxDim)
+                    {
+                        bandL = x0 + start;
+                        bandR = x0 + lastActive + 1;
+                        break;
+                    }
+                }
+
+                if (bandL < 0 || bandL - x0 > (int)Math.Round(64 * sc)) return false;
+
+                int minX = int.MaxValue, minY = int.MaxValue, maxX = -1, maxY = -1;
+                int fgCount = 0;
+                for (int y = y0; y < y1; y++)
+                {
+                    int rowOff = y * imgW * 4;
+                    int rowFg = 0;
+                    int rMinX = int.MaxValue, rMaxX = -1;
+                    for (int x = bandL; x < bandR; x++)
+                    {
+                        int idx = rowOff + x * 4;
+                        int delta = Math.Abs(bgra[idx] - bgB) + Math.Abs(bgra[idx + 1] - bgG) + Math.Abs(bgra[idx + 2] - bgR);
+                        if (delta > 28)
+                        {
+                            rowFg++;
+                            if (x < rMinX) rMinX = x;
+                            if (x > rMaxX) rMaxX = x;
+                        }
+                    }
+                    // Require at least a small horizontal span so thin horizontal borders do not pollute bounds
+                    if (rowFg >= minColFg)
+                    {
+                        fgCount += rowFg;
+                        if (rMinX < minX) minX = rMinX;
+                        if (rMaxX > maxX) maxX = rMaxX;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+
+                if (maxX <= minX || maxY <= minY || fgCount < 60) return false;
+                boxW = maxX - minX + 1;
+                boxH = maxY - minY + 1;
+                if (boxW < minDim || boxW > maxDim || boxH < minDim || boxH > maxDim) return false;
+
+                cx = (minX + maxX) / 2;
+                cy = (minY + maxY) / 2;
+                return true;
+            }
+
+            // Tier 1: Anchor horizontally & vertically using sidebar OCR (contact name above "查找聊天内容")
+            if (sbTopOcr is not null && sbTopOcr.Lines.Count > 0)
+            {
+                int refW = sbTopW > 0 ? sbTopW : Math.Max(1, sbRect.Width);
+                int refH = sbTopH > 0 ? sbTopH : Math.Max(1, sbRect.Height);
+                double sxRatio = sbTopOcr.ImageWidth > 0 ? (double)refW / sbTopOcr.ImageWidth : 1.0;
+                double syRatio = sbTopOcr.ImageHeight > 0 ? (double)refH / sbTopOcr.ImageHeight : 1.0;
+
+                var findLine = sbTopOcr.Lines
+                    .Where(l =>
+                        l.Text.Contains("查找聊天", StringComparison.Ordinal) &&
+                        l.Bounds.X * sxRatio <= 125 * s &&
+                        l.Bounds.Y * syRatio >= 56 * s)
+                    .OrderBy(l => l.Bounds.Y)
+                    .FirstOrDefault();
+
+                double nameMaxY = findLine is not null ? Math.Min(115 * s, findLine.Bounds.Y * syRatio - 4 * s) : 108 * s;
+                var nameLine = sbTopOcr.Lines
+                    .Where(l =>
+                    {
+                        string t = l.Text.Trim();
+                        if (string.IsNullOrEmpty(t) || t is "+" or "＋" or "添加") return false;
+                        if (t.Contains("查找聊天", StringComparison.Ordinal) ||
+                            t.Contains("消息免打扰", StringComparison.Ordinal) ||
+                            t.Contains("置顶聊天", StringComparison.Ordinal)) return false;
+                        double lx = l.Bounds.X * sxRatio;
+                        double ly = l.Bounds.Y * syRatio;
+                        return lx <= 115 * s && ly >= 36 * s && ly <= nameMaxY;
+                    })
+                    .OrderBy(l => l.Bounds.Y)
+                    .FirstOrDefault();
+
+                if (nameLine is not null)
+                {
+                    double anchorLeft = Math.Clamp(nameLine.Bounds.X * sxRatio, 6 * s, 90 * s);
+                    double anchorTop = nameLine.Bounds.Y * syRatio;
+                    if (TryDetectAvatarBoxInRoi(
+                            sbTopBgra, sbTopW, sbTopH,
+                            (int)Math.Round(anchorLeft - 8 * s),
+                            (int)Math.Round(6 * s),
+                            (int)Math.Round(anchorLeft + 58 * s),
+                            (int)Math.Round(Math.Max(32 * s, anchorTop - 2 * s)),
+                            s,
+                            out int pxCx, out int pxCy, out int pxW, out int pxH))
+                    {
+                        int sx = sbRect.Left + pxCx;
+                        int sy = sbRect.Top + pxCy;
+                        return (sx, sy, new RectInt32(sx - pxW / 2, sy - pxH / 2, pxW, pxH));
+                    }
+
+                    int ax = sbRect.Left + (int)Math.Round(anchorLeft + 21 * s);
+                    int ay = sbRect.Top + (int)Math.Round(Math.Clamp(anchorTop - 24 * s, 24 * s, Math.Max(26 * s, anchorTop - 6 * s)));
+                    return (ax, ay, new RectInt32(ax - avSize / 2, ay - avSize / 2, avSize, avSize));
+                }
+
+                if (findLine is not null)
+                {
+                    double anchorLeft = Math.Clamp(findLine.Bounds.X * sxRatio, 6 * s, 90 * s);
+                    double anchorTop = findLine.Bounds.Y * syRatio;
+                    int ax = sbRect.Left + (int)Math.Round(anchorLeft + 21 * s);
+                    int ay = sbRect.Top + (int)Math.Round(Math.Clamp(anchorTop - 72 * s, 26 * s, 52 * s));
+                    return (ax, ay, new RectInt32(ax - avSize / 2, ay - avSize / 2, avSize, avSize));
+                }
+            }
+
+            // Tier 2: Pixel avatar box detection in top-left ROI (left of '+' button)
+            if (TryDetectAvatarBoxInRoi(
+                    sbTopBgra, sbTopW, sbTopH,
+                    (int)Math.Round(8 * s),
+                    (int)Math.Round(8 * s),
+                    (int)Math.Round(108 * s),
+                    (int)Math.Round(72 * s),
+                    s,
+                    out int cx, out int cy, out int bw, out int bh))
+            {
+                int sx = sbRect.Left + cx;
+                int sy = sbRect.Top + cy;
+                return (sx, sy, new RectInt32(sx - bw / 2, sy - bh / 2, bw, bh));
+            }
+
+            // Tier 3: DPI-scaled geometric fallback
+            int fbX = sbRect.Left + (int)Math.Round(42 * s);
+            int fbY = sbRect.Top + (int)Math.Round(40 * s);
+            return (fbX, fbY, new RectInt32(fbX - avSize / 2, fbY - avSize / 2, avSize, avSize));
+        }
+
+        internal static bool LooksLikePrivateProfileCard(OcrRecognitionResult? ocr)
+        {
+            if (ocr is null || ocr.Lines.Count == 0) return false;
+            string full = ocr.FullText;
+            if (string.IsNullOrWhiteSpace(full)) return false;
+
+            string[] keywords =
+            [
+                "微信号", "昵称", "地区", "朋友资料", "备注", "朋友圈",
+                "共同群聊", "个性签名", "来源", "添加时间", "发消息",
+                "语音聊天", "视频聊天", "更多信息", "添加到通讯录"
+            ];
+            foreach (string kw in keywords)
+            {
+                if (full.Contains(kw, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal static async Task<(nint PopupHwnd, Win32WindowHelper.RECT CardRect, OcrRecognitionResult Ocr)?> WaitForPrivateProfileCardAsync(
+            nint mainHwnd,
+            int ownerPid,
+            Win32WindowHelper.RECT visRect,
+            int dividerX,
+            double scale,
+            HashSet<nint> beforeHwnds,
+            byte[]? baselineSearchBgra,
+            Win32WindowHelper.RECT searchZoneRect,
+            CancellationToken ct)
+        {
+            double s = double.IsFinite(scale) && scale > 0.4 ? scale : 1.0;
+            int maxWaitMs = 1600;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+
+            static bool IsExcludedOverlayOrHistoryWindow(Win32WindowHelper.TopLevelWindowRect w) =>
+                string.Equals(w.ClassName, "WeixinOrcOcrHudOverlayClass", StringComparison.Ordinal) ||
+                string.Equals(w.ClassName, "WeixinOrcClickOverlayClass", StringComparison.Ordinal) ||
+                w.Title.Contains("聊天记录", StringComparison.Ordinal);
+
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                await DelayJitteredAsync(38, 64, ct);
+                if (Win32WindowHelper.IsEscapePressed())
+                {
+                    return null;
+                }
+
+                // Tier 1: New visible top-level HWND belonging to ownerPid (e.g., Qt6 floating profile card or MockWeChat4ProfileCard)
+                if (ownerPid > 0)
+                {
+                    var wins = Win32WindowHelper.EnumVisibleTopLevelWindowsForPid(ownerPid, mainHwnd);
+                    var candidate = wins.FirstOrDefault(w =>
+                        !beforeHwnds.Contains(w.Hwnd) &&
+                        !IsExcludedOverlayOrHistoryWindow(w) &&
+                        w.Rect.Width >= 180 &&
+                        w.Rect.Height >= 200 &&
+                        w.Rect.Width <= Math.Max(480, (int)Math.Round(720 * s)) &&
+                        w.Rect.Height <= Math.Max(520, (int)Math.Round(920 * s)));
+
+                    if (candidate is not null)
+                    {
+                        await DelayJitteredAsync(110, 185, ct);
+                        var cardRect = GetEffectiveWindowRect(
+                            candidate.Hwnd, candidate.Rect, preferVisibleBounds: true, minWidth: 180, minHeight: 200);
+
+                        using var cardBmp = await Task.Run(
+                            () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(
+                                cardRect.Left, cardRect.Top, cardRect.Width, cardRect.Height),
+                            ct);
+                        var ocr = cardBmp is not null && AppServices.Ocr.RapidEngine.IsAvailable
+                            ? await AppServices.Ocr.RapidEngine.RecognizeAsync(cardBmp, ct)
+                            : new OcrRecognitionResult
+                            {
+                                ImageWidth = Math.Max(1, cardRect.Width),
+                                ImageHeight = Math.Max(1, cardRect.Height),
+                                Lines = []
+                            };
+
+                        return (candidate.Hwnd, cardRect, ocr);
+                    }
+                }
+
+                // Tier 2: In-window / child popup visual diff inside searchZoneRect
+                if (baselineSearchBgra is not null && searchZoneRect.Width >= 140 && searchZoneRect.Height >= 160)
+                {
+                    byte[]? curBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                        searchZoneRect.Left, searchZoneRect.Top, searchZoneRect.Width, searchZoneRect.Height);
+                    if (curBgra is not null &&
+                        CountDifferingPixels(baselineSearchBgra, curBgra, threshold: 28, stopAt: 120, pixelStep: 3) >= 120)
+                    {
+                        await DelayJitteredAsync(110, 185, ct);
+                        byte[]? settledBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                            searchZoneRect.Left, searchZoneRect.Top, searchZoneRect.Width, searchZoneRect.Height) ?? curBgra;
+
+                        if (TryComputeVisualDiffBounds(
+                                baselineSearchBgra, settledBgra, searchZoneRect.Width, searchZoneRect.Height,
+                                out int dLeft, out int dTop, out int dRight, out int dBottom))
+                        {
+                            var cardRect = new Win32WindowHelper.RECT
+                            {
+                                Left = searchZoneRect.Left + dLeft,
+                                Top = searchZoneRect.Top + dTop,
+                                Right = searchZoneRect.Left + dRight + 1,
+                                Bottom = searchZoneRect.Top + dBottom + 1
+                            };
+                            if (cardRect.Width >= 140 && cardRect.Height >= 160)
+                            {
+                                using var cardBmp = await Task.Run(
+                                    () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(
+                                        cardRect.Left, cardRect.Top, cardRect.Width, cardRect.Height),
+                                    ct);
+                                if (cardBmp is not null)
+                                {
+                                    var ocr = AppServices.Ocr.RapidEngine.IsAvailable
+                                        ? await AppServices.Ocr.RapidEngine.RecognizeAsync(cardBmp, ct)
+                                        : new OcrRecognitionResult
+                                        {
+                                            ImageWidth = cardBmp.PixelWidth,
+                                            ImageHeight = cardBmp.PixelHeight,
+                                            Lines = []
+                                        };
+                                    if (LooksLikePrivateProfileCard(ocr) || ocr.Lines.Count >= 2)
+                                    {
+                                        return (nint.Zero, cardRect, ocr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            _ = visRect;
+            _ = dividerX;
+            return null;
+        }
+
+        private static bool TryComputeVisualDiffBounds(
+            byte[] baselineBgra,
+            byte[] currentBgra,
+            int width,
+            int height,
+            out int minX,
+            out int minY,
+            out int maxX,
+            out int maxY)
+        {
+            minX = int.MaxValue;
+            minY = int.MaxValue;
+            maxX = -1;
+            maxY = -1;
+            if (width <= 0 || height <= 0 || baselineBgra.Length < width * height * 4 || currentBgra.Length < width * height * 4)
+            {
+                return false;
+            }
+
+            var colCounts = new int[width];
+            for (int y = 0; y < height; y += 2)
+            {
+                int rowOff = y * width * 4;
+                int rowHits = 0;
+                for (int x = 0; x < width; x += 2)
+                {
+                    int idx = rowOff + x * 4;
+                    int delta = Math.Abs(baselineBgra[idx] - currentBgra[idx]) +
+                                Math.Abs(baselineBgra[idx + 1] - currentBgra[idx + 1]) +
+                                Math.Abs(baselineBgra[idx + 2] - currentBgra[idx + 2]);
+                    if (delta > 24)
+                    {
+                        rowHits++;
+                        colCounts[x]++;
+                    }
+                }
+                if (rowHits >= 8)
+                {
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+
+            for (int x = 0; x < width; x += 2)
+            {
+                if (colCounts[x] >= 8)
+                {
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                }
+            }
+
+            return maxX > minX && maxY > minY;
+        }
+
+        internal static async Task DismissPrivateProfileCardAsync(
+            nint mainHwnd,
+            nint popupHwnd,
+            Win32WindowHelper.RECT visRect,
+            int dividerX,
+            int headerBottomY,
+            Win32WindowHelper.RECT cardRect,
+            byte[]? cardPopupBgra)
+        {
+            bool isMockPopup = popupHwnd != nint.Zero &&
+                Win32WindowHelper.IsWindow(popupHwnd) &&
+                Win32WindowHelper.GetWindowClassName(popupHwnd).StartsWith("MockWeChat", StringComparison.OrdinalIgnoreCase);
+
+            if (popupHwnd != nint.Zero && Win32WindowHelper.IsWindow(popupHwnd))
+            {
+                _ = Win32WindowHelper.EnsureWindowTrulyActive(popupHwnd, humanJitter: true);
+                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
+                await DelayJitteredAsync(100, 165, CancellationToken.None);
+
+                if (Win32WindowHelper.IsWindow(popupHwnd) && Win32WindowHelper.IsWindowVisible(popupHwnd))
+                {
+                    if (isMockPopup)
+                    {
+                        _ = Win32WindowHelper.PostCloseMessage(popupHwnd);
+                        await DelayJitteredAsync(60, 110, CancellationToken.None);
+                        if (Win32WindowHelper.IsWindow(popupHwnd) && Win32WindowHelper.IsWindowVisible(popupHwnd))
+                        {
+                            _ = Win32WindowHelper.ShowWindow(popupHwnd, Win32WindowHelper.SW_HIDE);
+                        }
+                    }
+                    else
+                    {
+                        int neutralX = visRect.Left + Math.Clamp(dividerX + 60, 80, Math.Max(80, visRect.Width - 180));
+                        int neutralY = visRect.Top + Math.Max(16, headerBottomY / 2);
+                        _ = Win32WindowHelper.LeftClickAt(neutralX, neutralY, mainHwnd, "关闭个人信息名片", skipReactivate: true, humanJitter: true);
+                        await DelayJitteredAsync(110, 175, CancellationToken.None);
+
+                        if (Win32WindowHelper.IsWindow(popupHwnd) && Win32WindowHelper.IsWindowVisible(popupHwnd))
+                        {
+                            _ = Win32WindowHelper.PostCloseMessage(popupHwnd);
+                            await DelayJitteredAsync(90, 150, CancellationToken.None);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                _ = Win32WindowHelper.EnsureWindowTrulyActive(mainHwnd, humanJitter: true);
+                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
+                await DelayJitteredAsync(110, 175, CancellationToken.None);
+
+                bool stillOpen = false;
+                if (cardPopupBgra is not null && cardRect.Width > 16 && cardRect.Height > 16)
+                {
+                    byte[]? afterBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                        cardRect.Left, cardRect.Top, cardRect.Width, cardRect.Height);
+                    if (afterBgra is not null)
+                    {
+                        stillOpen = CountDifferingPixels(cardPopupBgra, afterBgra, threshold: 26, stopAt: 80, pixelStep: 3) < 80;
+                    }
+                }
+
+                if (stillOpen)
+                {
+                    int neutralX = visRect.Left + Math.Clamp(dividerX + 60, 80, Math.Max(80, visRect.Width - 180));
+                    int neutralY = visRect.Top + Math.Max(16, headerBottomY / 2);
+                    _ = Win32WindowHelper.LeftClickAt(neutralX, neutralY, mainHwnd, "关闭个人信息名片", skipReactivate: true, humanJitter: true);
+                    await DelayJitteredAsync(100, 165, CancellationToken.None);
+                }
+            }
+        }
+    }
+}

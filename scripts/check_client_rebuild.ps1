@@ -16,12 +16,31 @@ if ((Test-Path -LiteralPath $iniPath) -and ((Get-Item -LiteralPath $iniPath).Las
 }
 
 $clientDir = Join-Path $RootDir "Client"
-$newer = Get-ChildItem -Path $clientDir -Recurse -File -Include *.cs,*.xaml,*.csproj -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' -and $_.LastWriteTimeUtc -gt $exeTime } |
-    Select-Object -First 1
+$scanRoots = @($clientDir)
+$clientCoreDir = Join-Path $RootDir "Client.Core"
+if (Test-Path -LiteralPath $clientCoreDir) {
+    $scanRoots += $clientCoreDir
+}
 
-if ($null -ne $newer) {
-    exit 2
+foreach ($scanRoot in $scanRoots) {
+    $newer = Get-ChildItem -Path $scanRoot -Recurse -File -Include *.cs,*.xaml,*.csproj,*.bin,*.onnx,*.manifest,*.ico -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' -and $_.LastWriteTimeUtc -gt $exeTime } |
+        Select-Object -First 1
+
+    if ($null -ne $newer) {
+        exit 2
+    }
+}
+
+$libsDir = Join-Path $clientDir "Libs"
+if (Test-Path -LiteralPath $libsDir) {
+    $newerLib = Get-ChildItem -Path $libsDir -Recurse -File -Filter *.dll -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -gt $exeTime } |
+        Select-Object -First 1
+
+    if ($null -ne $newerLib) {
+        exit 2
+    }
 }
 
 exit 0

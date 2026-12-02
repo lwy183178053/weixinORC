@@ -57,13 +57,14 @@ namespace Client
                 AppServices.ZhimeiConnector.OrgRevoked -= OnOrgRevokedRuntime;
                 AppServices.ZhimeiConnector.StateChanged -= OnConnectorStateChangedForTray;
                 try { AppServices.ZhimeiConnector.Dispose(); } catch { }
+                try { AppServices.WeChatOcrRead.Dispose(); } catch { }
                 try { AppServices.Tray.Dispose(); } catch { }
                 try { AppServices.FriendAutoAccept.Dispose(); } catch { }
                 try { AppServices.WeComSync.Dispose(); } catch { }
                 try { VoicePlaybackService.Shared.Dispose(); } catch { }
                 try { AppServices.WeChat4Sync.Dispose(); } catch { }
                 try { AppServices.Backend.Dispose(); } catch { }
-                AppServices.Logs.Info("SYS", "客户端窗口关闭，已释放本地数据库、智美连接器、托盘与后台监听资源。");
+                AppServices.Logs.Info("SYS", "客户端窗口关闭，已释放本地存储、智美连接器、托盘与后台监听资源。");
                 AppServices.Logs.Flush();
             };
             RootFrame.ContentTransitions = [];
@@ -73,8 +74,18 @@ namespace Client
             AppWindow.Changed += AppWindow_Changed;
             AppServices.ZhimeiConnector.OrgRevoked += OnOrgRevokedRuntime;
 
-            // Mandatory compact startup org-auth gate: cannot enter workbench until org license verifies online!
-            EnterOrgAuthGate();
+            if (AppServices.ZhimeiConnector.Config.RequiresOrgLicense)
+            {
+                // Mandatory compact startup org-auth gate when compile-time OrgLicense is enabled.
+                EnterOrgAuthGate();
+            }
+            else
+            {
+                // Direct standard IM mode (OrgLicense omitted): skip OrgAuthPage & org patrol and enter workbench directly.
+                _isOrgAuthenticated = true;
+                InitializeSystemTray();
+                EnterWorkbench();
+            }
         }
 
         private void InitializeSystemTray()
@@ -119,6 +130,7 @@ namespace Client
 
         private void OnOrgRevokedRuntime(string reason)
         {
+            if (!AppServices.ZhimeiConnector.Config.RequiresOrgLicense) return;
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (_isClosed || !_isOrgAuthenticated) return;
@@ -160,6 +172,7 @@ namespace Client
             _orgPatrolTimer?.Stop();
 
             try { AppServices.ZhimeiConnector.StopAll("org_revoked"); } catch { }
+            try { AppServices.WeChatOcrRead.CancelPending(); } catch { }
             try { AppServices.FriendAutoAccept.StopWatching(); } catch { }
 
             try
@@ -194,7 +207,10 @@ namespace Client
             if (_isClosed || _isOrgAuthenticated) return;
             _isOrgAuthenticated = true;
             InitializeSystemTray();
-            StartOrgRevocationPatrol();
+            if (AppServices.ZhimeiConnector.Config.RequiresOrgLicense)
+            {
+                StartOrgRevocationPatrol();
+            }
             EnterWorkbench();
         }
 

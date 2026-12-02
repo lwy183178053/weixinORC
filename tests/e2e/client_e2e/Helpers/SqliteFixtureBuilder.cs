@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Reflection;
 using System.Text;
 using Client.Services.WeChat4Db;
 using Client.Services.WeComDb;
@@ -19,6 +20,7 @@ public sealed class WeChat4DbFixture : IDisposable
     private readonly List<string> _msgDbPaths = [];
     private readonly string _mediaDbPath;
     private readonly Dictionary<string, long> _name2IdMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _cacheDirsToCleanup = [];
     private long _nextLocalId = 100;
     private long _nextSortSeq = 1000;
 
@@ -26,8 +28,8 @@ public sealed class WeChat4DbFixture : IDisposable
     {
         SelfWxid = selfWxid;
         RootDir = Path.Combine(baseTempDir, "wx4_" + Guid.NewGuid().ToString("N"));
-        DecryptedDir = Path.Combine(RootDir, "decrypted");
-        AccountDir = Path.Combine(RootDir, "account");
+        AccountDir = Path.Combine(RootDir, selfWxid);
+        DecryptedDir = Path.Combine(AccountDir, "db_storage");
         Directory.CreateDirectory(DecryptedDir);
         Directory.CreateDirectory(AccountDir);
 
@@ -466,10 +468,54 @@ public sealed class WeChat4DbFixture : IDisposable
         vCmd.ExecuteNonQuery();
     }
 
-    public WeChat4Reader OpenReader() => new(DecryptedDir, SelfWxid, AccountDir);
+    public WeChat4Reader OpenReader()
+    {
+        SqliteConnection.ClearAllPools();
+        var asm = typeof(WeChat4Reader).Assembly;
+        var bridgeType = asm.GetType("Client.Services.OcrFrameRuntimeBridge", throwOnError: true)!;
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+        string? cacheDir = bridgeType.GetMethod("GetCacheDirectory", flags)!.Invoke(null, [AccountDir, false]) as string;
+        if (!string.IsNullOrWhiteSpace(cacheDir) && !_cacheDirsToCleanup.Contains(cacheDir, StringComparer.OrdinalIgnoreCase))
+        {
+            _cacheDirsToCleanup.Add(cacheDir);
+        }
+
+        var reqType = asm.GetType("Client.Services.Wx4SyncReq", throwOnError: true)!;
+        object req = Activator.CreateInstance(reqType)!;
+        reqType.GetProperty("AccountDir")!.SetValue(req, AccountDir);
+        reqType.GetProperty("Mode")!.SetValue(req, 0);
+
+        object? syncResp = bridgeType.GetMethod("Wx4Sync", flags)!.Invoke(null, [req, CancellationToken.None]);
+        if (syncResp is null)
+        {
+            throw new InvalidOperationException("Wx4Sync returned null.");
+        }
+        bool ok = (bool)syncResp.GetType().GetProperty("Ok")!.GetValue(syncResp)!;
+        if (!ok)
+        {
+            string detail = syncResp.GetType().GetProperty("Detail")?.GetValue(syncResp)?.ToString() ?? string.Empty;
+            string error = syncResp.GetType().GetProperty("Error")?.GetValue(syncResp)?.ToString() ?? string.Empty;
+            throw new InvalidOperationException($"Wx4Sync failed for {AccountDir}: {detail} {error}");
+        }
+
+        return new WeChat4Reader(AccountDir, SelfWxid);
+    }
 
     public void Dispose()
     {
+        SqliteConnection.ClearAllPools();
+        foreach (string dir in _cacheDirsToCleanup)
+        {
+            try
+            {
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+            }
+            catch { }
+        }
         try
         {
             if (Directory.Exists(RootDir))
@@ -489,6 +535,7 @@ public sealed class WeComDbFixture : IDisposable
     public string RootDir { get; }
     public string DecryptedDir { get; }
     public string AccountDir { get; }
+    public string CacheDir { get; }
     public string AccountId { get; }
     public string CorpId { get; }
 
@@ -506,8 +553,10 @@ public sealed class WeComDbFixture : IDisposable
         RootDir = Path.Combine(baseTempDir, "wecom_" + Guid.NewGuid().ToString("N"));
         DecryptedDir = Path.Combine(RootDir, "decrypted");
         AccountDir = Path.Combine(RootDir, accountId);
+        CacheDir = Path.Combine(RootDir, "cache");
         Directory.CreateDirectory(DecryptedDir);
         Directory.CreateDirectory(AccountDir);
+        Directory.CreateDirectory(CacheDir);
 
         _companyDbPath = Path.Combine(DecryptedDir, "company.db");
         _userDbPath = Path.Combine(DecryptedDir, "user.db");
@@ -759,10 +808,60 @@ public sealed class WeComDbFixture : IDisposable
         s.WriteByte((byte)val);
     }
 
-    public WeComReader OpenReader() => new(DecryptedDir, AccountId, AccountDir);
+    public WeComReader OpenReader()
+    {
+        SqliteConnection.ClearAllPools();
+        var asm = typeof(WeComReader).Assembly;
+        var bridgeType = asm.GetType("Client.Services.OcrFrameRuntimeBridge", throwOnError: true)!;
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
+
+        var acctReqType = asm.GetType("Client.Services.WeComSyncAcctReq", throwOnError: true)!;
+        object acctReq = Activator.CreateInstance(acctReqType)!;
+        acctReqType.GetProperty("AccountId")!.SetValue(acctReq, AccountId);
+        acctReqType.GetProperty("DataDir")!.SetValue(acctReq, DecryptedDir);
+        acctReqType.GetProperty("CacheDir")!.SetValue(acctReq, CacheDir);
+
+        var syncReqType = asm.GetType("Client.Services.WeComSyncReq", throwOnError: true)!;
+        object syncReq = Activator.CreateInstance(syncReqType)!;
+        var accountsList = (System.Collections.IList)syncReqType.GetProperty("Accounts")!.GetValue(syncReq)!;
+        accountsList.Add(acctReq);
+        syncReqType.GetProperty("UseKeyCache")!.SetValue(syncReq, false);
+        syncReqType.GetProperty("IncludeSnapshot")!.SetValue(syncReq, true);
+        syncReqType.GetProperty("RawKey16Base64")!.SetValue(syncReq, Convert.ToBase64String(new byte[16]));
+
+        object? syncResp = bridgeType.GetMethod("WeComSync", flags)!.Invoke(null, [syncReq, CancellationToken.None]);
+        if (syncResp is null)
+        {
+            throw new InvalidOperationException("WeComSync returned null.");
+        }
+        bool ok = (bool)syncResp.GetType().GetProperty("Ok")!.GetValue(syncResp)!;
+        var results = (System.Collections.IList)syncResp.GetType().GetProperty("Results")!.GetValue(syncResp)!;
+        if (!ok || results.Count == 0)
+        {
+            string err = syncResp.GetType().GetProperty("Error")?.GetValue(syncResp)?.ToString() ?? string.Empty;
+            throw new InvalidOperationException($"WeComSync failed for {AccountId}: {err}");
+        }
+
+        object acctResp = results[0]!;
+        bool acctOk = (bool)acctResp.GetType().GetProperty("Ok")!.GetValue(acctResp)!;
+        if (!acctOk)
+        {
+            string detail = acctResp.GetType().GetProperty("Detail")?.GetValue(acctResp)?.ToString() ?? string.Empty;
+            throw new InvalidOperationException($"WeComSync account failed for {AccountId}: {detail}");
+        }
+
+        var ctor = typeof(WeComReader).GetConstructor(
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+            null,
+            [acctResp.GetType(), typeof(string), typeof(string), typeof(string)],
+            null) ?? throw new MissingMethodException("WeComReader(WeComSyncAcctResp, string, string, string) not found.");
+
+        return (WeComReader)ctor.Invoke([acctResp, AccountId, AccountDir, DecryptedDir]);
+    }
 
     public void Dispose()
     {
+        SqliteConnection.ClearAllPools();
         try
         {
             if (Directory.Exists(RootDir))

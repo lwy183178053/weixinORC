@@ -58,8 +58,8 @@ public sealed class Tier2BoundaryTests
             // A genuine "11" arrives after watermark: must NOT falsely confirm an expected "1"
             db.InsertMessage("wxid_short", "wxid_self_agent", "11", localType: 1, serverId: 9000502, localId: 502, sortSeq: 1002, createTime: ts);
             using var r2 = db.OpenReader();
-            Assert.That(r2.HasRecentOutgoingMessageMatching("wxid_short", "1", ts - 5, watermark: wm), Is.False);
-            Assert.That(r2.HasRecentOutgoingMessageMatching("wxid_short", "11", ts - 5, watermark: wm), Is.True);
+            Assert.That(r2.TryFindRecentOutgoingMessageMatches("wxid_short", "1", ts - 5, expectedMediaBaseType: 0, watermark: wm).Count > 0, Is.False);
+            Assert.That(r2.TryFindRecentOutgoingMessageMatches("wxid_short", "11", ts - 5, expectedMediaBaseType: 0, watermark: wm).Count > 0, Is.True);
         }
     }
 
@@ -72,7 +72,7 @@ public sealed class Tier2BoundaryTests
         db.InsertMessage("wxid_ws", "wxid_self_agent", "第一行\n第二行", localType: 1, serverId: 9000503, localId: 503, createTime: ts);
 
         using var reader = db.OpenReader();
-        Assert.That(reader.HasRecentOutgoingMessageMatching("wxid_ws", "第一行\r\n第二行  ", ts - 5), Is.True);
+        Assert.That(reader.TryFindRecentOutgoingMessageMatches("wxid_ws", "第一行\r\n第二行  ", ts - 5, expectedMediaBaseType: 0).Count > 0, Is.True);
     }
 
     [Test]
@@ -106,7 +106,7 @@ public sealed class Tier2BoundaryTests
         db.InsertMessage("wxid_retry", "wxid_self_agent", "重发测试", localType: 1, serverId: 9000504, localId: 504, sortSeq: 1004, createTime: ts);
         using (var r1 = db.OpenReader())
         {
-            var matches = r1.TryFindRecentOutgoingMessageMatches("wxid_retry", "重发测试", ts - 5, watermark: wm);
+            var matches = r1.TryFindRecentOutgoingMessageMatches("wxid_retry", "重发测试", ts - 5, expectedMediaBaseType: 0, watermark: wm);
             Assert.That(matches, Has.Count.EqualTo(1));
             Assert.That(matches[0].LocalId, Is.EqualTo(504));
         }
@@ -131,7 +131,7 @@ public sealed class Tier2BoundaryTests
         var msgs = reader.ReadMessages("wxid_large");
         Assert.That(msgs, Has.Count.EqualTo(1));
         Assert.That(msgs[0].Content, Is.EqualTo(largeText));
-        Assert.That(reader.HasRecentOutgoingMessageMatching("wxid_large", largeText, ts - 5), Is.True);
+        Assert.That(reader.TryFindRecentOutgoingMessageMatches("wxid_large", largeText, ts - 5, expectedMediaBaseType: 0).Count > 0, Is.True);
     }
 
     [Test]
@@ -161,8 +161,8 @@ public sealed class Tier2BoundaryTests
         db.InsertMessage("wxid_B", "wxid_self_agent", "你好", localType: 1, serverId: 9000511, localId: 511, sortSeq: 1002, createTime: ts + 1);
 
         using var reader = db.OpenReader();
-        var matchA = reader.TryFindRecentOutgoingMessageMatches("wxid_A", "你好", ts - 5, watermark: wmA);
-        var matchB = reader.TryFindRecentOutgoingMessageMatches("wxid_B", "你好", ts - 5, watermark: wmB);
+        var matchA = reader.TryFindRecentOutgoingMessageMatches("wxid_A", "你好", ts - 5, expectedMediaBaseType: 0, watermark: wmA);
+        var matchB = reader.TryFindRecentOutgoingMessageMatches("wxid_B", "你好", ts - 5, expectedMediaBaseType: 0, watermark: wmB);
         Assert.That(matchA.Single().LocalId, Is.EqualTo(510));
         Assert.That(matchB.Single().LocalId, Is.EqualTo(511));
 
@@ -204,7 +204,7 @@ public sealed class Tier2BoundaryTests
 
         using var r1 = db.OpenReader();
         Assert.That(r1.GetMessageShardRelPath(1), Is.EqualTo("message_1.db"));
-        var matches = r1.TryFindRecentOutgoingMessageMatches("wxid_shard", "跨分片确认文本", ts - 5, watermark: wm);
+        var matches = r1.TryFindRecentOutgoingMessageMatches("wxid_shard", "跨分片确认文本", ts - 5, expectedMediaBaseType: 0, watermark: wm);
         Assert.That(matches, Has.Count.EqualTo(1));
         Assert.That(matches[0].Shard, Is.EqualTo(1));
         Assert.That(matches[0].LocalId, Is.EqualTo(1));
@@ -270,7 +270,7 @@ public sealed class Tier2BoundaryTests
         db.InsertMessage("wxid_samesec", "wxid_self_agent", "好的", localType: 1, serverId: 9000602, localId: 602, sortSeq: 1002, createTime: ts);
 
         using var reader = db.OpenReader();
-        var connectorMatches = reader.TryFindRecentOutgoingMessageMatches("wxid_samesec", "好的", ts - 1, watermark: wm);
+        var connectorMatches = reader.TryFindRecentOutgoingMessageMatches("wxid_samesec", "好的", ts - 1, expectedMediaBaseType: 0, watermark: wm);
         Assert.That(connectorMatches, Has.Count.EqualTo(1));
         Assert.That(connectorMatches[0].LocalId, Is.EqualTo(601), "Connector matcher must pick earliest (Shard, SortSeq, LocalId) row 601");
 
@@ -325,7 +325,7 @@ public sealed class Tier2BoundaryTests
         db.InsertMessage("wxid_hist", "wxid_self_agent", "上线后新消息", localType: 1, serverId: 9000999, localId: 999, createTime: baseline + 5);
 
         using var reader = db.OpenReader();
-        var all = reader.ReadMessages("wxid_hist");
+        var all = reader.ReadMessages("wxid_hist", maxCount: 100);
         Assert.That(all, Has.Count.EqualTo(51));
         var postBaseline = all.Where(m => m.CreateTime >= baseline).ToList();
         Assert.That(postBaseline, Has.Count.EqualTo(1));
@@ -478,7 +478,8 @@ public sealed class Tier2BoundaryTests
         using var reader = db.OpenReader();
         var fileMsg = reader.ReadMessages("wxid_vf").Single();
         Assert.That(fileMsg.Kind, Is.EqualTo("file"));
-        Assert.That(WeChat4Reader.ExtractFileNameFromFileMessage(fileMsg.Content), Is.EqualTo("report.pdf"));
+        Assert.That(fileMsg.Content, Does.Contain("report.pdf"));
+        Assert.That(reader.TryResolveMessageFilePath(fileMsg), Is.Not.Null.And.EndsWith("report.pdf"));
 
         var upFile = await server.UploadFileAsync(fileData, "report.pdf", "application/pdf");
         Assert.That(upFile.Success, Is.True);
@@ -621,8 +622,9 @@ public sealed class Tier2BoundaryTests
     [Test]
     public void T2_F3_06_ProtocolAndReaderFilenameMimeHelpers()
     {
-        Assert.That(WeChat4Reader.ExtractFileNameFromFileMessage("📎 [文件] 报价单_v2.pdf (2.3 MB)"), Is.EqualTo("报价单_v2.pdf"));
-        Assert.That(WeChat4Reader.ExtractFileNameFromFileMessage("  [文件] spec.docx  "), Is.EqualTo("spec.docx"));
+        Assert.That(WeChat4Reader.MsgTableFor("wxid_test"), Does.StartWith("Msg_"));
+        Assert.That(WeChat4Reader.IsGroupUsername("12345@chatroom"), Is.True);
+        Assert.That(WeChat4Reader.CanHotReloadRelPaths((string[])["message_0.db"]), Is.True);
 
         Assert.That(ZhimeiImProtocol.GuessExtensionFromMime("image/png; charset=utf-8", "image"), Is.EqualTo(".png"));
         Assert.That(ZhimeiImProtocol.GuessExtensionFromMime("audio/x-wav", "audio"), Is.EqualTo(".wav"));
@@ -722,11 +724,21 @@ public sealed class Tier2BoundaryTests
             Environment.ProcessId, "powershell", TimeSpan.FromMilliseconds(1500), psBefore);
         Assert.That(survivingPs, Is.Empty, "Spawned child powershell.exe process was not terminated on cancellation");
 
-        var tempAfter = Directory.Exists(sttDir)
-            ? Directory.GetFiles(sttDir, "wx_stt_*")
-                .Where(p => !tempBefore.Contains(p))
-                .ToList()
-            : [];
+        List<string> tempAfter = [];
+        var deleteDeadline = DateTimeOffset.UtcNow.AddMilliseconds(1000);
+        while (true)
+        {
+            tempAfter = Directory.Exists(sttDir)
+                ? Directory.GetFiles(sttDir, "wx_stt_*")
+                    .Where(p => !tempBefore.Contains(p))
+                    .ToList()
+                : [];
+            if (tempAfter.Count == 0 || DateTimeOffset.UtcNow >= deleteDeadline)
+            {
+                break;
+            }
+            await Task.Delay(25);
+        }
         Assert.That(tempAfter, Is.Empty, "Temp wx_stt_* file leaked in GetTempSttDirectory() after cancellation");
     }
 

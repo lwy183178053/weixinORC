@@ -64,7 +64,7 @@ public sealed class Tier3PairwiseTests
         WeChat4Reader.WeChat4DeliveryWatermark wm1;
         using (var r1 = db.OpenReader())
         {
-            var m1 = r1.TryFindRecentOutgoingMessageMatches("wxid_cust1", "今天有优惠", ts - 5, watermark: wm0);
+            var m1 = r1.TryFindRecentOutgoingMessageMatches("wxid_cust1", "今天有优惠", ts - 5, expectedMediaBaseType: 0, watermark: wm0);
             Assert.That(m1.Single().LocalId, Is.EqualTo(801));
             wm1 = r1.GetSessionDeliveryWatermark("wxid_cust1");
         }
@@ -89,7 +89,7 @@ public sealed class Tier3PairwiseTests
         WeChat4Reader.WeChat4DeliveryWatermark wm2;
         using (var r2 = db.OpenReader())
         {
-            var m2 = r2.TryFindRecentOutgoingMessageMatches("wxid_cust1", "预约确认", ts - 5, watermark: wm1);
+            var m2 = r2.TryFindRecentOutgoingMessageMatches("wxid_cust1", "预约确认", ts - 5, expectedMediaBaseType: 0, watermark: wm1);
             Assert.That(m2.Single().LocalId, Is.EqualTo(802));
             wm2 = r2.GetSessionDeliveryWatermark("wxid_cust1");
         }
@@ -102,7 +102,7 @@ public sealed class Tier3PairwiseTests
         db.UpdateMessageServerId("wxid_cust1", 802, 9000802);
 
         using var reader = db.OpenReader();
-        var m3 = reader.TryFindRecentOutgoingMessageMatches("wxid_cust1", "今天有优惠", ts - 5, watermark: wm2);
+        var m3 = reader.TryFindRecentOutgoingMessageMatches("wxid_cust1", "今天有优惠", ts - 5, expectedMediaBaseType: 0, watermark: wm2);
         Assert.That(m3.Single().LocalId, Is.EqualTo(803));
 
         var rows = reader.ReadMessages("wxid_cust1");
@@ -161,7 +161,7 @@ public sealed class Tier3PairwiseTests
 
         using (var wxReader = wxDb.OpenReader())
         {
-            Assert.That(wxReader.TryFindRecentOutgoingMessageMatches("wxid_c1", "图文如下", ts - 5).Single().LocalId, Is.EqualTo(810));
+            Assert.That(wxReader.TryFindRecentOutgoingMessageMatches("wxid_c1", "图文如下", ts - 5, expectedMediaBaseType: 0).Single().LocalId, Is.EqualTo(810));
             Assert.That(wxReader.TryFindRecentOutgoingMessageMatches("wxid_c1", null, ts - 5, expectedMediaBaseType: 3).Single().LocalId, Is.EqualTo(811));
             Assert.That(wxReader.TryFindRecentOutgoingMessageMatches("wxid_c1", null, ts - 5, expectedMediaBaseType: 34).Single().LocalId, Is.EqualTo(812));
         }

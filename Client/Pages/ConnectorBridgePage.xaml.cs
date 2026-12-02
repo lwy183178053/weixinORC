@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Client.Models;
 using Client.Services;
 using Client.Services.ZhimeiConnector;
 using Microsoft.UI.Dispatching;
@@ -113,10 +114,11 @@ namespace Client.Pages
                     : _selectedWeComAccountId;
                 var wxTask = im.WeChat.DetectLocalLoginAsync(default, im.Config.Local.WeChat.BoundAccountId, allowHeavyRefresh);
                 var wcTask = im.WeCom.DetectLocalLoginAsync(default, preferredWcId, allowHeavyRefresh);
-                await Task.WhenAll(wxTask, wcTask);
+                var liveTask = Task.Run(() => AppServices.WeComSync.LiveLoggedInAccounts);
+                await Task.WhenAll(wxTask, wcTask, liveTask);
                 _detectedWx = wxTask.Result;
                 _detectedWc = wcTask.Result;
-                RefreshWeComEnterprisePicker();
+                RefreshWeComEnterprisePicker(liveTask.Result);
                 RefreshAllCards();
             }
             catch
@@ -128,9 +130,14 @@ namespace Client.Pages
             }
         }
 
-        private void RefreshWeComEnterprisePicker()
+        private async Task RefreshWeComEnterprisePickerAsync()
         {
-            var live = AppServices.WeComSync.LiveLoggedInAccounts;
+            var live = await Task.Run(() => AppServices.WeComSync.LiveLoggedInAccounts);
+            RefreshWeComEnterprisePicker(live);
+        }
+
+        private void RefreshWeComEnterprisePicker(IReadOnlyList<Client.Services.WeComDb.WeComAccountSnapshot> live)
+        {
             bool configured = AppServices.ZhimeiConnector.Config.Local.WeCom.IsConfigured;
             if (configured || live.Count <= 1)
             {
@@ -198,15 +205,21 @@ namespace Client.Pages
         private void RefreshOrgBanner()
         {
             var cfg = AppServices.ZhimeiConnector.Config;
-            bool hasOrg = cfg.HasValidOrgLicense;
-            OrgNameText.Text = $"所属机构：{(string.IsNullOrWhiteSpace(cfg.OrgName) ? "未配置" : cfg.OrgName)}";
-            OrgLicenseMetaText.Text = hasOrg
-                ? $"机构授权：{ConnectorConfigService.MaskSecret(cfg.OrgLicense)}"
-                : "警告：编译配置 build_config.ini 未写入有效的 OrgLicense，请联系技术支持重新打包！";
+            bool requiresOrg = cfg.RequiresOrgLicense;
+            if (requiresOrg)
+            {
+                OrgNameText.Text = $"所属机构：{(string.IsNullOrWhiteSpace(cfg.OrgName) ? "未配置" : cfg.OrgName)}";
+                OrgModeBadgeText.Text = "编译期内置 · 只读";
+                OrgLicenseMetaText.Text = $"机构授权：{ConnectorConfigService.MaskSecret(cfg.OrgLicense)}";
+            }
+            else
+            {
+                OrgNameText.Text = $"标准直连模式：{(string.IsNullOrWhiteSpace(cfg.OrgName) ? "智美 IM" : cfg.OrgName)}";
+                OrgModeBadgeText.Text = "标准 WS 认证 · 免机构 License";
+                OrgLicenseMetaText.Text = $"上传接口：{(string.IsNullOrWhiteSpace(cfg.ImUploadUrl) ? "-" : cfg.ImUploadUrl)}";
+            }
             OrgServerEndpointText.Text = string.IsNullOrWhiteSpace(cfg.ImWsUrl) ? "-" : cfg.ImWsUrl;
-
-            OrgBannerBorder.BorderBrush = (Brush)Application.Current.Resources[
-                hasOrg ? "BrandSoftBorderBrush" : "DangerBorderBrush"];
+            OrgBannerBorder.BorderBrush = (Brush)Application.Current.Resources["BrandSoftBorderBrush"];
         }
 
         private void RefreshAllCards()
@@ -239,13 +252,18 @@ namespace Client.Pages
                 stateText: WxStateText,
                 startStopButton: WxStartStopButton,
                 inputPanel: WxInputPanel,
+                accountIdPanel: WxAccountIdPanel,
+                accountIdBox: WxAccountIdInputBox,
                 inputBox: WxLicenseInputBox,
+                inputHintText: WxInputHintText,
                 activateButton: WxActivateButton,
                 boundPanel: WxBoundPanel,
+                boundKeyLabelText: WxBoundKeyLabelText,
                 boundKeyText: WxBoundKeyText,
                 boundAccountText: WxBoundAccountText,
                 metricsText: WxMetricsText,
                 syncNowButton: WxSyncNowButton,
+                changeLicenseButton: WxChangeLicenseButton,
                 errorBorder: WxErrorBorder,
                 errorText: WxErrorText);
 
@@ -259,13 +277,18 @@ namespace Client.Pages
                 stateText: WcStateText,
                 startStopButton: WcStartStopButton,
                 inputPanel: WcInputPanel,
+                accountIdPanel: WcAccountIdPanel,
+                accountIdBox: WcAccountIdInputBox,
                 inputBox: WcLicenseInputBox,
+                inputHintText: WcInputHintText,
                 activateButton: WcActivateButton,
                 boundPanel: WcBoundPanel,
+                boundKeyLabelText: WcBoundKeyLabelText,
                 boundKeyText: WcBoundKeyText,
                 boundAccountText: WcBoundAccountText,
                 metricsText: WcMetricsText,
                 syncNowButton: WcSyncNowButton,
+                changeLicenseButton: WcChangeLicenseButton,
                 errorBorder: WcErrorBorder,
                 errorText: WcErrorText);
         }
@@ -312,11 +335,11 @@ namespace Client.Pages
                 {
                     avatar = cached;
                 }
-                else if (onlineDto?.AvatarImage is not null &&
+                else if (onlineDto?.GetAvatarImage() is { } onlineAvatar &&
                          (string.IsNullOrWhiteSpace(onlineDto.WechatId) ||
                           string.Equals(onlineDto.WechatId, wxid, StringComparison.OrdinalIgnoreCase)))
                 {
-                    avatar = onlineDto.AvatarImage;
+                    avatar = onlineAvatar;
                     _wxAvatarCache[wxid] = avatar;
                 }
 
@@ -540,19 +563,26 @@ namespace Client.Pages
             TextBlock stateText,
             Button startStopButton,
             StackPanel inputPanel,
+            StackPanel accountIdPanel,
+            TextBox accountIdBox,
             TextBox inputBox,
+            TextBlock inputHintText,
             Button activateButton,
             StackPanel boundPanel,
+            TextBlock boundKeyLabelText,
             TextBlock boundKeyText,
             TextBlock boundAccountText,
             TextBlock metricsText,
             Button syncNowButton,
+            Button changeLicenseButton,
             Border errorBorder,
             TextBlock errorText)
         {
             var slot = channel.Slot;
-            bool configured = slot.IsConfigured;
-            bool hasOrg = channel.Config.HasValidOrgLicense;
+            bool requiresOrg = channel.Config.RequiresOrgLicense;
+            bool configured = slot.IsReadyForMode(requiresOrg);
+            bool orgReady = !requiresOrg || channel.Config.HasValidOrgLicense;
+            bool isWc = channel.Platform == "wechat_work";
 
             // 1. Channel State Pill & Start/Stop Button
             string pillText = configured ? channel.StateText : "未配置";
@@ -577,31 +607,59 @@ namespace Client.Pages
 
             startStopButton.Visibility = configured ? Visibility.Visible : Visibility.Collapsed;
             startStopButton.Content = channel.IsRunning ? "停止" : "启动";
-            startStopButton.IsEnabled = !isBusy && (channel.IsRunning || (loggedIn && hasOrg));
+            startStopButton.IsEnabled = !isBusy && (channel.IsRunning || (loggedIn && orgReady));
 
             // 2. Input Panel vs Bound Panel
             inputPanel.Visibility = configured ? Visibility.Collapsed : Visibility.Visible;
             boundPanel.Visibility = configured ? Visibility.Visible : Visibility.Collapsed;
+            accountIdPanel.Visibility = requiresOrg ? Visibility.Collapsed : Visibility.Visible;
 
             if (!configured)
             {
-                bool canConfigure = loggedIn && hasOrg && !isBusy;
+                bool canConfigure = loggedIn && orgReady && !isBusy;
+                accountIdBox.IsEnabled = canConfigure;
                 inputBox.IsEnabled = canConfigure;
                 activateButton.IsEnabled = canConfigure;
-                activateButton.Content = isBusy ? "校验中..." : "校验并启用";
-                if (channel.Platform == "wechat_work")
+
+                if (requiresOrg)
+                {
+                    inputBox.Header = isWc ? "企业微信 License" : "个人微信 License";
+                    inputBox.PlaceholderText = isWc
+                        ? "粘贴企业微信个人 License（如 LIC_xxxx），新证确认后永久绑定"
+                        : "粘贴个人 License（如 LIC_xxxx），新证确认后永久绑定";
+                    inputHintText.Text = isWc
+                        ? "未登录企业微信时禁止配置；1 个 License 永久绑定 1 个所选企业"
+                        : "未登录电脑微信时禁止配置；新证首次绑定后不可更改";
+                    activateButton.Content = isBusy ? "校验中..." : "校验并启用";
+                }
+                else
+                {
+                    inputBox.Header = "Connector Key（连接器密钥）";
+                    inputBox.PlaceholderText = "粘贴后台分配的 Connector Key（如 3_18_xxxx）";
+                    inputHintText.Text = isWc
+                        ? "未登录企业微信时禁止配置；填入 third_account_id 与 Connector Key 直连"
+                        : "未登录电脑微信时禁止配置；填入 third_account_id 与 Connector Key 直连";
+                    activateButton.Content = isBusy ? "连接中..." : "保存并连接";
+                }
+
+                if (isWc)
                 {
                     WcEnterpriseComboBox.IsEnabled = canConfigure;
                 }
             }
             else
             {
-                boundKeyText.Text = ConnectorConfigService.MaskSecret(slot.PersonalLicense);
+                boundKeyLabelText.Text = requiresOrg ? "已绑定个人 License" : "连接账号 ID / Key";
+                boundKeyText.Text = requiresOrg
+                    ? ConnectorConfigService.MaskSecret(slot.PersonalLicense)
+                    : $"#{slot.ThirdAccountId} · {ConnectorConfigService.MaskSecret(slot.PersonalLicense)}";
+                changeLicenseButton.Content = requiresOrg ? "更换本机 License" : "更换连接配置";
+
                 string displayAcct = !string.IsNullOrWhiteSpace(channel.BoundAccountName)
                     ? channel.BoundAccountName
                     : (!string.IsNullOrWhiteSpace(slot.BoundDisplayName) ? slot.BoundDisplayName : slot.BoundAccountId);
                 boundAccountText.Text = string.IsNullOrWhiteSpace(displayAcct) ? "等待识别" : displayAcct;
-                if (channel.Platform == "wechat_work")
+                if (isWc)
                 {
                     string corpDisplay = !string.IsNullOrWhiteSpace(channel.BoundCorpName)
                         ? channel.BoundCorpName
@@ -637,11 +695,11 @@ namespace Client.Pages
         {
             try
             {
-                await HandleActivateSlotAsync("wechat", WxLicenseInputBox.Text);
+                await HandleActivateSlotAsync("wechat", WxLicenseInputBox.Text, WxAccountIdInputBox.Text);
             }
             catch (Exception ex)
             {
-                AppServices.Logs.Warn("IM", $"激活个微 License 异常：{ex.Message}");
+                AppServices.Logs.Warn("IM", $"激活个微连接配置异常：{ex.Message}");
             }
         }
 
@@ -649,15 +707,15 @@ namespace Client.Pages
         {
             try
             {
-                await HandleActivateSlotAsync("wechat_work", WcLicenseInputBox.Text);
+                await HandleActivateSlotAsync("wechat_work", WcLicenseInputBox.Text, WcAccountIdInputBox.Text);
             }
             catch (Exception ex)
             {
-                AppServices.Logs.Warn("IM", $"激活企微 License 异常：{ex.Message}");
+                AppServices.Logs.Warn("IM", $"激活企微连接配置异常：{ex.Message}");
             }
         }
 
-        private async Task HandleActivateSlotAsync(string platform, string rawKey)
+        private async Task HandleActivateSlotAsync(string platform, string rawKey, string rawAccountId)
         {
             bool isWc = platform == "wechat_work";
             if (isWc ? _wcBusy : _wxBusy) return;
@@ -668,6 +726,48 @@ namespace Client.Pages
             try
             {
                 string? preferredWeComId = isWc ? _selectedWeComAccountId : null;
+
+                // Direct standard mode (OrgLicense omitted in build_config.ini): save third_account_id + connector_key and connect directly
+                if (!AppServices.ZhimeiConnector.Config.RequiresOrgLicense)
+                {
+                    if (!int.TryParse((rawAccountId ?? string.Empty).Trim(), out int accountId) || accountId <= 0)
+                    {
+                        string idErr = "请输入有效的 third_account_id（正整数，如 18）。";
+                        SetCardValidationError(platform, idErr);
+                        WorkbenchPage.Current?.ShowToast(idErr, isError: true);
+                        return;
+                    }
+
+                    var (ok, msg) = await AppServices.ZhimeiConnector.ConfigureDirectSlotAsync(
+                        platform,
+                        accountId,
+                        rawKey,
+                        preferredWeComId);
+
+                    if (!ok)
+                    {
+                        SetCardValidationError(platform, msg);
+                        WorkbenchPage.Current?.ShowToast(msg, isError: true);
+                        return;
+                    }
+
+                    ClearCardValidationError(platform);
+                    if (isWc)
+                    {
+                        WcAccountIdInputBox.Text = string.Empty;
+                        WcLicenseInputBox.Text = string.Empty;
+                    }
+                    else
+                    {
+                        WxAccountIdInputBox.Text = string.Empty;
+                        WxLicenseInputBox.Text = string.Empty;
+                    }
+                    WorkbenchPage.Current?.ShowToast(msg);
+                    await RefreshWeComEnterprisePickerAsync();
+                    RefreshAllCards();
+                    return;
+                }
+
                 var pre = await AppServices.ZhimeiConnector.InspectLicenseForSlotAsync(platform, rawKey, preferredWeComId);
                 if (!pre.Ok)
                 {
@@ -683,7 +783,7 @@ namespace Client.Pages
                     if (isWc) WcLicenseInputBox.Text = string.Empty;
                     else WxLicenseInputBox.Text = string.Empty;
                     WorkbenchPage.Current?.ShowToast(pre.Message);
-                    RefreshWeComEnterprisePicker();
+                    await RefreshWeComEnterprisePickerAsync();
                     RefreshAllCards();
                     return;
                 }
@@ -711,7 +811,7 @@ namespace Client.Pages
                     if (isWc) WcLicenseInputBox.Text = string.Empty;
                     else WxLicenseInputBox.Text = string.Empty;
                     WorkbenchPage.Current?.ShowToast(msg);
-                    RefreshWeComEnterprisePicker();
+                    await RefreshWeComEnterprisePickerAsync();
                     RefreshAllCards();
                 }
             }
@@ -799,7 +899,7 @@ namespace Client.Pages
                 var dlg = new ContentDialog
                 {
                     XamlRoot = XamlRoot,
-                    RequestedTheme = AppServices.Settings.CurrentElementTheme,
+                    RequestedTheme = AppThemeService.CurrentElementTheme,
                     Title = $"确认永久绑定{platLabel}",
                     Content = content,
                     PrimaryButtonText = "确认绑定并启动",
@@ -916,12 +1016,15 @@ namespace Client.Pages
             try
             {
                 string platLabel = platform == "wechat_work" ? "企业微信" : "个人微信";
+                bool requiresOrg = AppServices.ZhimeiConnector.Config.RequiresOrgLicense;
                 var dlg = new ContentDialog
                 {
                     XamlRoot = XamlRoot,
-                    RequestedTheme = AppServices.Settings.CurrentElementTheme,
-                    Title = $"更换本机{platLabel} License",
-                    Content = $"确定停止当前{platLabel}通道并清除本机保存的个人 License 吗？\n\n注意：这仅清除本机配置以便填入新的个人 License，不会解除旧 License 在服务端已绑定的账号关系。",
+                    RequestedTheme = AppThemeService.CurrentElementTheme,
+                    Title = requiresOrg ? $"更换本机{platLabel} License" : $"更换本机{platLabel}连接配置",
+                    Content = requiresOrg
+                        ? $"确定停止当前{platLabel}通道并清除本机保存的个人 License 吗？\n\n注意：这仅清除本机配置以便填入新的个人 License，不会解除旧 License 在服务端已绑定的账号关系。"
+                        : $"确定停止当前{platLabel}通道并清除本机保存的 third_account_id 与 Connector Key 吗？清除后可重新填入新的连接参数。",
                     PrimaryButtonText = "确认清除",
                     CloseButtonText = "取消",
                     DefaultButton = ContentDialogButton.Close
@@ -930,8 +1033,10 @@ namespace Client.Pages
                 {
                     AppServices.ZhimeiConnector.ClearSlotLicense(platform);
                     ClearCardValidationError(platform);
-                    WorkbenchPage.Current?.ShowToast($"已清除本机{platLabel} License 配置，可填入新的个人 License。");
-                    RefreshWeComEnterprisePicker();
+                    WorkbenchPage.Current?.ShowToast(requiresOrg
+                        ? $"已清除本机{platLabel} License 配置，可填入新的个人 License。"
+                        : $"已清除本机{platLabel}连接配置，可重新填写 third_account_id 与 Connector Key。");
+                    await RefreshWeComEnterprisePickerAsync();
                     RefreshAllCards();
                 }
             }
@@ -950,7 +1055,7 @@ namespace Client.Pages
         {
             try
             {
-                if (Client.Services.WeComDb.WeComPaths.GetPrimaryWXWorkPid() > 0)
+                if (await Task.Run(() => Client.Services.WeComDb.WeComPaths.GetPrimaryWXWorkPid()) > 0)
                 {
                     await AppServices.WeComSync.EnsureAllAccountsReadyAsync(forceRefresh: true);
                 }

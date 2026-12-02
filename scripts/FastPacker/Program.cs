@@ -110,22 +110,22 @@ internal static class Program
         }
 
         map.TryGetValue("OrgLicense", out string? lic);
-        if (string.IsNullOrWhiteSpace(lic))
-        {
-            Console.WriteLine("[错误] build_config.ini 中的 OrgLicense 不能为空！");
-            return 1;
-        }
-
-        string mask = lic.Length > 8
-            ? lic.Substring(0, 4) + "****" + lic.Substring(lic.Length - 4)
-            : lic;
-
         map.TryGetValue("OrgName", out string? orgName);
         map.TryGetValue("ImWsUrl", out string? wsUrl);
         map.TryGetValue("ImHttpBaseUrl", out string? httpUrl);
 
+        if (string.IsNullOrWhiteSpace(wsUrl))
+        {
+            Console.WriteLine("[错误] build_config.ini 中的 ImWsUrl 不能为空！");
+            return 1;
+        }
+
+        string authText = string.IsNullOrWhiteSpace(lic)
+            ? "未启用（标准 WS 直连模式，已忽略机构 License）"
+            : (lic.Length > 8 ? lic.Substring(0, 4) + "****" + lic.Substring(lic.Length - 4) : lic) + " (编译期写入)";
+
         Console.WriteLine($"{prefix} 所属机构 : {orgName}");
-        Console.WriteLine($"{prefix} 机构授权 : {mask} (编译期写入)");
+        Console.WriteLine($"{prefix} 机构授权 : {authText}");
         Console.WriteLine($"{prefix} WS 地址  : {wsUrl}");
         Console.WriteLine($"{prefix} HTTP地址 : {httpUrl}");
         return 0;
@@ -150,21 +150,36 @@ internal static class Program
         string? selfContainedStamp = args.Length >= 6 && !string.IsNullOrWhiteSpace(args[5]) ? args[5] : null;
 
         string clientDir = Path.Combine(rootDir, "Client");
+        string clientCoreDir = Path.Combine(rootDir, "Client.Core");
         string csprojPath = Path.Combine(clientDir, "Client.csproj");
+        string coreCsprojPath = Path.Combine(clientCoreDir, "Client.Core.csproj");
+        string coreAssetsJson = Path.Combine(clientCoreDir, "obj", "project.assets.json");
         string iniPath = Path.Combine(rootDir, "build_config.ini");
 
         bool needRestore = !File.Exists(assetsJson);
-        if (!needRestore && File.Exists(csprojPath))
+        if (!needRestore && Directory.Exists(clientCoreDir) && File.Exists(coreCsprojPath) && !File.Exists(coreAssetsJson))
         {
-            DateTime csprojUtc = File.GetLastWriteTimeUtc(csprojPath);
+            needRestore = true;
+        }
+        if (!needRestore)
+        {
             DateTime latestRestoreUtc = File.GetLastWriteTimeUtc(assetsJson);
+            if (File.Exists(coreAssetsJson))
+            {
+                DateTime coreAssetsUtc = File.GetLastWriteTimeUtc(coreAssetsJson);
+                if (coreAssetsUtc < latestRestoreUtc)
+                    latestRestoreUtc = coreAssetsUtc;
+            }
             if (restoreStamp != null && File.Exists(restoreStamp))
             {
                 DateTime stampUtc = File.GetLastWriteTimeUtc(restoreStamp);
                 if (stampUtc > latestRestoreUtc)
                     latestRestoreUtc = stampUtc;
             }
-            if (csprojUtc > latestRestoreUtc)
+            if (File.Exists(csprojPath) && File.GetLastWriteTimeUtc(csprojPath) > latestRestoreUtc)
+                needRestore = true;
+            if (!needRestore && Directory.Exists(clientCoreDir) && File.Exists(coreCsprojPath)
+                && File.GetLastWriteTimeUtc(coreCsprojPath) > latestRestoreUtc)
                 needRestore = true;
         }
 
@@ -177,7 +192,7 @@ internal static class Program
         DateTime targetUtc = File.GetLastWriteTimeUtc(targetFile);
 
         // If a self-contained Release build stamp is requested (packaging script), ensure the current
-        // Client.dll was actually produced by a self-contained Release build (not a framework-dependent build).
+        // Client.dll and Client.pri were actually produced by a self-contained Release build (not a framework-dependent build).
         if (selfContainedStamp != null)
         {
             if (!File.Exists(selfContainedStamp))
@@ -186,6 +201,28 @@ internal static class Program
             // If Client.dll was rebuilt outside 打包发布.bat (newer than stamp by >2s), force self-contained rebuild
             if (targetUtc > scUtc.AddSeconds(2))
                 return 1;
+
+            // Ensure Release Client.pri is present and merged (>= 1 MB), not an unmerged ~157 KB dotnet-build PRI
+            const long minMergedPriBytes = 1_000_000;
+            string[] releasePriCandidates =
+            {
+                Path.Combine(Path.GetDirectoryName(targetFile) ?? string.Empty, "Client.pri"),
+                Path.Combine(clientDir, "bin", "x64", "Release", "net10.0-windows10.0.26100.0", "win-x64", "Client.pri"),
+                Path.Combine(clientDir, "bin", "x64", "Release", "net10.0-windows10.0.26100.0", "win-x64", "publish", "Client.pri"),
+                Path.Combine(clientDir, "obj", "x64", "Release", "net10.0-windows10.0.26100.0", "win-x64", "Client.pri")
+            };
+            string binClientPri = releasePriCandidates[1];
+            if (!File.Exists(binClientPri))
+                return 1;
+            foreach (string priCandidate in releasePriCandidates)
+            {
+                if (!string.IsNullOrEmpty(priCandidate) && File.Exists(priCandidate)
+                    && new FileInfo(priCandidate).Length < minMergedPriBytes)
+                {
+                    return 1;
+                }
+            }
+
             if (scUtc < targetUtc)
                 targetUtc = scUtc;
         }
@@ -195,6 +232,19 @@ internal static class Program
 
         if (HasNewerSourceFile(clientDir, targetUtc))
             return 1;
+
+        if (Directory.Exists(clientCoreDir) && HasNewerSourceFile(clientCoreDir, targetUtc))
+            return 1;
+
+        string clientLibsDir = Path.Combine(clientDir, "Libs");
+        if (Directory.Exists(clientLibsDir))
+        {
+            foreach (string dll in Directory.EnumerateFiles(clientLibsDir, "*.dll", SearchOption.AllDirectories))
+            {
+                if (File.GetLastWriteTimeUtc(dll) > targetUtc)
+                    return 1;
+            }
+        }
 
         return 0;
     }
@@ -215,7 +265,8 @@ internal static class Program
                     || ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase)
                     || ext.Equals(".manifest", StringComparison.OrdinalIgnoreCase)
                     || ext.Equals(".ico", StringComparison.OrdinalIgnoreCase)
-                    || ext.Equals(".onnx", StringComparison.OrdinalIgnoreCase))
+                    || ext.Equals(".onnx", StringComparison.OrdinalIgnoreCase)
+                    || ext.Equals(".bin", StringComparison.OrdinalIgnoreCase))
                 {
                     if (File.GetLastWriteTimeUtc(file) > referenceUtc)
                         return true;
@@ -381,6 +432,25 @@ internal static class Program
             Console.Error.WriteLine("[错误] 缺少 WinUI 资源索引文件 (Client.pri / resources.pri)。");
             return 1;
         }
+        const long minMergedPriSizeBytes = 1_000_000;
+        if (File.Exists(clientPri))
+        {
+            long priBytes = new FileInfo(clientPri).Length;
+            if (priBytes < minMergedPriSizeBytes)
+            {
+                Console.Error.WriteLine($"[错误] Client.pri ({priBytes} 字节) 未合并 WindowsAppSDK 资源（正常约 2.5 MB，当前疑似来自非自包含编译），已中止打包以防启动崩溃。请清理 Client\\obj\\x64\\Release 后重新发布。");
+                return 1;
+            }
+        }
+        else if (File.Exists(resourcesPri))
+        {
+            long priBytes = new FileInfo(resourcesPri).Length;
+            if (priBytes < minMergedPriSizeBytes)
+            {
+                Console.Error.WriteLine($"[错误] resources.pri ({priBytes} 字节) 未合并 WindowsAppSDK 资源，已中止打包以防启动崩溃。");
+                return 1;
+            }
+        }
         if (!File.Exists(ocrModel))
         {
             Console.Error.WriteLine("[错误] 缺少本地 OCR 模型文件: " + ocrModel);
@@ -459,23 +529,30 @@ internal static class Program
             Environment.GetFolderPath(Environment.SpecialFolder.Windows),
             @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
 
-        if (string.IsNullOrEmpty(launcherCs) || !File.Exists(launcherCs) || !File.Exists(cscExe))
-        {
-            Console.WriteLine("[警告] 未找到 csc.exe 或 Launcher.cs，将跳过根目录启动器生成。");
-            return true;
-        }
-
         string? cachedExe = string.IsNullOrEmpty(toolsCache)
             ? null
             : Path.Combine(toolsCache, "智美工作台.exe");
 
+        string? launcherDir = !string.IsNullOrEmpty(launcherCs) ? Path.GetDirectoryName(launcherCs) : null;
+        string? prebuiltLauncher = !string.IsNullOrEmpty(launcherDir)
+            ? Path.Combine(launcherDir, "智美工作台.exe")
+            : null;
+
+        bool hasSource = !string.IsNullOrEmpty(launcherCs) && File.Exists(launcherCs);
         bool cacheValid = false;
         if (cachedExe != null && File.Exists(cachedExe))
         {
-            DateTime cacheUtc = File.GetLastWriteTimeUtc(cachedExe);
-            bool csOlder = File.GetLastWriteTimeUtc(launcherCs) <= cacheUtc;
-            bool iconOlder = string.IsNullOrEmpty(appIcon) || !File.Exists(appIcon) || File.GetLastWriteTimeUtc(appIcon) <= cacheUtc;
-            cacheValid = csOlder && iconOlder;
+            if (!hasSource)
+            {
+                cacheValid = true;
+            }
+            else
+            {
+                DateTime cacheUtc = File.GetLastWriteTimeUtc(cachedExe);
+                bool csOlder = File.GetLastWriteTimeUtc(launcherCs) <= cacheUtc;
+                bool iconOlder = string.IsNullOrEmpty(appIcon) || !File.Exists(appIcon) || File.GetLastWriteTimeUtc(appIcon) <= cacheUtc;
+                cacheValid = csOlder && iconOlder;
+            }
         }
 
         if (cacheValid && cachedExe != null)
@@ -483,6 +560,25 @@ internal static class Program
             File.Copy(cachedExe, targetExe, overwrite: true);
             Console.WriteLine("[完成] 已复用缓存启动器: 智美工作台.exe");
             return true;
+        }
+
+        if (!hasSource && prebuiltLauncher != null && File.Exists(prebuiltLauncher))
+        {
+            if (cachedExe != null)
+            {
+                string? cacheDir = Path.GetDirectoryName(cachedExe);
+                if (!string.IsNullOrEmpty(cacheDir)) Directory.CreateDirectory(cacheDir);
+                File.Copy(prebuiltLauncher, cachedExe, overwrite: true);
+            }
+            File.Copy(prebuiltLauncher, targetExe, overwrite: true);
+            Console.WriteLine("[完成] 已复用预编译启动器: 智美工作台.exe");
+            return true;
+        }
+
+        if (!hasSource || !File.Exists(cscExe))
+        {
+            Console.Error.WriteLine("[错误] 未找到 Launcher.cs / csc.exe，且无可用预编译启动器 智美工作台.exe。");
+            return false;
         }
 
         string buildOut = cachedExe ?? targetExe;

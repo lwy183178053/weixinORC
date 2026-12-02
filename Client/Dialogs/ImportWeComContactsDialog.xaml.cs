@@ -27,7 +27,7 @@ namespace Client.Dialogs
         public ImportWeComContactsDialog()
         {
             InitializeComponent();
-            RequestedTheme = AppServices.Settings.CurrentElementTheme;
+            RequestedTheme = AppThemeService.CurrentElementTheme;
             CorpsListView.ItemsSource = _corpOptions;
             ContactsListView.ItemsSource = _visibleContacts;
             Loaded += ImportWeComContactsDialog_Loaded;

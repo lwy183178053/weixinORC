@@ -16,7 +16,11 @@ set "LAUNCHER_CS=%ROOT%\scripts\Launcher.cs"
 set "APP_ICON=%ROOT%\Client\Assets\AppIcon.ico"
 set "FASTPACKER_CSPROJ=%ROOT%\scripts\FastPacker\FastPacker.csproj"
 set "FASTPACKER_SRC=%ROOT%\scripts\FastPacker\Program.cs"
-set "OUTPUT_DIR=%ROOT%\output"
+if not defined ZHIMEI_OUTPUT_DIR (
+    set "OUTPUT_DIR=%ROOT%\output"
+) else (
+    set "OUTPUT_DIR=%ZHIMEI_OUTPUT_DIR%"
+)
 set "TOOLS_DIR=%OUTPUT_DIR%\_tools"
 set "FASTPACKER_DIR=%TOOLS_DIR%\FastPacker"
 set "FASTPACKER_EXE=%FASTPACKER_DIR%\FastPacker.exe"
@@ -77,14 +81,35 @@ if not "%CFG_RC%"=="0" goto :fail
 goto :fastpacker_ready
 
 :build_fastpacker
+if exist "%FASTPACKER_CSPROJ%" goto :compile_fastpacker
+if exist "%ROOT%\scripts\FastPacker\FastPacker.exe" set "PREBUILT_FP_DIR=%ROOT%\scripts\FastPacker" & goto :copy_prebuilt_fastpacker
+if exist "%ROOT%\scripts\FastPacker\FastPacker.dll" set "PREBUILT_FP_DIR=%ROOT%\scripts\FastPacker" & goto :copy_prebuilt_fastpacker
+if exist "%ROOT%\tools\FastPacker\FastPacker.exe" set "PREBUILT_FP_DIR=%ROOT%\tools\FastPacker" & goto :copy_prebuilt_fastpacker
+if exist "%ROOT%\tools\FastPacker\FastPacker.dll" set "PREBUILT_FP_DIR=%ROOT%\tools\FastPacker" & goto :copy_prebuilt_fastpacker
+echo [错误] 未找到并行打包助手项目文件或预编译程序: %FASTPACKER_CSPROJ%
+goto :fail
+
+:copy_prebuilt_fastpacker
+if not exist "%FASTPACKER_DIR%" mkdir "%FASTPACKER_DIR%"
+copy /Y "%PREBUILT_FP_DIR%\FastPacker.*" "%FASTPACKER_DIR%\" >nul
+if not "%ERRORLEVEL%"=="0" goto :fail
+if not exist "%FASTPACKER_EXE%" (
+    echo [错误] 预编译并行打包助手缺少可执行文件: %FASTPACKER_EXE%
+    goto :fail
+)
+"%FASTPACKER_EXE%" print-config "%BUILD_INI%" "  [编译注入]"
+if not "%ERRORLEVEL%"=="0" goto :fail
+goto :fastpacker_ready
+
+:compile_fastpacker
 echo [准备] 正在编译缓存并行打包助手 FastPacker ^(仅首次或源码更新时执行^)...
 dotnet build "%FASTPACKER_CSPROJ%" -c Release -m:%CPU_CORES% -o "%FASTPACKER_DIR%" -v quiet
-if errorlevel 1 (
+if not "%ERRORLEVEL%"=="0" (
     echo [错误] 编译并行打包助手失败。
     goto :fail
 )
 "%FASTPACKER_EXE%" print-config "%BUILD_INI%" "  [编译注入]"
-if errorlevel 1 goto :fail
+if not "%ERRORLEVEL%"=="0" goto :fail
 
 :fastpacker_ready
 echo.
@@ -112,9 +137,12 @@ if "%STATUS_RC%"=="2" (
 ) else if "%STATUS_RC%"=="1" (
     set "NEED_RESTORE=0"
     set "NEED_BUILD=1"
-) else (
+) else if "%STATUS_RC%"=="0" (
     set "NEED_RESTORE=0"
     set "NEED_BUILD=0"
+) else (
+    echo [错误] 检测编译状态失败 ^(FastPacker check-status exit=%STATUS_RC%^)。
+    goto :fail
 )
 if "%FORCE_REBUILD%"=="1" set "NEED_BUILD=1"
 
@@ -130,6 +158,13 @@ if "%NEED_RESTORE%"=="1" (
 
 if exist "%STAGE_ROOT%" rmdir /s /q "%STAGE_ROOT%"
 mkdir "%STAGE_APP%"
+
+if "%NEED_BUILD%"=="1" (
+    if exist "%SC_STAMP%" del /f /q "%SC_STAMP%" >nul 2>&1
+    if exist "%ROOT%\Client\obj\x64\Release" rmdir /s /q "%ROOT%\Client\obj\x64\Release"
+    if exist "%ROOT%\Client\bin\x64\Release\net10.0-windows10.0.26100.0\win-x64\Client.pri" del /f /q "%ROOT%\Client\bin\x64\Release\net10.0-windows10.0.26100.0\win-x64\Client.pri" >nul 2>&1
+    if exist "%ROOT%\Client\bin\x64\Release\net10.0-windows10.0.26100.0\win-x64\publish\Client.pri" del /f /q "%ROOT%\Client\bin\x64\Release\net10.0-windows10.0.26100.0\win-x64\publish\Client.pri" >nul 2>&1
+)
 
 if "%NEED_BUILD%"=="0" (
     echo [1/3] 检测到源码与机构配置均未变动，启用极速免编译发布 ^(NoBuild / %CPU_CORES% 核^)...
@@ -175,7 +210,7 @@ if "%NO_ZIP%"=="1" set "PACK_EXTRA=--no-zip"
     --tools-cache "%TOOLS_DIR%" ^
     %PACK_EXTRA%
 
-if errorlevel 1 (
+if not "%ERRORLEVEL%"=="0" (
     if exist "%STAGE_ROOT%" rmdir /s /q "%STAGE_ROOT%"
     goto :fail
 )

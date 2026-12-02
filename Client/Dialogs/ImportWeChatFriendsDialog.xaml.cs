@@ -14,10 +14,10 @@ namespace Client.Dialogs
     {
         private readonly List<CustomerDto> _existingCustomers;
         private readonly ObservableCollection<WeChat4TagOption> _tagOptions = [];
-        private readonly ObservableCollection<WeChat4Contact> _visibleFriends = [];
+        private readonly ObservableCollection<WeChat4ContactPickItem> _visibleFriends = [];
         private readonly HashSet<string> _selectedUsernames = new(StringComparer.OrdinalIgnoreCase);
 
-        private List<WeChat4Contact> _allFriends = [];
+        private List<WeChat4ContactPickItem> _allFriends = [];
         private WeChat4TagOption? _activeTag;
         private CancellationTokenSource? _workCts;
         private CancellationTokenSource? _avatarCts;
@@ -28,7 +28,7 @@ namespace Client.Dialogs
         public ImportWeChatFriendsDialog(IEnumerable<CustomerDto> existingCustomers)
         {
             InitializeComponent();
-            RequestedTheme = AppServices.Settings.CurrentElementTheme;
+            RequestedTheme = AppThemeService.CurrentElementTheme;
             _existingCustomers = existingCustomers.ToList();
 
             TagsListView.ItemsSource = _tagOptions;
@@ -101,13 +101,14 @@ namespace Client.Dialogs
                     .Where(s => !string.IsNullOrEmpty(s))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase)!;
 
-                _allFriends = reader.GetFriendsSnapshot();
-                foreach (var f in _allFriends)
-                {
-                    f.IsAlreadyImported = existingNativeIds.Contains(f.Username) ||
-                                          (!string.IsNullOrWhiteSpace(f.Alias) && existingAccounts.Contains(f.Alias));
-                    f.IsSelected = _selectedUsernames.Contains(f.Username);
-                }
+                _allFriends = reader.GetFriendsSnapshot()
+                    .Select(c => new WeChat4ContactPickItem(c)
+                    {
+                        IsAlreadyImported = existingNativeIds.Contains(c.Username) ||
+                                            (!string.IsNullOrWhiteSpace(c.Alias) && existingAccounts.Contains(c.Alias)),
+                        IsSelected = _selectedUsernames.Contains(c.Username)
+                    })
+                    .ToList();
 
                 BuildTagCategories(reader);
                 string selfLabel = !string.IsNullOrWhiteSpace(reader.SelfContact?.NickName)
@@ -151,7 +152,7 @@ namespace Client.Dialogs
             }
         }
 
-        private List<WeChat4Contact> GetFriendsInTag(WeChat4TagOption? tag)
+        private List<WeChat4ContactPickItem> GetFriendsInTag(WeChat4TagOption? tag)
         {
             if (tag is null || tag.IsAllBucket) return _allFriends;
             if (tag.IsUntaggedBucket) return _allFriends.Where(f => f.TagList.Count == 0).ToList();
@@ -181,7 +182,7 @@ namespace Client.Dialogs
             StartFriendAvatarHydration(_visibleFriends.Take(80).ToList());
         }
 
-        private void StartFriendAvatarHydration(List<WeChat4Contact> batch)
+        private void StartFriendAvatarHydration(List<WeChat4ContactPickItem> batch)
         {
             _avatarCts?.Cancel();
             _avatarCts?.Dispose();
@@ -248,7 +249,7 @@ namespace Client.Dialogs
 
         private void FriendCheckBox_Click(object sender, RoutedEventArgs e)
         {
-            if ((sender as FrameworkElement)?.DataContext is not WeChat4Contact contact) return;
+            if ((sender as FrameworkElement)?.DataContext is not WeChat4ContactPickItem contact) return;
             if (contact.IsSelected) _selectedUsernames.Add(contact.Username);
             else _selectedUsernames.Remove(contact.Username);
             UpdateSelectionCounters();
@@ -256,7 +257,7 @@ namespace Client.Dialogs
 
         private void FriendsListView_ItemClick(object sender, ItemClickEventArgs e)
         {
-            if (e.ClickedItem is not WeChat4Contact contact) return;
+            if (e.ClickedItem is not WeChat4ContactPickItem contact) return;
             contact.IsSelected = !contact.IsSelected;
             if (contact.IsSelected) _selectedUsernames.Add(contact.Username);
             else _selectedUsernames.Remove(contact.Username);

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using Client.Services;
+using Client.Services.ZhimeiConnector;
 using Microsoft.UI.Xaml;
 
 namespace Client
@@ -19,6 +20,13 @@ namespace Client
         public App()
         {
             InitializeComponent();
+            ConnectorConfigService.ConfigureBuildDefaults(new BuildOrgDefaults(
+                BuildInjectedOrgConfig.OrgName,
+                BuildInjectedOrgConfig.OrgLicense,
+                BuildInjectedOrgConfig.ImWsUrl,
+                BuildInjectedOrgConfig.ImHttpBaseUrl,
+                BuildInjectedOrgConfig.ConnectorVersion));
+            AppThemeService.Initialize();
             UnhandledException += OnUnhandledException;
         }
 

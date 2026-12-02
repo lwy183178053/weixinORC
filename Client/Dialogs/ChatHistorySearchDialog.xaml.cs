@@ -81,7 +81,7 @@ namespace Client.Dialogs
         public ChatHistorySearchDialog(bool isGroup, long targetId, string conversationTitle, string? peerFallbackName = null)
         {
             InitializeComponent();
-            RequestedTheme = AppServices.Settings.CurrentElementTheme;
+            RequestedTheme = AppThemeService.CurrentElementTheme;
             _isGroup = isGroup;
             _targetId = targetId;
             _usePreloaded = false;
@@ -98,7 +98,7 @@ namespace Client.Dialogs
         public ChatHistorySearchDialog(string conversationTitle, IEnumerable<ChatHistorySearchItem> preloadedItems)
         {
             InitializeComponent();
-            RequestedTheme = AppServices.Settings.CurrentElementTheme;
+            RequestedTheme = AppThemeService.CurrentElementTheme;
             _usePreloaded = true;
             _conversationTitle = string.IsNullOrWhiteSpace(conversationTitle) ? "当前会话" : conversationTitle.Trim();
             _peerFallbackName = _conversationTitle;

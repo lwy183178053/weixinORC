@@ -47,12 +47,13 @@ namespace Client.Dialogs
         private bool _logsSubscribed;
         private bool _isLoadingVCardUi;
         private bool _isLoadingGeneralUi;
+        private bool _isRunningSelfCheck;
 
         public SettingsDialog(string initialCategory = "general")
         {
             _initialCategory = string.IsNullOrWhiteSpace(initialCategory) ? "general" : initialCategory.Trim().ToLowerInvariant();
             InitializeComponent();
-            RequestedTheme = AppServices.Settings.CurrentElementTheme;
+            RequestedTheme = AppThemeService.CurrentElementTheme;
             LogsListView.ItemsSource = _visibleLogs;
             Loaded += SettingsDialog_Loaded;
             Closed += (_, _) =>
@@ -89,6 +90,7 @@ namespace Client.Dialogs
 
                 ShowOcrOverlayToggle.IsOn = cfg.RpaShowOcrOverlay;
                 ShowClickOverlayToggle.IsOn = cfg.RpaShowClickOverlay;
+                AutoOcrReadToggle.IsOn = cfg.RpaAutoOcrRead;
             }
             finally
             {
@@ -106,13 +108,13 @@ namespace Client.Dialogs
         {
             var store = AppServices.Backend.Store;
             var (c, g, cm, gm) = store.GetWorkspaceCounts();
-            LocalDbPathText.Text = $"本地数据库：{store.DatabasePath}";
+            LocalDbPathText.Text = $"本地存档：{store.DatabasePath}";
             LocalDbStatsText.Text = $"当前已归档：{c} 位客户 · {g} 个群聊 · {cm + gm} 条本地聊天记录";
         }
 
         private void Settings_ThemeChanged(bool isDark)
         {
-            RequestedTheme = AppServices.Settings.CurrentElementTheme;
+            RequestedTheme = AppThemeService.CurrentElementTheme;
             UpdateAppearanceControls();
             UpdateNavVisuals();
         }
@@ -285,6 +287,22 @@ namespace Client.Dialogs
             if (!cfg.RpaShowOcrOverlay) OcrVisualOverlay.HideImmediately();
         }
 
+        private void AutoOcrReadToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingGeneralUi) return;
+            var cfg = AppServices.Settings.Current;
+            cfg.RpaAutoOcrRead = AutoOcrReadToggle.IsOn;
+            AppServices.Settings.Save();
+            if (!cfg.RpaAutoOcrRead)
+            {
+                AppServices.WeChatOcrRead.CancelPending();
+            }
+            AppServices.Logs.Info("AUTO",
+                cfg.RpaAutoOcrRead
+                    ? "已开启微信 4.x 新消息自动桌面 OCR 读取。"
+                    : "已关闭自动桌面 OCR 读取（后台消息同步仍正常运行）。");
+        }
+
         private void PreviewOcrOverlay_Click(object sender, RoutedEventArgs e)
         {
             Win32WindowHelper.RECT anchor = new() { Left = 260, Top = 180, Right = 980, Bottom = 660 };
@@ -296,7 +314,7 @@ namespace Client.Dialogs
                     anchor = rect;
                 }
             }
-            OcrVisualOverlay.ShowPreviewDemo(anchor);
+            OcrVisualOverlay.ShowOverlayPreview(anchor);
         }
 
         // ==================== Built-in Virtual Sound Card (Settings -> General) ====================
@@ -501,7 +519,7 @@ namespace Client.Dialogs
 
             (SectionTitleText.Text, SectionSubtitleText.Text) = tag switch
             {
-                "storage" => ("本地存储", "本机 SQLite 存档位置与媒体缓存统计"),
+                "storage" => ("本地存储", "本机工作台存档位置与媒体缓存统计"),
                 "logs" => ("运行日志", "全系统统一日志面板，按分类集中查看、筛选与导出"),
                 _ => ("通用", "工作台基础偏好配置")
             };
@@ -659,29 +677,42 @@ namespace Client.Dialogs
             if (LogsListView is not null && _activeSection == "logs") ReloadLogs();
         }
 
-        private void RunSelfCheck_Click(object sender, RoutedEventArgs e)
+        private async void RunSelfCheck_Click(object sender, RoutedEventArgs e)
         {
+            if (_isRunningSelfCheck) return;
+            _isRunningSelfCheck = true;
+            var selfCheckButton = sender as Button;
+            if (selfCheckButton is not null) selfCheckButton.IsEnabled = false;
             try
             {
                 AppServices.Logs.Info("SYS", $"开始执行本地环境自检...（日志文件：{AppServices.Logs.CurrentLogFilePath}）");
-                var (c, g, cm, gm) = AppServices.Backend.Store.GetWorkspaceCounts();
-                AppServices.Logs.Success("SYS", $"本地 SQLite 数据库正常（客户 {c} · 群聊 {g} · 消息 {cm + gm}）。");
+                string audioDeviceName = AppServices.Settings.Current.VirtualAudioDeviceName;
 
-                var procs = Client.Services.WeChat4Db.WeChat4Paths.FindWeixinProcesses();
-                var dirs = Client.Services.WeChat4Db.WeChat4Paths.ListAccountDirs();
+                var (counts, procs, dirs, wecomPid, liveWeComCount, desk, audioSummary) = await Task.Run(() =>
+                {
+                    var storeCounts = AppServices.Backend.Store.GetWorkspaceCounts();
+                    var wxProcs = Client.Services.WeChat4Db.WeChat4Paths.FindWeixinProcesses();
+                    var wxDirs = Client.Services.WeChat4Db.WeChat4Paths.ListAccountDirs();
+                    int wcPid = Client.Services.WeComDb.WeComPaths.GetPrimaryWXWorkPid();
+                    int wcLiveCount = AppServices.WeComSync.LiveLoggedInAccounts.Count;
+                    var deskStatus = WindowsSessionGuard.CheckInteractiveStatus();
+                    string audSummary = AppServices.VirtualAudio.GetStatusSummary(audioDeviceName);
+                    return (storeCounts, wxProcs, wxDirs, wcPid, wcLiveCount, deskStatus, audSummary);
+                });
+
+                var (c, g, cm, gm) = counts;
+                AppServices.Logs.Success("SYS", $"本地存储状态正常（客户 {c} · 群聊 {g} · 消息 {cm + gm}）。");
+
                 if (procs.Count > 0 && dirs.Count > 0)
                     AppServices.Logs.Success("WX4", $"个人微信环境正常（进程 {procs.Count} 个，账号目录 {dirs.Count} 个）。");
                 else
                     AppServices.Logs.Warn("WX4", $"未发现运行中的个人微信或账号目录（进程 {procs.Count}、目录 {dirs.Count}）。");
 
-                int wecomPid = Client.Services.WeComDb.WeComPaths.GetPrimaryWXWorkPid();
-                int liveWeComCount = AppServices.WeComSync.LiveLoggedInAccounts.Count;
                 if (wecomPid > 0)
                     AppServices.Logs.Success("WECOM", $"企业微信环境正常（PID={wecomPid}，已识别在线企业 {liveWeComCount} 个）。");
                 else
                     AppServices.Logs.Warn("WECOM", "未检测到运行中的企业微信客户端。");
 
-                var desk = WindowsSessionGuard.CheckInteractiveStatus();
                 if (desk.IsInteractive)
                     AppServices.Logs.Success("WIN", desk.Message);
                 else
@@ -693,11 +724,16 @@ namespace Client.Dialogs
                     AppServices.Logs.Error("OCR", AppServices.Ocr.RapidEngine.AvailabilityNote);
 
                 AppServices.Logs.Info("IM", $"接口通道状态：个微={AppServices.ZhimeiConnector.WeChat.StateText} · 企微={AppServices.ZhimeiConnector.WeCom.StateText}");
-                AppServices.Logs.Info("VOICE", $"虚拟声卡状态：{AppServices.VirtualAudio.GetStatusSummary(AppServices.Settings.Current.VirtualAudioDeviceName)}");
+                AppServices.Logs.Info("VOICE", $"虚拟声卡状态：{audioSummary}");
             }
             catch (Exception ex)
             {
                 AppServices.Logs.Error("SYS", $"自检异常：{ex.Message}");
+            }
+            finally
+            {
+                _isRunningSelfCheck = false;
+                if (selfCheckButton is not null) selfCheckButton.IsEnabled = true;
             }
         }
 

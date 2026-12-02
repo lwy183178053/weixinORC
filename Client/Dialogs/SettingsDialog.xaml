@@ -539,6 +539,24 @@
                                         OnContent="开启"
                                         Toggled="VisualOverlayToggle_Toggled" />
                                 </Grid>
+
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" VerticalAlignment="Center" FontSize="12.5" Foreground="{StaticResource TextPrimaryBrush}" Text="收到新消息或查看会话时自动执行桌面 OCR 读取" />
+                                    <ToggleSwitch
+                                        x:Name="AutoOcrReadToggle"
+                                        Grid.Column="1"
+                                        MinWidth="0"
+                                        Padding="0"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Center"
+                                        OffContent="关闭"
+                                        OnContent="开启"
+                                        Toggled="AutoOcrReadToggle_Toggled" />
+                                </Grid>
                             </StackPanel>
                         </Border>
 
@@ -649,7 +667,7 @@
                                 <Border Height="1" Background="{StaticResource AppBorderSubtleBrush}" />
 
                                 <StackPanel Spacing="5">
-                                    <TextBlock x:Name="LocalDbPathText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="数据库：--" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="LocalDbPathText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" IsTextSelectionEnabled="True" Text="本地存档：--" TextWrapping="Wrap" />
                                     <TextBlock x:Name="LocalDbStatsText" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="已归档：--" />
                                 </StackPanel>
                             </StackPanel>

@@ -26,7 +26,7 @@ namespace Client.Dialogs
         public ImportWeComGroupsDialog()
         {
             InitializeComponent();
-            RequestedTheme = AppServices.Settings.CurrentElementTheme;
+            RequestedTheme = AppThemeService.CurrentElementTheme;
             CorpsListView.ItemsSource = _corpOptions;
             GroupsListView.ItemsSource = _visibleGroups;
             Loaded += ImportWeComGroupsDialog_Loaded;

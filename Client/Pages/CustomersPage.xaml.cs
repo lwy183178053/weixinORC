@@ -136,6 +136,21 @@ namespace Client.Pages
                 var (ok, msg) = await AppServices.ImOutbound.OpenConversationAsync(
                     ImPlatform.WeChat, searchKey, target.DisplayName, isGroup: false);
                 ShowProfileStatus(ok ? $"✓ {msg}" : msg, isError: !ok);
+                if (ok && AppServices.Settings.Current.RpaAutoOcrRead)
+                {
+                    try
+                    {
+                        AppServices.WeChatOcrRead.EnqueueAutoRead(new WeChatOcrReadTrigger
+                        {
+                            SessionUsername = target.NativeId,
+                            DisplayName = target.DisplayName,
+                            IsGroup = false,
+                            TriggerSource = "ui_open",
+                            ScenarioMask = 0b110
+                        });
+                    }
+                    catch { }
+                }
             }
             catch (Exception ex)
             {
@@ -229,8 +244,8 @@ namespace Client.Pages
             try
             {
                 var prevAvatars = _allCustomers
-                    .Where(c => c.AvatarImage is not null && !string.IsNullOrWhiteSpace(c.AvatarUrl))
-                    .ToDictionary(c => c.Id, c => (c.AvatarUrl, c.AvatarImage!));
+                    .Where(c => c.GetAvatarImage() is not null && !string.IsNullOrWhiteSpace(c.AvatarUrl))
+                    .ToDictionary(c => c.Id, c => (c.AvatarUrl, c.GetAvatarImage()!));
 
                 var items = await AppServices.Backend.ListAllCustomersAsync(2000);
                 foreach (var item in items)
@@ -238,7 +253,7 @@ namespace Client.Pages
                     if (prevAvatars.TryGetValue(item.Id, out var cached) &&
                         string.Equals(cached.AvatarUrl, item.AvatarUrl, StringComparison.Ordinal))
                     {
-                        item.AvatarImage = cached.Item2;
+                        item.SetAvatarImage(cached.Item2);
                     }
                 }
 
@@ -268,10 +283,10 @@ namespace Client.Pages
             _ = ChatPageSharedHelper.HydrateAvatarsConcurrentlyAsync(
                 customers,
                 c => c.AvatarUrl,
-                c => c.AvatarImage is not null,
+                c => c.GetAvatarImage() is not null,
                 (c, img) =>
                 {
-                    c.AvatarImage = img;
+                    c.SetAvatarImage(img);
                     NotifyCustomerRowAvatarUpdated(c.Id);
                     if (_selectedCustomer?.Id == c.Id)
                     {
@@ -762,7 +777,7 @@ namespace Client.Pages
 
             ProfileAvatarText.Text = c.AvatarInitial;
             ApplyProfileAvatarVisual(c);
-            if (!string.IsNullOrWhiteSpace(c.AvatarUrl) && c.AvatarImage is null)
+            if (!string.IsNullOrWhiteSpace(c.AvatarUrl) && c.GetAvatarImage() is null)
             {
                 _ = EnsureSelectedAvatarLoadedAsync(c);
             }
@@ -803,9 +818,9 @@ namespace Client.Pages
 
         private void ApplyProfileAvatarVisual(CustomerDto c)
         {
-            if (c.AvatarImage is not null)
+            if (c.GetAvatarImage() is { } avatar)
             {
-                ProfileAvatarImage.Source = c.AvatarImage;
+                ProfileAvatarImage.Source = avatar;
                 ProfileAvatarImage.Visibility = Visibility.Visible;
                 ProfileAvatarText.Visibility = Visibility.Collapsed;
             }
@@ -837,7 +852,7 @@ namespace Client.Pages
                 var img = await AvatarImageService.BytesToBitmapImageAsync(bytes);
                 if (img is not null)
                 {
-                    c.AvatarImage = img;
+                    c.SetAvatarImage(img);
                     NotifyCustomerRowAvatarUpdated(c.Id);
                     if (_selectedCustomer?.Id == c.Id)
                     {
@@ -875,7 +890,7 @@ namespace Client.Pages
                 var confirm = new ContentDialog
                 {
                     XamlRoot = XamlRoot,
-                    RequestedTheme = AppServices.Settings.CurrentElementTheme,
+                    RequestedTheme = AppThemeService.CurrentElementTheme,
                     Title = isBatch ? "确认批量删除客户" : "确认删除客户",
                     Content = isBatch
                         ? $"确定要删除已选中的 {targets.Count} 位客户及其全部聊天记录吗？删除后无法恢复。"
@@ -1120,7 +1135,7 @@ namespace Client.Pages
             {
                 Id = m.Id,
                 SenderInitial = customer.AvatarInitial,
-                SenderAvatar = customer.AvatarImage,
+                SenderAvatar = customer.GetAvatarImage(),
                 Content = m.Content,
                 ImageUrl = m.ImageUrl,
                 AudioUrl = m.AudioUrl,

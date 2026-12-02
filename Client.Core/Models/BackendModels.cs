@@ -1,0 +1,869 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
+
+namespace Client.Models
+{
+    public sealed class EmployeeIdentity
+    {
+        [JsonPropertyName("employee_id")]
+        public string EmployeeId { get; set; } = string.Empty;
+
+        [JsonPropertyName("account")]
+        public string Account { get; set; } = string.Empty;
+
+        [JsonPropertyName("display_name")]
+        public string DisplayName { get; set; } = string.Empty;
+    }
+
+    public sealed class UploadChatImageResponse
+    {
+        [JsonPropertyName("image_url")]
+        public string ImageUrl { get; set; } = string.Empty;
+    }
+
+    public sealed class UploadChatAudioResponse
+    {
+        [JsonPropertyName("audio_url")]
+        public string AudioUrl { get; set; } = string.Empty;
+    }
+
+    public sealed class CustomerDto : INotifyPropertyChanged
+    {
+        private int _unreadCount;
+        private bool _isPinned;
+        private bool _isHidden;
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("owner_wxid")]
+        public string OwnerWxid { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_remark")]
+        public string WechatRemark { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_name")]
+        public string WechatName { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_account")]
+        public string WechatAccount { get; set; } = string.Empty;
+
+        [JsonPropertyName("gender")]
+        public string Gender { get; set; } = string.Empty;
+
+        [JsonPropertyName("avatar_url")]
+        public string AvatarUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("description")]
+        public string Description { get; set; } = string.Empty;
+
+        [JsonPropertyName("tags")]
+        public string Tags { get; set; } = string.Empty;
+
+        [JsonPropertyName("follow_status")]
+        public string FollowStatus { get; set; } = string.Empty;
+
+        [JsonPropertyName("local_key")]
+        public string LocalKey { get; set; } = string.Empty;
+
+        [JsonPropertyName("native_id")]
+        public string NativeId { get; set; } = string.Empty;
+
+        [JsonPropertyName("note")]
+        public string Note { get; set; } = string.Empty;
+
+        [JsonPropertyName("region")]
+        public string Region { get; set; } = string.Empty;
+
+        [JsonPropertyName("phone")]
+        public string Phone { get; set; } = string.Empty;
+
+        [JsonPropertyName("signature")]
+        public string Signature { get; set; } = string.Empty;
+
+        [JsonPropertyName("source")]
+        public string Source { get; set; } = string.Empty;
+
+        [JsonPropertyName("added_date")]
+        public string AddedDate { get; set; } = string.Empty;
+
+        [JsonPropertyName("last_message")]
+        public string LastMessage { get; set; } = string.Empty;
+
+        [JsonPropertyName("last_message_at")]
+        public string LastMessageAt { get; set; } = string.Empty;
+
+        [JsonPropertyName("created_at")]
+        public string CreatedAt { get; set; } = string.Empty;
+
+        [JsonPropertyName("updated_at")]
+        public string UpdatedAt { get; set; } = string.Empty;
+
+        [JsonIgnore]
+        public int UnreadCount
+        {
+            get => _unreadCount;
+            set
+            {
+                int clean = Math.Max(0, value);
+                if (_unreadCount != clean)
+                {
+                    _unreadCount = clean;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(UnreadBadgeText));
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public string UnreadBadgeText => _unreadCount > 99 ? "99+" : _unreadCount.ToString();
+
+        [JsonIgnore]
+        public bool IsPinned
+        {
+            get => _isPinned;
+            set
+            {
+                if (_isPinned != value)
+                {
+                    _isPinned = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public bool IsHidden
+        {
+            get => _isHidden;
+            set
+            {
+                if (_isHidden != value)
+                {
+                    _isHidden = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
+        public string DisplayName => !string.IsNullOrWhiteSpace(WechatRemark)
+            ? WechatRemark.Replace("\r", " ").Replace("\n", " ").Trim()
+            : !string.IsNullOrWhiteSpace(WechatName)
+                ? WechatName.Trim()
+                : !string.IsNullOrWhiteSpace(WechatAccount) ? WechatAccount.Trim() : $"客户 #{Id}";
+
+        public string AvatarInitial => DisplayName.Length > 0 ? DisplayName[..1].ToUpperInvariant() : "客";
+
+        public string PreviewLine
+        {
+            get
+            {
+                var parts = new List<string>(2);
+                if (!string.IsNullOrWhiteSpace(WechatAccount)) parts.Add(WechatAccount);
+                if (!string.IsNullOrWhiteSpace(Region)) parts.Add(Region);
+                if (parts.Count > 0) return string.Join(" · ", parts);
+                if (!string.IsNullOrWhiteSpace(WechatName) && !WechatName.Trim().Equals(DisplayName, StringComparison.OrdinalIgnoreCase))
+                    return $"昵称：{WechatName.Trim()}";
+                if (!string.IsNullOrWhiteSpace(Phone)) return Phone;
+                return $"客户 #{Id}";
+            }
+        }
+
+        public string TimeShort => FormatShortTime(string.IsNullOrWhiteSpace(LastMessageAt) ? UpdatedAt : LastMessageAt);
+
+        internal static string FormatShortTime(string raw)
+        {
+            if (DateTimeOffset.TryParse(raw, out var dto))
+            {
+                var local = dto.ToLocalTime();
+                return local.Date == DateTime.Today ? local.ToString("HH:mm") : local.ToString("MM/dd");
+            }
+            return string.Empty;
+        }
+
+        internal static string FormatMessageTime(string raw)
+        {
+            if (DateTimeOffset.TryParse(raw, out var dto))
+            {
+                var local = dto.ToLocalTime();
+                return local.Date == DateTime.Today
+                    ? local.ToString("HH:mm")
+                    : local.ToString("yyyy-MM-dd HH:mm");
+            }
+            return string.Empty;
+        }
+
+        private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
+
+    public sealed class CustomerListResponse
+    {
+        [JsonPropertyName("items")]
+        public List<CustomerDto> Items { get; set; } = [];
+
+        [JsonPropertyName("next_cursor")]
+        public long NextCursor { get; set; }
+    }
+
+    public sealed class MessageDto
+    {
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("customer_id")]
+        public long CustomerId { get; set; }
+
+        [JsonPropertyName("direction")]
+        public string Direction { get; set; } = "incoming";
+
+        [JsonPropertyName("content")]
+        public string Content { get; set; } = string.Empty;
+
+        [JsonPropertyName("image_url")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string ImageUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("audio_url")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string AudioUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("video_url")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string VideoUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("sent_at")]
+        public string SentAt { get; set; } = string.Empty;
+
+        public bool IsOutgoing => Direction.Equals("outgoing", StringComparison.OrdinalIgnoreCase);
+        public string TimeLabel => CustomerDto.FormatMessageTime(SentAt);
+    }
+
+    public sealed class MessageListResponse
+    {
+        [JsonPropertyName("items")]
+        public List<MessageDto> Items { get; set; } = [];
+
+        [JsonPropertyName("next_cursor")]
+        public long NextCursor { get; set; }
+    }
+
+    public sealed class GroupDto : INotifyPropertyChanged
+    {
+        private bool _autoReplyEnabled;
+        private bool _welcomeEnabled;
+        private int _unreadCount;
+        private bool _isPinned;
+        private bool _isHidden;
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("owner_wxid")]
+        public string OwnerWxid { get; set; } = string.Empty;
+
+        [JsonPropertyName("group_name")]
+        public string GroupName { get; set; } = string.Empty;
+
+        [JsonPropertyName("group_key")]
+        public string GroupKey { get; set; } = string.Empty;
+
+        [JsonPropertyName("my_nickname")]
+        public string MyNickname { get; set; } = string.Empty;
+
+        [JsonPropertyName("avatar_url")]
+        public string AvatarUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("member_count")]
+        public int MemberCount { get; set; }
+
+        [JsonPropertyName("members_text")]
+        public string MembersText { get; set; } = string.Empty;
+
+        [JsonPropertyName("announcement")]
+        public string Announcement { get; set; } = string.Empty;
+
+        [JsonPropertyName("note")]
+        public string Note { get; set; } = string.Empty;
+
+        [JsonPropertyName("auto_reply_enabled")]
+        public bool AutoReplyEnabled
+        {
+            get => _autoReplyEnabled;
+            set
+            {
+                if (_autoReplyEnabled != value)
+                {
+                    _autoReplyEnabled = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
+        [JsonPropertyName("welcome_enabled")]
+        public bool WelcomeEnabled
+        {
+            get => _welcomeEnabled;
+            set
+            {
+                if (_welcomeEnabled != value)
+                {
+                    _welcomeEnabled = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
+        [JsonPropertyName("welcome_template")]
+        public string WelcomeTemplate { get; set; } = string.Empty;
+
+        [JsonIgnore]
+        public int UnreadCount
+        {
+            get => _unreadCount;
+            set
+            {
+                int clean = Math.Max(0, value);
+                if (_unreadCount != clean)
+                {
+                    _unreadCount = clean;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(UnreadBadgeText));
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public string UnreadBadgeText => _unreadCount > 99 ? "99+" : _unreadCount.ToString();
+
+        [JsonIgnore]
+        public bool IsPinned
+        {
+            get => _isPinned;
+            set
+            {
+                if (_isPinned != value)
+                {
+                    _isPinned = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public bool IsHidden
+        {
+            get => _isHidden;
+            set
+            {
+                if (_isHidden != value)
+                {
+                    _isHidden = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
+        [JsonPropertyName("last_message")]
+        public string LastMessage { get; set; } = string.Empty;
+
+        [JsonPropertyName("last_message_at")]
+        public string LastMessageAt { get; set; } = string.Empty;
+
+        [JsonPropertyName("created_at")]
+        public string CreatedAt { get; set; } = string.Empty;
+
+        [JsonPropertyName("updated_at")]
+        public string UpdatedAt { get; set; } = string.Empty;
+
+        public string DisplayName => !string.IsNullOrWhiteSpace(GroupName) ? GroupName : $"群组 #{Id}";
+        public string DisplayTitleWithCount => MemberCount > 0 ? $"{DisplayName} ({MemberCount})" : DisplayName;
+        public string AvatarInitial => DisplayName.Length > 0 ? DisplayName[..1].ToUpperInvariant() : "群";
+
+        public string PreviewLine
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(LastMessage)) return LastMessage;
+                if (MemberCount > 0) return $"{MemberCount} 位成员";
+                if (!string.IsNullOrWhiteSpace(GroupKey)) return GroupKey;
+                return $"群组 #{Id}";
+            }
+        }
+
+        public string TimeShort => CustomerDto.FormatShortTime(string.IsNullOrWhiteSpace(LastMessageAt) ? UpdatedAt : LastMessageAt);
+
+        private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
+
+    public sealed class GroupListResponse
+    {
+        [JsonPropertyName("items")]
+        public List<GroupDto> Items { get; set; } = [];
+
+        [JsonPropertyName("next_cursor")]
+        public long NextCursor { get; set; }
+    }
+
+    public sealed class GroupMemberDto : INotifyPropertyChanged
+    {
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("group_id")]
+        public long GroupId { get; set; }
+
+        [JsonPropertyName("local_key")]
+        public string LocalKey { get; set; } = string.Empty;
+
+        [JsonPropertyName("native_id")]
+        public string NativeId { get; set; } = string.Empty;
+
+        [JsonPropertyName("group_nickname")]
+        public string GroupNickname { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_name")]
+        public string WechatName { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_remark")]
+        public string WechatRemark { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_account")]
+        public string WechatAccount { get; set; } = string.Empty;
+
+        [JsonPropertyName("gender")]
+        public string Gender { get; set; } = string.Empty;
+
+        [JsonPropertyName("avatar_url")]
+        public string AvatarUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("region")]
+        public string Region { get; set; } = string.Empty;
+
+        [JsonPropertyName("phone")]
+        public string Phone { get; set; } = string.Empty;
+
+        [JsonPropertyName("signature")]
+        public string Signature { get; set; } = string.Empty;
+
+        [JsonPropertyName("source")]
+        public string Source { get; set; } = string.Empty;
+
+        [JsonPropertyName("role")]
+        public string Role { get; set; } = string.Empty;
+
+        [JsonPropertyName("note")]
+        public string Note { get; set; } = string.Empty;
+
+        public string DisplayName => !string.IsNullOrWhiteSpace(GroupNickname)
+            ? GroupNickname
+            : !string.IsNullOrWhiteSpace(WechatRemark)
+                ? WechatRemark
+                : !string.IsNullOrWhiteSpace(WechatName)
+                    ? WechatName
+                    : !string.IsNullOrWhiteSpace(WechatAccount) ? WechatAccount : $"成员 #{Id}";
+
+        public string AvatarInitial => DisplayName.Length > 0 ? DisplayName[..1].ToUpperInvariant() : "成";
+
+        public string Subtitle
+        {
+            get
+            {
+                var parts = new List<string>(3);
+                if (!string.IsNullOrWhiteSpace(WechatName) && !WechatName.Equals(DisplayName, StringComparison.OrdinalIgnoreCase))
+                    parts.Add($"昵称:{WechatName}");
+                if (!string.IsNullOrWhiteSpace(WechatAccount))
+                    parts.Add(WechatAccount);
+                if (!string.IsNullOrWhiteSpace(Region))
+                    parts.Add(Region);
+                if (parts.Count == 0 && !string.IsNullOrWhiteSpace(Phone))
+                    parts.Add(Phone);
+                return parts.Count > 0 ? string.Join(" · ", parts) : "群成员";
+            }
+        }
+
+        private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
+
+    public sealed class GroupMemberListResponse
+    {
+        [JsonPropertyName("items")]
+        public List<GroupMemberDto> Items { get; set; } = [];
+
+        [JsonPropertyName("next_cursor")]
+        public long NextCursor { get; set; }
+    }
+
+    public sealed class GroupMessageDto
+    {
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("group_id")]
+        public long GroupId { get; set; }
+
+        [JsonPropertyName("sender_name")]
+        public string SenderName { get; set; } = string.Empty;
+
+        [JsonPropertyName("direction")]
+        public string Direction { get; set; } = "incoming";
+
+        [JsonPropertyName("content")]
+        public string Content { get; set; } = string.Empty;
+
+        [JsonPropertyName("image_url")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string ImageUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("audio_url")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string AudioUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("video_url")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string VideoUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("sent_at")]
+        public string SentAt { get; set; } = string.Empty;
+
+        public bool IsOutgoing => Direction.Equals("outgoing", StringComparison.OrdinalIgnoreCase);
+        public string TimeLabel => CustomerDto.FormatMessageTime(SentAt);
+    }
+
+    public sealed class GroupMessageListResponse
+    {
+        [JsonPropertyName("items")]
+        public List<GroupMessageDto> Items { get; set; } = [];
+
+        [JsonPropertyName("next_cursor")]
+        public long NextCursor { get; set; }
+    }
+
+    // ---- WeChat 4.x Batch Sync DTOs ----
+
+    public sealed class WeChatSyncCustomerPayload
+    {
+        [JsonPropertyName("owner_wxid")]
+        public string OwnerWxid { get; set; } = string.Empty;
+
+        [JsonPropertyName("native_id")]
+        public string NativeId { get; set; } = string.Empty;
+
+        [JsonPropertyName("local_key")]
+        public string LocalKey { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_remark")]
+        public string WechatRemark { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_name")]
+        public string WechatName { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_account")]
+        public string WechatAccount { get; set; } = string.Empty;
+
+        [JsonPropertyName("gender")]
+        public string Gender { get; set; } = string.Empty;
+
+        [JsonPropertyName("description")]
+        public string Description { get; set; } = string.Empty;
+
+        [JsonPropertyName("tags")]
+        public string Tags { get; set; } = string.Empty;
+
+        [JsonPropertyName("region")]
+        public string Region { get; set; } = string.Empty;
+
+        [JsonPropertyName("phone")]
+        public string Phone { get; set; } = string.Empty;
+
+        [JsonPropertyName("signature")]
+        public string Signature { get; set; } = string.Empty;
+
+        [JsonPropertyName("source")]
+        public string Source { get; set; } = string.Empty;
+
+        [JsonPropertyName("added_date")]
+        public string AddedDate { get; set; } = string.Empty;
+    }
+
+    public sealed class WeChatSyncCustomerResultDto
+    {
+        [JsonPropertyName("native_id")]
+        public string NativeId { get; set; } = string.Empty;
+
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("created")]
+        public bool Created { get; set; }
+
+        [JsonPropertyName("avatar_url")]
+        public string AvatarUrl { get; set; } = string.Empty;
+    }
+
+    public sealed class WeChatSyncCustomersResponse
+    {
+        [JsonPropertyName("items")]
+        public List<WeChatSyncCustomerResultDto> Items { get; set; } = [];
+
+        [JsonPropertyName("created")]
+        public int Created { get; set; }
+
+        [JsonPropertyName("updated")]
+        public int Updated { get; set; }
+    }
+
+    public sealed class WeChatSyncGroupMemberPayload
+    {
+        [JsonPropertyName("native_id")]
+        public string NativeId { get; set; } = string.Empty;
+
+        [JsonPropertyName("local_key")]
+        public string LocalKey { get; set; } = string.Empty;
+
+        [JsonPropertyName("group_nickname")]
+        public string GroupNickname { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_name")]
+        public string WechatName { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_remark")]
+        public string WechatRemark { get; set; } = string.Empty;
+
+        [JsonPropertyName("wechat_account")]
+        public string WechatAccount { get; set; } = string.Empty;
+
+        [JsonPropertyName("gender")]
+        public string Gender { get; set; } = string.Empty;
+
+        [JsonPropertyName("region")]
+        public string Region { get; set; } = string.Empty;
+
+        [JsonPropertyName("signature")]
+        public string Signature { get; set; } = string.Empty;
+
+        [JsonPropertyName("role")]
+        public string Role { get; set; } = string.Empty;
+    }
+
+    public sealed class WeChatSyncGroupPayload
+    {
+        [JsonPropertyName("owner_wxid")]
+        public string OwnerWxid { get; set; } = string.Empty;
+
+        [JsonPropertyName("group_key")]
+        public string GroupKey { get; set; } = string.Empty;
+
+        [JsonPropertyName("group_name")]
+        public string GroupName { get; set; } = string.Empty;
+
+        [JsonPropertyName("my_nickname")]
+        public string MyNickname { get; set; } = string.Empty;
+
+        [JsonPropertyName("member_count")]
+        public int MemberCount { get; set; }
+
+        [JsonPropertyName("members_text")]
+        public string MembersText { get; set; } = string.Empty;
+
+        [JsonPropertyName("announcement")]
+        public string Announcement { get; set; } = string.Empty;
+
+        [JsonPropertyName("members")]
+        public List<WeChatSyncGroupMemberPayload> Members { get; set; } = [];
+    }
+
+    public sealed class WeChatSyncGroupMemberResultDto
+    {
+        [JsonPropertyName("native_id")]
+        public string NativeId { get; set; } = string.Empty;
+
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("created")]
+        public bool Created { get; set; }
+
+        [JsonPropertyName("avatar_url")]
+        public string AvatarUrl { get; set; } = string.Empty;
+    }
+
+    public sealed class WeChatSyncGroupResultDto
+    {
+        [JsonPropertyName("group_key")]
+        public string GroupKey { get; set; } = string.Empty;
+
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("created")]
+        public bool Created { get; set; }
+
+        [JsonPropertyName("avatar_url")]
+        public string AvatarUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("members")]
+        public List<WeChatSyncGroupMemberResultDto> Members { get; set; } = [];
+    }
+
+    public sealed class WeChatSyncGroupsResponse
+    {
+        [JsonPropertyName("items")]
+        public List<WeChatSyncGroupResultDto> Items { get; set; } = [];
+
+        [JsonPropertyName("created")]
+        public int Created { get; set; }
+
+        [JsonPropertyName("updated")]
+        public int Updated { get; set; }
+    }
+
+    public sealed class WeChatSyncMessagePayload
+    {
+        [JsonPropertyName("external_id")]
+        public string ExternalId { get; set; } = string.Empty;
+
+        [JsonPropertyName("sender_name")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? SenderName { get; set; }
+
+        [JsonPropertyName("direction")]
+        public string Direction { get; set; } = "incoming";
+
+        [JsonPropertyName("content")]
+        public string Content { get; set; } = string.Empty;
+
+        [JsonPropertyName("image_url")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string ImageUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("audio_url")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string AudioUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("video_url")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public string VideoUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("sent_at")]
+        public string SentAt { get; set; } = string.Empty;
+    }
+
+    public sealed class WeChatSyncMessagesResponse
+    {
+        [JsonPropertyName("inserted")]
+        public int Inserted { get; set; }
+
+        [JsonPropertyName("skipped")]
+        public int Skipped { get; set; }
+    }
+
+    public sealed class WeChatExistingIdsResponse
+    {
+        [JsonPropertyName("existing_ids")]
+        public List<string> ExistingIds { get; set; } = [];
+    }
+
+    public sealed class WeChatAccountDto : INotifyPropertyChanged
+    {
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("account_type")]
+        public string AccountType { get; set; } = "personal";
+
+        [JsonPropertyName("wechat_id")]
+        public string WechatId { get; set; } = string.Empty;
+
+        [JsonPropertyName("alias")]
+        public string Alias { get; set; } = string.Empty;
+
+        [JsonPropertyName("nickname")]
+        public string Nickname { get; set; } = string.Empty;
+
+        [JsonPropertyName("avatar_url")]
+        public string AvatarUrl { get; set; } = string.Empty;
+
+        [JsonPropertyName("region")]
+        public string Region { get; set; } = string.Empty;
+
+        [JsonPropertyName("signature")]
+        public string Signature { get; set; } = string.Empty;
+
+        [JsonPropertyName("status")]
+        public string Status { get; set; } = "offline";
+
+        [JsonPropertyName("customer_count")]
+        public int CustomerCount { get; set; }
+
+        [JsonPropertyName("group_count")]
+        public int GroupCount { get; set; }
+
+        [JsonPropertyName("last_heartbeat_at")]
+        public string LastHeartbeatAt { get; set; } = string.Empty;
+
+        [JsonPropertyName("created_at")]
+        public string CreatedAt { get; set; } = string.Empty;
+
+        [JsonPropertyName("updated_at")]
+        public string UpdatedAt { get; set; } = string.Empty;
+
+        [JsonIgnore]
+        public string DisplayName => !string.IsNullOrWhiteSpace(Nickname)
+            ? Nickname
+            : !string.IsNullOrWhiteSpace(Alias) ? Alias : WechatId;
+
+        [JsonIgnore]
+        public string DisplayAccountId => !string.IsNullOrWhiteSpace(Alias) ? Alias : WechatId;
+
+        [JsonIgnore]
+        public string AvatarInitial => DisplayName.Length > 0 ? DisplayName[..1].ToUpperInvariant() : "微";
+
+        [JsonIgnore]
+        public bool IsOnline => string.Equals(Status, "online", StringComparison.OrdinalIgnoreCase);
+
+        [JsonIgnore]
+        public string StatusLabel => IsOnline ? "当前在线" : "已离线";
+
+        [JsonIgnore]
+        public string CountsSummary => $"{CustomerCount} 位客户 · {GroupCount} 个群聊";
+
+        [JsonIgnore]
+        public string SubtitleLine
+        {
+            get
+            {
+                var parts = new List<string>(3);
+                if (!string.IsNullOrWhiteSpace(Alias)) parts.Add($"微信号：{Alias}");
+                if (!string.IsNullOrWhiteSpace(WechatId) && !WechatId.Equals(Alias, StringComparison.OrdinalIgnoreCase))
+                    parts.Add(WechatId);
+                if (!string.IsNullOrWhiteSpace(Region)) parts.Add(Region);
+                return parts.Count > 0 ? string.Join(" · ", parts) : "个人微信";
+            }
+        }
+
+        [JsonIgnore]
+        public string LastActiveLabel
+        {
+            get
+            {
+                string t = CustomerDto.FormatShortTime(string.IsNullOrWhiteSpace(LastHeartbeatAt) ? UpdatedAt : LastHeartbeatAt);
+                return string.IsNullOrWhiteSpace(t) ? string.Empty : $"活跃于 {t}";
+            }
+        }
+
+        private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
+}

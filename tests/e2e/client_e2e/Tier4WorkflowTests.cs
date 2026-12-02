@@ -88,7 +88,7 @@ public sealed class Tier4WorkflowTests
             db.InsertMessage("wxid_vip01", "wxid_vip_agent", "今天营业到21点[微笑]", localType: 1, serverId: 0, localId: 901, sortSeq: 5001, createTime: ts + 1);
             using (var r1 = db.OpenReader())
             {
-                var m1 = r1.TryFindRecentOutgoingMessageMatches("wxid_vip01", "今天营业到21点[微笑]", ts - 5, watermark: wm0);
+                var m1 = r1.TryFindRecentOutgoingMessageMatches("wxid_vip01", "今天营业到21点[微笑]", ts - 5, expectedMediaBaseType: 0, watermark: wm0);
                 Assert.That(m1.Single().LocalId, Is.EqualTo(901));
                 wm1 = r1.GetSessionDeliveryWatermark("wxid_vip01");
             }
@@ -112,7 +112,7 @@ public sealed class Tier4WorkflowTests
             db.InsertMessage("wxid_vip01", "wxid_vip_agent", "需要预约吗", localType: 1, serverId: 0, localId: 902, sortSeq: 5002, createTime: ts + 2);
             using (var r2 = db.OpenReader())
             {
-                var m2 = r2.TryFindRecentOutgoingMessageMatches("wxid_vip01", "需要预约吗", ts - 5, watermark: wm1);
+                var m2 = r2.TryFindRecentOutgoingMessageMatches("wxid_vip01", "需要预约吗", ts - 5, expectedMediaBaseType: 0, watermark: wm1);
                 Assert.That(m2.Single().LocalId, Is.EqualTo(902));
                 wm2 = r2.GetSessionDeliveryWatermark("wxid_vip01");
             }
@@ -124,7 +124,7 @@ public sealed class Tier4WorkflowTests
         db.InsertMessage("wxid_vip01", "wxid_vip_agent", "需要预约吗", localType: 1, serverId: 9903, localId: 903, sortSeq: 5003, createTime: ts + 3);
         using (var rFinal = db.OpenReader())
         {
-            var m3 = rFinal.TryFindRecentOutgoingMessageMatches("wxid_vip01", "需要预约吗", ts - 5, watermark: wm2);
+            var m3 = rFinal.TryFindRecentOutgoingMessageMatches("wxid_vip01", "需要预约吗", ts - 5, expectedMediaBaseType: 0, watermark: wm2);
             Assert.That(m3.Single().LocalId, Is.EqualTo(903));
 
             var rows = rFinal.ReadMessages("wxid_vip01");

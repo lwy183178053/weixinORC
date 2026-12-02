@@ -1,4 +1,5 @@
 using System.Text;
+using Client.Services;
 using Client.Services.WeChat4Db;
 using Client.Services.WeComDb;
 using Client.Services.ZhimeiConnector;
@@ -11,18 +12,32 @@ namespace Client.Tests;
 public sealed class SqliteIntegrationTests
 {
     private string _tempRoot = string.Empty;
+    private readonly List<string> _cacheDirsToCleanup = [];
 
     [SetUp]
     public void SetUp()
     {
         _tempRoot = Path.Combine(TestContext.CurrentContext.WorkDirectory, "test_dbs_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_tempRoot);
+        _cacheDirsToCleanup.Clear();
     }
 
     [TearDown]
     public void TearDown()
     {
         SqliteConnection.ClearAllPools();
+        foreach (string dir in _cacheDirsToCleanup)
+        {
+            try
+            {
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+            }
+            catch { }
+        }
+        _cacheDirsToCleanup.Clear();
         try
         {
             if (Directory.Exists(_tempRoot))
@@ -35,14 +50,53 @@ public sealed class SqliteIntegrationTests
         }
     }
 
+    private Wx4SyncResp SyncWeChat4Account(string acctDir, IReadOnlyCollection<string>? onlyScopes = null)
+    {
+        _cacheDirsToCleanup.Add(OcrFrameRuntimeBridge.GetCacheDirectory(acctDir, isEnterprise: false));
+        var resp = OcrFrameRuntimeBridge.Wx4Sync(new Wx4SyncReq
+        {
+            AccountDir = acctDir,
+            Mode = 0,
+            OnlyScopes = onlyScopes is { Count: > 0 } ? [.. onlyScopes] : null,
+        });
+        Assert.That(resp.Ok, Is.True, $"Wx4Sync failed for {acctDir}: {resp.Detail} {resp.Error}");
+        return resp;
+    }
+
+    private WeComReader CreateAndSyncWeComReader(string dataDir, string accountId, string acctDir, string cacheDir)
+    {
+        Directory.CreateDirectory(cacheDir);
+        _cacheDirsToCleanup.Add(cacheDir);
+        var syncResp = OcrFrameRuntimeBridge.WeComSync(new WeComSyncReq
+        {
+            Accounts =
+            [
+                new WeComSyncAcctReq
+                {
+                    AccountId = accountId,
+                    DataDir = dataDir,
+                    CacheDir = cacheDir,
+                }
+            ],
+            UseKeyCache = false,
+            IncludeSnapshot = true,
+            RawKey16Base64 = Convert.ToBase64String(new byte[16]),
+        });
+        Assert.That(syncResp.Ok, Is.True, $"WeComSync failed: {syncResp.Error}");
+        Assert.That(syncResp.Results, Has.Count.EqualTo(1));
+        Assert.That(syncResp.Results[0].Ok, Is.True, $"WeComSync account failed: {syncResp.Results[0].Detail}");
+        return new WeComReader(syncResp.Results[0], accountId, acctDir, dataDir);
+    }
+
     [Test]
     public void WeChat4Reader_ReadMessages_ExposesSortSeq_FormatsFaces_AndTransitionsLocalToServerId()
     {
-        string dbDir = Path.Combine(_tempRoot, "wx4_case1");
-        Directory.CreateDirectory(dbDir);
-
         const string selfWxid = "wxid_self_001";
         const string peerWxid = "wxid_peer_001";
+        string acctDir = Path.Combine(_tempRoot, "wx4_case1", selfWxid);
+        string dbDir = Path.Combine(acctDir, "db_storage");
+        Directory.CreateDirectory(dbDir);
+
         string table = WeChat4Reader.MsgTableFor(peerWxid);
 
         CreateWeChat4ContactDb(Path.Combine(dbDir, "contact.db"), selfWxid, peerWxid);
@@ -52,12 +106,14 @@ public sealed class SqliteIntegrationTests
 
         // Insert connector-sent row initially with server_id = 0
         InsertWeChat4Msg(msgDbPath, table, localId: 100, serverId: 0, localType: 1, sortSeq: 1000, realSenderId: 1, createTime: 1_760_000_010, content: "你好 [微笑]");
+        SqliteConnection.ClearAllPools();
+        SyncWeChat4Account(acctDir);
 
         var tracker = new OutboundEchoTracker();
         long ticketId = tracker.ArmTicket("wechat", (string[])[peerWxid], (string[])["text"], "你好 [微笑]", hasAtMentions: false, "dl_wx4_1");
 
         // Pass 1: ReadMessages sees wx4:l:0:100:... and formatted face emoji
-        using (var reader1 = new WeChat4Reader(dbDir, selfWxid))
+        using (var reader1 = new WeChat4Reader(acctDir, selfWxid))
         {
             var msgs1 = reader1.ReadMessages(peerWxid, maxCount: 20);
             Assert.That(msgs1, Has.Count.EqualTo(1));
@@ -69,7 +125,7 @@ public sealed class SqliteIntegrationTests
             Assert.That(msgs1[0].Content, Is.EqualTo("你好 🙂"));
 
             // Confirm delivery with exact DB row identity
-            var matches = reader1.TryFindRecentOutgoingMessageMatches(peerWxid, "你好 [微笑]", 1_760_000_000);
+            var matches = reader1.TryFindRecentOutgoingMessageMatches(peerWxid, "你好 [微笑]", 1_760_000_000, expectedMediaBaseType: 0);
             Assert.That(matches, Has.Count.EqualTo(1));
             Assert.That(matches[0].LocalId, Is.EqualTo(100));
 
@@ -84,8 +140,11 @@ public sealed class SqliteIntegrationTests
         UpdateWeChat4ServerAck(msgDbPath, table, localId: 100, serverId: 9988776655, newCreateTime: 1_760_000_011, newSortSeq: 1005);
         // Phone sends identical text right after as a DIFFERENT row (local_id = 101)
         InsertWeChat4Msg(msgDbPath, table, localId: 101, serverId: 9988776656, localType: 1, sortSeq: 1010, realSenderId: 1, createTime: 1_760_000_012, content: "你好 [微笑]");
+        SqliteConnection.ClearAllPools();
+        File.SetLastWriteTimeUtc(msgDbPath, DateTime.UtcNow.AddSeconds(5));
+        SyncWeChat4Account(acctDir);
 
-        using (var reader2 = new WeChat4Reader(dbDir, selfWxid))
+        using (var reader2 = new WeChat4Reader(acctDir, selfWxid))
         {
             var msgs2 = reader2.ReadMessages(peerWxid, maxCount: 20);
             Assert.That(msgs2, Has.Count.EqualTo(2));
@@ -109,11 +168,12 @@ public sealed class SqliteIntegrationTests
     [Test]
     public void WeChat4Reader_TryFindRecentOutgoingMessageMatches_SelectsAscendingEarliestRowAfterWatermark()
     {
-        string dbDir = Path.Combine(_tempRoot, "wx4_case2");
-        Directory.CreateDirectory(dbDir);
-
         const string selfWxid = "wxid_self_002";
         const string peerWxid = "wxid_peer_002";
+        string acctDir = Path.Combine(_tempRoot, "wx4_case2", selfWxid);
+        string dbDir = Path.Combine(acctDir, "db_storage");
+        Directory.CreateDirectory(dbDir);
+
         string table = WeChat4Reader.MsgTableFor(peerWxid);
 
         CreateWeChat4ContactDb(Path.Combine(dbDir, "contact.db"), selfWxid, peerWxid);
@@ -130,8 +190,10 @@ public sealed class SqliteIntegrationTests
         // Multi-chunk native voice rows (local_type = 34)
         InsertWeChat4Msg(msgDbPath, table, localId: 201, serverId: 0, localType: 34, sortSeq: 2010, realSenderId: 1, createTime: 1_760_000_110, content: "<msg><voicemsg length=\"1000\" /></msg>");
         InsertWeChat4Msg(msgDbPath, table, localId: 202, serverId: 0, localType: 34, sortSeq: 2020, realSenderId: 1, createTime: 1_760_000_111, content: "<msg><voicemsg length=\"1000\" /></msg>");
+        SqliteConnection.ClearAllPools();
+        SyncWeChat4Account(acctDir);
 
-        using var reader = new WeChat4Reader(dbDir, selfWxid);
+        using var reader = new WeChat4Reader(acctDir, selfWxid);
         var wm = new WeChat4Reader.WeChat4DeliveryWatermark(DbReady: true, ShardIndex: 0, MaxSortSeq: 1000, MaxLocalId: 100);
 
         // Must pick earliest matching row after watermark (101, NOT 102)
@@ -155,6 +217,7 @@ public sealed class SqliteIntegrationTests
     public void WeComSyncService_EmitIncrementalChanges_PreservesCursorWhenEmitFalse_AndSuppressesDualTargetEcho()
     {
         string accountDir = Path.Combine(_tempRoot, "wecom_acc");
+        string cacheDir = Path.Combine(_tempRoot, "wecom_acc_cache");
         Directory.CreateDirectory(accountDir);
         const string accountId = "168885000001";
         const string peerId = "788130000002";
@@ -165,12 +228,13 @@ public sealed class SqliteIntegrationTests
 
         // Initial baseline message_id = 10
         InsertWeComTextMsg(msgDbPath, messageId: 10, serverId: 5010, senderId: peerId, convId: convId, sendTime: 1_760_000_000, text: "历史消息");
+        SqliteConnection.ClearAllPools();
 
         using var syncService = new WeComSyncService();
         var emittedEvents = new List<WeComEvent>();
         syncService.EventDetected += ev => emittedEvents.Add(ev);
 
-        using (var reader0 = new WeComReader(accountDir, accountId, _tempRoot))
+        using (var reader0 = CreateAndSyncWeComReader(accountDir, accountId, _tempRoot, cacheDir))
         {
             Assert.That(reader0.GetLatestMessageId(), Is.EqualTo(10));
             // Initialize baseline with emitEvents: false
@@ -182,16 +246,18 @@ public sealed class SqliteIntegrationTests
         InsertWeComTextMsg(msgDbPath, messageId: 11, serverId: 5011, senderId: accountId, convId: convId, sendTime: 1_760_000_010, text: "收到");
         InsertWeComTextMsg(msgDbPath, messageId: 12, serverId: 5012, senderId: peerId, convId: convId, sendTime: 1_760_000_011, text: "在吗");
         InsertWeComTextMsg(msgDbPath, messageId: 13, serverId: 5013, senderId: accountId, convId: convId, sendTime: 1_760_000_012, text: "收到");
+        SqliteConnection.ClearAllPools();
+        File.SetLastWriteTimeUtc(msgDbPath, DateTime.UtcNow.AddSeconds(5));
 
         // Silent refresh (emitEvents: false) MUST NOT advance _lastObservedMessageIdByAccount (§7 invariant)
-        using (var reader1 = new WeComReader(accountDir, accountId, _tempRoot))
+        using (var reader1 = CreateAndSyncWeComReader(accountDir, accountId, _tempRoot, cacheDir))
         {
             syncService.EmitIncrementalChangesForReader(accountId, reader1, emitEvents: false);
             Assert.That(emittedEvents, Is.Empty);
         }
 
         // Live event pass (emitEvents: true) MUST emit all 3 messages (11, 12, 13)
-        using (var reader2 = new WeComReader(accountDir, accountId, _tempRoot))
+        using (var reader2 = CreateAndSyncWeComReader(accountDir, accountId, _tempRoot, cacheDir))
         {
             syncService.EmitIncrementalChangesForReader(accountId, reader2, emitEvents: true);
         }
@@ -225,6 +291,8 @@ public sealed class SqliteIntegrationTests
     {
         string accADir = Path.Combine(_tempRoot, "wecom_accA");
         string accBDir = Path.Combine(_tempRoot, "wecom_accB");
+        string cacheA = Path.Combine(_tempRoot, "wecom_cacheA");
+        string cacheB = Path.Combine(_tempRoot, "wecom_cacheB");
         Directory.CreateDirectory(accADir);
         Directory.CreateDirectory(accBDir);
 
@@ -245,16 +313,17 @@ public sealed class SqliteIntegrationTests
         // Insert outgoing system row (content_type=1006) and unknown row (content_type=9999) into Account A after message_id=10
         InsertWeComRawMsg(msgDbA, messageId: 11, serverId: 6011, senderId: accountA, convId: sharedRoom, contentType: 1006, sendTime: 1_760_000_010, contentBlob: Encoding.UTF8.GetBytes("你撤回了一条消息"));
         InsertWeComRawMsg(msgDbA, messageId: 12, serverId: 6012, senderId: accountA, convId: sharedRoom, contentType: 9999, sendTime: 1_760_000_011, contentBlob: Encoding.UTF8.GetBytes("unknown_payload"));
+        SqliteConnection.ClearAllPools();
 
-        using var readerA1 = new WeComReader(accADir, accountA, _tempRoot);
-        using var readerB1 = new WeComReader(accBDir, accountB, _tempRoot);
+        using var readerA1 = CreateAndSyncWeComReader(accADir, accountA, _tempRoot, cacheA);
+        using var readerB1 = CreateAndSyncWeComReader(accBDir, accountB, _tempRoot, cacheB);
 
         // P7: Empty expectedText (media send) MUST NOT match outgoing system (1006) or unknown (9999) rows
         Assert.That(readerA1.HasRecentOutgoingMessageMatching(sharedRoom, string.Empty, 1_760_000_005, minExclusiveMessageId: 10), Is.False);
 
         using var syncService = new WeComSyncService();
-        syncService.UpsertSnapshot(new WeComAccountDir { AccountId = accountA, AccountPath = _tempRoot, DataPath = accADir }, readerA1, isPrimary: false);
-        syncService.UpsertSnapshot(new WeComAccountDir { AccountId = accountB, AccountPath = _tempRoot, DataPath = accBDir }, readerB1, isPrimary: true);
+        syncService.UpsertSnapshot(new WeComAccountDir { AccountId = accountA, AccountPath = _tempRoot, DataPath = accADir, CachePath = cacheA }, readerA1, isPrimary: false);
+        syncService.UpsertSnapshot(new WeComAccountDir { AccountId = accountB, AccountPath = _tempRoot, DataPath = accBDir, CachePath = cacheB }, readerB1, isPrimary: true);
 
         // Multi-account scoping: Account A watermark must be 12, NOT poisoned by Account B's 999
         var (readyA, maxIdA) = syncService.CaptureWatermarkFromLoadedAccounts(sharedRoom, accountA);
@@ -269,9 +338,11 @@ public sealed class SqliteIntegrationTests
         // Now insert a real outgoing image row (content_type=14) into Account A (message_id=13) and outgoing text into Account B (message_id=1000)
         InsertWeComRawMsg(msgDbA, messageId: 13, serverId: 6013, senderId: accountA, convId: sharedRoom, contentType: 14, sendTime: 1_760_000_012, contentBlob: []);
         InsertWeComTextMsg(msgDbB, messageId: 1000, serverId: 8000, senderId: accountB, convId: sharedRoom, sendTime: 1_760_000_012, text: "收到");
+        SqliteConnection.ClearAllPools();
+        File.SetLastWriteTimeUtc(msgDbA, DateTime.UtcNow.AddSeconds(5));
 
-        using var readerA2 = new WeComReader(accADir, accountA, _tempRoot);
-        syncService.UpsertSnapshot(new WeComAccountDir { AccountId = accountA, AccountPath = _tempRoot, DataPath = accADir }, readerA2, isPrimary: false);
+        using var readerA2 = CreateAndSyncWeComReader(accADir, accountA, _tempRoot, cacheA);
+        syncService.UpsertSnapshot(new WeComAccountDir { AccountId = accountA, AccountPath = _tempRoot, DataPath = accADir, CachePath = cacheA }, readerA2, isPrimary: false);
 
         Assert.That(readerA2.HasRecentOutgoingMessageMatching(sharedRoom, string.Empty, 1_760_000_005, minExclusiveMessageId: 10), Is.True);
         var (matchedImg, _) = syncService.TryMatchOutgoingInLoadedAccounts(sharedRoom, string.Empty, 1_760_000_005, minExclusiveMessageId: 10, accountId: accountA);
@@ -284,71 +355,61 @@ public sealed class SqliteIntegrationTests
     }
 
     [Test]
-    public void WeChat4SyncService_CanUseSingleShardFastPath_ReturnsFalseOnShardRollover()
+    public void WeChat4SyncService_IncrementalAndSingleShardHotReload_DetectsShardRollover()
     {
-        string dbStorage = Path.Combine(_tempRoot, "wx4_storage");
-        string decryptedDir = Path.Combine(_tempRoot, "wx4_cache");
-        Directory.CreateDirectory(dbStorage);
-        Directory.CreateDirectory(decryptedDir);
-
         const string selfWxid = "wxid_self_rollover";
         const string peerWxid = "wxid_peer_rollover";
+        string acctDir = Path.Combine(_tempRoot, "wx4_rollover", selfWxid);
+        string dbStorage = Path.Combine(acctDir, "db_storage");
+        Directory.CreateDirectory(dbStorage);
+
         string table = WeChat4Reader.MsgTableFor(peerWxid);
 
-        CreateWeChat4ContactDb(Path.Combine(decryptedDir, "contact.db"), selfWxid, peerWxid);
-        CreateWeChat4SessionDb(Path.Combine(decryptedDir, "session.db"), peerWxid, 1_760_000_010, 100);
-        CreateWeChat4MessageDb(Path.Combine(decryptedDir, "message_0.db"), table, selfWxid, peerWxid);
-        File.WriteAllBytes(Path.Combine(dbStorage, "message_0.db"), [1, 2, 3, 4]);
+        CreateWeChat4ContactDb(Path.Combine(dbStorage, "contact.db"), selfWxid, peerWxid);
+        CreateWeChat4SessionDb(Path.Combine(dbStorage, "session.db"), peerWxid, 1_760_000_010, 100);
+        CreateWeChat4MessageDb(Path.Combine(dbStorage, "message_0.db"), table, selfWxid, peerWxid);
+        InsertWeChat4Msg(Path.Combine(dbStorage, "message_0.db"), table, localId: 1, serverId: 1001, localType: 1, sortSeq: 100, realSenderId: 1, createTime: 1_760_000_010, content: "shard0");
+        SqliteConnection.ClearAllPools();
+        var sync1 = SyncWeChat4Account(acctDir);
 
-        var keys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["message_0.db"] = "00112233445566778899aabbccddeeff"
-        };
+        string actualCacheDir = OcrFrameRuntimeBridge.GetCacheDirectory(acctDir, isEnterprise: false);
+        Assert.That(File.Exists(Path.Combine(actualCacheDir, "manifest.json")), Is.True);
 
-        using (var reader1 = new WeChat4Reader(decryptedDir, selfWxid))
+        using (var reader1 = new WeChat4Reader(acctDir, selfWxid))
         {
             Assert.That(reader1.MessageShardCount, Is.EqualTo(1));
-            Assert.That(
-                WeChat4SyncService.CanUseSingleShardFastPath(reader1, dbStorage, decryptedDir, watermarkShardIndex: 0, "message_0.db", keys),
-                Is.True);
+            Assert.That(reader1.GetMessageShardRelPath(0), Is.EqualTo("message_0.db"));
+            Assert.That(reader1.GetMessageShardRelPath(1), Is.Null);
+
+            var cleanDelta = OcrFrameRuntimeBridge.Wx4CheckDelta(new Wx4CheckDeltaReq
+            {
+                AccountDir = acctDir,
+                OnlyMessageShards = false,
+                ShardTokens = sync1.KeyPrefixes
+            });
+            Assert.That(cleanDelta.Ok, Is.True);
+            Assert.That(cleanDelta.AnyChanged, Is.False);
 
             // Simulate shard rollover on disk: message_1.db appears on disk while activeReader still has 1 shard
-            File.WriteAllBytes(Path.Combine(dbStorage, "message_1.db"), [1, 2, 3, 4]);
-            Assert.That(
-                WeChat4SyncService.CanUseSingleShardFastPath(reader1, dbStorage, decryptedDir, watermarkShardIndex: 0, "message_0.db", keys),
-                Is.False);
+            CreateWeChat4MessageDb(Path.Combine(dbStorage, "message_1.db"), table, selfWxid, peerWxid);
+            InsertWeChat4Msg(Path.Combine(dbStorage, "message_1.db"), table, localId: 1, serverId: 1002, localType: 1, sortSeq: 200, realSenderId: 1, createTime: 1_760_000_020, content: "shard1");
+            SqliteConnection.ClearAllPools();
+
+            var rolloverDelta = OcrFrameRuntimeBridge.CheckDeltaChanged(acctDir, actualCacheDir, new string('0', 64));
+            Assert.That(rolloverDelta.Changed, Is.True);
+            Assert.That(rolloverDelta.RelPaths, Contains.Item("message_1.db"));
+            Assert.That(WeChat4Reader.CanHotReloadRelPaths(rolloverDelta.RelPaths), Is.True);
+
+            // Full sync picks up newly rolled-over message_1.db shard into ReaderPool and hot-reloads reader1
+            SyncWeChat4Account(acctDir);
+            reader1.RefreshSessionsFromSnapshot();
+            Assert.That(reader1.MessageShardCount, Is.EqualTo(2));
+            Assert.That(reader1.GetMessageShardRelPath(1), Is.EqualTo("message_1.db"));
+            Assert.That(reader1.ReadMessages(peerWxid, maxCount: 20), Has.Count.EqualTo(2));
         }
 
-        // After snapshot reload decrypts message_1.db into cache, activeReader has 2 shards:
-        // stale watermarkShardIndex=0 must return false (so message_1.db is checked), while latest shardIndex=1 returns true
-        CreateWeChat4MessageDb(Path.Combine(decryptedDir, "message_1.db"), table, selfWxid, peerWxid);
-        keys["message_1.db"] = "00112233445566778899aabbccddeeff";
-        WriteWx4TestManifest(dbStorage, decryptedDir, keys);
-        using var reader2 = new WeChat4Reader(decryptedDir, selfWxid);
-        Assert.That(reader2.MessageShardCount, Is.EqualTo(2));
-        Assert.That(
-            WeChat4SyncService.CanUseSingleShardFastPath(reader2, dbStorage, decryptedDir, watermarkShardIndex: 0, "message_0.db", keys),
-            Is.False);
-        Assert.That(
-            WeChat4SyncService.CanUseSingleShardFastPath(reader2, dbStorage, decryptedDir, watermarkShardIndex: 1, "message_1.db", keys),
-            Is.True);
-    }
-
-    private static void WriteWx4TestManifest(string dbStorage, string cacheDir, Dictionary<string, string> keys)
-    {
-        var entries = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-        foreach (var kv in keys)
-        {
-            var fi = new FileInfo(Path.Combine(dbStorage, kv.Key));
-            string baseFp = $"{fi.Length}:{fi.LastWriteTimeUtc.Ticks}";
-            entries[kv.Key] = new
-            {
-                Fingerprint = $"{baseFp}|0:0",
-                BaseDbFingerprint = baseFp,
-                KeyPrefix = kv.Value[..8]
-            };
-        }
-        File.WriteAllText(Path.Combine(cacheDir, "manifest.json"), System.Text.Json.JsonSerializer.Serialize(entries));
+        Assert.That(WeChat4Reader.CanHotReloadRelPaths((string[])["message_1.db"]), Is.True);
+        Assert.That(WeChat4Reader.CanHotReloadRelPaths((string[])["message_1.db", "contact.db"]), Is.False);
     }
 
     private static void CreateWeChat4ContactDb(string path, string selfWxid, string peerWxid)
@@ -478,7 +539,7 @@ public sealed class SqliteIntegrationTests
             using var cmd = uConn.CreateCommand();
             cmd.CommandText = """
                 CREATE TABLE user_table (
-                    user_id TEXT PRIMARY KEY,
+                    id TEXT PRIMARY KEY,
                     name TEXT,
                     remark TEXT,
                     corp_id TEXT

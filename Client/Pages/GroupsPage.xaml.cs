@@ -20,12 +20,13 @@ namespace Client.Pages
     public sealed partial class GroupsPage : Page
     {
         private List<GroupDto> _allGroups = [];
-        private List<GroupDto> _filteredGroups = [];
+        private List<GroupListRow> _filteredGroups = [];
+        private readonly Dictionary<long, GroupListRow> _groupRowsById = [];
         private GroupDto? _selectedGroup;
         private readonly HashSet<long> _selectedGroupIds = [];
         private readonly ObservableCollection<ChatBubbleItem> _currentMessages = [];
-        private readonly ObservableCollection<GroupMemberDto> _currentMembers = [];
-        private readonly List<GroupMemberDto> _allCurrentMembers = [];
+        private readonly ObservableCollection<GroupMemberListRow> _currentMembers = [];
+        private readonly List<GroupMemberListRow> _allCurrentMembers = [];
         private PendingChatImage? _pendingChatImage;
         private CancellationTokenSource? _chatImageHydrationCts;
         private CancellationTokenSource? _groupAvatarHydrationCts;
@@ -105,6 +106,10 @@ namespace Client.Pages
                 g.UnreadCount = st?.UnreadCount ?? 0;
                 g.IsPinned = st?.IsPinned ?? false;
                 g.IsHidden = st?.IsHidden ?? false;
+                if (_groupRowsById.TryGetValue(g.Id, out var row))
+                {
+                    row.NotifySessionStateChanged();
+                }
             }
         }
 
@@ -119,6 +124,21 @@ namespace Client.Pages
                 var (ok, msg) = await AppServices.ImOutbound.OpenConversationAsync(
                     ImPlatform.WeChat, target.DisplayName, target.DisplayName, isGroup: true);
                 ShowDetailStatus(ok ? $"✓ {msg}" : msg, isError: !ok);
+                if (ok && AppServices.Settings.Current.RpaAutoOcrRead)
+                {
+                    try
+                    {
+                        AppServices.WeChatOcrRead.EnqueueAutoRead(new WeChatOcrReadTrigger
+                        {
+                            SessionUsername = target.GroupKey,
+                            DisplayName = target.DisplayName,
+                            IsGroup = true,
+                            TriggerSource = "ui_open",
+                            ScenarioMask = 0b110
+                        });
+                    }
+                    catch { }
+                }
             }
             catch (Exception ex)
             {
@@ -214,8 +234,8 @@ namespace Client.Pages
             try
             {
                 var prevAvatars = _allGroups
-                    .Where(g => g.AvatarImage is not null && !string.IsNullOrWhiteSpace(g.AvatarUrl))
-                    .ToDictionary(g => g.Id, g => (g.AvatarUrl, g.AvatarImage!));
+                    .Where(g => g.GetAvatarImage() is not null && !string.IsNullOrWhiteSpace(g.AvatarUrl))
+                    .ToDictionary(g => g.Id, g => (g.AvatarUrl, g.GetAvatarImage()!));
 
                 var items = await AppServices.Backend.ListAllGroupsAsync(1000);
                 foreach (var item in items)
@@ -223,11 +243,16 @@ namespace Client.Pages
                     if (prevAvatars.TryGetValue(item.Id, out var cached) &&
                         string.Equals(cached.AvatarUrl, item.AvatarUrl, StringComparison.Ordinal))
                     {
-                        item.AvatarImage = cached.Item2;
+                        item.SetAvatarImage(cached.Item2);
                     }
                 }
 
                 _allGroups = items;
+                _groupRowsById.Clear();
+                foreach (var g in _allGroups)
+                {
+                    _groupRowsById[g.Id] = new GroupListRow(g);
+                }
                 ApplyLiveSessionStatesToGroups();
                 var validIds = _allGroups.Select(g => g.Id).ToHashSet();
                 _selectedGroupIds.RemoveWhere(id => !validIds.Contains(id));
@@ -253,10 +278,14 @@ namespace Client.Pages
             _ = ChatPageSharedHelper.HydrateAvatarsConcurrentlyAsync(
                 groups,
                 g => g.AvatarUrl,
-                g => g.AvatarImage is not null,
+                g => g.GetAvatarImage() is not null,
                 (g, img) =>
                 {
-                    g.AvatarImage = img;
+                    g.SetAvatarImage(img);
+                    if (_groupRowsById.TryGetValue(g.Id, out var row))
+                    {
+                        row.NotifyAvatarChanged();
+                    }
                     if (_selectedGroup?.Id == g.Id)
                     {
                         ApplyDetailGroupAvatarVisual(g);
@@ -270,9 +299,9 @@ namespace Client.Pages
 
         private void ApplyDetailGroupAvatarVisual(GroupDto g)
         {
-            if (g.AvatarImage is not null)
+            if (g.GetAvatarImage() is { } avatar)
             {
-                DetailAvatarImage.Source = g.AvatarImage;
+                DetailAvatarImage.Source = avatar;
                 DetailAvatarImage.Visibility = Visibility.Visible;
                 DetailAvatarText.Visibility = Visibility.Collapsed;
             }
@@ -303,6 +332,7 @@ namespace Client.Pages
 
             _filteredGroups = filtered
                 .OrderByDescending(g => g.IsPinned)
+                .Select(g => _groupRowsById.TryGetValue(g.Id, out var row) ? row : new GroupListRow(g))
                 .ToList();
 
             GroupDto? nextSelected = null;
@@ -310,12 +340,12 @@ namespace Client.Pages
             {
                 if (preferredSelectId.HasValue)
                 {
-                    nextSelected = _filteredGroups.FirstOrDefault(g => g.Id == preferredSelectId.Value);
+                    nextSelected = _filteredGroups.FirstOrDefault(r => r.Id == preferredSelectId.Value)?.Group;
                 }
                 nextSelected ??= _selectedGroup is not null
-                    ? _filteredGroups.FirstOrDefault(g => g.Id == _selectedGroup.Id)
+                    ? _filteredGroups.FirstOrDefault(r => r.Id == _selectedGroup.Id)?.Group
                     : null;
-                nextSelected ??= _filteredGroups[0];
+                nextSelected ??= _filteredGroups[0].Group;
             }
 
             bool selectionChanged = _selectedGroup?.Id != nextSelected?.Id;
@@ -342,9 +372,9 @@ namespace Client.Pages
 
             if (selectionChanged || forceReloadDetail)
             {
-                if (nextSelected is not null)
+                if (nextSelected is not null && _groupRowsById.TryGetValue(nextSelected.Id, out var selRow))
                 {
-                    GroupsListView.ScrollIntoView(nextSelected);
+                    GroupsListView.ScrollIntoView(selRow);
                 }
                 _ = ActivateSelectedGroupAsync(nextSelected);
             }
@@ -352,11 +382,11 @@ namespace Client.Pages
 
         private void SyncGroupRowStates()
         {
-            foreach (var g in _allGroups)
+            foreach (var row in _groupRowsById.Values)
             {
-                g.IsSelectionMode = _isGroupMultiSelectMode;
-                g.IsChecked = _isGroupMultiSelectMode && _selectedGroupIds.Contains(g.Id);
-                g.IsSelectedRow = _selectedGroup?.Id == g.Id;
+                row.IsSelectionMode = _isGroupMultiSelectMode;
+                row.IsChecked = _isGroupMultiSelectMode && _selectedGroupIds.Contains(row.Id);
+                row.IsSelectedRow = _selectedGroup?.Id == row.Id;
             }
         }
 
@@ -364,7 +394,8 @@ namespace Client.Pages
         {
             try
             {
-                if (e.ClickedItem is not GroupDto group) return;
+                if (e.ClickedItem is not GroupListRow row) return;
+                var group = row.Group;
 
                 if (_isGroupMultiSelectMode)
                 {
@@ -372,7 +403,7 @@ namespace Client.Pages
                     {
                         _selectedGroupIds.Remove(group.Id);
                     }
-                    group.IsChecked = _selectedGroupIds.Contains(group.Id);
+                    row.IsChecked = _selectedGroupIds.Contains(group.Id);
                     UpdateGroupMultiSelectSummary();
                     return;
                 }
@@ -469,18 +500,18 @@ namespace Client.Pages
 
         private void GroupRowCheckBox_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is not CheckBox cb || cb.DataContext is not GroupDto group) return;
-            if (cb.IsChecked == true) _selectedGroupIds.Add(group.Id);
-            else _selectedGroupIds.Remove(group.Id);
-            group.IsChecked = cb.IsChecked == true;
+            if (sender is not CheckBox cb || cb.DataContext is not GroupListRow row) return;
+            if (cb.IsChecked == true) _selectedGroupIds.Add(row.Id);
+            else _selectedGroupIds.Remove(row.Id);
+            row.IsChecked = cb.IsChecked == true;
             UpdateGroupMultiSelectSummary();
         }
 
         private void MultiSelectGroupRowMenuItem_Click(object sender, RoutedEventArgs e)
         {
-            if ((sender as FrameworkElement)?.DataContext is not GroupDto group) return;
+            if ((sender as FrameworkElement)?.DataContext is not GroupListRow row) return;
             if (!_isGroupMultiSelectMode) SetGroupMultiSelectMode(true);
-            _selectedGroupIds.Add(group.Id);
+            _selectedGroupIds.Add(row.Id);
             SyncGroupRowStates();
             UpdateGroupMultiSelectSummary();
         }
@@ -489,8 +520,8 @@ namespace Client.Pages
         {
             try
             {
-                if ((sender as FrameworkElement)?.DataContext is not GroupDto group) return;
-                await ConfirmAndDeleteGroupsAsync([group]);
+                if ((sender as FrameworkElement)?.DataContext is not GroupListRow row) return;
+                await ConfirmAndDeleteGroupsAsync([row.Group]);
             }
             catch (Exception ex)
             {
@@ -502,7 +533,7 @@ namespace Client.Pages
         {
             try
             {
-                var targets = _filteredGroups.Where(g => _selectedGroupIds.Contains(g.Id)).ToList();
+                var targets = _filteredGroups.Where(r => _selectedGroupIds.Contains(r.Id)).Select(r => r.Group).ToList();
                 if (targets.Count == 0) return;
                 await ConfirmAndDeleteGroupsAsync(targets);
             }
@@ -600,7 +631,7 @@ namespace Client.Pages
                 var confirm = new ContentDialog
                 {
                     XamlRoot = XamlRoot,
-                    RequestedTheme = AppServices.Settings.CurrentElementTheme,
+                    RequestedTheme = AppThemeService.CurrentElementTheme,
                     Title = isBatch ? "确认批量删除群组" : "确认删除群组",
                     Content = isBatch
                         ? $"确定要删除已选中的 {targets.Count} 个群组及其全部群聊记录吗？删除后无法恢复。"
@@ -715,12 +746,13 @@ namespace Client.Pages
             _allCurrentMembers.Clear();
             foreach (var m in members.AsEnumerable().Reverse())
             {
+                var row = new GroupMemberListRow(m);
                 if (prevAvatars.TryGetValue(m.Id, out var cached) &&
                     string.Equals(cached.AvatarUrl, m.AvatarUrl, StringComparison.Ordinal))
                 {
-                    m.AvatarImage = cached.Item2;
+                    row.AvatarImage = cached.Item2;
                 }
-                _allCurrentMembers.Add(m);
+                _allCurrentMembers.Add(row);
             }
 
             ApplyMembersFilter();
@@ -736,15 +768,15 @@ namespace Client.Pages
         {
             _currentMembers.Clear();
             string q = MemberSearchBox?.Text.Trim() ?? string.Empty;
-            IEnumerable<GroupMemberDto> list = _allCurrentMembers;
+            IEnumerable<GroupMemberListRow> list = _allCurrentMembers;
             if (!string.IsNullOrEmpty(q))
             {
-                list = list.Where(m =>
-                    m.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    m.GroupNickname.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    m.WechatRemark.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    m.WechatName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    m.WechatAccount.Contains(q, StringComparison.OrdinalIgnoreCase));
+                list = list.Where(r =>
+                    r.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    r.Member.GroupNickname.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    r.Member.WechatRemark.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    r.Member.WechatName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    r.Member.WechatAccount.Contains(q, StringComparison.OrdinalIgnoreCase));
             }
 
             foreach (var m in list)
@@ -770,7 +802,7 @@ namespace Client.Pages
             }
         }
 
-        private void StartMemberAvatarHydration(List<GroupMemberDto> members)
+        private void StartMemberAvatarHydration(List<GroupMemberListRow> members)
         {
             _memberAvatarHydrationCts?.Cancel();
             _memberAvatarHydrationCts?.Dispose();
@@ -783,7 +815,7 @@ namespace Client.Pages
                 (m, img) =>
                 {
                     m.AvatarImage = img;
-                    ApplyMemberAvatarToMatchingBubbles(m, img);
+                    ApplyMemberAvatarToMatchingBubbles(m.Member, img);
                 },
                 DispatcherQueue,
                 cts.Token,
@@ -809,8 +841,9 @@ namespace Client.Pages
             string s = senderName.Trim();
 
             // 1. Exact match
-            foreach (var m in _allCurrentMembers)
+            foreach (var row in _allCurrentMembers)
             {
+                var m = row.Member;
                 if ((!string.IsNullOrWhiteSpace(m.GroupNickname) && m.GroupNickname.Equals(s, StringComparison.OrdinalIgnoreCase)) ||
                     (!string.IsNullOrWhiteSpace(m.WechatRemark) && m.WechatRemark.Equals(s, StringComparison.OrdinalIgnoreCase)) ||
                     (!string.IsNullOrWhiteSpace(m.WechatName) && m.WechatName.Equals(s, StringComparison.OrdinalIgnoreCase)))
@@ -820,9 +853,9 @@ namespace Client.Pages
             }
 
             // 2. Normalized / fuzzy prefix match (handles OCR punctuation & truncated ellipsis names)
-            foreach (var m in _allCurrentMembers)
+            foreach (var row in _allCurrentMembers)
             {
-                if (IsMemberMatchingSender(m, s)) return m;
+                if (IsMemberMatchingSender(row.Member, s)) return row.Member;
             }
             return null;
         }
@@ -860,7 +893,8 @@ namespace Client.Pages
 
         private async void GroupMembersListView_ItemClick(object sender, ItemClickEventArgs e)
         {
-            if (e.ClickedItem is not GroupMemberDto m || !AppServices.TryBeginModalDialog()) return;
+            if (e.ClickedItem is not GroupMemberListRow row || !AppServices.TryBeginModalDialog()) return;
+            var m = row.Member;
             try
             {
                 var panel = new StackPanel { Width = 360, Spacing = 10 };
@@ -877,8 +911,8 @@ namespace Client.Pages
                     Background = (Brush)Application.Current.Resources["BrandSoftBgBrush"],
                     BorderBrush = (Brush)Application.Current.Resources["BrandSoftBorderBrush"],
                     BorderThickness = new Thickness(1),
-                    Child = m.AvatarImage is not null
-                        ? (UIElement)new Image { Source = m.AvatarImage, Stretch = Stretch.UniformToFill }
+                    Child = row.AvatarImage is not null
+                        ? (UIElement)new Image { Source = row.AvatarImage, Stretch = Stretch.UniformToFill }
                         : new TextBlock
                         {
                             Text = m.AvatarInitial,
@@ -938,7 +972,7 @@ namespace Client.Pages
                 var dlg = new ContentDialog
                 {
                     XamlRoot = XamlRoot,
-                    RequestedTheme = AppServices.Settings.CurrentElementTheme,
+                    RequestedTheme = AppThemeService.CurrentElementTheme,
                     Title = "群成员档案",
                     Content = panel,
                     CloseButtonText = "关闭",
@@ -1104,7 +1138,7 @@ namespace Client.Pages
                 Id = m.Id,
                 SenderName = displaySender,
                 SenderInitial = displaySender[..1].ToUpperInvariant(),
-                SenderAvatar = matchedMember?.AvatarImage,
+                SenderAvatar = matchedMember.GetAvatarImage(),
                 Content = m.Content,
                 ImageUrl = m.ImageUrl,
                 AudioUrl = m.AudioUrl,

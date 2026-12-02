@@ -126,7 +126,7 @@
                                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <TextBlock x:Name="OrgNameText" FontSize="14" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" Text="所属机构：-" />
                                     <Border Padding="7,1.5" Background="{StaticResource BrandSoftBgBrush}" CornerRadius="6">
-                                        <TextBlock FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="编译期内置 · 只读" />
+                                        <TextBlock x:Name="OrgModeBadgeText" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource BrandPrimaryBrush}" Text="编译期内置 · 只读" />
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="OrgLicenseMetaText" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Text="机构授权：-" TextTrimming="CharacterEllipsis" />
@@ -260,6 +260,13 @@
 
                                 <!-- Unconfigured / Input Mode -->
                                 <StackPanel x:Name="WxInputPanel" Spacing="9">
+                                    <StackPanel x:Name="WxAccountIdPanel" Spacing="4" Visibility="Collapsed">
+                                        <TextBox
+                                            x:Name="WxAccountIdInputBox"
+                                            Header="third_account_id（后台第三方账号 ID）"
+                                            PlaceholderText="填入后台分配的数字 ID（例如：18）"
+                                            Style="{StaticResource SoftTextBoxStyle}" />
+                                    </StackPanel>
                                     <TextBox
                                         x:Name="WxLicenseInputBox"
                                         Header="个人微信 License"
@@ -267,6 +274,7 @@
                                         Style="{StaticResource SoftTextBoxStyle}" />
                                     <Grid ColumnSpacing="8">
                                         <TextBlock
+                                            x:Name="WxInputHintText"
                                             VerticalAlignment="Center"
                                             FontSize="11"
                                             Foreground="{StaticResource TextMutedBrush}"
@@ -295,7 +303,7 @@
                                         CornerRadius="9">
                                         <StackPanel Spacing="6">
                                             <Grid>
-                                                <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="已绑定个人 License" />
+                                                <TextBlock x:Name="WxBoundKeyLabelText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="已绑定个人 License" />
                                                 <TextBlock x:Name="WxBoundKeyText" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
                                             </Grid>
                                             <Grid>
@@ -319,6 +327,7 @@
                                             FontSize="11.5"
                                             Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                         <Button
+                                            x:Name="WxChangeLicenseButton"
                                             Height="30"
                                             Padding="11,0"
                                             Click="WxChangeLicenseButton_Click"
@@ -464,6 +473,13 @@
                                             HorizontalAlignment="Stretch"
                                             SelectionChanged="WcEnterpriseComboBox_SelectionChanged" />
                                     </StackPanel>
+                                    <StackPanel x:Name="WcAccountIdPanel" Spacing="4" Visibility="Collapsed">
+                                        <TextBox
+                                            x:Name="WcAccountIdInputBox"
+                                            Header="third_account_id（后台第三方账号 ID）"
+                                            PlaceholderText="填入后台分配的数字 ID（例如：18）"
+                                            Style="{StaticResource SoftTextBoxStyle}" />
+                                    </StackPanel>
                                     <TextBox
                                         x:Name="WcLicenseInputBox"
                                         Header="企业微信 License"
@@ -471,6 +487,7 @@
                                         Style="{StaticResource SoftTextBoxStyle}" />
                                     <Grid ColumnSpacing="8">
                                         <TextBlock
+                                            x:Name="WcInputHintText"
                                             VerticalAlignment="Center"
                                             FontSize="11"
                                             Foreground="{StaticResource TextMutedBrush}"
@@ -499,7 +516,7 @@
                                         CornerRadius="9">
                                         <StackPanel Spacing="6">
                                             <Grid>
-                                                <TextBlock FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="已绑定个人 License" />
+                                                <TextBlock x:Name="WcBoundKeyLabelText" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" Text="已绑定个人 License" />
                                                 <TextBlock x:Name="WcBoundKeyText" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" Text="-" />
                                             </Grid>
                                             <Grid>
@@ -527,6 +544,7 @@
                                             FontSize="11.5"
                                             Style="{StaticResource SecondaryOutlineButtonStyle}" />
                                         <Button
+                                            x:Name="WcChangeLicenseButton"
                                             Height="30"
                                             Padding="11,0"
                                             Click="WcChangeLicenseButton_Click"

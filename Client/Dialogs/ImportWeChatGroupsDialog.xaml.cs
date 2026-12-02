@@ -13,10 +13,10 @@ namespace Client.Dialogs
     public sealed partial class ImportWeChatGroupsDialog : ContentDialog
     {
         private readonly List<GroupDto> _existingGroups;
-        private readonly ObservableCollection<WeChat4Group> _visibleGroups = [];
+        private readonly ObservableCollection<WeChat4GroupPickItem> _visibleGroups = [];
         private readonly HashSet<string> _selectedGroupKeys = new(StringComparer.OrdinalIgnoreCase);
 
-        private List<WeChat4Group> _allGroups = [];
+        private List<WeChat4GroupPickItem> _allGroups = [];
         private CancellationTokenSource? _workCts;
         private CancellationTokenSource? _avatarCts;
         private bool _isBusy;
@@ -26,7 +26,7 @@ namespace Client.Dialogs
         public ImportWeChatGroupsDialog(IEnumerable<GroupDto> existingGroups)
         {
             InitializeComponent();
-            RequestedTheme = AppServices.Settings.CurrentElementTheme;
+            RequestedTheme = AppThemeService.CurrentElementTheme;
             _existingGroups = existingGroups.ToList();
 
             GroupsListView.ItemsSource = _visibleGroups;
@@ -91,12 +91,13 @@ namespace Client.Dialogs
                     .Where(s => !string.IsNullOrEmpty(s))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase)!;
 
-                _allGroups = reader.GetGroupsSnapshot();
-                foreach (var g in _allGroups)
-                {
-                    g.IsAlreadyImported = existingGroupKeys.Contains(g.Username);
-                    g.IsSelected = _selectedGroupKeys.Contains(g.Username);
-                }
+                _allGroups = reader.GetGroupsSnapshot()
+                    .Select(g => new WeChat4GroupPickItem(g)
+                    {
+                        IsAlreadyImported = existingGroupKeys.Contains(g.Username),
+                        IsSelected = _selectedGroupKeys.Contains(g.Username)
+                    })
+                    .ToList();
 
                 int withMsgs = _allGroups.Count(g => g.HasMessages);
                 string selfLabel = !string.IsNullOrWhiteSpace(reader.SelfContact?.NickName)
@@ -136,7 +137,7 @@ namespace Client.Dialogs
             StartGroupAvatarHydration(_visibleGroups.Take(80).ToList());
         }
 
-        private void StartGroupAvatarHydration(List<WeChat4Group> batch)
+        private void StartGroupAvatarHydration(List<WeChat4GroupPickItem> batch)
         {
             _avatarCts?.Cancel();
             _avatarCts?.Dispose();
@@ -181,7 +182,7 @@ namespace Client.Dialogs
 
         private void GroupCheckBox_Click(object sender, RoutedEventArgs e)
         {
-            if ((sender as FrameworkElement)?.DataContext is not WeChat4Group group) return;
+            if ((sender as FrameworkElement)?.DataContext is not WeChat4GroupPickItem group) return;
             if (group.IsSelected) _selectedGroupKeys.Add(group.Username);
             else _selectedGroupKeys.Remove(group.Username);
             UpdateSelectionSummary();
@@ -189,7 +190,7 @@ namespace Client.Dialogs
 
         private void GroupsListView_ItemClick(object sender, ItemClickEventArgs e)
         {
-            if (e.ClickedItem is not WeChat4Group group) return;
+            if (e.ClickedItem is not WeChat4GroupPickItem group) return;
             group.IsSelected = !group.IsSelected;
             if (group.IsSelected) _selectedGroupKeys.Add(group.Username);
             else _selectedGroupKeys.Remove(group.Username);

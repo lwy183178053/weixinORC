@@ -533,7 +533,7 @@ namespace Client.Pages
                 var confirm = new ContentDialog
                 {
                     XamlRoot = XamlRoot,
-                    RequestedTheme = AppServices.Settings.CurrentElementTheme,
+                    RequestedTheme = AppThemeService.CurrentElementTheme,
                     Title = "确认移除企微群",
                     Content = $"确定要将企微群「{g.DisplayName}」（{g.OwnerCorpName}）从工作台列表移除吗？移除后将同时关闭该群的 AI 自动回复（不会删除企业微信原始数据）。",
                     PrimaryButtonText = "确认移除",

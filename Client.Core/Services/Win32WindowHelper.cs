@@ -118,6 +118,7 @@ namespace Client.Services
         internal const ushort VK_MENU = 0x12;
         internal const ushort VK_ESCAPE = 0x1B;
         internal const ushort VK_HOME = 0x24;
+        internal const ushort VK_DOWN = 0x28;
         internal const ushort VK_A = 0x41;
         internal const ushort VK_F = 0x46;
         internal const ushort VK_V = 0x56;

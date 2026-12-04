@@ -447,6 +447,106 @@ public sealed class R1CovertBridgeTests
         }
     }
 
+    [Test]
+    public void Wx4GetFriendTicketFp_LiveNativeBridge_MatchesStrictTicketParser_AndIgnoresStrangerOnlyChanges()
+    {
+        string wxSrc = Path.Combine(_tempRoot, "wx4_ticket_fp_src");
+        string contactDir = Path.Combine(wxSrc, "db_storage", "contact");
+        string actualCache = OcrFrameRuntimeBridge.GetCacheDirectory(wxSrc, isEnterprise: false);
+        _wx4CacheDirsToCleanup.Add(actualCache);
+        if (Directory.Exists(actualCache))
+        {
+            Directory.Delete(actualCache, recursive: true);
+        }
+        Directory.CreateDirectory(contactDir);
+
+        string contactDb = Path.Combine(contactDir, "contact.db");
+        using (var conn = new SqliteConnection($"Data Source={contactDb};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                PRAGMA page_size = 4096;
+                PRAGMA journal_mode = DELETE;
+                CREATE TABLE ticket_info (id INTEGER PRIMARY KEY, ticket TEXT);
+                CREATE TABLE stranger_ticket_info (id INTEGER PRIMARY KEY, ticket TEXT);
+                CREATE TABLE stranger (id INTEGER PRIMARY KEY, username TEXT);
+                CREATE TABLE encrypt_name2id (id INTEGER PRIMARY KEY, username TEXT);
+                INSERT INTO ticket_info (id, ticket) VALUES (1, 'v4_initial_ticket_alpha');
+                INSERT INTO stranger (id, username) VALUES (1, 'wxid_group_member_1');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        SqliteConnection.ClearAllPools();
+
+        var sync1 = OcrFrameRuntimeBridge.EnsureSnapshotSync(
+            new OcrBridgeRequest(wxSrc, actualCache, new string('a', 64), isEnterprise: false));
+        Assert.That(sync1.Ok, Is.True, sync1.Detail);
+
+        var fp1 = OcrFrameRuntimeBridge.Wx4GetFriendTicketFp(new Wx4GetFriendTicketFpReq
+        {
+            AccountDir = wxSrc,
+            RefreshIfChanged = false
+        });
+        Assert.That(fp1.Ok, Is.True, fp1.Error);
+        Assert.That(fp1.Fingerprint, Is.Not.Empty);
+
+        var triggerState = new FriendAutoAcceptDbTriggerState();
+        Assert.That(
+            FriendAutoAcceptDbTriggerState.TryParseStrictTicketTables(fp1.Fingerprint, out var parsed1, out _),
+            Is.True,
+            $"Unexpected Wx4GetFriendTicketFp format: '{fp1.Fingerprint}'");
+        Assert.That(parsed1.ContainsKey("ticket_info"), Is.True, $"Expected ticket_info in '{fp1.Fingerprint}'");
+        Assert.That(parsed1.ContainsKey("stranger"), Is.False);
+        Assert.That(triggerState.EvaluateStrictTicketSample(fp1.Fingerprint).ShouldTrigger, Is.False);
+
+        // Mutate ONLY stranger table (normal group chat activity) -> must NOT trigger
+        using (var conn = new SqliteConnection($"Data Source={contactDb};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO stranger (id, username) VALUES (2, 'wxid_group_member_2');";
+            cmd.ExecuteNonQuery();
+        }
+        SqliteConnection.ClearAllPools();
+
+        var sync2 = OcrFrameRuntimeBridge.EnsureSnapshotSync(
+            new OcrBridgeRequest(wxSrc, actualCache, new string('a', 64), isEnterprise: false));
+        Assert.That(sync2.Ok, Is.True, sync2.Detail);
+
+        var fp2 = OcrFrameRuntimeBridge.Wx4GetFriendTicketFp(new Wx4GetFriendTicketFpReq
+        {
+            AccountDir = wxSrc,
+            RefreshIfChanged = false
+        });
+        Assert.That(fp2.Ok, Is.True, fp2.Error);
+        Assert.That(triggerState.EvaluateStrictTicketSample(fp2.Fingerprint).ShouldTrigger, Is.False,
+            $"Group stranger insert should NOT trigger friend auto-accept. fp1='{fp1.Fingerprint}', fp2='{fp2.Fingerprint}'");
+
+        // Insert a real friend verification ticket -> MUST trigger
+        using (var conn = new SqliteConnection($"Data Source={contactDb};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO ticket_info (id, ticket) VALUES (2, 'v4_new_friend_request_ticket_beta');";
+            cmd.ExecuteNonQuery();
+        }
+        SqliteConnection.ClearAllPools();
+
+        var sync3 = OcrFrameRuntimeBridge.EnsureSnapshotSync(
+            new OcrBridgeRequest(wxSrc, actualCache, new string('a', 64), isEnterprise: false));
+        Assert.That(sync3.Ok, Is.True, sync3.Detail);
+
+        var fp3 = OcrFrameRuntimeBridge.Wx4GetFriendTicketFp(new Wx4GetFriendTicketFpReq
+        {
+            AccountDir = wxSrc,
+            RefreshIfChanged = false
+        });
+        Assert.That(fp3.Ok, Is.True, fp3.Error);
+        Assert.That(triggerState.EvaluateStrictTicketSample(fp3.Fingerprint).ShouldTrigger, Is.True,
+            $"Real ticket_info insert MUST trigger friend auto-accept. fp2='{fp2.Fingerprint}', fp3='{fp3.Fingerprint}'");
+    }
+
     private static byte[] BuildMinimalBmpBytes()
     {
         byte[] bmp = new byte[58];

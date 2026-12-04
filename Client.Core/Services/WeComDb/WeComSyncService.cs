@@ -482,7 +482,8 @@ namespace Client.Services.WeComDb
             Func<Task<bool>>? tryResendIfStuckAsync = null,
             int maxWaitMs = 5000,
             CancellationToken ct = default,
-            string? accountId = null)
+            string? accountId = null,
+            IReadOnlyList<string>? alternateExpectedTexts = null)
         {
             if (string.IsNullOrWhiteSpace(conversationId))
             {
@@ -532,6 +533,21 @@ namespace Client.Services.WeComDb
                         await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
                         var (matchedNow, hadAccountReader) = TryMatchOutgoingInLoadedAccounts(
                             conversationId, expectedText, minUnix, minExclusiveMessageId, accountId);
+                        if (!matchedNow && alternateExpectedTexts is { Count: > 0 })
+                        {
+                            foreach (string altExpected in alternateExpectedTexts)
+                            {
+                                if (string.IsNullOrWhiteSpace(altExpected)) continue;
+                                var (altMatched, altHadReader) = TryMatchOutgoingInLoadedAccounts(
+                                    conversationId, altExpected, minUnix, minExclusiveMessageId, accountId);
+                                if (altHadReader) hadAccountReader = true;
+                                if (altMatched)
+                                {
+                                    matchedNow = true;
+                                    break;
+                                }
+                            }
+                        }
                         if (hadAccountReader) everReadable = true;
                         if (matchedNow)
                         {

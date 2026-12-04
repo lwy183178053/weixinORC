@@ -2025,6 +2025,364 @@ public sealed class R2WeChatOcrReadTests
     }
 
     [Test]
+    public void RealAtMentionHelpers_BuildSearchTokensStripDuplicatesExtractInlineAndEvaluatePopup()
+    {
+        // 1. Search tokens avoid spaces and include fallback Remark segments
+        var tokens1 = OcrTextMatcher.BuildAtPopupSearchTokens("世味煮成茶", (string[])["大数据25 刘德康"]);
+        Assert.That(tokens1, Is.EqualTo(new[] { "世味煮成茶", "刘德康", "大数据25" }));
+        Assert.That(tokens1.All(t => !t.Contains(' ')), Is.True);
+
+        var tokensAll = OcrTextMatcher.BuildAtPopupSearchTokens("notify@all");
+        Assert.That(tokensAll, Is.EqualTo(new[] { "所有人" }));
+
+        var tokensEmoji = OcrTextMatcher.BuildAtPopupSearchTokens("🌹热爱生活💻");
+        Assert.That(tokensEmoji, Is.EqualTo(new[] { "热爱生活" }));
+
+        // 2. Duplicate leading @mentions are stripped so real @+Enter never produces "@易学习 @易学习 ..."
+        Assert.That(
+            OcrTextMatcher.StripLeadingAtMentionText("@易学习 你好", (string[])["易学习"]),
+            Is.EqualTo("你好"));
+        Assert.That(
+            OcrTextMatcher.StripLeadingAtMentionText("@大数据25 刘德康\u20052", (string[])["世味煮成茶"], (string[])["大数据25 刘德康"]),
+            Is.EqualTo("2"));
+        Assert.That(
+            OcrTextMatcher.StripLeadingAtMentionText("@易学习 @世味煮成茶 请核对", (string[])["易学习", "世味煮成茶"]),
+            Is.EqualTo("请核对"));
+        Assert.That(
+            OcrTextMatcher.StripLeadingAtMentionText("请核对", (string[])["易学习"]),
+            Is.EqualTo("请核对"));
+
+        // 3. Inline leading @member extraction matches real group members and ignores non-members / emails
+        var members = new List<(string PublicName, IReadOnlyList<string> MatchAliases)>
+        {
+            ("易学习", (string[])["易学习"]),
+            ("世味煮成茶", (string[])["大数据25 刘德康", "世味煮成茶"])
+        };
+        var (extracted, body) = OcrTextMatcher.TryExtractInlineLeadingAtMentions("@大数据25 刘德康 @易学习 麻烦看下", members);
+        Assert.That(extracted.Select(m => m.PublicName).ToArray(), Is.EqualTo(new[] { "世味煮成茶", "易学习" }));
+        Assert.That(body, Is.EqualTo("麻烦看下"));
+
+        var (noneExtracted, unchangedBody) = OcrTextMatcher.TryExtractInlineLeadingAtMentions("@未知路人 你好", members);
+        Assert.That(noneExtracted, Is.Empty);
+        Assert.That(unchangedBody, Is.EqualTo("@未知路人 你好"));
+
+        // 4. Popup evaluation: Screenshot 1 single candidate -> visible, row 0 -> Enter
+        var singlePopupOcr = new OcrRecognitionResult
+        {
+            ImageWidth = 220,
+            ImageHeight = 96,
+            Lines =
+            [
+                new OcrLineResult { Index = 1, Text = "易学习", Confidence = 0.99f, Bounds = new PixelRect(44, 14, 60, 22) },
+                new OcrLineResult { Index = 2, Text = "@易学习", Confidence = 0.98f, Bounds = new PixelRect(12, 66, 70, 22) }
+            ]
+        };
+        var evalSingle = OcrRpaHelper.EvaluateAtPopupCandidates(
+            singlePopupOcr, "易学习", "易学习", null,
+            hasSeparatePopupHwnd: false, diffWidth: 180, diffHeight: 74, diffPixels: 600, scale: 1.0);
+        Assert.That(evalSingle.PopupVisible, Is.True);
+        Assert.That(evalSingle.SelectedRowIndex, Is.EqualTo(0));
+
+        // Multi-row popup where row 1 is exact match "a" vs row 0 "abc" -> moves down 1 before Enter
+        var multiPopupOcr = new OcrRecognitionResult
+        {
+            ImageWidth = 200,
+            ImageHeight = 140,
+            Lines =
+            [
+                new OcrLineResult { Index = 1, Text = "apple_test", Confidence = 0.97f, Bounds = new PixelRect(44, 14, 90, 20) },
+                new OcrLineResult { Index = 2, Text = "易学习", Confidence = 0.99f, Bounds = new PixelRect(44, 52, 60, 20) }
+            ]
+        };
+        var evalMulti = OcrRpaHelper.EvaluateAtPopupCandidates(
+            multiPopupOcr, "易学习", "易学习", null,
+            hasSeparatePopupHwnd: true, diffWidth: 0, diffHeight: 0, diffPixels: 0, scale: 1.0);
+        Assert.That(evalMulti.PopupVisible, Is.True);
+        Assert.That(evalMulti.SelectedRowIndex, Is.EqualTo(1));
+
+        // Closed popup (only typed "@不存在的人" line visible, small diff height) -> PopupVisible=false -> NEVER press Enter
+        var closedPopupOcr = new OcrRecognitionResult
+        {
+            ImageWidth = 200,
+            ImageHeight = 30,
+            Lines =
+            [
+                new OcrLineResult { Index = 1, Text = "@不存在的人", Confidence = 0.98f, Bounds = new PixelRect(8, 4, 100, 20) }
+            ]
+        };
+        var evalClosed = OcrRpaHelper.EvaluateAtPopupCandidates(
+            closedPopupOcr, "不存在的人", "不存在的人", null,
+            hasSeparatePopupHwnd: false, diffWidth: 108, diffHeight: 22, diffPixels: 150, scale: 1.0);
+        Assert.That(evalClosed.PopupVisible, Is.False);
+    }
+
+    [Test]
+    public void EvaluateChatSessionEligibility_AllowsPersonalFriendsAndGroups_BlocksOfficialSystemHoldersAndStrangers()
+    {
+        const string selfWxid = "wxid_self_owner";
+
+        // Allowed: regular personal friend, custom-id friend, WeCom personal contact, regular group, WeCom group
+        var personalFriend = new Client.Services.WeChat4Db.WeChat4Contact
+        {
+            Username = "wxid_friend_01",
+            NickName = "张三",
+            IsFriend = true,
+            VerifyFlag = 0
+        };
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility("wxid_friend_01", personalFriend, selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.AllowPersonalFriend));
+
+        var customIdFriend = new Client.Services.WeChat4Db.WeChat4Contact
+        {
+            Username = "ldk13562865798",
+            NickName = "世味煮成茶",
+            IsFriend = true,
+            VerifyFlag = 0
+        };
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility("ldk13562865798", customIdFriend, selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.AllowPersonalFriend));
+
+        var wecomFriend = new Client.Services.WeChat4Db.WeChat4Contact
+        {
+            Username = "788130123456@openim",
+            NickName = "企微客户",
+            IsFriend = true,
+            IsWeComContact = true,
+            VerifyFlag = 0
+        };
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility("788130123456@openim", wecomFriend, selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.AllowPersonalFriend));
+
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility("12345678901@chatroom", null, selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.AllowGroup));
+
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility("98765432109@im.chatroom", null, selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.AllowGroup));
+
+        // Blocked: official accounts, WeChat Pay, WeChat Team, system/service/folded holders, self
+        foreach (string blocked in new[]
+        {
+            "", "   ", selfWxid,
+            "gh_3dfda90e39d6", "gh_abcdef123456",
+            "weixin", "notifymessage", "notification_messages", "newsapp",
+            "filehelper", "fmessage", "brandsessionholder", "brandservicesessionholder",
+            "officialaccounts", "service_officialaccounts", "mphelper",
+            "chatroom_session_box", "foldgroup", "WeChatPay", "finder_tl_session",
+            "miniapp_session_holder", "fake_system_entry", "custom_session_holder"
+        })
+        {
+            Assert.That(
+                Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility(blocked, null, selfWxid),
+                Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.RejectNonChat),
+                $"Expected '{blocked}' to be rejected.");
+        }
+
+        // Blocked by contact flags: IsOfficial, IsSystem, VerifyFlag > 0, non-friend stranger
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility(
+                "some_official_id",
+                new Client.Services.WeChat4Db.WeChat4Contact { Username = "some_official_id", IsFriend = true, IsOfficial = true },
+                selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.RejectNonChat));
+
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility(
+                "some_verified_acct",
+                new Client.Services.WeChat4Db.WeChat4Contact { Username = "some_verified_acct", IsFriend = true, VerifyFlag = 8 },
+                selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.RejectNonChat));
+
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility(
+                "wxid_stranger_99",
+                new Client.Services.WeChat4Db.WeChat4Contact { Username = "wxid_stranger_99", IsFriend = false, IsWeComContact = false },
+                selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.RejectNonChat));
+
+        // Unseen personal wxid / @openim briefly defers in case contact snapshot lags behind session flush;
+        // unseen arbitrary system-like key is rejected immediately.
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility("wxid_brand_new_friend", null, selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.DeferUnknownPendingContact));
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility("788130999@openim", null, selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.DeferUnknownPendingContact));
+        Assert.That(
+            Client.Services.WeChat4Db.WeChat4Reader.EvaluateChatSessionEligibility("unknown_tencent_box", null, selfWxid),
+            Is.EqualTo(Client.Services.WeChat4Db.WeChatSessionChatEligibility.RejectNonChat));
+
+        // Defense-in-depth: WeChatOcrReadService.EnqueueAutoRead silently ignores known non-chat background triggers
+        bool prevAutoRead = AppServices.Settings.Current.RpaAutoOcrRead;
+        AppServices.Settings.Current.RpaAutoOcrRead = true;
+        try
+        {
+            using var svc = new WeChatOcrReadService();
+            foreach (string nonChat in new[] { "gh_3dfda90e39d6", "weixin", "notifymessage", "filehelper", "fmessage", "chatroom_session_box" })
+            {
+                svc.EnqueueAutoRead(new WeChatOcrReadTrigger
+                {
+                    SessionUsername = nonChat,
+                    DisplayName = nonChat,
+                    IsGroup = false,
+                    TriggerSource = "connector_auto"
+                });
+            }
+            Assert.That(svc.TotalGateExecutions, Is.EqualTo(0));
+            Assert.That(svc.LastGateExecutedTrigger, Is.Null);
+        }
+        finally
+        {
+            AppServices.Settings.Current.RpaAutoOcrRead = prevAutoRead;
+        }
+    }
+
+    [Test]
+    public void FriendAutoAcceptDbTriggerState_TriggersOnlyOnPersistedFriendRequests_IgnoresNoiseAndDeletions()
+    {
+        var state = new FriendAutoAcceptDbTriggerState();
+
+        // 1. Startup baseline (even when ticket baseline arrives lazily later) NEVER triggers
+        state.SeedBaseline(
+            contactWriteFp: "c1",
+            rawTicketFp: null,
+            snapshotReady: false,
+            fmessageSnap: null,
+            syncRevision: 0);
+        Assert.That(state.HasTicketBaseline, Is.False);
+        Assert.That(state.ConsumeContactWriteChanged("c1"), Is.False);
+        Assert.That(state.ConsumeContactWriteChanged("c2"), Is.True);
+
+        // First ticket sample after boot establishes baseline without firing
+        string baseFp = "ticket_info:2:10:120:111|stranger_ticket_info:1:5:60:222|stranger:20:50:333|encrypt_name2id:15:40:444";
+        Assert.That(state.EvaluateStrictTicketSample(baseFp).ShouldTrigger, Is.False);
+        Assert.That(state.HasTicketBaseline, Is.True);
+
+        // 2. Group chat activity mutating stranger / encrypt_name2id NEVER triggers
+        string groupNoiseFp = "ticket_info:2:10:120:111|stranger_ticket_info:1:5:60:222|stranger:24:58:999|encrypt_name2id:19:47:888";
+        Assert.That(state.EvaluateStrictTicketSample(groupNoiseFp).ShouldTrigger, Is.False);
+
+        // 3. Offline / null or stranger-only fingerprint NEVER triggers (blind fallback removed)
+        Assert.That(state.EvaluateStrictTicketSample(null).ShouldTrigger, Is.False);
+        Assert.That(state.EvaluateStrictTicketSample("stranger:25:60:777|encrypt_name2id:20:48:666").ShouldTrigger, Is.False);
+
+        // 4. Genuine new friend verification ticket inserted into ticket_info -> TRIGGERS
+        string newTicketFp = "ticket_info:3:11:185:555|stranger_ticket_info:1:5:60:222|stranger:25:60:777|encrypt_name2id:20:48:666";
+        var evalNew = state.EvaluateStrictTicketSample(newTicketFp);
+        Assert.That(evalNew.ShouldTrigger, Is.True);
+        Assert.That(evalNew.Reason, Does.Contain("验证票据"));
+
+        // 5. Repeat friend request updating existing ticket in-place (same count/maxRow, new hash) -> TRIGGERS
+        string updatedTicketFp = "ticket_info:3:11:190:666|stranger_ticket_info:1:5:60:222|stranger:25:60:777";
+        Assert.That(state.EvaluateStrictTicketSample(updatedTicketFp).ShouldTrigger, Is.True);
+
+        // 6. Ticket deleted / pruned after manual accept (count shrinks, maxRow does not grow) -> NEVER triggers
+        string prunedTicketFp = "ticket_info:2:11:120:111|stranger_ticket_info:1:5:60:222";
+        Assert.That(state.EvaluateStrictTicketSample(prunedTicketFp).ShouldTrigger, Is.False);
+
+        // 7. Subsequent new ticket after pruning -> TRIGGERS again
+        string postPruneNewFp = "ticket_info:3:12:182:777|stranger_ticket_info:1:5:60:222";
+        Assert.That(state.EvaluateStrictTicketSample(postPruneNewFp).ShouldTrigger, Is.True);
+
+        // 8. fmessage pure-DB signal: baseline seeding never triggers
+        var initialSession = new Client.Services.WeChat4Db.WeChatSessionState
+        {
+            Username = "fmessage",
+            LastTimestamp = 1700000100,
+            LastMsgLocalId = 10,
+            UnreadCount = 1,
+            Summary = "张三请求添加你为朋友"
+        };
+        var initialMsg = new Client.Services.WeChat4Db.WeChat4Message
+        {
+            ExternalId = "wx4:s:1001",
+            BaseType = 37,
+            Kind = "friend_request",
+            CreateTime = 1700000100,
+            LocalId = 10,
+            IsOutgoing = false
+        };
+        var initFmsg = FriendAutoAcceptDbTriggerState.BuildFmessageSnapshot(
+            initialSession,
+            (Client.Services.WeChat4Db.WeChat4Message[])[initialMsg]);
+        Assert.That(state.EvaluateFmessageSample(snapshotReady: true, initFmsg, syncRevision: 1).ShouldTrigger, Is.False);
+
+        // Viewing「新的朋友」(UnreadCount 1 -> 0) or manual-accept summary edit NEVER triggers
+        var viewedSession = new Client.Services.WeChat4Db.WeChatSessionState
+        {
+            Username = "fmessage",
+            LastTimestamp = 1700000100,
+            LastMsgLocalId = 10,
+            UnreadCount = 0,
+            Summary = "已添加张三"
+        };
+        var viewedFmsg = FriendAutoAcceptDbTriggerState.BuildFmessageSnapshot(
+            viewedSession,
+            (Client.Services.WeChat4Db.WeChat4Message[])[initialMsg]);
+        Assert.That(state.EvaluateFmessageSample(snapshotReady: true, viewedFmsg, syncRevision: 2).ShouldTrigger, Is.False);
+
+        // Same-second second friend request (new ExternalId) -> TRIGGERS
+        var secondMsg = new Client.Services.WeChat4Db.WeChat4Message
+        {
+            ExternalId = "wx4:s:1002",
+            BaseType = 37,
+            Kind = "friend_request",
+            CreateTime = 1700000100,
+            LocalId = 11,
+            IsOutgoing = false
+        };
+        var secondFmsg = FriendAutoAcceptDbTriggerState.BuildFmessageSnapshot(
+            viewedSession,
+            (Client.Services.WeChat4Db.WeChat4Message[])[initialMsg, secondMsg]);
+        var evalFmsg2 = state.EvaluateFmessageSample(snapshotReady: true, secondFmsg, syncRevision: 3);
+        Assert.That(evalFmsg2.ShouldTrigger, Is.True);
+        Assert.That(evalFmsg2.Reason, Does.Contain("fmessage"));
+
+        // Shard rollover (newer timestamp with reset LocalId=1, then same-second LocalId=2) -> both TRIGGER
+        var shardRollSession1 = new Client.Services.WeChat4Db.WeChatSessionState
+        {
+            Username = "fmessage",
+            LastTimestamp = 1700000200,
+            LastMsgLocalId = 1
+        };
+        Assert.That(
+            state.EvaluateFmessageSample(
+                snapshotReady: true,
+                FriendAutoAcceptDbTriggerState.BuildFmessageSnapshot(shardRollSession1, null),
+                syncRevision: 4).ShouldTrigger,
+            Is.True);
+
+        var shardRollSession2 = new Client.Services.WeChat4Db.WeChatSessionState
+        {
+            Username = "fmessage",
+            LastTimestamp = 1700000200,
+            LastMsgLocalId = 2
+        };
+        Assert.That(
+            state.EvaluateFmessageSample(
+                snapshotReady: true,
+                FriendAutoAcceptDbTriggerState.BuildFmessageSnapshot(shardRollSession2, null),
+                syncRevision: 5).ShouldTrigger,
+            Is.True);
+
+        // Post-pass SeedBaseline absorbs our own accept state so next identical sample never self-retriggers
+        state.SeedBaseline("c3", postPruneNewFp, snapshotReady: true,
+            FriendAutoAcceptDbTriggerState.BuildFmessageSnapshot(shardRollSession2, null), syncRevision: 6);
+        Assert.That(state.ConsumeContactWriteChanged("c3"), Is.False);
+        Assert.That(state.EvaluateStrictTicketSample(postPruneNewFp).ShouldTrigger, Is.False);
+        Assert.That(
+            state.EvaluateFmessageSample(
+                snapshotReady: true,
+                FriendAutoAcceptDbTriggerState.BuildFmessageSnapshot(shardRollSession2, null),
+                syncRevision: 7).ShouldTrigger,
+            Is.False);
+    }
+
+    [Test]
     public void ComputePrivateSidebarAvatarTarget_AcrossDpiScalesAndSidebarWidths_TargetsTopLeftAvatar()
     {
         foreach (int w in new[] { 560, 760, 1040, 1440 })

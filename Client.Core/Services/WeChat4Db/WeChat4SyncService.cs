@@ -464,7 +464,8 @@ namespace Client.Services.WeChat4Db
             long initialDbChangeGen = 0,
             Func<Task<bool>>? tryResendIfStuckAsync = null,
             int maxWaitMs = 5000,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            IReadOnlyList<string>? alternateExpectedTexts = null)
         {
             bool hasText = !string.IsNullOrWhiteSpace(expectedReplyText);
             if (string.IsNullOrWhiteSpace(sessionKey) || (!hasText && expectedMediaBaseType == 0))
@@ -541,6 +542,16 @@ namespace Client.Services.WeChat4Db
                                 everReadable = true;
                                 var matches = _activeReader.TryFindRecentOutgoingMessageMatches(
                                     sessionKey, expectedReplyText, minUnix, expectedMediaBaseType, watermark);
+                                if (matches.Count == 0 && alternateExpectedTexts is { Count: > 0 })
+                                {
+                                    foreach (string altExpected in alternateExpectedTexts)
+                                    {
+                                        if (string.IsNullOrWhiteSpace(altExpected)) continue;
+                                        matches = _activeReader.TryFindRecentOutgoingMessageMatches(
+                                            sessionKey, altExpected, minUnix, expectedMediaBaseType, watermark);
+                                        if (matches.Count > 0) break;
+                                    }
+                                }
                                 if (matches.Count > 0)
                                 {
                                     _lastVerifiedOutgoingRows[sessionKey] = matches;

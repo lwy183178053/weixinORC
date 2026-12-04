@@ -37,6 +37,451 @@ namespace Client.Services
         public string Message { get; init; } = string.Empty;
     }
 
+    internal readonly record struct FriendDbTriggerEvaluation(
+        bool ShouldTrigger,
+        string Reason);
+
+    internal readonly record struct TicketTableMetrics(
+        string TableName,
+        long Count,
+        long MaxRowId,
+        long TotalLength,
+        string TailHash);
+
+    internal readonly record struct FmessageDbSnapshot(
+        long SessionLastTimestamp,
+        long SessionLastMsgLocalId,
+        string LatestMsgId,
+        long LatestMsgCreateTime,
+        long LatestMsgLocalId)
+    {
+        public bool HasData =>
+            SessionLastTimestamp > 0 ||
+            SessionLastMsgLocalId > 0 ||
+            !string.IsNullOrEmpty(LatestMsgId) ||
+            LatestMsgCreateTime > 0 ||
+            LatestMsgLocalId > 0;
+    }
+
+    /// <summary>
+    /// Strict local-persistence trigger state machine for background friend auto-accept.
+    /// Fires ONLY when a genuine friend verification record persists into local WeChat data:
+    /// 1) Strict verification ticket tables (ticket_info / stranger_ticket_info) insert or update
+    ///    (explicitly ignoring noisy group-member stranger / encrypt_name2id writes and pure deletions);
+    /// 2) Local fmessage session or local_type=37 friend_request record advances monotonically
+    ///    (explicitly ignoring unread-count clears and manual-accept summary edits).
+    /// Never triggers on startup baseline initialization, missing snapshots, or pixel red-dot heuristics.
+    /// </summary>
+    internal sealed class FriendAutoAcceptDbTriggerState
+    {
+        private readonly object _sync = new();
+        private readonly Dictionary<string, TicketTableMetrics> _lastTicketTables = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _seenFmessageIds = new(StringComparer.Ordinal);
+        private string _lastOpaqueTicketFp = string.Empty;
+        private string _lastContactWriteFp = string.Empty;
+        private bool _hasTicketBaseline;
+        private bool _hasFmessageBaseline;
+        private long _lastObservedSyncRevision = -1;
+        private long _maxFmsgSessionTs;
+        private long _maxFmsgSessionLocalId;
+        private long _maxFmsgCreateTime;
+        private long _maxFmsgLocalId;
+
+        public string LastContactWriteFp { get { lock (_sync) return _lastContactWriteFp; } }
+        public bool HasTicketBaseline { get { lock (_sync) return _hasTicketBaseline; } }
+        public bool HasFmessageBaseline { get { lock (_sync) return _hasFmessageBaseline; } }
+        public long LastObservedSyncRevision { get { lock (_sync) return _lastObservedSyncRevision; } }
+
+        public void Reset()
+        {
+            lock (_sync)
+            {
+                _lastTicketTables.Clear();
+                _seenFmessageIds.Clear();
+                _lastOpaqueTicketFp = string.Empty;
+                _maxFmsgSessionTs = 0;
+                _maxFmsgSessionLocalId = 0;
+                _maxFmsgCreateTime = 0;
+                _maxFmsgLocalId = 0;
+                _lastContactWriteFp = string.Empty;
+                _hasTicketBaseline = false;
+                _hasFmessageBaseline = false;
+                _lastObservedSyncRevision = -1;
+            }
+        }
+
+        public static bool TryParseStrictTicketTables(
+            string? rawTicketFp,
+            out Dictionary<string, TicketTableMetrics> strictTables,
+            out string? opaqueFallback)
+        {
+            strictTables = new Dictionary<string, TicketTableMetrics>(StringComparer.OrdinalIgnoreCase);
+            opaqueFallback = null;
+            if (string.IsNullOrWhiteSpace(rawTicketFp))
+            {
+                return false;
+            }
+
+            string trimmed = rawTicketFp.Trim();
+            string[] segments = trimmed.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            bool sawKnownTablePrefix = false;
+
+            foreach (string seg in segments)
+            {
+                string[] parts = seg.Split(':');
+                if (parts.Length < 4) continue;
+
+                string table = parts[0].Trim();
+                if (table.Equals("ticket_info", StringComparison.OrdinalIgnoreCase) ||
+                    table.Equals("stranger_ticket_info", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawKnownTablePrefix = true;
+                    if (!long.TryParse(parts[1], out long count) || !long.TryParse(parts[2], out long maxRowId))
+                    {
+                        continue;
+                    }
+
+                    long totalLen = 0;
+                    string tailHash;
+                    if (parts.Length >= 5 && long.TryParse(parts[3], out long parsedLen))
+                    {
+                        totalLen = parsedLen;
+                        tailHash = parts[4];
+                    }
+                    else
+                    {
+                        tailHash = parts[3];
+                    }
+
+                    strictTables[table] = new TicketTableMetrics(table, count, maxRowId, totalLen, tailHash);
+                }
+                else if (table.Equals("stranger", StringComparison.OrdinalIgnoreCase) ||
+                         table.Equals("encrypt_name2id", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Group chat activity constantly mutates stranger / encrypt_name2id without any friend request.
+                    sawKnownTablePrefix = true;
+                }
+            }
+
+            if (strictTables.Count > 0)
+            {
+                return true;
+            }
+
+            if (sawKnownTablePrefix)
+            {
+                return false;
+            }
+
+            opaqueFallback = trimmed;
+            return true;
+        }
+
+        public static FmessageDbSnapshot BuildFmessageSnapshot(
+            WeChatSessionState? fmessageSession,
+            IReadOnlyList<WeChat4Message>? recentFmessages)
+        {
+            long sessionTs = 0;
+            long sessionLocalId = 0;
+            if (fmessageSession is not null)
+            {
+                sessionTs = fmessageSession.LastTimestamp > 0 ? fmessageSession.LastTimestamp : 0;
+                sessionLocalId = fmessageSession.LastMsgLocalId > 0 ? fmessageSession.LastMsgLocalId : 0;
+            }
+
+            WeChat4Message? latest = null;
+            if (recentFmessages is { Count: > 0 })
+            {
+                foreach (var m in recentFmessages)
+                {
+                    if (m is null || m.IsOutgoing) continue;
+                    if (m.BaseType != 37 &&
+                        !string.Equals(m.Kind, "friend_request", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (latest is null ||
+                        m.CreateTime > latest.CreateTime ||
+                        (m.CreateTime == latest.CreateTime && m.SortSeq > latest.SortSeq) ||
+                        (m.CreateTime == latest.CreateTime && m.SortSeq == latest.SortSeq && m.LocalId > latest.LocalId))
+                    {
+                        latest = m;
+                    }
+                }
+            }
+
+            string latestId = string.Empty;
+            long latestCreateTime = 0;
+            long latestLocalId = 0;
+            if (latest is not null)
+            {
+                latestId = !string.IsNullOrWhiteSpace(latest.ExternalId)
+                    ? latest.ExternalId.Trim()
+                    : (!string.IsNullOrWhiteSpace(latest.ServerId) && latest.ServerId != "0"
+                        ? latest.ServerId.Trim()
+                        : latest.LocalId.ToString());
+                latestCreateTime = latest.CreateTime;
+                latestLocalId = latest.LocalId;
+            }
+
+            return new FmessageDbSnapshot(sessionTs, sessionLocalId, latestId, latestCreateTime, latestLocalId);
+        }
+
+        public void SeedBaseline(
+            string? contactWriteFp,
+            string? rawTicketFp,
+            bool snapshotReady,
+            FmessageDbSnapshot? fmessageSnap,
+            long syncRevision)
+        {
+            lock (_sync)
+            {
+                if (!string.IsNullOrWhiteSpace(contactWriteFp))
+                {
+                    _lastContactWriteFp = contactWriteFp.Trim();
+                }
+
+                SeedTicketBaselineUnlocked(rawTicketFp);
+
+                if (snapshotReady)
+                {
+                    SeedFmessageBaselineUnlocked(fmessageSnap ?? default, syncRevision);
+                }
+            }
+        }
+
+        public void SeedContactWriteBaseline(string? contactWriteFp)
+        {
+            if (string.IsNullOrWhiteSpace(contactWriteFp)) return;
+            lock (_sync)
+            {
+                _lastContactWriteFp = contactWriteFp.Trim();
+            }
+        }
+
+        public void SeedTicketBaseline(string? rawTicketFp)
+        {
+            lock (_sync)
+            {
+                SeedTicketBaselineUnlocked(rawTicketFp);
+            }
+        }
+
+        private void SeedTicketBaselineUnlocked(string? rawTicketFp)
+        {
+            if (!TryParseStrictTicketTables(rawTicketFp, out var parsed, out string? opaque))
+            {
+                return;
+            }
+
+            _lastTicketTables.Clear();
+            foreach (var kv in parsed)
+            {
+                _lastTicketTables[kv.Key] = kv.Value;
+            }
+            _lastOpaqueTicketFp = opaque ?? string.Empty;
+            _hasTicketBaseline = true;
+        }
+
+        public void SeedFmessageBaseline(FmessageDbSnapshot snap, long syncRevision)
+        {
+            lock (_sync)
+            {
+                SeedFmessageBaselineUnlocked(snap, syncRevision);
+            }
+        }
+
+        private void SeedFmessageBaselineUnlocked(FmessageDbSnapshot snap, long syncRevision)
+        {
+            _lastObservedSyncRevision = syncRevision;
+            if (snap.SessionLastTimestamp > _maxFmsgSessionTs)
+            {
+                _maxFmsgSessionTs = snap.SessionLastTimestamp;
+                _maxFmsgSessionLocalId = snap.SessionLastMsgLocalId;
+            }
+            else if (snap.SessionLastTimestamp == _maxFmsgSessionTs && snap.SessionLastMsgLocalId > _maxFmsgSessionLocalId)
+            {
+                _maxFmsgSessionLocalId = snap.SessionLastMsgLocalId;
+            }
+            if (snap.LatestMsgCreateTime > _maxFmsgCreateTime)
+            {
+                _maxFmsgCreateTime = snap.LatestMsgCreateTime;
+                _maxFmsgLocalId = snap.LatestMsgLocalId;
+            }
+            else if (snap.LatestMsgCreateTime == _maxFmsgCreateTime && snap.LatestMsgLocalId > _maxFmsgLocalId)
+            {
+                _maxFmsgLocalId = snap.LatestMsgLocalId;
+            }
+            if (!string.IsNullOrEmpty(snap.LatestMsgId))
+            {
+                RecordSeenFmessageId(snap.LatestMsgId);
+            }
+            _hasFmessageBaseline = true;
+        }
+
+        public bool ConsumeContactWriteChanged(string? contactWriteFp)
+        {
+            if (string.IsNullOrWhiteSpace(contactWriteFp)) return false;
+            string fp = contactWriteFp.Trim();
+            lock (_sync)
+            {
+                if (string.IsNullOrEmpty(_lastContactWriteFp))
+                {
+                    _lastContactWriteFp = fp;
+                    return false;
+                }
+                if (string.Equals(fp, _lastContactWriteFp, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+                _lastContactWriteFp = fp;
+                return true;
+            }
+        }
+
+        public FriendDbTriggerEvaluation EvaluateStrictTicketSample(string? rawTicketFp)
+        {
+            if (!TryParseStrictTicketTables(rawTicketFp, out var curTables, out string? opaque))
+            {
+                return new FriendDbTriggerEvaluation(false, string.Empty);
+            }
+
+            lock (_sync)
+            {
+                if (!_hasTicketBaseline)
+                {
+                    SeedTicketBaselineUnlocked(rawTicketFp);
+                    return new FriendDbTriggerEvaluation(false, string.Empty);
+                }
+
+                bool triggered = false;
+                if (curTables.Count > 0)
+                {
+                    foreach (var kv in curTables)
+                    {
+                        var cur = kv.Value;
+                        if (!_lastTicketTables.TryGetValue(kv.Key, out var prev))
+                        {
+                            if (cur.Count > 0 || cur.MaxRowId > 0)
+                            {
+                                triggered = true;
+                            }
+                            continue;
+                        }
+
+                        if (cur.Count > prev.Count || cur.MaxRowId > prev.MaxRowId)
+                        {
+                            triggered = true;
+                        }
+                        else if (cur.Count < prev.Count && cur.MaxRowId <= prev.MaxRowId)
+                        {
+                            // Pure ticket deletion / expiration / manual-accept cleanup: update baseline without triggering.
+                        }
+                        else if (cur.Count >= prev.Count &&
+                                 (cur.TotalLength != prev.TotalLength ||
+                                  !string.Equals(cur.TailHash, prev.TailHash, StringComparison.Ordinal)))
+                        {
+                            triggered = true;
+                        }
+                    }
+
+                    _lastTicketTables.Clear();
+                    foreach (var kv in curTables)
+                    {
+                        _lastTicketTables[kv.Key] = kv.Value;
+                    }
+                    _lastOpaqueTicketFp = string.Empty;
+                }
+                else if (!string.IsNullOrEmpty(opaque))
+                {
+                    if (!string.IsNullOrEmpty(_lastOpaqueTicketFp) &&
+                        !string.Equals(opaque, _lastOpaqueTicketFp, StringComparison.Ordinal))
+                    {
+                        triggered = true;
+                    }
+                    _lastOpaqueTicketFp = opaque;
+                }
+
+                return triggered
+                    ? new FriendDbTriggerEvaluation(true, "检测到微信本地好友验证票据真实入库")
+                    : new FriendDbTriggerEvaluation(false, string.Empty);
+            }
+        }
+
+        public FriendDbTriggerEvaluation EvaluateFmessageSample(
+            bool snapshotReady,
+            FmessageDbSnapshot snap,
+            long syncRevision)
+        {
+            if (!snapshotReady)
+            {
+                return new FriendDbTriggerEvaluation(false, string.Empty);
+            }
+
+            lock (_sync)
+            {
+                _lastObservedSyncRevision = syncRevision;
+                if (!_hasFmessageBaseline)
+                {
+                    SeedFmessageBaselineUnlocked(snap, syncRevision);
+                    return new FriendDbTriggerEvaluation(false, string.Empty);
+                }
+
+                if (!snap.HasData)
+                {
+                    return new FriendDbTriggerEvaluation(false, string.Empty);
+                }
+
+                bool msgAdvanced = false;
+                if (!string.IsNullOrEmpty(snap.LatestMsgId))
+                {
+                    bool isNewId = !_seenFmessageIds.Contains(snap.LatestMsgId);
+                    if (snap.LatestMsgCreateTime > _maxFmsgCreateTime)
+                    {
+                        msgAdvanced = true;
+                    }
+                    else if (snap.LatestMsgCreateTime == _maxFmsgCreateTime &&
+                             (isNewId || snap.LatestMsgLocalId > _maxFmsgLocalId))
+                    {
+                        msgAdvanced = true;
+                    }
+                }
+
+                bool sessionAdvanced = false;
+                if (snap.SessionLastTimestamp > _maxFmsgSessionTs)
+                {
+                    sessionAdvanced = true;
+                }
+                else if (snap.SessionLastTimestamp == _maxFmsgSessionTs &&
+                         snap.SessionLastTimestamp > 0 &&
+                         snap.SessionLastMsgLocalId > _maxFmsgSessionLocalId)
+                {
+                    sessionAdvanced = true;
+                }
+
+                // Advance monotonic watermarks before returning
+                SeedFmessageBaselineUnlocked(snap, syncRevision);
+
+                if (msgAdvanced || sessionAdvanced)
+                {
+                    return new FriendDbTriggerEvaluation(true, "检测到微信本地好友申请记录（fmessage）真实入库");
+                }
+
+                return new FriendDbTriggerEvaluation(false, string.Empty);
+            }
+        }
+
+        private void RecordSeenFmessageId(string id)
+        {
+            if (_seenFmessageIds.Count >= 64)
+            {
+                _seenFmessageIds.Clear();
+            }
+            _seenFmessageIds.Add(id);
+        }
+    }
+
     /// <summary>
     /// OCR + Win32 hardware-input RPA engine for automatically accepting incoming personal WeChat
     /// friend verification requests (WeChat 4.x / 3.x):
@@ -80,9 +525,7 @@ namespace Client.Services
 
         private CancellationTokenSource? _loopCts;
         private Task? _loopTask;
-        private string _lastDbWatchFingerprint = string.Empty;
-        private string _lastGeneralDbFingerprint = string.Empty;
-        private string _lastFriendTicketFingerprint = string.Empty;
+        private readonly FriendAutoAcceptDbTriggerState _triggerState = new();
         private bool _isExecuting;
         private volatile bool _disposed;
 
@@ -138,9 +581,7 @@ namespace Client.Services
             AppServices.Settings.Save();
             if (enabled)
             {
-                _lastDbWatchFingerprint = string.Empty;
-                _lastGeneralDbFingerprint = string.Empty;
-                _lastFriendTicketFingerprint = string.Empty;
+                _triggerState.Reset();
                 StartWatching(runInitialPass: true);
             }
             else
@@ -188,9 +629,19 @@ namespace Client.Services
                     // When the user explicitly toggles the switch ON (runInitialPass=true), run one pass automatically once ready.
                     try
                     {
-                        (_lastDbWatchFingerprint, _lastGeneralDbFingerprint) = FetchWriteFingerprints();
-                        _lastFriendTicketFingerprint = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
-                            refreshIfChanged: false, ct: token) ?? string.Empty;
+                        string initContactFp = FetchContactWriteFingerprint();
+                        string? initTicketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                            refreshIfChanged: false, ct: token);
+                        var initReader = AppServices.WeChat4Sync.ActiveReader;
+                        FmessageDbSnapshot? initFmsg = initReader is not null
+                            ? ReadFmessageDbSnapshot(initReader, token)
+                            : null;
+                        _triggerState.SeedBaseline(
+                            initContactFp,
+                            initTicketFp,
+                            snapshotReady: initReader is not null,
+                            initFmsg,
+                            AppServices.WeChat4Sync.SyncRevision);
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
                     {
@@ -206,8 +657,6 @@ namespace Client.Services
                     string pendingReason = runInitialPass ? "手动开启自动同意首次检测" : string.Empty;
 
                     DateTimeOffset lastRunUtc = DateTimeOffset.MinValue;
-                    DateTimeOffset lastBadgeCheckUtc = DateTimeOffset.MinValue;
-                    DateTimeOffset lastBadgeTriggerUtc = DateTimeOffset.MinValue;
 
                     await RunPeriodicTickLoopAsync(
                         TimeSpan.FromSeconds(4),
@@ -225,94 +674,52 @@ namespace Client.Services
                             var nowUtc = DateTimeOffset.UtcNow;
                             string mode = cfg.AutoAcceptTriggerMode ?? "smart";
 
-                            // Keep monitoring DB & zero-focus red badge even if RPA/user is currently busy,
-                            // storing into persistent `pendingPass` so no friend request is ever lost!
+                            // Strict local-persistence monitoring: ONLY trigger OCR when a verified friend
+                            // request ticket (ticket_info / stranger_ticket_info) or fmessage record is persisted.
+                            // Never triggers on group stranger syncs, blind offline fallbacks, or pixel red dots.
                             if (!pendingPass && string.Equals(mode, "smart", StringComparison.OrdinalIgnoreCase))
                             {
-                                // Lazily finish startup baseline if initial sync held _syncGate on boot
-                                if (string.IsNullOrEmpty(_lastFriendTicketFingerprint))
+                                if (!_triggerState.HasTicketBaseline)
                                 {
                                     string? initTicket = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
                                         refreshIfChanged: false, ct: tickToken);
-                                    if (!string.IsNullOrEmpty(initTicket))
-                                    {
-                                        _lastFriendTicketFingerprint = initTicket;
-                                    }
+                                    _triggerState.SeedTicketBaseline(initTicket);
                                 }
 
-                                (string fp, string genFp) = FetchWriteFingerprints();
-
-                                if (string.IsNullOrEmpty(_lastDbWatchFingerprint) && !string.IsNullOrEmpty(fp))
+                                string contactFp = FetchContactWriteFingerprint();
+                                bool contactWriteChanged = _triggerState.ConsumeContactWriteChanged(contactFp);
+                                if (contactWriteChanged)
                                 {
-                                    _lastDbWatchFingerprint = fp;
-                                }
-                                else if (!string.IsNullOrEmpty(fp) && !string.Equals(fp, _lastDbWatchFingerprint, StringComparison.Ordinal))
-                                {
-                                    _lastDbWatchFingerprint = fp;
-
-                                    // Verify via runtime friend-ticket fingerprint
-                                    // OR non-intrusive Contacts red-badge check (covers repeat/group-member friend requests)
+                                    // Brief settle delay for WeChat WAL flush before checking strict verification tickets
                                     await Task.Delay(900, tickToken);
-                                    string? ticketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                                    string? rawTicketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
                                         refreshIfChanged: true, ct: tickToken);
-
-                                    if (!string.IsNullOrEmpty(ticketFp))
+                                    var ticketEval = _triggerState.EvaluateStrictTicketSample(rawTicketFp);
+                                    if (ticketEval.ShouldTrigger)
                                     {
-                                        if (string.IsNullOrEmpty(_lastFriendTicketFingerprint))
-                                        {
-                                            // Startup baseline wasn't ready yet when contact store changed -> check badge or trigger!
-                                            _lastFriendTicketFingerprint = ticketFp;
-                                            pendingPass = true;
-                                            pendingReason = "检测到微信联系人数据写入（首轮校验）";
-                                        }
-                                        else if (!string.Equals(ticketFp, _lastFriendTicketFingerprint, StringComparison.Ordinal))
-                                        {
-                                            _lastFriendTicketFingerprint = ticketFp;
-                                            pendingPass = true;
-                                            pendingReason = "检测到微信本地好友验证票据变化";
-                                        }
-                                        else if (HasPersonalWeChatContactsRedBadge())
-                                        {
-                                            pendingPass = true;
-                                            pendingReason = "检测到微信「通讯录」新好友红点（同群/重复验证）";
-                                            lastBadgeTriggerUtc = nowUtc;
-                                        }
-                                    }
-                                    else
-                                    {
-                                        // Fallback when local WeChat session data is unavailable
-                                        if (HasPersonalWeChatContactsRedBadge() || (nowUtc - lastRunUtc).TotalSeconds >= 25)
-                                        {
-                                            pendingPass = true;
-                                            pendingReason = "检测到微信联系人数据变化（离线兜底）";
-                                        }
+                                        pendingPass = true;
+                                        pendingReason = ticketEval.Reason;
                                     }
                                 }
 
-                                // Signal 2: general store write OR lightweight 12s zero-focus PrintWindow check of Contacts icon red badge
-                                // (Never steals focus or activates WeChat; catches 100% of group-member/repeat requests!)
                                 if (!pendingPass)
                                 {
-                                    bool generalChanged = false;
-                                    if (string.IsNullOrEmpty(_lastGeneralDbFingerprint) && !string.IsNullOrEmpty(genFp))
+                                    var reader = AppServices.WeChat4Sync.ActiveReader;
+                                    long syncRev = AppServices.WeChat4Sync.SyncRevision;
+                                    if (reader is not null &&
+                                        (!_triggerState.HasFmessageBaseline ||
+                                         syncRev != _triggerState.LastObservedSyncRevision ||
+                                         contactWriteChanged))
                                     {
-                                        _lastGeneralDbFingerprint = genFp;
-                                    }
-                                    else if (!string.IsNullOrEmpty(genFp) && !string.Equals(genFp, _lastGeneralDbFingerprint, StringComparison.Ordinal))
-                                    {
-                                        _lastGeneralDbFingerprint = genFp;
-                                        generalChanged = true;
-                                    }
-
-                                    bool duePeriodicBadgeCheck = (nowUtc - lastBadgeCheckUtc).TotalSeconds >= 12;
-                                    if ((generalChanged || duePeriodicBadgeCheck) && (nowUtc - lastBadgeTriggerUtc).TotalSeconds >= 25)
-                                    {
-                                        lastBadgeCheckUtc = nowUtc;
-                                        if (HasPersonalWeChatContactsRedBadge())
+                                        var fmsgSnap = ReadFmessageDbSnapshot(reader, tickToken);
+                                        var fmsgEval = _triggerState.EvaluateFmessageSample(
+                                            snapshotReady: true,
+                                            fmsgSnap,
+                                            syncRev);
+                                        if (fmsgEval.ShouldTrigger)
                                         {
                                             pendingPass = true;
-                                            pendingReason = "检测到微信左侧「通讯录」新好友红点";
-                                            lastBadgeTriggerUtc = nowUtc;
+                                            pendingReason = fmsgEval.Reason;
                                         }
                                     }
                                 }
@@ -365,14 +772,25 @@ namespace Client.Services
                             pendingReason = string.Empty;
                             lastRunUtc = DateTimeOffset.UtcNow;
 
-                            // Refresh baselines after our own pass so accepting a friend doesn't self-retrigger
-                            (_lastDbWatchFingerprint, _lastGeneralDbFingerprint) = FetchWriteFingerprints();
-                            string? postTicketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
-                                refreshIfChanged: false, ct: tickToken);
-                            if (!string.IsNullOrEmpty(postTicketFp))
+                            // Refresh strict baselines after our own pass (forcing refresh if any friend was accepted)
+                            // so accepting a friend never self-retriggers on the next tick.
+                            if (passRes.AcceptedCount > 0)
                             {
-                                _lastFriendTicketFingerprint = postTicketFp;
+                                await Task.Delay(550, tickToken);
                             }
+                            string postContactFp = FetchContactWriteFingerprint();
+                            string? postTicketFp = await AppServices.WeChat4Sync.TryGetFriendTicketFingerprintAsync(
+                                refreshIfChanged: true, ct: tickToken);
+                            var postReader = AppServices.WeChat4Sync.ActiveReader;
+                            FmessageDbSnapshot? postFmsg = postReader is not null
+                                ? ReadFmessageDbSnapshot(postReader, tickToken)
+                                : null;
+                            _triggerState.SeedBaseline(
+                                postContactFp,
+                                postTicketFp,
+                                snapshotReady: postReader is not null,
+                                postFmsg,
+                                AppServices.WeChat4Sync.SyncRevision);
                             return true;
                         },
                         token,
@@ -809,7 +1227,7 @@ namespace Client.Services
                 }
 
                 LastCheckedAt = DateTimeOffset.Now;
-                (_lastDbWatchFingerprint, _lastGeneralDbFingerprint) = FetchWriteFingerprints();
+                _triggerState.SeedContactWriteBaseline(FetchContactWriteFingerprint());
                 string summary = acceptedCount > 0
                     ? $"本次自动同意了 {acceptedCount} 位微信好友申请" + (skippedCount > 0 ? $"（跳过 {skippedCount} 位）" : string.Empty)
                     : (skippedCount > 0
@@ -1754,7 +2172,7 @@ namespace Client.Services
             }
         }
 
-        private static (string ContactFp, string GeneralFp) FetchWriteFingerprints()
+        private static string FetchContactWriteFingerprint()
         {
             try
             {
@@ -1766,7 +2184,7 @@ namespace Client.Services
                 }
                 if (string.IsNullOrWhiteSpace(accountDir) || !Directory.Exists(accountDir))
                 {
-                    return (string.Empty, string.Empty);
+                    return string.Empty;
                 }
 
                 var resp = OcrFrameRuntimeBridge.Wx4CheckDelta(new Wx4CheckDeltaReq
@@ -1777,29 +2195,28 @@ namespace Client.Services
                 });
                 if (!resp.Ok)
                 {
-                    return (string.Empty, string.Empty);
+                    return string.Empty;
                 }
 
-                return (resp.ContactWriteFingerprint ?? string.Empty, resp.GeneralWriteFingerprint ?? string.Empty);
+                return resp.ContactWriteFingerprint ?? string.Empty;
             }
             catch
             {
-                return (string.Empty, string.Empty);
+                return string.Empty;
             }
         }
 
-        private static bool HasPersonalWeChatContactsRedBadge()
+        private static FmessageDbSnapshot ReadFmessageDbSnapshot(WeChat4Reader reader, CancellationToken ct)
         {
             try
             {
-                var win = AppServices.WeChatWindows.EnumerateWindows(false)
-                    .FirstOrDefault(w => w.AccountType == WeChatAccountType.Personal && w.Hwnd != nint.Zero);
-                if (win is null) return false;
-                return Win32WindowHelper.HasWeChatContactsRedBadgeNonIntrusive(win.Hwnd);
+                reader.SessionStates.TryGetValue("fmessage", out var fmsgSession);
+                var recentFmessages = reader.ReadMessages("fmessage", maxCount: 5, skipSystem: false, ct: ct);
+                return FriendAutoAcceptDbTriggerState.BuildFmessageSnapshot(fmsgSession, recentFmessages);
             }
             catch
             {
-                return false;
+                return default;
             }
         }
 

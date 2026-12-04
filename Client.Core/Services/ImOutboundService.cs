@@ -528,6 +528,8 @@ namespace Client.Services
             string? reqFallbackKey = null;
             string verifyKey = req.TargetId.Trim();
             var resolvedAtNames = new List<string>();
+            var resolvedAtSpecs = new List<GroupAtMentionTarget>(req.AtTargets.Count);
+            string textForWeChatSend = req.Text ?? string.Empty;
 
             if (isGroup)
             {
@@ -600,23 +602,25 @@ namespace Client.Services
                     if (a.Equals("notify@all", StringComparison.OrdinalIgnoreCase))
                     {
                         resolvedAtNames.Add("notify@all");
+                        resolvedAtSpecs.Add(new GroupAtMentionTarget("所有人", (string[])["所有人"]));
                     }
                     else
                     {
-                        // Resolve strictly to public nickname (GroupNickname -> WeChat NickName -> Alias),
-                        // NEVER local private Remark, so plain-text "@昵称 " never leaks personal remarks to the group.
-                        string? mapped = grp?.Members
-                            .FirstOrDefault(m => string.Equals(m.Username, a, StringComparison.OrdinalIgnoreCase))
-                            ?.PublicMentionName;
+                        var matchedMember = grp?.Members
+                            .FirstOrDefault(m => string.Equals(m.Username, a, StringComparison.OrdinalIgnoreCase));
+                        // Resolve strictly to public nickname (GroupNickname -> WeChat NickName -> Alias) for public label,
+                        // while also recording local popup aliases (e.g. Remark) strictly for @-popup lookup fallback.
+                        string? mapped = matchedMember?.PublicMentionName;
                         if (string.IsNullOrWhiteSpace(mapped) &&
                             cachedGrp is not null &&
                             cachedGrp.MemberMentionNames.TryGetValue(a, out var cachedMemberMention))
                         {
                             mapped = cachedMemberMention;
                         }
+                        var contactMatch = matchedMember is null ? reader?.FindContact(a) : null;
                         if (string.IsNullOrWhiteSpace(mapped))
                         {
-                            mapped = reader?.FindContact(a)?.PublicMentionName;
+                            mapped = contactMatch?.PublicMentionName;
                         }
                         if (string.IsNullOrWhiteSpace(mapped) &&
                             AppServices.WeChat4Sync.TryGetCachedContactTarget(a, out var cachedAtContact) &&
@@ -634,16 +638,86 @@ namespace Client.Services
                                 string.Equals(m.NickName, a, StringComparison.OrdinalIgnoreCase));
                             if (!alreadyPublicName)
                             {
-                                string? byRemark = grp.Members
-                                    .FirstOrDefault(m => string.Equals(m.Remark, a, StringComparison.OrdinalIgnoreCase))
-                                    ?.PublicMentionName;
-                                if (!string.IsNullOrWhiteSpace(byRemark))
+                                var byRemarkMember = grp.Members
+                                    .FirstOrDefault(m => string.Equals(m.Remark, a, StringComparison.OrdinalIgnoreCase));
+                                if (byRemarkMember is not null)
                                 {
-                                    mapped = byRemark;
+                                    matchedMember = byRemarkMember;
+                                    if (!string.IsNullOrWhiteSpace(byRemarkMember.PublicMentionName))
+                                    {
+                                        mapped = byRemarkMember.PublicMentionName;
+                                    }
                                 }
                             }
+                            else
+                            {
+                                matchedMember = grp.Members.FirstOrDefault(m =>
+                                    string.Equals(m.GroupNickname, a, StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(m.NickName, a, StringComparison.OrdinalIgnoreCase));
+                            }
                         }
-                        resolvedAtNames.Add(!string.IsNullOrWhiteSpace(mapped) ? mapped : a);
+
+                        string publicLabel = !string.IsNullOrWhiteSpace(mapped) ? mapped : a;
+                        var altPopupNames = new List<string>(4);
+                        void AddAlt(string? v)
+                        {
+                            if (!string.IsNullOrWhiteSpace(v) &&
+                                !OcrTextMatcher.IsUnsearchableRawWeChatId(v) &&
+                                !altPopupNames.Contains(v.Trim(), StringComparer.OrdinalIgnoreCase))
+                            {
+                                altPopupNames.Add(v.Trim());
+                            }
+                        }
+                        if (matchedMember is not null)
+                        {
+                            AddAlt(matchedMember.GroupNickname);
+                            AddAlt(matchedMember.Remark);
+                            AddAlt(matchedMember.NickName);
+                            AddAlt(matchedMember.DisplayName);
+                        }
+                        else if (contactMatch is not null)
+                        {
+                            AddAlt(contactMatch.Remark);
+                            AddAlt(contactMatch.NickName);
+                            AddAlt(contactMatch.DisplayName);
+                        }
+
+                        resolvedAtNames.Add(publicLabel);
+                        var searchTokens = OcrTextMatcher.BuildAtPopupSearchTokens(publicLabel, altPopupNames);
+                        resolvedAtSpecs.Add(new GroupAtMentionTarget(
+                            publicLabel,
+                            searchTokens,
+                            altPopupNames.Count > 0 ? altPopupNames : null));
+                    }
+                }
+
+                // Also support inline leading "@成员名 正文" typed directly in workbench group chat when AtTargets is empty
+                if (resolvedAtSpecs.Count == 0 && !string.IsNullOrWhiteSpace(textForWeChatSend))
+                {
+                    var memberLookup = grp?.Members
+                        .Where(m => !string.IsNullOrWhiteSpace(m.PublicMentionName) || !string.IsNullOrWhiteSpace(m.DisplayName))
+                        .Select(m =>
+                        {
+                            string pub = !string.IsNullOrWhiteSpace(m.PublicMentionName) ? m.PublicMentionName : m.DisplayName;
+                            IReadOnlyList<string> aliases = new[] { m.GroupNickname, m.Remark, m.NickName, m.DisplayName }
+                                .Where(s => !string.IsNullOrWhiteSpace(s) && !OcrTextMatcher.IsUnsearchableRawWeChatId(s))
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .ToList();
+                            return (pub, aliases);
+                        })
+                        .ToList() ?? [];
+
+                    var (inlineMentions, strippedBody) = OcrTextMatcher.TryExtractInlineLeadingAtMentions(textForWeChatSend, memberLookup);
+                    if (inlineMentions.Count > 0)
+                    {
+                        foreach (var (pub, alts) in inlineMentions)
+                        {
+                            resolvedAtNames.Add(pub);
+                            string pubLabel = pub.Equals("notify@all", StringComparison.OrdinalIgnoreCase) ? "所有人" : pub;
+                            var tokens = OcrTextMatcher.BuildAtPopupSearchTokens(pub, alts);
+                            resolvedAtSpecs.Add(new GroupAtMentionTarget(pubLabel, tokens, alts.Count > 0 ? alts : null));
+                        }
+                        textForWeChatSend = strippedBody;
                     }
                 }
             }
@@ -752,7 +826,7 @@ namespace Client.Services
                 searchKey: searchKey,
                 expectedDisplayName: displayName,
                 isGroup: isGroup,
-                text: req.Text,
+                text: textForWeChatSend,
                 filePaths: req.FilePaths,
                 voiceAudioPath: req.VoiceAudioPath,
                 atDisplayNames: resolvedAtNames.Count > 0 ? resolvedAtNames : null,
@@ -761,7 +835,8 @@ namespace Client.Services
                 autoSend: req.AutoSend,
                 verifyWal: req.VerifyWal,
                 fallbackSearchKey: reqFallbackKey,
-                ct: ct);
+                ct: ct,
+                atMentionSpecs: resolvedAtSpecs.Count > 0 ? resolvedAtSpecs : null);
 
             long nextEpoch = Interlocked.Increment(ref _weChatUiMutationEpoch);
             if (res.Session is not null)
@@ -769,8 +844,8 @@ namespace Client.Services
                 res.Session.UiEpoch = nextEpoch;
             }
 
-            string effectiveText = isGroup && !string.IsNullOrWhiteSpace(req.Text) && resolvedAtNames.Count > 0
-                ? OcrTextMatcher.PrependAtMentionText(req.Text, resolvedAtNames)
+            string effectiveText = isGroup && resolvedAtNames.Count > 0
+                ? OcrTextMatcher.PrependAtMentionText(textForWeChatSend, resolvedAtNames)
                 : (req.Text ?? string.Empty).Trim();
             var verifiedRows = AppServices.WeChat4Sync.ConsumeLastVerifiedOutgoingRows(verifyKey);
             IReadOnlyList<ImConfirmedRow> confirmedRows = res.VerifiedWal && verifiedRows.Count > 0
@@ -834,6 +909,8 @@ namespace Client.Services
             string verifyConvId = req.TargetId.Trim();
             string corpName = req.CorpName.Trim();
             var resolvedAtNames = new List<string>();
+            var resolvedWeComAtSpecs = new List<GroupAtMentionTarget>(req.AtTargets.Count);
+            string textForWeComSend = req.Text ?? string.Empty;
 
             if (isGroup)
             {
@@ -858,16 +935,17 @@ namespace Client.Services
                     if (a.Equals("notify@all", StringComparison.OrdinalIgnoreCase))
                     {
                         resolvedAtNames.Add("notify@all");
+                        resolvedWeComAtSpecs.Add(new GroupAtMentionTarget("所有人", (string[])["所有人"]));
                     }
                     else
                     {
-                        // Resolve strictly to public nickname (GroupNickname -> WeCom Name), never local private Remark
-                        string? mapped = grp?.Members
-                            .FirstOrDefault(m => string.Equals(m.UserId, a, StringComparison.OrdinalIgnoreCase))
-                            ?.PublicMentionName;
+                        var matchedMember = grp?.Members
+                            .FirstOrDefault(m => string.Equals(m.UserId, a, StringComparison.OrdinalIgnoreCase));
+                        string? mapped = matchedMember?.PublicMentionName;
+                        var userMatch = matchedMember is null ? reader?.FindUser(a) : null;
                         if (string.IsNullOrWhiteSpace(mapped))
                         {
-                            mapped = reader?.FindUser(a)?.PublicMentionName;
+                            mapped = userMatch?.PublicMentionName;
                         }
                         if (string.IsNullOrWhiteSpace(mapped) && grp is not null)
                         {
@@ -876,16 +954,81 @@ namespace Client.Services
                                 string.Equals(m.Name, a, StringComparison.OrdinalIgnoreCase));
                             if (!alreadyPublicName)
                             {
-                                string? byRemark = grp.Members
-                                    .FirstOrDefault(m => string.Equals(m.Remark, a, StringComparison.OrdinalIgnoreCase))
-                                    ?.PublicMentionName;
-                                if (!string.IsNullOrWhiteSpace(byRemark))
+                                var byRemarkMember = grp.Members
+                                    .FirstOrDefault(m => string.Equals(m.Remark, a, StringComparison.OrdinalIgnoreCase));
+                                if (byRemarkMember is not null)
                                 {
-                                    mapped = byRemark;
+                                    matchedMember = byRemarkMember;
+                                    if (!string.IsNullOrWhiteSpace(byRemarkMember.PublicMentionName))
+                                    {
+                                        mapped = byRemarkMember.PublicMentionName;
+                                    }
                                 }
                             }
+                            else
+                            {
+                                matchedMember = grp.Members.FirstOrDefault(m =>
+                                    string.Equals(m.GroupNickname, a, StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(m.Name, a, StringComparison.OrdinalIgnoreCase));
+                            }
                         }
-                        resolvedAtNames.Add(!string.IsNullOrWhiteSpace(mapped) ? mapped : a);
+                        string publicLabel = !string.IsNullOrWhiteSpace(mapped) ? mapped : a;
+                        var altPopupNames = new List<string>(4);
+                        void AddAlt(string? v)
+                        {
+                            if (!string.IsNullOrWhiteSpace(v) && !altPopupNames.Contains(v.Trim(), StringComparer.OrdinalIgnoreCase))
+                            {
+                                altPopupNames.Add(v.Trim());
+                            }
+                        }
+                        if (matchedMember is not null)
+                        {
+                            AddAlt(matchedMember.GroupNickname);
+                            AddAlt(matchedMember.Remark);
+                            AddAlt(matchedMember.Name);
+                            AddAlt(matchedMember.DisplayName);
+                        }
+                        else if (userMatch is not null)
+                        {
+                            AddAlt(userMatch.Remark);
+                            AddAlt(userMatch.Name);
+                            AddAlt(userMatch.DisplayName);
+                        }
+                        resolvedAtNames.Add(publicLabel);
+                        var searchTokens = OcrTextMatcher.BuildAtPopupSearchTokens(publicLabel, altPopupNames);
+                        resolvedWeComAtSpecs.Add(new GroupAtMentionTarget(
+                            publicLabel,
+                            searchTokens,
+                            altPopupNames.Count > 0 ? altPopupNames : null));
+                    }
+                }
+
+                if (resolvedWeComAtSpecs.Count == 0 && !string.IsNullOrWhiteSpace(textForWeComSend))
+                {
+                    var memberLookup = grp?.Members
+                        .Where(m => !string.IsNullOrWhiteSpace(m.PublicMentionName) || !string.IsNullOrWhiteSpace(m.DisplayName))
+                        .Select(m =>
+                        {
+                            string pub = !string.IsNullOrWhiteSpace(m.PublicMentionName) ? m.PublicMentionName : m.DisplayName;
+                            IReadOnlyList<string> aliases = new[] { m.GroupNickname, m.Remark, m.Name, m.DisplayName }
+                                .Where(s => !string.IsNullOrWhiteSpace(s))
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .ToList();
+                            return (pub, aliases);
+                        })
+                        .ToList() ?? [];
+
+                    var (inlineMentions, strippedBody) = OcrTextMatcher.TryExtractInlineLeadingAtMentions(textForWeComSend, memberLookup);
+                    if (inlineMentions.Count > 0)
+                    {
+                        foreach (var (pub, alts) in inlineMentions)
+                        {
+                            resolvedAtNames.Add(pub);
+                            string pubLabel = pub.Equals("notify@all", StringComparison.OrdinalIgnoreCase) ? "所有人" : pub;
+                            var tokens = OcrTextMatcher.BuildAtPopupSearchTokens(pub, alts);
+                            resolvedWeComAtSpecs.Add(new GroupAtMentionTarget(pubLabel, tokens, alts.Count > 0 ? alts : null));
+                        }
+                        textForWeComSend = strippedBody;
                     }
                 }
             }
@@ -930,7 +1073,7 @@ namespace Client.Services
                 searchKey: searchKey,
                 expectedDisplayName: displayName,
                 isGroup: isGroup,
-                text: req.Text,
+                text: textForWeComSend,
                 filePath: primaryFile,
                 atDisplayNames: resolvedAtNames.Count > 0 ? resolvedAtNames : null,
                 verifyConversationId: req.VerifyWal ? verifyConvId : null,
@@ -938,10 +1081,11 @@ namespace Client.Services
                 extraFilePaths: extraFiles,
                 autoSend: req.AutoSend,
                 ct: ct,
-                targetAccountId: string.IsNullOrWhiteSpace(resolvedAccountId) ? null : resolvedAccountId);
+                targetAccountId: string.IsNullOrWhiteSpace(resolvedAccountId) ? null : resolvedAccountId,
+                atMentionSpecs: resolvedWeComAtSpecs.Count > 0 ? resolvedWeComAtSpecs : null);
 
-            string effectiveText = isGroup && !string.IsNullOrWhiteSpace(req.Text) && resolvedAtNames.Count > 0
-                ? OcrTextMatcher.PrependAtMentionText(req.Text, resolvedAtNames)
+            string effectiveText = isGroup && resolvedAtNames.Count > 0
+                ? OcrTextMatcher.PrependAtMentionText(textForWeComSend, resolvedAtNames)
                 : (req.Text ?? string.Empty).Trim();
             var verifiedRow = AppServices.WeComSync.ConsumeLastVerifiedOutgoingRow(verifyConvId);
             IReadOnlyList<ImConfirmedRow> confirmedRows = walConfirmed && verifiedRow is { MessageId: > 0 } vr

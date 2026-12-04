@@ -395,15 +395,52 @@ namespace Client.Services
             IReadOnlyList<string>? extraFilePaths = null,
             bool autoSend = true,
             CancellationToken ct = default,
-            string? targetAccountId = null)
+            string? targetAccountId = null,
+            IReadOnlyList<GroupAtMentionTarget>? atMentionSpecs = null)
         {
             var sw = Stopwatch.StartNew();
             string cleanKey = (searchKey ?? string.Empty).Trim();
             string cleanTitle = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
-            string cleanText = (text ?? string.Empty).Trim();
-            if (isGroup && !string.IsNullOrWhiteSpace(cleanText) && atDisplayNames is { Count: > 0 })
+            string rawText = (text ?? string.Empty).Trim();
+
+            List<GroupAtMentionTarget> effectiveAtSpecs = isGroup
+                ? (atMentionSpecs is { Count: > 0 }
+                    ? [.. atMentionSpecs]
+                    : OcrRpaHelper.BuildAtMentionSpecsFromNames(atDisplayNames))
+                : [];
+            List<string> publicAtLabels = effectiveAtSpecs.Select(s => s.PublicLabel).ToList();
+            List<string> allAtAliases = effectiveAtSpecs
+                .Where(s => s.AlternateMatchNames is { Count: > 0 })
+                .SelectMany(s => s.AlternateMatchNames!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            string bodyAfterAt = effectiveAtSpecs.Count > 0
+                ? OcrTextMatcher.StripLeadingAtMentionText(rawText, publicAtLabels, allAtAliases)
+                : rawText;
+            string cleanText = effectiveAtSpecs.Count > 0
+                ? OcrTextMatcher.PrependAtMentionText(bodyAfterAt, publicAtLabels)
+                : rawText;
+
+            List<string>? alternateWalTexts = null;
+            if (effectiveAtSpecs.Count > 0)
             {
-                cleanText = OcrTextMatcher.PrependAtMentionText(cleanText, atDisplayNames);
+                var alts = new List<string>(2);
+                var altLabels = effectiveAtSpecs
+                    .Select(s => s.AlternateMatchNames?.FirstOrDefault(n =>
+                        !string.IsNullOrWhiteSpace(n) &&
+                        !string.Equals(n, s.PublicLabel, StringComparison.OrdinalIgnoreCase)) ?? s.PublicLabel)
+                    .ToList();
+                string altCombined = OcrTextMatcher.PrependAtMentionText(bodyAfterAt, altLabels);
+                if (!string.IsNullOrWhiteSpace(altCombined) &&
+                    !string.Equals(altCombined, cleanText, StringComparison.OrdinalIgnoreCase))
+                {
+                    alts.Add(altCombined);
+                }
+                if (bodyAfterAt.Length >= 5)
+                {
+                    alts.Add(bodyAfterAt);
+                }
+                if (alts.Count > 0) alternateWalTexts = alts;
             }
 
             var allFiles = new List<string>(2);
@@ -521,8 +558,62 @@ namespace Client.Services
                     }
                 }
 
-                // Step 4B: Text — no fragile pixel/OCR input-box checks! Select-all + single paste + immediate Send,
-                // then let the local DB/WAL FileSystemWatcher (Step 5) act as the single source of truth & recovery trigger.
+                // Step 4B: Text — for group @mentions: type '@' + member name -> wait for popup -> press Enter
+                // -> paste remaining body -> Send. Local DB/WAL FileSystemWatcher (Step 5) confirms persistence.
+                async Task ComposeWeComTextInFocusedInputAsync()
+                {
+                    // Ctrl+A guarantees a clean slate (atomically replaces any stray draft and can never double-paste)
+                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
+                    await Task.Delay(25, ct);
+
+                    if (effectiveAtSpecs.Count > 0)
+                    {
+                        Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_BACK);
+                        await Task.Delay(35, ct);
+
+                        var curVisRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true);
+                        _ = await OcrRpaHelper.TypeRealAtMentionsAsync(
+                            hwnd,
+                            curVisRect,
+                            inputY,
+                            scale,
+                            isStandalone,
+                            effectiveAtSpecs,
+                            slowPad,
+                            logTag: "WECOM-RPA",
+                            ct: ct);
+
+                        if (!string.IsNullOrWhiteSpace(bodyAfterAt))
+                        {
+                            clipScope.MarkTouched();
+                            if (Win32WindowHelper.SetClipboardUnicodeText(bodyAfterAt))
+                            {
+                                await Task.Delay(55, ct);
+                                Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+                            }
+                            else
+                            {
+                                Win32WindowHelper.SendUnicodeText(bodyAfterAt);
+                            }
+                            await Task.Delay(75 + slowPad / 2, ct);
+                        }
+                    }
+                    else
+                    {
+                        clipScope.MarkTouched();
+                        if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
+                        {
+                            await Task.Delay(55, ct);
+                            Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+                        }
+                        else
+                        {
+                            Win32WindowHelper.SendUnicodeText(cleanText);
+                        }
+                        await Task.Delay(75 + slowPad / 2, ct);
+                    }
+                }
+
                 if (!string.IsNullOrWhiteSpace(cleanText))
                 {
                     if (hasFiles)
@@ -531,21 +622,8 @@ namespace Client.Services
                         Win32WindowHelper.LeftClickAt(inputX, inputY, hwnd, "发完媒体后重聚企微输入框", skipReactivate: true);
                         await Task.Delay(120 + slowPad, ct);
                     }
-                    // Ctrl+A guarantees a clean slate (atomically replaces any stray draft and can never double-paste)
-                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
-                    await Task.Delay(25, ct);
 
-                    clipScope.MarkTouched();
-                    if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
-                    {
-                        await Task.Delay(55, ct);
-                        Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                    }
-                    else
-                    {
-                        Win32WindowHelper.SendUnicodeText(cleanText);
-                    }
-                    await Task.Delay(75 + slowPad / 2, ct);
+                    await ComposeWeComTextInFocusedInputAsync();
 
                     if (autoSend)
                     {
@@ -586,19 +664,7 @@ namespace Client.Services
                             int retryX = rawRect.Left + (int)Math.Round(rawRect.Width * (isStandalone ? 0.36 : 0.42));
                             Win32WindowHelper.LeftClickAt(retryX, inputY, hwnd, "DB未落库重聚企微输入框", skipReactivate: true);
                             await Task.Delay(120 + slowPad, ct);
-                            Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
-                            await Task.Delay(30, ct);
-                            clipScope.MarkTouched();
-                            if (Win32WindowHelper.SetClipboardUnicodeText(cleanText))
-                            {
-                                await Task.Delay(55, ct);
-                                Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                            }
-                            else
-                            {
-                                Win32WindowHelper.SendUnicodeText(cleanText);
-                            }
-                            await Task.Delay(75 + slowPad / 2, ct);
+                            await ComposeWeComTextInFocusedInputAsync();
                             if (hasSendBtn) Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "DB未落库补发点击企微发送", skipReactivate: true);
                             else Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
                             return true;
@@ -614,7 +680,8 @@ namespace Client.Services
                         tryResendIfStuckAsync: tryResendIfStuckAsync,
                         maxWaitMs: 5000 + slowPad * 4,
                         ct: ct,
-                        accountId: targetAccountId);
+                        accountId: targetAccountId,
+                        alternateExpectedTexts: alternateWalTexts);
                     walConfirmed = okWal;
                     walDetail = detailWal;
 

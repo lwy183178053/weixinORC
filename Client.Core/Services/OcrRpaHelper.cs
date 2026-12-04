@@ -4,6 +4,11 @@ using Windows.Graphics.Imaging;
 
 namespace Client.Services
 {
+    public sealed record GroupAtMentionTarget(
+        string PublicLabel,
+        IReadOnlyList<string> SearchTokens,
+        IReadOnlyList<string>? AlternateMatchNames = null);
+
     /// <summary>
     /// Shared desktop OCR-RPA runtime primitives used across Personal WeChat, Enterprise WeCom,
     /// and Friend Auto-Accept executors:
@@ -2508,6 +2513,438 @@ namespace Client.Services
                     await DelayJitteredAsync(60, 100, CancellationToken.None);
                 }
             }
+        }
+
+        // =========================================================================
+        // Real Group @Mention Input (Type '@' + name -> wait popup -> Enter)
+        // =========================================================================
+
+        internal sealed record AtPopupEvaluation(
+            bool PopupVisible,
+            int SelectedRowIndex,
+            string? MatchedCandidateText,
+            int CandidateCount);
+
+        internal static List<GroupAtMentionTarget> BuildAtMentionSpecsFromNames(IReadOnlyList<string>? atDisplayNames)
+        {
+            var specs = new List<GroupAtMentionTarget>();
+            if (atDisplayNames is null || atDisplayNames.Count == 0) return specs;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in atDisplayNames)
+            {
+                string trimmed = (raw ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(trimmed)) continue;
+                string publicLabel = trimmed.Equals("notify@all", StringComparison.OrdinalIgnoreCase)
+                    ? "所有人"
+                    : trimmed.TrimStart('@', '＠').Trim();
+                if (string.IsNullOrWhiteSpace(publicLabel) || !seen.Add(publicLabel)) continue;
+
+                var tokens = OcrTextMatcher.BuildAtPopupSearchTokens(trimmed);
+                specs.Add(new GroupAtMentionTarget(publicLabel, tokens));
+            }
+            return specs;
+        }
+
+        internal static Win32WindowHelper.RECT ComputeAtPopupWatchRect(
+            Win32WindowHelper.RECT visRect,
+            int inputY,
+            double scale,
+            bool isStandalone)
+        {
+            double s = double.IsFinite(scale) && scale > 0.4 ? scale : 1.0;
+            int left = isStandalone
+                ? visRect.Left + 6
+                : visRect.Left + Math.Clamp(
+                    (int)Math.Round(visRect.Width * 0.22),
+                    (int)Math.Round(52 * s),
+                    Math.Max((int)Math.Round(52 * s), visRect.Width / 2));
+            int widthBudget = isStandalone
+                ? Math.Max((int)Math.Round(360 * s), (int)Math.Round(visRect.Width * 0.88))
+                : Math.Max((int)Math.Round(460 * s), (int)Math.Round(visRect.Width * 0.54));
+            int right = Math.Min(visRect.Right - 6, left + widthBudget);
+
+            int top = Math.Max(visRect.Top + (int)Math.Round(52 * s), inputY - (int)Math.Round(320 * s));
+            int bottom = Math.Clamp(inputY + (int)Math.Round(12 * s), top + 48, Math.Max(top + 48, visRect.Bottom - 14));
+            return new Win32WindowHelper.RECT
+            {
+                Left = left,
+                Top = top,
+                Right = Math.Max(left + 80, right),
+                Bottom = Math.Max(top + 48, bottom)
+            };
+        }
+
+        internal static AtPopupEvaluation EvaluateAtPopupCandidates(
+            OcrRecognitionResult? popupOcr,
+            string publicLabel,
+            string typedToken,
+            IReadOnlyList<string>? alternateMatchNames,
+            bool hasSeparatePopupHwnd,
+            int diffWidth,
+            int diffHeight,
+            int diffPixels,
+            double scale)
+        {
+            double s = double.IsFinite(scale) && scale > 0.4 ? scale : 1.0;
+            var candidateLines = new List<OcrLineResult>();
+            bool sawAtTypedLine = false;
+
+            if (popupOcr is not null && popupOcr.Lines.Count > 0)
+            {
+                var ordered = popupOcr.Lines
+                    .Where(l => l is not null && !string.IsNullOrWhiteSpace(l.Text))
+                    .OrderBy(l => l.Bounds.Y)
+                    .ThenBy(l => l.Bounds.X)
+                    .ToList();
+
+                double atTypedLineY = double.MaxValue;
+                if (!hasSeparatePopupHwnd)
+                {
+                    foreach (var l in ordered)
+                    {
+                        string t = l.Text.Trim();
+                        if (t.StartsWith('@') || t.StartsWith('＠'))
+                        {
+                            sawAtTypedLine = true;
+                            atTypedLineY = Math.Min(atTypedLineY, l.Bounds.Y);
+                        }
+                    }
+                }
+
+                foreach (var l in ordered)
+                {
+                    string t = l.Text.Trim();
+                    if (string.IsNullOrEmpty(t)) continue;
+                    if (t.StartsWith('@') || t.StartsWith('＠'))
+                    {
+                        sawAtTypedLine = true;
+                        continue;
+                    }
+                    // For in-window captures, ignore any stray text at or below the typed "@xxx" input line
+                    if (!hasSeparatePopupHwnd && atTypedLineY < double.MaxValue && l.Bounds.Y >= atTypedLineY - 6 * s)
+                    {
+                        continue;
+                    }
+                    candidateLines.Add(l);
+                }
+            }
+
+            // Build match targets (public label + typed token + alternate names such as local Remark)
+            var matchTargets = new List<string>(4);
+            var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddMatchTarget(string? raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string clean = raw.Trim().TrimStart('@', '＠').Trim();
+                if (!string.IsNullOrWhiteSpace(clean) && seenTargets.Add(clean))
+                {
+                    matchTargets.Add(clean);
+                }
+            }
+            AddMatchTarget(publicLabel);
+            AddMatchTarget(typedToken);
+            if (alternateMatchNames is not null)
+            {
+                foreach (string alt in alternateMatchNames) AddMatchTarget(alt);
+            }
+
+            int bestRowIdx = 0;
+            string? bestText = candidateLines.Count > 0 ? candidateLines[0].Text.Trim() : null;
+            if (candidateLines.Count >= 2 && matchTargets.Count > 0)
+            {
+                double ScoreCandidate(string candText)
+                {
+                    double maxScore = 0;
+                    string candNorm = OcrTextMatcher.NormalizeChatTitle(candText);
+                    foreach (string tgt in matchTargets)
+                    {
+                        double strict = OcrTextMatcher.ComputeStrictChatTitleSimilarity(tgt, candText);
+                        double fuzzy = OcrTextMatcher.ComputeFuzzyTokenSimilarity(
+                            OcrTextMatcher.NormalizeChatTitle(tgt),
+                            candNorm) * 0.90;
+                        double sc = Math.Max(strict, fuzzy);
+                        if (sc > maxScore) maxScore = sc;
+                    }
+                    return maxScore;
+                }
+
+                double row0Score = ScoreCandidate(candidateLines[0].Text.Trim());
+                double bestScore = row0Score;
+                int limit = Math.Min(candidateLines.Count, 6);
+                for (int i = 1; i < limit; i++)
+                {
+                    double sc = ScoreCandidate(candidateLines[i].Text.Trim());
+                    if (sc >= 0.72 && sc >= row0Score + 0.18 && sc > bestScore)
+                    {
+                        bestScore = sc;
+                        bestRowIdx = i;
+                        bestText = candidateLines[i].Text.Trim();
+                    }
+                }
+            }
+
+            if (hasSeparatePopupHwnd)
+            {
+                return new AtPopupEvaluation(
+                    PopupVisible: true,
+                    SelectedRowIndex: bestRowIdx,
+                    MatchedCandidateText: bestText,
+                    CandidateCount: candidateLines.Count);
+            }
+
+            bool bigVisualPopup =
+                diffHeight >= (int)Math.Round(34 * s) &&
+                diffWidth >= (int)Math.Round(72 * s) &&
+                diffPixels >= 240;
+
+            if (candidateLines.Count > 0 && (diffPixels >= 120 || diffHeight >= (int)Math.Round(24 * s)))
+            {
+                return new AtPopupEvaluation(
+                    PopupVisible: true,
+                    SelectedRowIndex: bestRowIdx,
+                    MatchedCandidateText: bestText,
+                    CandidateCount: candidateLines.Count);
+            }
+
+            if (bigVisualPopup && !(sawAtTypedLine && candidateLines.Count == 0 && diffHeight < (int)Math.Round(52 * s)))
+            {
+                return new AtPopupEvaluation(
+                    PopupVisible: true,
+                    SelectedRowIndex: 0,
+                    MatchedCandidateText: bestText,
+                    CandidateCount: candidateLines.Count);
+            }
+
+            return new AtPopupEvaluation(
+                PopupVisible: false,
+                SelectedRowIndex: 0,
+                MatchedCandidateText: null,
+                CandidateCount: 0);
+        }
+
+        /// <summary>
+        /// Enters real group @mentions into WeChat 4.x / WeCom 5.x:
+        /// types '@' + target member name -> waits for the floating @-candidate popup to appear ->
+        /// optionally moves selection down if OCR sees a strictly better lower candidate -> presses Enter
+        /// to lock in the real @mention chip. Never presses Enter if no popup appeared (prevents premature send).
+        /// </summary>
+        internal static async Task<int> TypeRealAtMentionsAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT visRect,
+            int inputY,
+            double scale,
+            bool isStandalone,
+            IReadOnlyList<GroupAtMentionTarget> specs,
+            int slowPad,
+            string logTag,
+            CancellationToken ct)
+        {
+            if (specs is null || specs.Count == 0) return 0;
+
+            _ = Win32WindowHelper.GetWindowThreadProcessId(hwnd, out uint rawPid);
+            int ownerPid = unchecked((int)rawPid);
+            int confirmedCount = 0;
+
+            foreach (var spec in specs)
+            {
+                if (ct.IsCancellationRequested || Win32WindowHelper.IsEscapePressed()) break;
+                bool ok = await TypeSingleRealAtMentionAsync(
+                    hwnd, ownerPid, visRect, inputY, scale, isStandalone, spec, slowPad, logTag, ct);
+                if (ok) confirmedCount++;
+            }
+
+            return confirmedCount;
+        }
+
+        private static async Task<bool> TypeSingleRealAtMentionAsync(
+            nint hwnd,
+            int ownerPid,
+            Win32WindowHelper.RECT visRect,
+            int inputY,
+            double scale,
+            bool isStandalone,
+            GroupAtMentionTarget spec,
+            int slowPad,
+            string logTag,
+            CancellationToken ct)
+        {
+            double s = double.IsFinite(scale) && scale > 0.4 ? scale : 1.0;
+            string publicLabel = (spec.PublicLabel ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(publicLabel)) return false;
+
+            IReadOnlyList<string> tokens = spec.SearchTokens is { Count: > 0 }
+                ? spec.SearchTokens
+                : (string[])[publicLabel];
+
+            var watchRect = ComputeAtPopupWatchRect(visRect, inputY, s, isStandalone);
+            var beforeHwnds = ownerPid > 0
+                ? Win32WindowHelper.EnumVisibleTopLevelWindowsForPid(ownerPid, hwnd).Select(w => w.Hwnd).ToHashSet()
+                : [];
+            byte[]? beforeAtBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                watchRect.Left, watchRect.Top, watchRect.Width, watchRect.Height);
+
+            static bool IsValidAtPopupWindow(Win32WindowHelper.TopLevelWindowRect w, HashSet<nint> preHwnds, double sc) =>
+                !preHwnds.Contains(w.Hwnd) &&
+                !string.Equals(w.ClassName, "WeixinOrcOcrHudOverlayClass", StringComparison.Ordinal) &&
+                !string.Equals(w.ClassName, "WeixinOrcClickOverlayClass", StringComparison.Ordinal) &&
+                !w.Title.Contains("聊天记录", StringComparison.Ordinal) &&
+                w.Rect.Width >= 72 &&
+                w.Rect.Height >= 26 &&
+                w.Rect.Width <= Math.Max(460, (int)Math.Round(560 * sc)) &&
+                w.Rect.Height <= Math.Max(380, (int)Math.Round(480 * sc));
+
+            static async Task SendBackspacesAsync(int count, CancellationToken token)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_BACK);
+                    if (i + 1 < count)
+                    {
+                        await Task.Delay(12, token);
+                    }
+                }
+            }
+
+            for (int tokenIdx = 0; tokenIdx < tokens.Count; tokenIdx++)
+            {
+                string token = (tokens[tokenIdx] ?? string.Empty).Trim();
+                if (string.IsNullOrEmpty(token)) continue;
+
+                // 1. Type '@' first and give Qt6/WeCom a brief moment to open the @ candidate popup
+                Win32WindowHelper.SendUnicodeText("@");
+                await DelayJitteredAsync(85 + slowPad / 3, 125 + slowPad / 2, ct);
+
+                // 2. Type the member filter name right after '@'
+                Win32WindowHelper.SendUnicodeText(token);
+                await DelayJitteredAsync(145 + slowPad / 2, 205 + slowPad, ct);
+
+                // 3. Verify that the floating @ candidate popup is ACTUALLY displayed before pressing Enter
+                Win32WindowHelper.TopLevelWindowRect? popupWin = null;
+                AtPopupEvaluation eval = new(false, 0, null, 0);
+                for (int probe = 0; probe < 2; probe++)
+                {
+                    if (ct.IsCancellationRequested || Win32WindowHelper.IsEscapePressed()) return false;
+
+                    popupWin = ownerPid > 0
+                        ? Win32WindowHelper.EnumVisibleTopLevelWindowsForPid(ownerPid, hwnd)
+                            .FirstOrDefault(w => IsValidAtPopupWindow(w, beforeHwnds, s))
+                        : null;
+
+                    int diffW = 0, diffH = 0, diffPx = 0;
+                    Win32WindowHelper.RECT ocrRect = popupWin is not null
+                        ? GetEffectiveWindowRect(popupWin.Hwnd, popupWin.Rect, preferVisibleBounds: true, minWidth: 64, minHeight: 24)
+                        : watchRect;
+
+                    if (popupWin is null && beforeAtBgra is not null)
+                    {
+                        byte[]? curBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                            watchRect.Left, watchRect.Top, watchRect.Width, watchRect.Height);
+                        if (curBgra is not null)
+                        {
+                            diffPx = CountDifferingPixels(beforeAtBgra, curBgra, threshold: 24, stopAt: 600, pixelStep: 2);
+                            if (diffPx >= 100 &&
+                                TryComputeVisualDiffBounds(
+                                    beforeAtBgra, curBgra, watchRect.Width, watchRect.Height,
+                                    out int dL, out int dT, out int dR, out int dB))
+                            {
+                                diffW = dR - dL + 1;
+                                diffH = dB - dT + 1;
+                                ocrRect = new Win32WindowHelper.RECT
+                                {
+                                    Left = Math.Max(watchRect.Left, watchRect.Left + dL - 6),
+                                    Top = Math.Max(watchRect.Top, watchRect.Top + dT - 6),
+                                    Right = Math.Min(watchRect.Right, watchRect.Left + dR + 7),
+                                    Bottom = Math.Min(watchRect.Bottom, watchRect.Top + dB + 7)
+                                };
+                            }
+                        }
+                    }
+
+                    OcrRecognitionResult? popupOcr = null;
+                    bool shouldRunOcr = AppServices.Ocr.RapidEngine.IsAvailable &&
+                        (popupWin is not null || (diffPx >= 120 && diffH >= (int)Math.Round(22 * s))) &&
+                        ocrRect.Width >= 40 && ocrRect.Height >= 20;
+                    if (shouldRunOcr)
+                    {
+                        using var popBmp = await Task.Run(
+                            () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(
+                                ocrRect.Left, ocrRect.Top, ocrRect.Width, ocrRect.Height),
+                            ct);
+                        if (popBmp is not null)
+                        {
+                            popupOcr = await AppServices.Ocr.RapidEngine.RecognizeAsync(popBmp, ct);
+                        }
+                    }
+
+                    eval = EvaluateAtPopupCandidates(
+                        popupOcr,
+                        publicLabel,
+                        token,
+                        spec.AlternateMatchNames,
+                        hasSeparatePopupHwnd: popupWin is not null,
+                        diffWidth: diffW,
+                        diffHeight: diffH,
+                        diffPixels: diffPx,
+                        scale: s);
+
+                    if (eval.PopupVisible) break;
+                    if (probe == 0)
+                    {
+                        await DelayJitteredAsync(65, 105, ct);
+                    }
+                }
+
+                if (eval.PopupVisible)
+                {
+                    if (eval.SelectedRowIndex > 0)
+                    {
+                        for (int step = 0; step < eval.SelectedRowIndex; step++)
+                        {
+                            Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_DOWN);
+                            await DelayJitteredAsync(35, 55, ct);
+                        }
+                    }
+
+                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
+                    await DelayJitteredAsync(85 + slowPad / 3, 130 + slowPad / 2, ct);
+
+                    if (popupWin is not null && Win32WindowHelper.IsWindow(popupWin.Hwnd) && Win32WindowHelper.IsWindowVisible(popupWin.Hwnd))
+                    {
+                        await DelayJitteredAsync(50, 80, ct);
+                    }
+
+                    AppServices.Logs.Info(logTag,
+                        $"群内 @「{publicLabel}」候选弹窗已显示（关键词=「{token}」，方式={(popupWin is not null ? "独立弹窗" : "窗内浮层")}，命中行={eval.SelectedRowIndex}「{eval.MatchedCandidateText ?? token}」），已按回车确认真实 @。");
+                    return true;
+                }
+
+                // Popup did not appear for this search token
+                if (tokenIdx + 1 < tokens.Count)
+                {
+                    // Erase typed token + '@' so the next candidate re-triggers '@' fresh
+                    await SendBackspacesAsync(token.Length + 1, ct);
+                    await DelayJitteredAsync(40, 70, ct);
+                }
+                else
+                {
+                    // Never press Enter when popup is absent (would prematurely send "@name" alone!).
+                    // Ensure private remark fallback is replaced with safe publicLabel + space before body.
+                    if (!string.Equals(token, publicLabel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        await SendBackspacesAsync(token.Length, ct);
+                        await DelayJitteredAsync(25, 45, ct);
+                        Win32WindowHelper.SendUnicodeText(publicLabel);
+                    }
+                    Win32WindowHelper.SendUnicodeText(" ");
+                    await DelayJitteredAsync(35, 60, ct);
+                    AppServices.Logs.Warn(logTag,
+                        $"群内 @「{publicLabel}」未检测到候选弹窗（已尝试 {tokens.Count} 个关键词），已跳过回车防误发并保留纯文本前缀。");
+                    return false;
+                }
+            }
+
+            return false;
         }
     }
 }

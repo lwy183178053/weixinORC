@@ -2066,6 +2066,35 @@ namespace Client.Services.ZhimeiConnector
                                       (!hadPrevSummary || !string.Equals(prevSummary, curSummary, StringComparison.Ordinal));
                 bool hasLagRetry = _wxSessionLagRetries.TryGetValue(sessionKey, out int lagRetryCount) && lagRetryCount > 0;
                 if (hadPrev && ts <= prevTs && !localIdAdvanced && !summaryChanged && !hasLagRetry) continue;
+
+                // Strictly gate personal WeChat upstream & OCR reading to real personal friends and group chats:
+                // official accounts (gh_*), WeChat Pay, system notices, folded boxes, and strangers are ignored.
+                var sessionContact = reader.FindContact(sessionKey);
+                var sessionEligibility = WeChat4Reader.EvaluateChatSessionEligibility(sessionKey, sessionContact, reader.SelfWxid);
+                if (sessionEligibility == WeChatSessionChatEligibility.RejectNonChat)
+                {
+                    if (ts > 0) _wxSessionWatermark[sessionKey] = ts;
+                    if (msgLocalId > 0) _wxSessionLocalIdWatermark[sessionKey] = msgLocalId;
+                    _wxSessionSummaryWatermark[sessionKey] = curSummary;
+                    _wxSessionLagRetries.Remove(sessionKey);
+                    continue;
+                }
+                if (sessionEligibility == WeChatSessionChatEligibility.DeferUnknownPendingContact)
+                {
+                    if (lagRetryCount >= 2)
+                    {
+                        if (ts > 0) _wxSessionWatermark[sessionKey] = ts;
+                        if (msgLocalId > 0) _wxSessionLocalIdWatermark[sessionKey] = msgLocalId;
+                        _wxSessionSummaryWatermark[sessionKey] = curSummary;
+                        _wxSessionLagRetries.Remove(sessionKey);
+                    }
+                    else
+                    {
+                        _wxSessionLagRetries[sessionKey] = lagRetryCount + 1;
+                    }
+                    continue;
+                }
+
                 if (msgLocalId > 0) _wxSessionLocalIdWatermark[sessionKey] = msgLocalId;
                 _wxSessionSummaryWatermark[sessionKey] = curSummary;
 
@@ -2074,7 +2103,7 @@ namespace Client.Services.ZhimeiConnector
                 long effectiveFloorTs = hadPrev
                     ? Math.Max(_wxConnectBaselineUnix, prevTs - 5)
                     : _wxConnectBaselineUnix;
-                bool isGroup = WeChat4Reader.IsGroupUsername(sessionKey);
+                bool isGroup = sessionEligibility == WeChatSessionChatEligibility.AllowGroup;
                 var recent = reader.ReadMessages(sessionKey, maxCount: 20, skipSystem: true, ct: ct);
 
                 long maxObservedCreateTime = 0;

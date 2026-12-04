@@ -681,7 +681,7 @@ namespace Client.Services
         /// <summary>
         /// Single canonical outbound OCR+RPA delivery pipeline for personal WeChat (4.x &amp; 3.x).
         /// Handles private chats &amp; groups, pre-opened session fast-path, dynamic pixel-driven dropdown &amp; paste guards,
-        /// files/images (CF_HDROP), atomic plain-text @mention prefixing,
+        /// files/images (CF_HDROP), real popup+Enter group @mentions,
         /// WeChat 4.x native voice bubbles via virtual sound card (with automatic audio-file fallback),
         /// ESC abort, clipboard restoration, and WAL delivery confirmation.
         /// Used uniformly by Zhimei IM downlink, auto-reply, and workbench UI via ImOutboundService.
@@ -699,16 +699,53 @@ namespace Client.Services
             bool autoSend = true,
             bool verifyWal = true,
             string? fallbackSearchKey = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            IReadOnlyList<GroupAtMentionTarget>? atMentionSpecs = null)
         {
             var sw = Stopwatch.StartNew();
             var config = AppServices.Settings.Current;
             string cleanKey = (searchKey ?? string.Empty).Trim();
             string cleanTarget = string.IsNullOrWhiteSpace(expectedDisplayName) ? cleanKey : expectedDisplayName.Trim();
-            string cleanReply = (text ?? string.Empty).Trim();
-            if (isGroup && !string.IsNullOrWhiteSpace(cleanReply) && atDisplayNames is { Count: > 0 })
+            string rawText = (text ?? string.Empty).Trim();
+
+            List<GroupAtMentionTarget> effectiveAtSpecs = isGroup
+                ? (atMentionSpecs is { Count: > 0 }
+                    ? [.. atMentionSpecs]
+                    : OcrRpaHelper.BuildAtMentionSpecsFromNames(atDisplayNames))
+                : [];
+            List<string> publicAtLabels = effectiveAtSpecs.Select(s => s.PublicLabel).ToList();
+            List<string> allAtAliases = effectiveAtSpecs
+                .Where(s => s.AlternateMatchNames is { Count: > 0 })
+                .SelectMany(s => s.AlternateMatchNames!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            string bodyAfterAt = effectiveAtSpecs.Count > 0
+                ? OcrTextMatcher.StripLeadingAtMentionText(rawText, publicAtLabels, allAtAliases)
+                : rawText;
+            string cleanReply = effectiveAtSpecs.Count > 0
+                ? OcrTextMatcher.PrependAtMentionText(bodyAfterAt, publicAtLabels)
+                : rawText;
+
+            List<string>? alternateWalTexts = null;
+            if (effectiveAtSpecs.Count > 0)
             {
-                cleanReply = OcrTextMatcher.PrependAtMentionText(cleanReply, atDisplayNames);
+                var alts = new List<string>(2);
+                var altLabels = effectiveAtSpecs
+                    .Select(s => s.AlternateMatchNames?.FirstOrDefault(n =>
+                        !string.IsNullOrWhiteSpace(n) &&
+                        !string.Equals(n, s.PublicLabel, StringComparison.OrdinalIgnoreCase)) ?? s.PublicLabel)
+                    .ToList();
+                string altCombined = OcrTextMatcher.PrependAtMentionText(bodyAfterAt, altLabels);
+                if (!string.IsNullOrWhiteSpace(altCombined) &&
+                    !string.Equals(altCombined, cleanReply, StringComparison.OrdinalIgnoreCase))
+                {
+                    alts.Add(altCombined);
+                }
+                if (bodyAfterAt.Length >= 5)
+                {
+                    alts.Add(bodyAfterAt);
+                }
+                if (alts.Count > 0) alternateWalTexts = alts;
             }
 
             var validFiles = (filePaths ?? [])
@@ -990,8 +1027,46 @@ namespace Client.Services
                     }
                 }
 
-                // Step B: Text — no fragile pixel/OCR input-box checks! Select-all + single paste + immediate Send,
-                // then let the local DB/WAL FileSystemWatcher (Step D) act as the single source of truth & recovery trigger.
+                // Step B: Text — for group @mentions: type '@' + member name -> wait for candidate popup -> press Enter
+                // to create a real @mention chip -> then paste remaining content after '@' -> Send.
+                // Local DB/WAL FileSystemWatcher (Step D) acts as single source of truth & recovery trigger.
+                async Task ComposeWeChatTextInFocusedInputAsync(int targetInputY)
+                {
+                    // Ctrl+A guarantees a clean slate (atomically replaces any stray draft and can never double-paste)
+                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
+                    await Task.Delay(25, ct);
+
+                    if (effectiveAtSpecs.Count > 0)
+                    {
+                        Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_BACK);
+                        await Task.Delay(35, ct);
+
+                        _ = await OcrRpaHelper.TypeRealAtMentionsAsync(
+                            session.Hwnd,
+                            textVisRect,
+                            targetInputY,
+                            winScale,
+                            session.IsStandaloneWindow,
+                            effectiveAtSpecs,
+                            slowPad,
+                            logTag: "AUTO",
+                            ct: ct);
+
+                        if (!string.IsNullOrWhiteSpace(bodyAfterAt))
+                        {
+                            clipScope.MarkTouched();
+                            await PasteOrTypeUnicodeTextAsync(bodyAfterAt, pasteDelayMs: 45, ct);
+                            await Task.Delay(70 + slowPad / 2, ct);
+                        }
+                    }
+                    else
+                    {
+                        clipScope.MarkTouched();
+                        await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 45, ct);
+                        await Task.Delay(70 + slowPad / 2, ct);
+                    }
+                }
+
                 if (!string.IsNullOrWhiteSpace(cleanReply))
                 {
                     textVisRect = OcrRpaHelper.GetEffectiveWindowRect(session.Hwnd, sessionRect, preferVisibleBounds: true);
@@ -1001,13 +1076,7 @@ namespace Client.Services
                     await Task.Delay(95 + slowPad, ct);
                     if (CheckEscAborted(out escRes, sw)) return escRes;
 
-                    // Ctrl+A guarantees a clean slate (atomically replaces any stray draft and can never double-paste)
-                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
-                    await Task.Delay(25, ct);
-
-                    clipScope.MarkTouched();
-                    await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 45, ct);
-                    await Task.Delay(70 + slowPad / 2, ct);
+                    await ComposeWeChatTextInFocusedInputAsync(session.InputY);
 
                     if (autoSend)
                     {
@@ -1102,12 +1171,7 @@ namespace Client.Services
                                 int retryY = textVisRect.Top + (int)Math.Round(textVisRect.Height * (session.IsStandaloneWindow ? 0.815 : 0.895));
                                 Win32WindowHelper.LeftClickAt(retryX, retryY, session.Hwnd, "DB未落库重聚微信输入框", skipReactivate: true);
                                 await Task.Delay(110 + slowPad, ct);
-                                // Ctrl+A replaces any unsent draft or fills cleanly if focus was missed — never concatenates!
-                                Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
-                                await Task.Delay(30, ct);
-                                clipScope.MarkTouched();
-                                await PasteOrTypeUnicodeTextAsync(cleanReply, pasteDelayMs: 45, ct);
-                                await Task.Delay(70 + slowPad / 2, ct);
+                                await ComposeWeChatTextInFocusedInputAsync(retryY);
                                 TriggerWeChatSendAction(session, "DB未落库补发点击微信发送");
                                 return true;
                             };
@@ -1122,7 +1186,8 @@ namespace Client.Services
                             initialDbChangeGen: preSendDbGen,
                             tryResendIfStuckAsync: tryResendIfStuckAsync,
                             maxWaitMs: 5000 + slowPad * 4,
-                            ct: ct);
+                            ct: ct,
+                            alternateExpectedTexts: alternateWalTexts);
                         walConfirmed = okWal;
                         if (!string.IsNullOrWhiteSpace(detailWal)) walNote = " " + detailWal;
 

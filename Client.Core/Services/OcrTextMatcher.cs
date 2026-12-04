@@ -478,6 +478,235 @@ namespace Client.Services
         }
 
         /// <summary>
+        /// Builds space-free, BMP-safe search tokens to type right after '@' so WeChat 4.x / WeCom 5.x's
+        /// floating @-candidate popup stays open and filters cleanly to the target member.
+        /// Never emits ASCII spaces inside a search token (typing space in WeChat terminates @-search).
+        /// </summary>
+        internal static List<string> BuildAtPopupSearchTokens(
+            string? publicLabel,
+            IReadOnlyList<string>? alternatePopupNames = null)
+        {
+            var tokens = new List<string>(4);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            static string StripNonBmpForTyping(string raw)
+            {
+                var sb = new StringBuilder(raw.Length);
+                foreach (var rune in raw.EnumerateRunes())
+                {
+                    if (rune.IsBmp && !char.IsControl((char)rune.Value))
+                    {
+                        sb.Append((char)rune.Value);
+                    }
+                }
+                return sb.ToString().Trim();
+            }
+
+            void AddFromRaw(string? raw, bool preferTrailingPartFirst)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string trimmed = raw.Trim();
+                if (trimmed.Equals("notify@all", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (seen.Add("所有人")) tokens.Add("所有人");
+                    return;
+                }
+
+                trimmed = trimmed.TrimStart('@', '＠').Trim();
+                if (string.IsNullOrWhiteSpace(trimmed)) return;
+
+                string bmp = StripNonBmpForTyping(trimmed);
+                if (string.IsNullOrWhiteSpace(bmp)) return;
+
+                string[] parts = bmp.Split([' ', '\t', '\u3000', '\u2005', '\u00A0'], StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0) return;
+
+                void Push(string part)
+                {
+                    string clean = part.Trim();
+                    if (string.IsNullOrEmpty(clean)) return;
+                    if (clean.Length > 16) clean = clean[..16];
+                    if (seen.Add(clean)) tokens.Add(clean);
+                }
+
+                if (parts.Length == 1)
+                {
+                    Push(parts[0]);
+                    return;
+                }
+
+                // Multi-word names (e.g. "大数据25 刘德康"): avoid spaces because space cancels WeChat's @ popup.
+                if (preferTrailingPartFirst)
+                {
+                    if (parts[^1].Length >= 2) Push(parts[^1]);
+                    Push(parts[0]);
+                }
+                else
+                {
+                    string longest = parts.OrderByDescending(p => p.Length).First();
+                    Push(longest);
+                    if (!string.Equals(parts[^1], longest, StringComparison.OrdinalIgnoreCase) && parts[^1].Length >= 2)
+                    {
+                        Push(parts[^1]);
+                    }
+                    if (!string.Equals(parts[0], longest, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Push(parts[0]);
+                    }
+                }
+            }
+
+            AddFromRaw(publicLabel, preferTrailingPartFirst: false);
+            if (alternatePopupNames is not null)
+            {
+                foreach (string alt in alternatePopupNames)
+                {
+                    AddFromRaw(alt, preferTrailingPartFirst: true);
+                }
+            }
+
+            return tokens;
+        }
+
+        /// <summary>
+        /// Strips leading duplicate "@name " / "＠name\u2005" prefixes from <paramref name="bodyText"/>
+        /// when those mentions are already inserted via real '@' popup + Enter confirmation.
+        /// </summary>
+        internal static string StripLeadingAtMentionText(
+            string? bodyText,
+            IReadOnlyList<string>? atDisplayNames,
+            IReadOnlyList<string>? alternateDisplayNames = null)
+        {
+            string remaining = (bodyText ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(remaining)) return string.Empty;
+
+            var labels = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddLabel(string? raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string t = raw.Trim();
+                string label = t.Equals("notify@all", StringComparison.OrdinalIgnoreCase)
+                    ? "所有人"
+                    : t.TrimStart('@', '＠').Trim();
+                if (!string.IsNullOrWhiteSpace(label) && seen.Add(label))
+                {
+                    labels.Add(label);
+                }
+            }
+
+            if (atDisplayNames is not null)
+            {
+                foreach (string n in atDisplayNames) AddLabel(n);
+            }
+            if (alternateDisplayNames is not null)
+            {
+                foreach (string n in alternateDisplayNames) AddLabel(n);
+            }
+            if (labels.Count == 0) return remaining;
+
+            // Match longest labels first so "@张三丰" strips before "@张三"
+            labels.Sort((a, b) => b.Length.CompareTo(a.Length));
+
+            bool strippedAny = true;
+            while (strippedAny && remaining.Length > 0 && (remaining[0] == '@' || remaining[0] == '＠'))
+            {
+                strippedAny = false;
+                foreach (string label in labels)
+                {
+                    if (remaining.Length >= 1 + label.Length &&
+                        remaining.AsSpan(1, label.Length).Equals(label.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        int afterIdx = 1 + label.Length;
+                        if (afterIdx == remaining.Length ||
+                            char.IsWhiteSpace(remaining[afterIdx]) ||
+                            remaining[afterIdx] is '\u2005' or ',' or '，' or ':' or '：')
+                        {
+                            remaining = remaining[afterIdx..].TrimStart(' ', '\t', '\u2005', '\u00A0');
+                            strippedAny = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return remaining.Trim();
+        }
+
+        /// <summary>
+        /// Extracts leading inline "@member" mentions from a manually typed group message when explicit
+        /// AtTargets were not supplied, strictly matching actual group members (or "@所有人").
+        /// </summary>
+        internal static (List<(string PublicName, List<string> AlternateNames)> Mentions, string RemainingBody)
+            TryExtractInlineLeadingAtMentions(
+                string? rawText,
+                IReadOnlyList<(string PublicName, IReadOnlyList<string> MatchAliases)> groupMembers)
+        {
+            string remaining = (rawText ?? string.Empty).Trim();
+            var mentions = new List<(string PublicName, List<string> AlternateNames)>();
+            if (string.IsNullOrEmpty(remaining) || (remaining[0] != '@' && remaining[0] != '＠'))
+            {
+                return (mentions, remaining);
+            }
+
+            var lookup = new List<(string Alias, string PublicName, List<string> AllAliases)>();
+            lookup.Add(("所有人", "notify@all", ["所有人"]));
+            if (groupMembers is not null)
+            {
+                foreach (var (pub, aliases) in groupMembers)
+                {
+                    if (string.IsNullOrWhiteSpace(pub)) continue;
+                    var all = new List<string>();
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (seen.Add(pub.Trim())) all.Add(pub.Trim());
+                    if (aliases is not null)
+                    {
+                        foreach (string a in aliases)
+                        {
+                            if (!string.IsNullOrWhiteSpace(a) && seen.Add(a.Trim())) all.Add(a.Trim());
+                        }
+                    }
+                    foreach (string a in all)
+                    {
+                        lookup.Add((a, pub.Trim(), all));
+                    }
+                }
+            }
+
+            lookup.Sort((a, b) => b.Alias.Length.CompareTo(a.Alias.Length));
+
+            var addedPublic = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool matched = true;
+            while (matched && remaining.Length > 0 && (remaining[0] == '@' || remaining[0] == '＠'))
+            {
+                matched = false;
+                foreach (var entry in lookup)
+                {
+                    string alias = entry.Alias;
+                    if (remaining.Length >= 1 + alias.Length &&
+                        remaining.AsSpan(1, alias.Length).Equals(alias.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        int afterIdx = 1 + alias.Length;
+                        if (afterIdx == remaining.Length ||
+                            char.IsWhiteSpace(remaining[afterIdx]) ||
+                            remaining[afterIdx] is '\u2005' or ',' or '，' or ':' or '：')
+                        {
+                            if (addedPublic.Add(entry.PublicName))
+                            {
+                                mentions.Add((entry.PublicName, entry.AllAliases));
+                            }
+                            remaining = remaining[afterIdx..].TrimStart(' ', '\t', '\u2005', '\u00A0');
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return (mentions, remaining.Trim());
+        }
+
+        /// <summary>
         /// Finds the bottom-right「发送」/「Send」button line in a composer-corner OCR capture.
         /// </summary>
         internal static OcrLineResult? LocateSendButtonInRoi(OcrRecognitionResult bottomRightOcr)

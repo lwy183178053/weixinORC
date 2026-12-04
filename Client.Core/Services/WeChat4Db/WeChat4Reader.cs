@@ -6,8 +6,28 @@ using System.Text.RegularExpressions;
 
 namespace Client.Services.WeChat4Db
 {
+    public enum WeChatSessionChatEligibility
+    {
+        AllowGroup,
+        AllowPersonalFriend,
+        DeferUnknownPendingContact,
+        RejectNonChat
+    }
+
     public sealed partial class WeChat4Reader : IDisposable
     {
+        private static readonly HashSet<string> NonChatSystemUsernames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "filehelper", "fmessage", "medianote", "newsapp", "notification_messages",
+            "notifymessage", "weixin", "qqmail", "tmessage", "qmessage", "floatbottle",
+            "shakeapp", "lbsapp", "qqsync", "feedsapp", "voipapp", "blogapp",
+            "brandsessionholder", "brandservicesessionholder", "brandservice",
+            "weixinguanhaozhushou", "weixinreminder", "officialaccounts",
+            "service_officialaccounts", "mphelper", "chatroom_session_box",
+            "foldgroup", "masssendapp", "weibo", "wechatpay", "wxpay",
+            "opencustomerservice", "finder_tl_session", "findersessionholder",
+            "miniapp_session_holder"
+        };
         public readonly record struct WeChat4DeliveryWatermark(
             bool DbReady,
             int ShardIndex,
@@ -146,6 +166,95 @@ namespace Client.Services.WeChat4Db
         public static bool IsWeComGroupUsername(string? username) =>
             !string.IsNullOrWhiteSpace(username) &&
             username.EndsWith("@im.chatroom", StringComparison.OrdinalIgnoreCase);
+
+        public static bool IsWeComContactUsername(string? username) =>
+            !string.IsNullOrWhiteSpace(username) &&
+            (username.Trim().EndsWith("@openim", StringComparison.OrdinalIgnoreCase) ||
+             username.Trim().EndsWith("@kefu.openim", StringComparison.OrdinalIgnoreCase));
+
+        public static bool IsKnownNonChatSessionUsername(string? username)
+        {
+            if (string.IsNullOrWhiteSpace(username)) return true;
+            string u = username.Trim();
+            if (IsGroupUsername(u)) return false;
+            if (NonChatSystemUsernames.Contains(u)) return true;
+            return u.StartsWith("gh_", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("fake_", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("notifymessage", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("brandsession", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("brandservice", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("officialaccount", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("service_officialaccount", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("chatroom_session_box", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("foldgroup", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("finder_", StringComparison.OrdinalIgnoreCase) ||
+                   u.StartsWith("miniapp_", StringComparison.OrdinalIgnoreCase) ||
+                   u.EndsWith("@app", StringComparison.OrdinalIgnoreCase) ||
+                   u.EndsWith("sessionholder", StringComparison.OrdinalIgnoreCase) ||
+                   u.EndsWith("session_holder", StringComparison.OrdinalIgnoreCase) ||
+                   u.EndsWith("session_box", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Strictly gates personal WeChat incoming session activity to genuine personal friends
+        /// (including personal-WeChat WeCom contacts) and real group chats (@chatroom / @im.chatroom).
+        /// Official accounts (gh_*), WeChat Pay, system notices, folded boxes, and strangers are rejected.
+        /// </summary>
+        public static WeChatSessionChatEligibility EvaluateChatSessionEligibility(
+            string? sessionUsername,
+            WeChat4Contact? contact,
+            string? selfWxid = null)
+        {
+            if (string.IsNullOrWhiteSpace(sessionUsername))
+            {
+                return WeChatSessionChatEligibility.RejectNonChat;
+            }
+
+            string u = sessionUsername.Trim();
+            if (!string.IsNullOrWhiteSpace(selfWxid) &&
+                u.Equals(selfWxid.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return WeChatSessionChatEligibility.RejectNonChat;
+            }
+
+            if (IsGroupUsername(u))
+            {
+                if (contact is not null && (contact.IsOfficial || contact.IsSystem))
+                {
+                    return WeChatSessionChatEligibility.RejectNonChat;
+                }
+                return WeChatSessionChatEligibility.AllowGroup;
+            }
+
+            if (IsKnownNonChatSessionUsername(u))
+            {
+                return WeChatSessionChatEligibility.RejectNonChat;
+            }
+
+            if (contact is not null)
+            {
+                if (contact.IsOfficial || contact.IsSystem || contact.IsGroup ||
+                    (contact.VerifyFlag & 8) != 0 || contact.VerifyFlag > 0)
+                {
+                    return WeChatSessionChatEligibility.RejectNonChat;
+                }
+                if (contact.IsFriend || contact.IsWeComContact)
+                {
+                    return WeChatSessionChatEligibility.AllowPersonalFriend;
+                }
+                return WeChatSessionChatEligibility.RejectNonChat;
+            }
+
+            // Contact record not yet present in snapshot: briefly defer only standard personal user IDs
+            // so a brand-new friend whose first message flushes just before contact reload is not dropped.
+            if (u.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase) ||
+                IsWeComContactUsername(u))
+            {
+                return WeChatSessionChatEligibility.DeferUnknownPendingContact;
+            }
+
+            return WeChatSessionChatEligibility.RejectNonChat;
+        }
 
         public static bool IsOfficialOrSystemAccount(string? username, int verifyFlag, int localType)
         {

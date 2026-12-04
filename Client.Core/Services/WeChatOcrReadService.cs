@@ -58,6 +58,12 @@ namespace Client.Services
 
             string key = BuildCoalesceKey(trigger);
             bool isBackgroundAuto = IsBackgroundAutoSource(trigger.TriggerSource);
+            if (isBackgroundAuto &&
+                !string.IsNullOrWhiteSpace(trigger.SessionUsername) &&
+                WeChat4Db.WeChat4Reader.IsKnownNonChatSessionUsername(trigger.SessionUsername))
+            {
+                return;
+            }
 
             lock (_queueLock)
             {

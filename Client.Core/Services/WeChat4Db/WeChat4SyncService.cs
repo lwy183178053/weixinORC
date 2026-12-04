@@ -1471,10 +1471,12 @@ namespace Client.Services.WeChat4Db
                         {
                             try
                             {
+                                var latestIncoming = newlyUploaded.LastOrDefault(m => !m.IsOutgoing && !m.IsSystemEvent);
                                 AppServices.WeChatOcrRead.EnqueueAutoRead(new WeChatOcrReadTrigger
                                 {
                                     SessionUsername = g.Username,
                                     DisplayName = g.GroupName,
+                                    MessagePreview = latestIncoming?.Content,
                                     IsGroup = true,
                                     TriggerSource = "sync_auto"
                                 });
@@ -1527,10 +1529,17 @@ namespace Client.Services.WeChat4Db
                     {
                         try
                         {
+                            var latestIncoming = newlyUploadedCustomers.LastOrDefault(m => !m.IsOutgoing && !m.IsSystemEvent);
+                            var altNames = new List<string>(3);
+                            if (!string.IsNullOrWhiteSpace(f.Remark)) altNames.Add(f.Remark);
+                            if (!string.IsNullOrWhiteSpace(f.NickName)) altNames.Add(f.NickName);
+                            if (!string.IsNullOrWhiteSpace(f.Alias)) altNames.Add(f.Alias);
                             AppServices.WeChatOcrRead.EnqueueAutoRead(new WeChatOcrReadTrigger
                             {
                                 SessionUsername = f.Username,
                                 DisplayName = f.DisplayName,
+                                AlternateDisplayNames = altNames.Count > 0 ? altNames : null,
+                                MessagePreview = latestIncoming?.Content,
                                 IsGroup = false,
                                 TriggerSource = "sync_auto"
                             });

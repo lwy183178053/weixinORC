@@ -129,6 +129,75 @@ public sealed class WeChatOcrReadE2ETests
 
     [Test]
     [Category("Tier1")]
+    public async Task T1_R2_08_Scenario1_MultiDoubleClickSkipsOfficialAccountsUntilTargetSessionMatched()
+    {
+        var (readServiceType, readServiceInstance) = ResolveOcrReadServiceAndInstance();
+        AssertInteractiveDesktop();
+
+        string[] cycle = ["订阅号消息", "微信支付", "招商银行公众号", "客户张三"];
+        using var mock = new MockWeChatWindowHarness(
+            isGroup: false,
+            hasUnreadBadge: true,
+            title: "客户张三",
+            unreadCycleTitles: cycle);
+        mock.BringToFront();
+        await Task.Delay(120);
+
+        object trigger = BuildOcrReadTrigger(
+            targetId: "wxid_zhangsan_cycle",
+            displayName: "客户张三",
+            isGroup: false,
+            targetHwnd: mock.MainHwnd,
+            scenarioMask: 1);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        bool readOk = await InvokeRunReadAsync(readServiceType, readServiceInstance, trigger, cts.Token);
+        Assert.That(readOk, Is.True, "RunReadAsync must succeed after cycling past official accounts to target chat.");
+
+        Assert.That(mock.Run1DoubleClickCount, Is.EqualTo(4),
+            $"Expected 4 double-clicks to skip 订阅号消息/微信支付/招商银行公众号 and land on 客户张三, got {mock.Run1DoubleClickCount}.");
+        Assert.That(mock.TopSessionClickCount, Is.EqualTo(1),
+            "Top session row must only be clicked once after matching the target session.");
+        Assert.That(mock.ClickedTopSessionTitles, Is.EqualTo(new[] { "客户张三" }),
+            "Must never click official-account rows before landing on the target session.");
+    }
+
+    [Test]
+    [Category("Tier1")]
+    public async Task T1_R2_09_Scenario1_OnlyOfficialAccountsUnread_WrapAroundPreventsMisclick()
+    {
+        var (readServiceType, readServiceInstance) = ResolveOcrReadServiceAndInstance();
+        AssertInteractiveDesktop();
+
+        string[] cycle = ["订阅号消息", "微信支付"];
+        using var mock = new MockWeChatWindowHarness(
+            isGroup: false,
+            hasUnreadBadge: true,
+            title: "无关好友",
+            unreadCycleTitles: cycle);
+        mock.BringToFront();
+        await Task.Delay(120);
+
+        object trigger = BuildOcrReadTrigger(
+            targetId: "wxid_missing_target",
+            displayName: "客户张三",
+            isGroup: false,
+            targetHwnd: mock.MainHwnd,
+            scenarioMask: 1);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        bool readOk = await InvokeRunReadAsync(readServiceType, readServiceInstance, trigger, cts.Token);
+        Assert.That(readOk, Is.False,
+            "RunReadAsync must abort cleanly when unread double-clicks only encounter official accounts / non-target sessions.");
+
+        Assert.That(mock.Run1DoubleClickCount, Is.InRange(2, 3),
+            $"Expected loop to detect wrap-around in 2..3 double-clicks, got {mock.Run1DoubleClickCount}.");
+        Assert.That(mock.TopSessionClickCount, Is.EqualTo(0),
+            "Must NOT click top row when none of the unread rows match the target session.");
+    }
+
+    [Test]
+    [Category("Tier1")]
     public async Task T1_R2_04_Scenario2_ChatHistoryPopupDownwardDragAndCopyButton()
     {
         var (readServiceType, readServiceInstance) = ResolveOcrReadServiceAndInstance();

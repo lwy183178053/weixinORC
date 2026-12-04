@@ -1835,6 +1835,196 @@ public sealed class R2WeChatOcrReadTests
     }
 
     [Test]
+    public void StripTrailingSessionTimestamp_HandlesWeChatSessionTimeFormatsWithoutCorruptingNames()
+    {
+        Assert.That(OcrTextMatcher.StripTrailingSessionTimestamp("客户张三 11:22"), Is.EqualTo("客户张三"));
+        Assert.That(OcrTextMatcher.StripTrailingSessionTimestamp("重在参与队 昨天 21:49"), Is.EqualTo("重在参与队"));
+        Assert.That(OcrTextMatcher.StripTrailingSessionTimestamp("爸爸、妈妈 星期二"), Is.EqualTo("爸爸、妈妈"));
+        Assert.That(OcrTextMatcher.StripTrailingSessionTimestamp("苏娜组在校硕士 11/24"), Is.EqualTo("苏娜组在校硕士"));
+        Assert.That(OcrTextMatcher.StripTrailingSessionTimestamp("2025级硕小组 11/20"), Is.EqualTo("2025级硕小组"));
+        Assert.That(OcrTextMatcher.StripTrailingSessionTimestamp("大数据25 刘德康 00:20"), Is.EqualTo("大数据25 刘德康"));
+        Assert.That(OcrTextMatcher.StripTrailingSessionTimestamp("VIP项目沟通群 (6)"), Is.EqualTo("VIP项目沟通群 (6)"));
+        Assert.That(OcrTextMatcher.StripTrailingSessionTimestamp("2025级硕小组"), Is.EqualTo("2025级硕小组"));
+        Assert.That(OcrTextMatcher.IsSessionTimestamp("昨天 21:49"), Is.True);
+        Assert.That(OcrTextMatcher.IsSessionTimestamp("11/24"), Is.True);
+        Assert.That(OcrTextMatcher.IsSessionTimestamp("星期二"), Is.True);
+    }
+
+    [Test]
+    public void EvaluateFirstSessionRowMatch_SkipsOfficialAccountsAndWrongChats_MatchesTargetAndTruncatedTitle()
+    {
+        static OcrRecognitionResult MakeRowOcr(string upperText, string lowerText, string? timeText = "11:22")
+        {
+            var lines = new List<OcrLineResult>
+            {
+                new() { Index = 1, Text = upperText, Confidence = 0.98f, Bounds = new PixelRect(52, 8, 130, 20) },
+                new() { Index = 2, Text = lowerText, Confidence = 0.96f, Bounds = new PixelRect(52, 36, 155, 18) }
+            };
+            if (!string.IsNullOrEmpty(timeText))
+            {
+                lines.Add(new OcrLineResult { Index = 3, Text = timeText, Confidence = 0.97f, Bounds = new PixelRect(190, 8, 42, 18) });
+            }
+            return new OcrRecognitionResult { ImageWidth = 240, ImageHeight = 64, Lines = lines };
+        }
+
+        // Official accounts / system rows must be rejected
+        foreach (string nonChat in new[] { "订阅号消息", "微信支付", "服务通知", "服务号", "折叠的群聊", "腾讯新闻" })
+        {
+            var res = OcrRpaHelper.EvaluateFirstSessionRowMatch(
+                MakeRowOcr(nonChat, "最新消息提醒"),
+                targetDisplayName: "大数据25 刘德康");
+            Assert.That(res.IsMatch, Is.False, $"Non-chat row '{nonChat}' must be rejected.");
+            Assert.That(res.Kind, Is.EqualTo(OcrRpaHelper.SessionRowMatchKind.RejectedNonChatRow));
+        }
+
+        // Unlisted official account / another friend must be rejected as Mismatch
+        var otherChat = OcrRpaHelper.EvaluateFirstSessionRowMatch(
+            MakeRowOcr("招商银行信用卡", "账单提醒通知"),
+            targetDisplayName: "大数据25 刘德康");
+        Assert.That(otherChat.IsMatch, Is.False);
+        Assert.That(otherChat.Kind, Is.EqualTo(OcrRpaHelper.SessionRowMatchKind.Mismatch));
+
+        // Exact title with timestamp merged on same OCR line
+        var mergedTime = OcrRpaHelper.EvaluateFirstSessionRowMatch(
+            MakeRowOcr("大数据25 刘德康 00:20", "回头再说吧", timeText: null),
+            targetDisplayName: "大数据25 刘德康");
+        Assert.That(mergedTime.IsMatch, Is.True);
+        Assert.That(mergedTime.Kind, Is.EqualTo(OcrRpaHelper.SessionRowMatchKind.MatchedByTitle));
+
+        // Narrow session-list truncation without OCR catching "..."
+        var truncated = OcrRpaHelper.EvaluateFirstSessionRowMatch(
+            MakeRowOcr("大数据25 刘德", "回头再说吧"),
+            targetDisplayName: "大数据25 刘德康");
+        Assert.That(truncated.IsMatch, Is.True);
+        Assert.That(truncated.Kind, Is.EqualTo(OcrRpaHelper.SessionRowMatchKind.MatchedByTitle));
+
+        // Alternate nickname matches when remark differs
+        var altMatch = OcrRpaHelper.EvaluateFirstSessionRowMatch(
+            MakeRowOcr("世味煮成茶", "回头再说吧"),
+            targetDisplayName: "大数据25 刘德康",
+            alternateDisplayNames: (string[])["世味煮成茶"]);
+        Assert.That(altMatch.IsMatch, Is.True);
+        Assert.That(altMatch.Kind, Is.EqualTo(OcrRpaHelper.SessionRowMatchKind.MatchedByTitle));
+
+        // Pure-emoji group name matched via preview line (stripping "[2条]" and sender prefix)
+        var emojiGroup = OcrRpaHelper.EvaluateFirstSessionRowMatch(
+            MakeRowOcr("🎉", "[2条] 郑晓麟: 哦吼吼吼"),
+            targetDisplayName: "👯‍♂️🎉🤪",
+            expectedMessagePreview: "哦吼吼吼");
+        Assert.That(emojiGroup.IsMatch, Is.True);
+        Assert.That(emojiGroup.Kind, Is.EqualTo(OcrRpaHelper.SessionRowMatchKind.MatchedByPreview));
+
+        // Unsearchable raw wxid trigger still rejects 订阅号消息, but accepts regular chat rows
+        var rawWxidOfficial = OcrRpaHelper.EvaluateFirstSessionRowMatch(
+            MakeRowOcr("订阅号消息", "每日推送"),
+            targetDisplayName: "wxid_burst_a");
+        Assert.That(rawWxidOfficial.IsMatch, Is.False);
+        Assert.That(rawWxidOfficial.Kind, Is.EqualTo(OcrRpaHelper.SessionRowMatchKind.RejectedNonChatRow));
+
+        var rawWxidNormal = OcrRpaHelper.EvaluateFirstSessionRowMatch(
+            MakeRowOcr("突发客户A", "请确认清单"),
+            targetDisplayName: "wxid_burst_a");
+        Assert.That(rawWxidNormal.IsMatch, Is.True);
+        Assert.That(rawWxidNormal.Kind, Is.EqualTo(OcrRpaHelper.SessionRowMatchKind.AcceptedNoTargetFilter));
+    }
+
+    [Test]
+    public async Task RunUnreadJumpVerificationLoop_CyclesPastOfficialAccountsAndHandlesWrapAroundAndAlreadyOpenChat()
+    {
+        static OcrRecognitionResult RowOcr(string title, string preview = "最新消息") => new()
+        {
+            ImageWidth = 240,
+            ImageHeight = 64,
+            Lines =
+            [
+                new OcrLineResult { Index = 1, Text = title, Confidence = 0.98f, Bounds = new PixelRect(52, 8, 130, 20) },
+                new OcrLineResult { Index = 2, Text = preview, Confidence = 0.96f, Bounds = new PixelRect(52, 36, 150, 18) }
+            ]
+        };
+
+        // Case 1: Skips 订阅号消息, 微信支付, 招商银行公众号 and matches target on 4th double-click
+        string[] cycle1 = ["订阅号消息", "微信支付", "招商银行公众号", "大数据25 刘德康"];
+        int idx1 = -1;
+        var res1 = await WeChatOcrReadService.RunUnreadJumpVerificationLoopAsync(
+            new WeChatOcrReadTrigger { SessionUsername = "wxid_ldk", DisplayName = "大数据25 刘德康" },
+            maxAttempts: 8,
+            ocrAvailable: true,
+            performDoubleClickAsync: (_, _) => { idx1++; return Task.FromResult((true, true)); },
+            captureSessionRowOcrAsync: (rowIdx, _) => Task.FromResult<OcrRecognitionResult?>(rowIdx == 0 ? RowOcr(cycle1[idx1 % cycle1.Length]) : null),
+            captureRightHeaderOcrAsync: _ => Task.FromResult<OcrRecognitionResult?>(RowOcr("其他好友")),
+            hasPendingHighPriority: () => false,
+            isEscapePressed: () => false,
+            CancellationToken.None);
+        Assert.That(res1.Matched, Is.True);
+        Assert.That(res1.MatchedRowIndex, Is.EqualTo(0));
+        Assert.That(res1.AttemptsDone, Is.EqualTo(4));
+
+        // Case 2: Only official accounts unread -> detects wrap-around on 3rd attempt and refuses to click
+        string[] cycle2 = ["订阅号消息", "微信支付"];
+        int idx2 = -1;
+        var res2 = await WeChatOcrReadService.RunUnreadJumpVerificationLoopAsync(
+            new WeChatOcrReadTrigger { SessionUsername = "wxid_ldk", DisplayName = "大数据25 刘德康" },
+            maxAttempts: 8,
+            ocrAvailable: true,
+            performDoubleClickAsync: (_, _) => { idx2++; return Task.FromResult((true, true)); },
+            captureSessionRowOcrAsync: (rowIdx, _) => Task.FromResult<OcrRecognitionResult?>(rowIdx == 0 ? RowOcr(cycle2[idx2 % cycle2.Length]) : null),
+            captureRightHeaderOcrAsync: _ => Task.FromResult<OcrRecognitionResult?>(RowOcr("其他好友")),
+            hasPendingHighPriority: () => false,
+            isEscapePressed: () => false,
+            CancellationToken.None);
+        Assert.That(res2.Matched, Is.False);
+        Assert.That(res2.AlreadyOpenInRightPane, Is.False);
+        Assert.That(res2.AttemptsDone, Is.EqualTo(3));
+
+        // Case 3: Only official accounts unread, but target chat is ALREADY open in the right pane
+        int idx3 = -1;
+        var res3 = await WeChatOcrReadService.RunUnreadJumpVerificationLoopAsync(
+            new WeChatOcrReadTrigger { SessionUsername = "wxid_ldk", DisplayName = "大数据25 刘德康" },
+            maxAttempts: 8,
+            ocrAvailable: true,
+            performDoubleClickAsync: (_, _) => { idx3++; return Task.FromResult((true, true)); },
+            captureSessionRowOcrAsync: (rowIdx, _) => Task.FromResult<OcrRecognitionResult?>(rowIdx == 0 ? RowOcr(cycle2[idx3 % cycle2.Length]) : null),
+            captureRightHeaderOcrAsync: _ => Task.FromResult<OcrRecognitionResult?>(RowOcr("大数据25 刘德康")),
+            hasPendingHighPriority: () => false,
+            isEscapePressed: () => false,
+            CancellationToken.None);
+        Assert.That(res3.Matched, Is.False);
+        Assert.That(res3.AlreadyOpenInRightPane, Is.True);
+        Assert.That(res3.AttemptsDone, Is.EqualTo(3));
+
+        // Case 4: Scrollbar hit bottom (attempt 2 !ListChanged) and target sits at visible row 2
+        var res4 = await WeChatOcrReadService.RunUnreadJumpVerificationLoopAsync(
+            new WeChatOcrReadTrigger { SessionUsername = "wxid_ldk", DisplayName = "大数据25 刘德康" },
+            maxAttempts: 8,
+            ocrAvailable: true,
+            performDoubleClickAsync: (attempt, _) => Task.FromResult((true, attempt == 1)),
+            captureSessionRowOcrAsync: (rowIdx, _) => Task.FromResult<OcrRecognitionResult?>(
+                rowIdx == 0 ? RowOcr("订阅号消息") : (rowIdx == 1 ? RowOcr("大数据25 刘德康") : null)),
+            captureRightHeaderOcrAsync: _ => Task.FromResult<OcrRecognitionResult?>(RowOcr("其他好友")),
+            hasPendingHighPriority: () => false,
+            isEscapePressed: () => false,
+            CancellationToken.None);
+        Assert.That(res4.Matched, Is.True);
+        Assert.That(res4.MatchedRowIndex, Is.EqualTo(1));
+        Assert.That(res4.AttemptsDone, Is.EqualTo(2));
+
+        // Case 5: High-priority downlink preempts immediately after attempt 1
+        bool highPending = false;
+        var res5 = await WeChatOcrReadService.RunUnreadJumpVerificationLoopAsync(
+            new WeChatOcrReadTrigger { SessionUsername = "wxid_ldk", DisplayName = "大数据25 刘德康" },
+            maxAttempts: 8,
+            ocrAvailable: true,
+            performDoubleClickAsync: (_, _) => { highPending = true; return Task.FromResult((true, true)); },
+            captureSessionRowOcrAsync: (_, _) => Task.FromResult<OcrRecognitionResult?>(RowOcr("订阅号消息")),
+            captureRightHeaderOcrAsync: _ => Task.FromResult<OcrRecognitionResult?>(null),
+            hasPendingHighPriority: () => highPending,
+            isEscapePressed: () => false,
+            CancellationToken.None);
+        Assert.That(res5.PreemptedByHighPriority, Is.True);
+        Assert.That(res5.AttemptsDone, Is.EqualTo(1));
+    }
+
+    [Test]
     public void ComputePrivateSidebarAvatarTarget_AcrossDpiScalesAndSidebarWidths_TargetsTopLeftAvatar()
     {
         foreach (int w in new[] { 560, 760, 1040, 1440 })

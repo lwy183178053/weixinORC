@@ -17,7 +17,7 @@ namespace Client.Services
         private const int ReticleHalf = 64;
         private const int CanvasWidth = 340;
         private const int CanvasHeight = 128;
-        private const int AnimationMs = 1150;
+        private const int AnimationMs = 760;
         private const int FrameIntervalMs = 28;
 
         private const uint WS_POPUP = 0x80000000;

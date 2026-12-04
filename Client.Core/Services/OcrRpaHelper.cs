@@ -599,6 +599,521 @@ namespace Client.Services
             return fallback;
         }
 
+        internal enum SessionRowMatchKind
+        {
+            MatchedByTitle,
+            MatchedByPreview,
+            AcceptedNoTargetFilter,
+            RejectedNonChatRow,
+            Mismatch
+        }
+
+        internal sealed record SessionRowMatchEvaluation(
+            SessionRowMatchKind Kind,
+            double Score,
+            string ObservedTitle,
+            string ObservedSummary,
+            string RowSignature)
+        {
+            public bool IsMatch => Kind is SessionRowMatchKind.MatchedByTitle
+                or SessionRowMatchKind.MatchedByPreview
+                or SessionRowMatchKind.AcceptedNoTargetFilter;
+        }
+
+        private static readonly HashSet<string> BlockedNonChatSessionCores = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "订阅号消息",
+            "订阅号",
+            "公众号",
+            "服务号",
+            "服务通知",
+            "微信支付",
+            "微信团队",
+            "腾讯新闻",
+            "微信运动",
+            "折叠的群聊",
+            "折叠置顶聊天",
+            "折叠的聊天",
+            "qq邮箱提醒",
+            "微信安全中心",
+            "微信收款助手",
+            "腾讯客服",
+            "视频号",
+            "微信游戏",
+            "文件传输助手",
+            "新朋友",
+            "新的朋友",
+            "群聊助手",
+            "腾讯安全中心",
+            "公众号安全助手"
+        };
+
+        private static readonly string[] BlockedNonChatPrefixes =
+        [
+            "订阅号",
+            "公众号",
+            "服务号",
+            "服务通知",
+            "折叠的群聊",
+            "折叠置顶",
+            "折叠的聊天"
+        ];
+
+        private static readonly HashSet<string> GenericMediaPreviewCores = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "图片",
+            "语音",
+            "视频",
+            "文件",
+            "动画表情",
+            "表情",
+            "位置",
+            "链接",
+            "聊天记录",
+            "小程序",
+            "转账",
+            "红包",
+            "名片",
+            "语音通话",
+            "视频通话"
+        };
+
+        internal static TopSessionRowTarget ComputeFirstSessionRowTarget(
+            Win32WindowHelper.RECT visRect,
+            SoftwareBitmap bmp,
+            int dividerX,
+            int headerBottomY,
+            double scale) =>
+            ComputeIndexedSessionRowTarget(visRect, bmp, dividerX, headerBottomY, scale, rowIndex: 0);
+
+        internal static TopSessionRowTarget ComputeIndexedSessionRowTarget(
+            Win32WindowHelper.RECT visRect,
+            SoftwareBitmap bmp,
+            int dividerX,
+            int headerBottomY,
+            double scale,
+            int rowIndex)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int w = bmp.PixelWidth;
+            int h = bmp.PixelHeight;
+            int railRight = DetectRailRightBoundary(bmp, s);
+            int safeDivider = Math.Clamp(dividerX, railRight + 80, Math.Max(railRight + 84, w - 80));
+
+            int rowLeft = railRight + 4;
+            int rowWidth = Math.Max(60, safeDivider - railRight - 8);
+            int rowHeight = Math.Clamp((int)Math.Round(64 * s), 42, Math.Max(44, h / 4));
+            int baseTop = Math.Clamp(headerBottomY + (int)Math.Round(2 * s), (int)Math.Round(44 * s), Math.Max(46, h - rowHeight - 4));
+            int rowTopLocal = Math.Clamp(baseTop + Math.Max(0, rowIndex) * rowHeight, baseTop, Math.Max(baseTop, h - rowHeight - 4));
+
+            int scanBottom = Math.Min(h - 2, rowTopLocal + rowHeight);
+            int scanRight = Math.Min(safeDivider - 4, railRight + (int)Math.Round(78 * s));
+            int redCount = 0;
+            try
+            {
+                byte[] pixels = CoreMediaImagingService.CopyBgraPixels(bmp);
+                int stride = w * 4;
+                for (int y = rowTopLocal; y < scanBottom; y++)
+                {
+                    int rowOff = y * stride;
+                    for (int x = rowLeft; x < scanRight; x++)
+                    {
+                        int idx = rowOff + x * 4;
+                        byte b = pixels[idx];
+                        byte g = pixels[idx + 1];
+                        byte r = pixels[idx + 2];
+                        if (r >= 200 && g <= 105 && b <= 105 && (r - Math.Max(g, b)) >= 100)
+                        {
+                            redCount++;
+                            if (redCount >= 6) break;
+                        }
+                    }
+                    if (redCount >= 6) break;
+                }
+            }
+            catch { }
+
+            int centerXLocal = railRight + Math.Max(20, (safeDivider - railRight) / 2);
+            int centerYLocal = Math.Clamp(rowTopLocal + rowHeight / 2, rowTopLocal + 8, h - 12);
+
+            return new TopSessionRowTarget(
+                ScreenX: visRect.Left + centerXLocal,
+                ScreenY: visRect.Top + centerYLocal,
+                ScreenRect: new RectInt32(visRect.Left + rowLeft, visRect.Top + rowTopLocal, rowWidth, rowHeight),
+                FoundRedBadge: redCount >= 6);
+        }
+
+        internal static Win32WindowHelper.RECT ComputeSessionListWatchRect(
+            Win32WindowHelper.RECT visRect,
+            SoftwareBitmap bmp,
+            int dividerX,
+            int headerBottomY,
+            double scale)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int w = bmp.PixelWidth;
+            int h = bmp.PixelHeight;
+            int railRight = DetectRailRightBoundary(bmp, s);
+            int safeDivider = Math.Clamp(dividerX, railRight + 80, Math.Max(railRight + 84, w - 80));
+            int topLocal = Math.Clamp(headerBottomY + 2, 24, Math.Max(24, h - 48));
+            int watchHeight = Math.Clamp((int)Math.Round(240 * s), 64, Math.Max(64, h - topLocal - 8));
+            int left = visRect.Left + railRight + 4;
+            int right = visRect.Left + Math.Max(railRight + 44, safeDivider - 4);
+            int top = visRect.Top + topLocal;
+            int bottom = Math.Min(visRect.Bottom - 4, top + watchHeight);
+            return new Win32WindowHelper.RECT
+            {
+                Left = left,
+                Top = top,
+                Right = Math.Max(left + 40, right),
+                Bottom = Math.Max(top + 40, bottom)
+            };
+        }
+
+        internal static SessionRowMatchEvaluation EvaluateFirstSessionRowMatch(
+            OcrRecognitionResult? rowOcr,
+            string? targetDisplayName,
+            IReadOnlyList<string>? alternateDisplayNames = null,
+            string? expectedMessagePreview = null,
+            string? sessionUsername = null)
+        {
+            static bool HasReadableLetterOrDigit(string s)
+            {
+                foreach (var rune in s.EnumerateRunes())
+                {
+                    if (System.Text.Rune.IsLetterOrDigit(rune)) return true;
+                }
+                return false;
+            }
+
+            // 1. Collect valid searchable target titles
+            var targetTitles = new List<string>(4);
+            var targetSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddTargetTitle(string? raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string trimmed = raw.Trim();
+                if (OcrTextMatcher.IsUnsearchableRawWeChatId(trimmed)) return;
+                if (targetSeen.Add(trimmed))
+                {
+                    targetTitles.Add(trimmed);
+                }
+            }
+
+            AddTargetTitle(targetDisplayName);
+            if (alternateDisplayNames is not null)
+            {
+                foreach (string alt in alternateDisplayNames)
+                {
+                    AddTargetTitle(alt);
+                }
+            }
+
+            bool hasReadableTargetTitle = targetTitles.Any(t => HasReadableLetterOrDigit(OcrTextMatcher.ExtractTitleCore(t)));
+
+            string cleanedExpectedPreview = OcrTextMatcher.StripSessionPreviewPrefix(expectedMessagePreview);
+            string expectedPreviewCore = OcrTextMatcher.ExtractTitleCore(cleanedExpectedPreview);
+            bool hasUsablePreview =
+                expectedPreviewCore.Length >= 2 &&
+                HasReadableLetterOrDigit(expectedPreviewCore) &&
+                !GenericMediaPreviewCores.Contains(expectedPreviewCore);
+
+            if (rowOcr is null || rowOcr.Lines.Count == 0)
+            {
+                return !hasReadableTargetTitle && !hasUsablePreview
+                    ? new SessionRowMatchEvaluation(SessionRowMatchKind.AcceptedNoTargetFilter, 0.5, string.Empty, string.Empty, string.Empty)
+                    : new SessionRowMatchEvaluation(SessionRowMatchKind.Mismatch, 0, string.Empty, string.Empty, string.Empty);
+            }
+
+            // 2. Partition row OCR lines into upper title lines vs lower preview lines
+            int imgW = Math.Max(1, rowOcr.ImageWidth);
+            int imgH = Math.Max(1, rowOcr.ImageHeight);
+            double splitY = imgH * 0.54;
+
+            var orderedLines = rowOcr.Lines
+                .Where(l => l is not null && !string.IsNullOrWhiteSpace(l.Text))
+                .OrderBy(l => l.Bounds.Y)
+                .ThenBy(l => l.Bounds.X)
+                .ToList();
+
+            var upperRaw = new List<(string Raw, string Stripped, double X)>(4);
+            var lowerLines = new List<string>(4);
+            foreach (var line in orderedLines)
+            {
+                string raw = line.Text.Trim();
+                if (string.IsNullOrEmpty(raw)) continue;
+
+                // Skip unread badge digits overlapping avatar on the far left of the row
+                if (OcrTextMatcher.IsPureUnreadBadgeToken(raw) &&
+                    line.Bounds.X <= imgW * 0.30 &&
+                    line.Bounds.Width <= imgW * 0.22)
+                {
+                    continue;
+                }
+
+                // Skip standalone timestamps on the right edge
+                if (OcrTextMatcher.IsSessionTimestamp(raw))
+                {
+                    continue;
+                }
+
+                string stripped = OcrTextMatcher.StripTrailingSessionTimestamp(raw);
+                double centerY = line.Bounds.Y + line.Bounds.Height * 0.5;
+                if (centerY <= splitY)
+                {
+                    upperRaw.Add((raw, stripped, line.Bounds.X));
+                }
+                else
+                {
+                    lowerLines.Add(raw);
+                }
+            }
+
+            if (upperRaw.Count == 0 && lowerLines.Count > 0)
+            {
+                string first = lowerLines[0];
+                upperRaw.Add((first, OcrTextMatcher.StripTrailingSessionTimestamp(first), 0));
+                lowerLines.RemoveAt(0);
+            }
+
+            var upperOrdered = upperRaw.OrderBy(u => u.X).ToList();
+            var upperTitleCandidates = new List<string>(6);
+            var candSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddUpperCandidate(string? text)
+            {
+                if (string.IsNullOrWhiteSpace(text)) return;
+                string t = text.Trim();
+                if (candSeen.Add(t)) upperTitleCandidates.Add(t);
+            }
+
+            string mergedStripped = string.Join(" ", upperOrdered
+                .Select(u => !string.IsNullOrEmpty(u.Stripped) ? u.Stripped : u.Raw)
+                .Where(s => !string.IsNullOrWhiteSpace(s))).Trim();
+            string mergedRaw = string.Join(" ", upperOrdered
+                .Select(u => u.Raw)
+                .Where(s => !string.IsNullOrWhiteSpace(s))).Trim();
+
+            AddUpperCandidate(mergedStripped);
+            AddUpperCandidate(mergedRaw);
+            foreach (var u in upperOrdered)
+            {
+                AddUpperCandidate(u.Stripped);
+                AddUpperCandidate(u.Raw);
+            }
+
+            string observedTitle = !string.IsNullOrEmpty(mergedStripped) ? mergedStripped : mergedRaw;
+            string firstLower = lowerLines.FirstOrDefault() ?? string.Empty;
+            string observedSummary = string.IsNullOrEmpty(firstLower)
+                ? observedTitle
+                : $"{observedTitle} | {firstLower}";
+            if (observedSummary.Length > 48)
+            {
+                observedSummary = observedSummary[..48];
+            }
+
+            string rowSig = $"{OcrTextMatcher.ExtractTitleCore(observedTitle)}|{OcrTextMatcher.ExtractTitleCore(string.Join(" ", lowerLines))}";
+
+            // 3. Reject built-in official accounts / service notifications / system folders unless explicitly targeted
+            bool targetExplicitlyMatchesBlock =
+                string.Equals(sessionUsername?.Trim(), "filehelper", StringComparison.OrdinalIgnoreCase) &&
+                OcrTextMatcher.ExtractTitleCore(observedTitle) == "文件传输助手";
+
+            if (!targetExplicitlyMatchesBlock)
+            {
+                foreach (string t in targetTitles)
+                {
+                    string tc = OcrTextMatcher.ExtractTitleCore(t);
+                    if (BlockedNonChatSessionCores.Contains(tc) ||
+                        BlockedNonChatPrefixes.Any(p => tc.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        targetExplicitlyMatchesBlock = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!targetExplicitlyMatchesBlock)
+            {
+                foreach (string cand in upperTitleCandidates)
+                {
+                    string cCore = OcrTextMatcher.ExtractTitleCore(cand);
+                    if (string.IsNullOrEmpty(cCore)) continue;
+                    if (BlockedNonChatSessionCores.Contains(cCore) ||
+                        BlockedNonChatPrefixes.Any(p => cCore.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return new SessionRowMatchEvaluation(
+                            SessionRowMatchKind.RejectedNonChatRow,
+                            0,
+                            observedTitle,
+                            observedSummary,
+                            rowSig);
+                    }
+                }
+            }
+
+            // 4. Strict + narrow-list-truncation title similarity check
+            if (hasReadableTargetTitle)
+            {
+                double bestTitleScore = 0;
+                foreach (string target in targetTitles)
+                {
+                    string tCore = OcrTextMatcher.ExtractTitleCore(target);
+                    if (!HasReadableLetterOrDigit(tCore)) continue;
+
+                    foreach (string cand in upperTitleCandidates)
+                    {
+                        double sim = OcrTextMatcher.ComputeStrictChatTitleSimilarity(target, cand);
+                        if (sim < 0.72)
+                        {
+                            string cCore = OcrTextMatcher.ExtractTitleCore(cand);
+                            // Narrow left session list can clip long names cleanly without OCR seeing "..."
+                            if (tCore.Length >= 4 &&
+                                cCore.Length >= 3 &&
+                                cCore.Length < tCore.Length &&
+                                tCore.StartsWith(cCore, StringComparison.Ordinal) &&
+                                (double)cCore.Length / tCore.Length >= 0.55)
+                            {
+                                sim = Math.Max(sim, 0.80 + 0.12 * ((double)cCore.Length / tCore.Length));
+                            }
+                        }
+
+                        if (sim > bestTitleScore)
+                        {
+                            bestTitleScore = sim;
+                        }
+                    }
+                }
+
+                if (bestTitleScore >= 0.72)
+                {
+                    return new SessionRowMatchEvaluation(
+                        SessionRowMatchKind.MatchedByTitle,
+                        bestTitleScore,
+                        observedTitle,
+                        observedSummary,
+                        rowSig);
+                }
+            }
+
+            // 5. Corroborating message preview check (primary for emoji-only names; distinctive >=6-char fallback otherwise)
+            if (hasUsablePreview && lowerLines.Count > 0)
+            {
+                bool allowShortPreview = !hasReadableTargetTitle;
+                int minPreviewLen = allowShortPreview ? 2 : 6;
+                if (expectedPreviewCore.Length >= minPreviewLen)
+                {
+                    var previewCandidates = new List<string>(lowerLines.Count * 2 + 1);
+                    string joinedLower = OcrTextMatcher.StripSessionPreviewPrefix(string.Join(" ", lowerLines));
+                    if (!string.IsNullOrWhiteSpace(joinedLower)) previewCandidates.Add(joinedLower);
+
+                    foreach (string rawLower in lowerLines)
+                    {
+                        string strippedPrefix = OcrTextMatcher.StripSessionPreviewPrefix(rawLower);
+                        if (!string.IsNullOrWhiteSpace(strippedPrefix))
+                        {
+                            previewCandidates.Add(strippedPrefix);
+                            // Group chat preview: "发件人: 消息内容"
+                            int colonIdx = strippedPrefix.IndexOfAny([':', '：']);
+                            if (colonIdx > 0 && colonIdx < Math.Min(18, strippedPrefix.Length - 1))
+                            {
+                                string afterColon = strippedPrefix[(colonIdx + 1)..].Trim();
+                                if (!string.IsNullOrWhiteSpace(afterColon))
+                                {
+                                    previewCandidates.Add(afterColon);
+                                }
+                            }
+                        }
+                    }
+
+                    foreach (string pCand in previewCandidates)
+                    {
+                        string pCore = OcrTextMatcher.ExtractTitleCore(pCand);
+                        if (pCore.Length < 2) continue;
+
+                        if (pCore.Contains(expectedPreviewCore, StringComparison.Ordinal))
+                        {
+                            return new SessionRowMatchEvaluation(
+                                SessionRowMatchKind.MatchedByPreview,
+                                0.85,
+                                observedTitle,
+                                observedSummary,
+                                rowSig);
+                        }
+
+                        int minTruncLen = allowShortPreview ? 3 : 5;
+                        if (pCore.Length >= minTruncLen &&
+                            expectedPreviewCore.StartsWith(pCore, StringComparison.Ordinal) &&
+                            (double)pCore.Length / expectedPreviewCore.Length >= 0.45)
+                        {
+                            return new SessionRowMatchEvaluation(
+                                SessionRowMatchKind.MatchedByPreview,
+                                0.78,
+                                observedTitle,
+                                observedSummary,
+                                rowSig);
+                        }
+                    }
+                }
+            }
+
+            // 6. No searchable target filter (e.g. raw wxid trigger): non-blocked regular chat row is accepted
+            if (!hasReadableTargetTitle && !hasUsablePreview)
+            {
+                return new SessionRowMatchEvaluation(
+                    SessionRowMatchKind.AcceptedNoTargetFilter,
+                    0.5,
+                    observedTitle,
+                    observedSummary,
+                    rowSig);
+            }
+
+            return new SessionRowMatchEvaluation(
+                SessionRowMatchKind.Mismatch,
+                0,
+                observedTitle,
+                observedSummary,
+                rowSig);
+        }
+
+        internal static bool MatchesChatHeaderTitle(
+            OcrRecognitionResult? headerOcr,
+            string? targetDisplayName,
+            IReadOnlyList<string>? alternateDisplayNames = null)
+        {
+            if (headerOcr is null || headerOcr.Lines.Count == 0) return false;
+            var targets = new List<string>(4);
+            if (!string.IsNullOrWhiteSpace(targetDisplayName) && !OcrTextMatcher.IsUnsearchableRawWeChatId(targetDisplayName))
+            {
+                targets.Add(targetDisplayName.Trim());
+            }
+            if (alternateDisplayNames is not null)
+            {
+                foreach (string alt in alternateDisplayNames)
+                {
+                    if (!string.IsNullOrWhiteSpace(alt) && !OcrTextMatcher.IsUnsearchableRawWeChatId(alt))
+                    {
+                        targets.Add(alt.Trim());
+                    }
+                }
+            }
+            if (targets.Count == 0) return false;
+
+            foreach (var line in headerOcr.Lines)
+            {
+                string raw = line.Text.Trim();
+                if (string.IsNullOrEmpty(raw)) continue;
+                foreach (string target in targets)
+                {
+                    if (OcrTextMatcher.ComputeStrictChatTitleSimilarity(target, raw) >= 0.72)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
         internal static TopSessionRowTarget LocateTopUnreadSessionRow(
             Win32WindowHelper.RECT visRect,
             SoftwareBitmap bmp,
@@ -1772,7 +2287,7 @@ namespace Client.Services
 
             while (sw.ElapsedMilliseconds < maxWaitMs)
             {
-                await DelayJitteredAsync(38, 64, ct);
+                await DelayJitteredAsync(24, 44, ct);
                 if (Win32WindowHelper.IsEscapePressed())
                 {
                     return null;
@@ -1792,7 +2307,7 @@ namespace Client.Services
 
                     if (candidate is not null)
                     {
-                        await DelayJitteredAsync(110, 185, ct);
+                        await DelayJitteredAsync(70, 115, ct);
                         var cardRect = GetEffectiveWindowRect(
                             candidate.Hwnd, candidate.Rect, preferVisibleBounds: true, minWidth: 180, minHeight: 200);
 
@@ -1821,7 +2336,7 @@ namespace Client.Services
                     if (curBgra is not null &&
                         CountDifferingPixels(baselineSearchBgra, curBgra, threshold: 28, stopAt: 120, pixelStep: 3) >= 120)
                     {
-                        await DelayJitteredAsync(110, 185, ct);
+                        await DelayJitteredAsync(70, 115, ct);
                         byte[]? settledBgra = Win32WindowHelper.CaptureScreenRectBgra(
                             searchZoneRect.Left, searchZoneRect.Top, searchZoneRect.Width, searchZoneRect.Height) ?? curBgra;
 
@@ -1940,14 +2455,14 @@ namespace Client.Services
             {
                 _ = Win32WindowHelper.EnsureWindowTrulyActive(popupHwnd, humanJitter: true);
                 Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                await DelayJitteredAsync(100, 165, CancellationToken.None);
+                await DelayJitteredAsync(60, 105, CancellationToken.None);
 
                 if (Win32WindowHelper.IsWindow(popupHwnd) && Win32WindowHelper.IsWindowVisible(popupHwnd))
                 {
                     if (isMockPopup)
                     {
                         _ = Win32WindowHelper.PostCloseMessage(popupHwnd);
-                        await DelayJitteredAsync(60, 110, CancellationToken.None);
+                        await DelayJitteredAsync(40, 75, CancellationToken.None);
                         if (Win32WindowHelper.IsWindow(popupHwnd) && Win32WindowHelper.IsWindowVisible(popupHwnd))
                         {
                             _ = Win32WindowHelper.ShowWindow(popupHwnd, Win32WindowHelper.SW_HIDE);
@@ -1958,12 +2473,12 @@ namespace Client.Services
                         int neutralX = visRect.Left + Math.Clamp(dividerX + 60, 80, Math.Max(80, visRect.Width - 180));
                         int neutralY = visRect.Top + Math.Max(16, headerBottomY / 2);
                         _ = Win32WindowHelper.LeftClickAt(neutralX, neutralY, mainHwnd, "关闭个人信息名片", skipReactivate: true, humanJitter: true);
-                        await DelayJitteredAsync(110, 175, CancellationToken.None);
+                        await DelayJitteredAsync(65, 105, CancellationToken.None);
 
                         if (Win32WindowHelper.IsWindow(popupHwnd) && Win32WindowHelper.IsWindowVisible(popupHwnd))
                         {
                             _ = Win32WindowHelper.PostCloseMessage(popupHwnd);
-                            await DelayJitteredAsync(90, 150, CancellationToken.None);
+                            await DelayJitteredAsync(55, 90, CancellationToken.None);
                         }
                     }
                 }
@@ -1972,7 +2487,7 @@ namespace Client.Services
             {
                 _ = Win32WindowHelper.EnsureWindowTrulyActive(mainHwnd, humanJitter: true);
                 Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_ESCAPE);
-                await DelayJitteredAsync(110, 175, CancellationToken.None);
+                await DelayJitteredAsync(65, 105, CancellationToken.None);
 
                 bool stillOpen = false;
                 if (cardPopupBgra is not null && cardRect.Width > 16 && cardRect.Height > 16)
@@ -1990,7 +2505,7 @@ namespace Client.Services
                     int neutralX = visRect.Left + Math.Clamp(dividerX + 60, 80, Math.Max(80, visRect.Width - 180));
                     int neutralY = visRect.Top + Math.Max(16, headerBottomY / 2);
                     _ = Win32WindowHelper.LeftClickAt(neutralX, neutralY, mainHwnd, "关闭个人信息名片", skipReactivate: true, humanJitter: true);
-                    await DelayJitteredAsync(100, 165, CancellationToken.None);
+                    await DelayJitteredAsync(60, 100, CancellationToken.None);
                 }
             }
         }

@@ -41,7 +41,26 @@ namespace Client.Services
             !string.IsNullOrWhiteSpace(raw) && TrailingWeComBadgeRegex().IsMatch(raw.Trim());
 
         internal static bool IsSessionTimestamp(string? raw) =>
-            !string.IsNullOrWhiteSpace(raw) && SessionTimestampRegex().IsMatch(raw.Trim());
+            !string.IsNullOrWhiteSpace(raw) &&
+            (SessionTimestampRegex().IsMatch(raw.Trim()) || string.IsNullOrEmpty(StripTrailingSessionTimestamp(raw)));
+
+        internal static string StripTrailingSessionTimestamp(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            return TrailingSessionTimestampRegex().Replace(raw.Trim(), string.Empty).Trim();
+        }
+
+        internal static string StripSessionPreviewPrefix(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            return LeadingSessionPreviewTagRegex().Replace(raw.Trim(), string.Empty).Trim();
+        }
+
+        internal static bool IsPureUnreadBadgeToken(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            return PureUnreadBadgeRegex().IsMatch(raw.Trim());
+        }
 
         internal static bool LooksLikeGroupHeader(string? header, string? expectedTitle)
         {
@@ -479,7 +498,16 @@ namespace Client.Services
         [GeneratedRegex(@"(\s*@[^\s()（）]{1,24}|\s*(企业微信|外部群?|企微))+$")]
         private static partial Regex TrailingWeComBadgeRegex();
 
-        [GeneratedRegex(@"^(\d{1,2}[:/]\d{2}|昨天|星期.|刚刚)$")]
+        [GeneratedRegex(@"^(\d{1,2}[:/]\d{2}|昨天|前天|星期.|周[一二三四五六日天]|刚刚)$")]
         private static partial Regex SessionTimestampRegex();
+
+        [GeneratedRegex(@"(?:(?:\s+|(?<=^))(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|刚刚)(?:\s+\d{1,2}:\d{2})?|\s*(?:上午|下午|凌晨|晚上|中午)\s*\d{1,2}:\d{2}|\s*\d{2,4}/\d{1,2}/\d{1,2}|\s*\d{1,2}/\d{1,2}|\s*\d{1,2}:\d{2}|\s*(?:昨天|前天|星期[一二三四五六日天])(?:\s+\d{1,2}:\d{2})?)+\s*$")]
+        private static partial Regex TrailingSessionTimestampRegex();
+
+        [GeneratedRegex(@"^(?:\s*[\[\【](?:\d+\+?条|有人@我|草稿|置顶|消息免打扰|动画表情|有新消息|未读)[\]\】]\s*)+")]
+        private static partial Regex LeadingSessionPreviewTagRegex();
+
+        [GeneratedRegex(@"^(?:\d{1,3}\+?|\.\.\.|…)$")]
+        private static partial Regex PureUnreadBadgeRegex();
     }
 }

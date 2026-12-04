@@ -2138,10 +2138,25 @@ namespace Client.Services.ZhimeiConnector
                             string sessionTitle = isGroup
                                 ? (reader.GetGroupsSnapshot().FirstOrDefault(g => string.Equals(g.Username, sessionKey, StringComparison.OrdinalIgnoreCase))?.GroupName ?? sessionKey)
                                 : reader.ResolveDisplayName(sessionKey);
+                            List<string>? altNames = null;
+                            if (!isGroup)
+                            {
+                                var friend = reader.GetFriendsSnapshot()
+                                    .FirstOrDefault(c => string.Equals(c.Username, sessionKey, StringComparison.OrdinalIgnoreCase));
+                                if (friend is not null)
+                                {
+                                    altNames = new List<string>(3);
+                                    if (!string.IsNullOrWhiteSpace(friend.Remark)) altNames.Add(friend.Remark);
+                                    if (!string.IsNullOrWhiteSpace(friend.NickName)) altNames.Add(friend.NickName);
+                                    if (!string.IsNullOrWhiteSpace(friend.Alias)) altNames.Add(friend.Alias);
+                                }
+                            }
                             AppServices.WeChatOcrRead.EnqueueAutoRead(new WeChatOcrReadTrigger
                             {
                                 SessionUsername = sessionKey,
                                 DisplayName = sessionTitle,
+                                AlternateDisplayNames = altNames is { Count: > 0 } ? altNames : null,
+                                MessagePreview = m.Content,
                                 IsGroup = isGroup,
                                 TriggerSource = "connector_auto"
                             });

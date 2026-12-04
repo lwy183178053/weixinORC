@@ -314,6 +314,9 @@ public sealed class MockWeChatWindowHarness : IDisposable
     private volatile bool _popupSelectionActive;
     private int _popupDragStartY;
     private string _chatTitle;
+    private readonly string[]? _unreadCycleTitles;
+    private int _unreadCycleIndex = -1;
+    private readonly ConcurrentQueue<string> _clickedTopSessionTitles = new();
     private string _copiedHistoryText = "客户张三: 请确认今天测试交付清单\n客服小美: 已完成核对并同步服务端";
 
     private int _run1DoubleClickCount;
@@ -384,6 +387,14 @@ public sealed class MockWeChatWindowHarness : IDisposable
     public bool PopupSelectionActive => _popupSelectionActive;
     public string CopiedHistoryText => _copiedHistoryText;
     public IReadOnlyList<MockInputEvent> Events => _events.ToArray();
+    public IReadOnlyList<string> ClickedTopSessionTitles => _clickedTopSessionTitles.ToArray();
+
+    private string CurrentTopSessionTitle =>
+        _unreadCycleTitles is { Length: > 0 }
+            ? (_unreadCycleIndex >= 0
+                ? _unreadCycleTitles[_unreadCycleIndex % _unreadCycleTitles.Length]
+                : "初始占位会话")
+            : _chatTitle;
 
     public MockWeChatWindowHarness(
         int left = 120,
@@ -395,7 +406,8 @@ public sealed class MockWeChatWindowHarness : IDisposable
         bool darkTheme = false,
         bool hasUnreadBadge = true,
         string? title = null,
-        bool createLiveWindows = true)
+        bool createLiveWindows = true,
+        string[]? unreadCycleTitles = null)
     {
         double resolvedScale = scale ?? (createLiveWindows ? Math.Max(1.0, GetDpiForSystem() / 96.0) : 1.0);
         Left = left;
@@ -407,6 +419,7 @@ public sealed class MockWeChatWindowHarness : IDisposable
         _darkTheme = darkTheme;
         _hasUnreadBadge = hasUnreadBadge;
         _chatTitle = title ?? (isGroup ? "VIP项目沟通群 (6)" : "客户张三");
+        _unreadCycleTitles = unreadCycleTitles is { Length: > 0 } ? [.. unreadCycleTitles] : null;
 
         string suffix = Guid.NewGuid().ToString("N")[..10];
         _mainClassName = $"MockWeChat4Main_{suffix}";
@@ -779,6 +792,10 @@ public sealed class MockWeChatWindowHarness : IDisposable
                 if (Contains(run1, x, y))
                 {
                     Interlocked.Increment(ref _run1DoubleClickCount);
+                    if (_unreadCycleTitles is { Length: > 0 })
+                    {
+                        Interlocked.Increment(ref _unreadCycleIndex);
+                    }
                     _hasUnreadBadge = true;
                     InvalidateRect(hWnd, 0, false);
                 }
@@ -799,6 +816,7 @@ public sealed class MockWeChatWindowHarness : IDisposable
                 if (Contains(GetTopSessionClientRect(), x, y))
                 {
                     Interlocked.Increment(ref _topSessionClickCount);
+                    _clickedTopSessionTitles.Enqueue(CurrentTopSessionTitle);
                     InvalidateRect(hWnd, 0, false);
                 }
                 else if (Contains(GetChatHistoryClientRect(), x, y))
@@ -1063,8 +1081,12 @@ public sealed class MockWeChatWindowHarness : IDisposable
         {
             FillSolid(hdc, railW + 10, rowTop + 10, railW + 20, rowTop + 20, redBadge);
         }
-        DrawTextBlock(hdc, _chatTitle, railW + 26, rowTop + 8, railW + listW - 10, rowTop + 30, textCol);
-        DrawTextBlock(hdc, "请确认今天测试交付清单", railW + 26, rowTop + 32, railW + listW - 10, rowBottom - 4, subTextCol);
+        string topRowTitle = CurrentTopSessionTitle;
+        string topRowPreview = string.Equals(topRowTitle, _chatTitle, StringComparison.Ordinal)
+            ? "请确认今天测试交付清单"
+            : "最新资讯推送提醒";
+        DrawTextBlock(hdc, topRowTitle, railW + 26, rowTop + 8, railW + listW - 10, rowTop + 30, textCol);
+        DrawTextBlock(hdc, topRowPreview, railW + 26, rowTop + 32, railW + listW - 10, rowBottom - 4, subTextCol);
 
         // Chat header title + "聊天记录" + "..."
         SelectObject(hdc, titleFont);

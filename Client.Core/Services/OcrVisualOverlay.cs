@@ -39,8 +39,8 @@ namespace Client.Services
     /// </summary>
     internal static class OcrVisualOverlay
     {
-        private const int DefaultHoldMs = 2200;
-        private const int FadeMs = 520;
+        private const int DefaultHoldMs = 1350;
+        private const int FadeMs = 300;
         private const int FrameIntervalMs = 30;
         private const int MaxRenderedLabels = 28;
         private const long ScanSessionSafetyTtlMs = 30_000;
@@ -99,7 +99,7 @@ namespace Client.Services
             public long LinesUpdatedMs;
             public bool HiddenForCapture;
             public long? EndingAtMs;
-            public int FadeDurationMs = 450;
+            public int FadeDurationMs = 260;
 
             public ScanRenderSnapshot ToSnapshot() => new(
                 WindowRect,
@@ -619,7 +619,7 @@ namespace Client.Services
             }
         }
 
-        internal static void EndScanSession(int fadeMs = 450)
+        internal static void EndScanSession(int fadeMs = 260)
         {
             if (fadeMs <= 0)
             {
@@ -1581,7 +1581,7 @@ namespace Client.Services
 
         private static void DrawLaserScanBeam(SKCanvas canvas, SKRect roi, long animMs, SKColor accentCyan, SKColor accentMint)
         {
-            const double periodMs = 960.0;
+            const double periodMs = 540.0;
             double cycle = (animMs % (long)periodMs) / periodMs;
             bool goingDown = cycle < 0.5;
             double u = goingDown ? cycle * 2.0 : (1.0 - cycle) * 2.0;
@@ -1814,7 +1814,7 @@ namespace Client.Services
                 // 3. Staggered traveling luminous pulses / chevrons along drag trajectory
                 float angleDeg = MathF.Atan2(dy, dx) * (180f / MathF.PI);
                 long dragAge = Math.Max(0, animMs - snap.DragStartMs);
-                double t1 = (dragAge % 1050) / 1050.0;
+                double t1 = (dragAge % 640) / 640.0;
                 double t2 = (t1 + 0.5) % 1.0;
 
                 foreach (double t in new[] { t1, t2 })
@@ -1949,7 +1949,7 @@ namespace Client.Services
             long sinceUpdated = Math.Max(0, animMs - snap.LinesUpdatedMs);
             int revealedCount = visibleSlice.Count == 0
                 ? 0
-                : Math.Clamp(1 + (int)(sinceUpdated / 38), 1, visibleSlice.Count);
+                : Math.Clamp(1 + (int)(sinceUpdated / 22), 1, visibleSlice.Count);
 
             float maxCardW = Math.Min(380f, winW - 20f);
             float maxCardH = winH - 54f;
@@ -2125,7 +2125,7 @@ namespace Client.Services
                         visibleSlice = visibleSlice.Skip(visibleSlice.Count - best.FitLines).ToList();
                         revealedCount = visibleSlice.Count == 0
                             ? 0
-                            : Math.Clamp(1 + (int)(sinceUpdated / 38), 1, visibleSlice.Count);
+                            : Math.Clamp(1 + (int)(sinceUpdated / 22), 1, visibleSlice.Count);
                     }
                 }
 
@@ -2211,7 +2211,7 @@ namespace Client.Services
                 canvas.DrawRoundRect(trackRect, 1.5f, 1.5f, trackPaint);
             }
 
-            float shimmerPhase = (animMs % 1400) / 1400f;
+            float shimmerPhase = (animMs % 850) / 850f;
             float pulseX = cardX + 12f + shimmerPhase * barW;
             using (var shimmerShader = SKShader.CreateLinearGradient(
                 new SKPoint(pulseX - 55f, barY),

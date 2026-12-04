@@ -2187,7 +2187,8 @@ namespace Client.Services.ZhimeiConnector
                                 AlternateDisplayNames = altNames is { Count: > 0 } ? altNames : null,
                                 MessagePreview = m.Content,
                                 IsGroup = isGroup,
-                                TriggerSource = "connector_auto"
+                                TriggerSource = "connector_auto",
+                                ScenarioMask = 0b101
                             });
                         }
                         catch { }

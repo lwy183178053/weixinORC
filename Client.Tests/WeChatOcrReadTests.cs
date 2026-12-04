@@ -36,7 +36,8 @@ public sealed class R2WeChatOcrReadTests
         var def = new WeChatOcrReadTrigger();
         Assert.That(def.TriggerSource, Is.EqualTo("auto"));
         Assert.That(def.TargetHwnd, Is.EqualTo(nint.Zero));
-        Assert.That(def.ScenarioMask, Is.EqualTo(0b111));
+        Assert.That(def.ScenarioMask, Is.EqualTo(0b101));
+        Assert.That(def.ScenarioMask & 2, Is.EqualTo(0));
         Assert.That(def.IsGroup, Is.False);
 
         var custom = new WeChatOcrReadTrigger

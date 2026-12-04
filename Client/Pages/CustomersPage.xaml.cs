@@ -146,7 +146,7 @@ namespace Client.Pages
                             DisplayName = target.DisplayName,
                             IsGroup = false,
                             TriggerSource = "ui_open",
-                            ScenarioMask = 0b110
+                            ScenarioMask = 0b100
                         });
                     }
                     catch { }

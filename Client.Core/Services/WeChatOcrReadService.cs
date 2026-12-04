@@ -14,7 +14,7 @@ namespace Client.Services
         public bool IsGroup { get; init; }
         public string TriggerSource { get; init; } = "auto";
         public nint TargetHwnd { get; init; }
-        public int ScenarioMask { get; init; } = 0b111;
+        public int ScenarioMask { get; init; } = 0b101;
         public ImPlatform Platform { get; init; } = ImPlatform.WeChat;
         public string? AccountId { get; init; }
         public string? CorpName { get; init; }

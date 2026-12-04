@@ -15,6 +15,9 @@ namespace Client.Services
         public string TriggerSource { get; init; } = "auto";
         public nint TargetHwnd { get; init; }
         public int ScenarioMask { get; init; } = 0b111;
+        public ImPlatform Platform { get; init; } = ImPlatform.WeChat;
+        public string? AccountId { get; init; }
+        public string? CorpName { get; init; }
     }
 
     /// <summary>
@@ -58,11 +61,28 @@ namespace Client.Services
 
             string key = BuildCoalesceKey(trigger);
             bool isBackgroundAuto = IsBackgroundAutoSource(trigger.TriggerSource);
-            if (isBackgroundAuto &&
-                !string.IsNullOrWhiteSpace(trigger.SessionUsername) &&
-                WeChat4Db.WeChat4Reader.IsKnownNonChatSessionUsername(trigger.SessionUsername))
+            if (isBackgroundAuto)
             {
-                return;
+                if (trigger.Platform == ImPlatform.WeCom)
+                {
+                    if (WeComDb.WeComReader.EvaluateChatSessionEligibility(
+                        conversationId: trigger.SessionUsername,
+                        peerId: trigger.SessionUsername,
+                        senderId: null,
+                        senderName: null,
+                        displayName: trigger.DisplayName,
+                        isGroup: trigger.IsGroup,
+                        selfUserId: trigger.AccountId,
+                        accountId: trigger.AccountId) == WeComDb.WeComSessionChatEligibility.RejectNonChat)
+                    {
+                        return;
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(trigger.SessionUsername) &&
+                         WeChat4Db.WeChat4Reader.IsKnownNonChatSessionUsername(trigger.SessionUsername))
+                {
+                    return;
+                }
             }
 
             lock (_queueLock)
@@ -360,6 +380,11 @@ namespace Client.Services
                     return false;
                 }
 
+                if (trigger.Platform == ImPlatform.WeCom)
+                {
+                    return await RunWeComReadInternalAsync(trigger, gateCt).ConfigureAwait(false);
+                }
+
                 nint hwnd = await ResolveAndValidateTargetWindowAsync(trigger, gateCt);
                 if (hwnd == nint.Zero)
                 {
@@ -489,6 +514,626 @@ namespace Client.Services
                     await clipScope.RestoreAsync(delayMs: OcrRpaHelper.NextJitterMs(15, 34));
                 }
             }, ct);
+        }
+
+        internal sealed record WeComUnreadReadLoopResult(
+            int SessionsRead,
+            bool PreemptedByHighPriority,
+            bool Cancelled,
+            IReadOnlyList<string> VisitedTitles);
+
+        internal static async Task<WeComUnreadReadLoopResult> RunWeComUnreadReadLoopAsync(
+            IReadOnlyList<OcrRpaHelper.WeComUnreadSessionCandidate> candidates,
+            int maxSessions,
+            Func<OcrRpaHelper.WeComUnreadSessionCandidate, int, CancellationToken, Task<bool>> clickAndReadSessionAsync,
+            Func<bool> hasPendingHighPriority,
+            Func<bool> isEscapePressed,
+            CancellationToken ct)
+        {
+            var visited = new List<string>();
+            if (candidates is null || candidates.Count == 0)
+            {
+                return new WeComUnreadReadLoopResult(0, PreemptedByHighPriority: false, Cancelled: false, visited);
+            }
+
+            int sessionsRead = 0;
+            int limit = Math.Min(candidates.Count, Math.Clamp(maxSessions, 1, 8));
+            for (int idx = 0; idx < limit; idx++)
+            {
+                if (idx > 0 && hasPendingHighPriority())
+                {
+                    return new WeComUnreadReadLoopResult(sessionsRead, PreemptedByHighPriority: true, Cancelled: false, visited);
+                }
+                if (ct.IsCancellationRequested || isEscapePressed())
+                {
+                    return new WeComUnreadReadLoopResult(sessionsRead, PreemptedByHighPriority: false, Cancelled: true, visited);
+                }
+
+                var candidate = candidates[idx];
+                bool ok = await clickAndReadSessionAsync(candidate, idx, ct).ConfigureAwait(false);
+                if (ok)
+                {
+                    sessionsRead++;
+                    if (!string.IsNullOrWhiteSpace(candidate.Title))
+                    {
+                        visited.Add(candidate.Title);
+                    }
+                }
+            }
+
+            return new WeComUnreadReadLoopResult(sessionsRead, PreemptedByHighPriority: false, Cancelled: false, visited);
+        }
+
+        private async Task<bool> RunWeComReadInternalAsync(
+            WeChatOcrReadTrigger trigger,
+            CancellationToken gateCt)
+        {
+            nint hwnd = await ResolveAndValidateWeComWindowAsync(trigger, gateCt).ConfigureAwait(false);
+            if (hwnd == nint.Zero)
+            {
+                return false;
+            }
+
+            string? uipiErr = Win32WindowHelper.GetPrivilegeMismatchDetail(hwnd);
+            if (!string.IsNullOrWhiteSpace(uipiErr))
+            {
+                AppServices.Logs.Warn("AUTO", $"[企微OCR读取] 权限隔离阻止桌面交互：{uipiErr}");
+                return false;
+            }
+
+            bool activated = Win32WindowHelper.EnsureWindowTrulyActive(hwnd, humanJitter: true);
+            if (!activated && Win32WindowHelper.GetForegroundWindow() != hwnd)
+            {
+                _ = Win32WindowHelper.ForceBringToForeground(hwnd);
+                await OcrRpaHelper.DelayJitteredAsync(42, 78, gateCt);
+            }
+
+            if (trigger.TargetHwnd == nint.Zero)
+            {
+                bool normalized = Win32WindowHelper.EnsureFixedOcrWindowLayout(
+                    hwnd,
+                    Win32WindowHelper.StandardOcrWeComLogicalWidth,
+                    Win32WindowHelper.StandardOcrWeComLogicalHeight);
+                if (normalized)
+                {
+                    _ = Win32WindowHelper.EnsureWindowTrulyActive(hwnd, humanJitter: true);
+                    await OcrRpaHelper.DelayJitteredAsync(72, 118, gateCt);
+                }
+            }
+
+            if (!Win32WindowHelper.IsWindow(hwnd) || !Win32WindowHelper.IsWindowVisible(hwnd) || Win32WindowHelper.IsIconic(hwnd))
+            {
+                return false;
+            }
+
+            var visRect = OcrRpaHelper.GetEffectiveWindowRect(
+                hwnd, default, preferVisibleBounds: true, minWidth: 240, minHeight: 200);
+            if (visRect.Width < 240 || visRect.Height < 200)
+            {
+                return false;
+            }
+
+            uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
+            double scale = dpi >= 96 ? dpi / 96.0 : 1.0;
+
+            var cfg = AppServices.Settings.Current;
+            using var overlayScope = OcrRpaHelper.RpaOverlayScope.FromSettings(cfg);
+            using var clipScope = new OcrRpaHelper.ClipboardBackupScope(true);
+
+            try
+            {
+                if (Win32WindowHelper.IsEscapePressed() || AppServices.ImOutbound.HasPendingHighPriority)
+                {
+                    return false;
+                }
+
+                var rail = await DetectWeComLeftRailGeometryAsync(hwnd, visRect, scale, gateCt).ConfigureAwait(false);
+
+                // Ensure「消息」tab is active if WXWork is currently on a non-chat tab (NEVER send VK_ESCAPE!)
+                if (AppServices.Ocr.RapidEngine.IsAvailable)
+                {
+                    double topFx = Math.Max(0.26, rail.ListDividerFrac + 0.005);
+                    double topFw = Math.Max(0.40, 1.0 - topFx);
+                    var topCheck = await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                        hwnd, visRect, topFx, 0.0, topFw, 0.14,
+                        "企微OCR顶部页签检查", gateCt, settleDelayMs: 0, showOverlay: false, preferVisibleBounds: true);
+                    if (topCheck is { } tc &&
+                        tc.Ocr.Lines.Any(l =>
+                        {
+                            string t = l.Text.Trim();
+                            return t.Contains("通讯录", StringComparison.Ordinal) ||
+                                   t.Contains("工作台", StringComparison.Ordinal) ||
+                                   t.Contains("我的文档", StringComparison.Ordinal) ||
+                                   t.Contains("收件箱", StringComparison.Ordinal);
+                        }))
+                    {
+                        await EnsureWeComMessageTabActiveAsync(hwnd, visRect, scale, rail.RailRightFrac, gateCt).ConfigureAwait(false);
+                        rail = await DetectWeComLeftRailGeometryAsync(hwnd, visRect, scale, gateCt).ConfigureAwait(false);
+                    }
+                }
+
+                // Step B: Click「未读」in「分组」rail (or safely expand ~5% rail / fallback to「消息」badge)
+                if (rail.UnreadButtonRect is { } unreadRect)
+                {
+                    await ClickWeComUnreadFilterAndWaitAsync(hwnd, visRect, rail, scale, unreadRect, gateCt).ConfigureAwait(false);
+                }
+                else
+                {
+                    bool usedUnreadFilter = false;
+                    if (rail.ExpandToggleFallbackPoint is { } expandPt)
+                    {
+                        await OcrRpaHelper.DelayJitteredAsync(24, 52, gateCt);
+                        Win32WindowHelper.LeftClickAt(
+                            expandPt.X, expandPt.Y, hwnd, "企微展开左侧分组栏", skipReactivate: true, humanJitter: true);
+                        await OcrRpaHelper.DelayJitteredAsync(210, 275, gateCt);
+
+                        double popFx = Math.Max(0.035, rail.RailRightFrac + 0.002);
+                        var popCheck = AppServices.Ocr.RapidEngine.IsAvailable
+                            ? await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                                hwnd, visRect, popFx, 0.36, 0.38, 0.64,
+                                "企微检查浮层状态", gateCt, settleDelayMs: 0, showOverlay: false, preferVisibleBounds: true)
+                            : null;
+                        if (popCheck is { } pc &&
+                            pc.Ocr.Lines.Any(l => l.Text.Contains("创建", StringComparison.Ordinal) ||
+                                                  l.Text.Contains("加入企业", StringComparison.Ordinal)))
+                        {
+                            DismissWeComPopupSafely(hwnd, visRect, scale);
+                            await OcrRpaHelper.DelayJitteredAsync(90, 140, gateCt);
+                        }
+
+                        var refreshedRail = await DetectWeComLeftRailGeometryAsync(hwnd, visRect, scale, gateCt).ConfigureAwait(false);
+                        if (refreshedRail.UnreadButtonRect is { } unreadAfterExpand)
+                        {
+                            rail = refreshedRail;
+                            await ClickWeComUnreadFilterAndWaitAsync(hwnd, visRect, rail, scale, unreadAfterExpand, gateCt).ConfigureAwait(false);
+                            usedUnreadFilter = true;
+                        }
+                    }
+
+                    if (!usedUnreadFilter)
+                    {
+                        // Collapsed fallback: detect red unread badge on「消息」icon in ~5% left rail & double-click
+                        var (badgeFound, msgX, msgY) = await DetectWeComMessagesUnreadIconAsync(
+                            hwnd, visRect, rail, scale, gateCt).ConfigureAwait(false);
+                        if (badgeFound || msgX > 0)
+                        {
+                            await OcrRpaHelper.DelayJitteredAsync(28, 56, gateCt);
+                            Win32WindowHelper.DoubleClickAt(
+                                msgX, msgY, hwnd, "双击企微左侧消息未读图标", skipReactivate: true, humanJitter: true);
+                            await OcrRpaHelper.DelayJitteredAsync(120, 190, gateCt);
+                        }
+                    }
+                }
+
+                if (Win32WindowHelper.IsEscapePressed() || AppServices.ImOutbound.HasPendingHighPriority)
+                {
+                    return false;
+                }
+
+                // Step C: Capture & OCR chat list column to collect eligible unread sessions
+                double listFx = Math.Clamp(rail.RailRightFrac + 0.004, 0.04, 0.30);
+                double listFw = Math.Clamp(rail.ListDividerFrac - rail.RailRightFrac - 0.008, 0.14, 0.42);
+                var listCap = AppServices.Ocr.RapidEngine.IsAvailable
+                    ? await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                        hwnd, visRect, listFx, 0.085, listFw, 0.88,
+                        "扫描企微未读会话列表", gateCt, settleDelayMs: 0, showOverlay: false, preferVisibleBounds: true)
+                    : null;
+
+                if (listCap is null)
+                {
+                    return false;
+                }
+
+                var candidates = OcrRpaHelper.ExtractWeComUnreadSessionCandidates(
+                    listCap.Value.Ocr,
+                    listCap.Value.CropRect,
+                    trigger.DisplayName,
+                    trigger.AlternateDisplayNames,
+                    trigger.MessagePreview);
+
+                if (candidates.Count == 0)
+                {
+                    AppServices.Logs.Info("AUTO", "[企微OCR读取] 未读列表中暂无可读取的聊天会话，已结束本次扫描。");
+                    return true;
+                }
+
+                const int MaxWeComSessionsPerRun = 5;
+                int totalSteps = Math.Min(candidates.Count, MaxWeComSessionsPerRun);
+                var visitedSignatures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var visitedTitleCores = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var liveVisitedTitles = new List<string>(totalSteps);
+                bool liveUnreadExhausted = false;
+
+                var loopResult = await RunWeComUnreadReadLoopAsync(
+                    candidates,
+                    MaxWeComSessionsPerRun,
+                    clickAndReadSessionAsync: async (initialCand, idx, token) =>
+                    {
+                        if (liveUnreadExhausted ||
+                            token.IsCancellationRequested ||
+                            Win32WindowHelper.IsEscapePressed() ||
+                            AppServices.IsModalDialogOpen ||
+                            AppServices.VirtualAudio.IsRecordingMic)
+                        {
+                            return false;
+                        }
+
+                        if (!Win32WindowHelper.IsWindow(hwnd) || !Win32WindowHelper.IsWindowVisible(hwnd) || Win32WindowHelper.IsIconic(hwnd))
+                        {
+                            return false;
+                        }
+
+                        visRect = OcrRpaHelper.GetEffectiveWindowRect(
+                            hwnd, visRect, preferVisibleBounds: true, minWidth: 240, minHeight: 200);
+
+                        OcrRpaHelper.WeComUnreadSessionCandidate liveCand = initialCand;
+                        if (idx > 0)
+                        {
+                            // Re-scan live「未读」list because marking row 0 read removes/shifts subsequent rows!
+                            var liveListCap = await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                                hwnd, visRect, listFx, 0.085, listFw, 0.88,
+                                "重扫企微未读列表", token, settleDelayMs: 0, showOverlay: false, preferVisibleBounds: true);
+                            if (liveListCap is null)
+                            {
+                                liveUnreadExhausted = true;
+                                return false;
+                            }
+
+                            var liveCandidates = OcrRpaHelper.ExtractWeComUnreadSessionCandidates(
+                                liveListCap.Value.Ocr,
+                                liveListCap.Value.CropRect,
+                                trigger.DisplayName,
+                                trigger.AlternateDisplayNames,
+                                trigger.MessagePreview);
+
+                            var nextUnvisited = liveCandidates.FirstOrDefault(c =>
+                            {
+                                if (visitedSignatures.Contains(c.RowSignature)) return false;
+                                string tCore = OcrTextMatcher.ExtractTitleCore(c.Title);
+                                if (!string.IsNullOrEmpty(tCore) && visitedTitleCores.Contains(tCore)) return false;
+                                return true;
+                            });
+
+                            if (nextUnvisited is null)
+                            {
+                                liveUnreadExhausted = true;
+                                return false;
+                            }
+                            liveCand = nextUnvisited;
+                        }
+
+                        visitedSignatures.Add(liveCand.RowSignature);
+                        string liveTitleCore = OcrTextMatcher.ExtractTitleCore(liveCand.Title);
+                        if (!string.IsNullOrEmpty(liveTitleCore))
+                        {
+                            visitedTitleCores.Add(liveTitleCore);
+                        }
+
+                        await OcrRpaHelper.DelayJitteredAsync(26, 54, token);
+                        var clickDiag = Win32WindowHelper.LeftClickAt(
+                            liveCand.ClickX,
+                            liveCand.ClickY,
+                            hwnd,
+                            $"点击企微未读会话「{liveCand.Title}」",
+                            skipReactivate: true,
+                            humanJitter: true);
+                        if (clickDiag.SendDown == 0 || clickDiag.SendUp == 0)
+                        {
+                            LogCriticalFailureTelemetry("企微未读读取-点击会话", clickDiag.LastError);
+                            return false;
+                        }
+
+                        await OcrRpaHelper.DelayJitteredAsync(140, 220, token);
+                        if (token.IsCancellationRequested || Win32WindowHelper.IsEscapePressed())
+                        {
+                            return false;
+                        }
+
+                        // Verify opened right-pane header does not match a blocked non-chat title
+                        double hdrFx = Math.Max(0.26, rail.ListDividerFrac + 0.005);
+                        double hdrFw = Math.Max(0.40, 1.0 - hdrFx);
+                        var hdrCap = await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                            hwnd, visRect, hdrFx, 0.0, hdrFw, 0.14,
+                            "企微核验右侧会话标题", token, settleDelayMs: 0, showOverlay: false, preferVisibleBounds: true);
+                        if (hdrCap is { } hc)
+                        {
+                            var headerRows = OcrTextMatcher.MergeSameRowFragments(
+                                hc.Ocr.Lines
+                                    .Where(l => !string.IsNullOrWhiteSpace(l.Text) &&
+                                                l.Bounds.X <= hc.Ocr.ImageWidth * 0.88 &&
+                                                (l.Bounds.Y + l.Bounds.Height * 0.5) <= hc.Ocr.ImageHeight * 0.85)
+                                    .OrderBy(l => l.Bounds.Y)
+                                    .ThenBy(l => l.Bounds.X)
+                                    .ToList());
+                            if (headerRows.Any(r => OcrTextMatcher.IsBlockedWeComNonChatTitle(r.Text)))
+                            {
+                                AppServices.Logs.Info("AUTO", $"[企微OCR读取] 跳过非聊天系统会话「{liveCand.Title}」。");
+                                return false;
+                            }
+                        }
+
+                        double paneFx = Math.Max(0.26, rail.ListDividerFrac + 0.004);
+                        double paneFw = Math.Max(0.40, 1.0 - paneFx - 0.01);
+                        var chatCap = await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                            hwnd, visRect, paneFx, 0.12, paneFw, 0.70,
+                            "识别企微未读会话消息", token,
+                            settleDelayMs: OcrRpaHelper.NextJitterMs(15, 32),
+                            showOverlay: false,
+                            preferVisibleBounds: true);
+
+                        if (chatCap is { } cc)
+                        {
+                            var boxes = ConvertOcrLinesToVisualBoxes(cc.CropRect, cc.Ocr, highlightFirstCount: 2);
+                            var streamLines = cc.Ocr.Lines
+                                .Select(l => l.Text.Trim())
+                                .Where(t => !string.IsNullOrWhiteSpace(t))
+                                .Take(6)
+                                .ToList();
+
+                            OcrVisualOverlay.BeginScanSession(
+                                ToRectInt32(visRect),
+                                "企微未读消息视觉识别",
+                                idx + 1,
+                                totalSteps);
+                            OcrVisualOverlay.UpdateScanTarget(
+                                ToRectInt32(cc.CropRect),
+                                $"企微会话消息区（{liveCand.Title}）",
+                                $"OCR 已识别 {boxes.Count} 行文本");
+                            OcrVisualOverlay.AppendRecognizedLines(boxes, "企微会话内容 OCR 识别", streamLines);
+                            liveVisitedTitles.Add(liveCand.Title);
+                            AppServices.Logs.Info("AUTO",
+                                $"[企微OCR读取] 已识别未读会话「{liveCand.Title}」：{boxes.Count} 行（进度={idx + 1}/{totalSteps}）。");
+                            await DelayForOverlayViewingAsync(OcrRpaHelper.NextJitterMs(190, 280), token);
+                            return true;
+                        }
+
+                        return false;
+                    },
+                    hasPendingHighPriority: () => AppServices.ImOutbound.HasPendingHighPriority,
+                    isEscapePressed: Win32WindowHelper.IsEscapePressed,
+                    ct: gateCt).ConfigureAwait(false);
+
+                AppServices.Logs.Info("AUTO",
+                    $"[企微OCR读取] 扫描完成：读取={loopResult.SessionsRead}，抢占={loopResult.PreemptedByHighPriority}，取消={loopResult.Cancelled}，会话=[{string.Join("、", liveVisitedTitles)}]。");
+                return true;
+            }
+            finally
+            {
+                OcrVisualOverlay.EndScanSession(fadeMs: OcrRpaHelper.NextJitterMs(90, 130));
+                await clipScope.RestoreAsync(delayMs: OcrRpaHelper.NextJitterMs(15, 34));
+            }
+        }
+
+        private static async Task<nint> ResolveAndValidateWeComWindowAsync(
+            WeChatOcrReadTrigger trigger,
+            CancellationToken ct)
+        {
+            static bool IsLoginWindow(nint hwnd)
+            {
+                string cls = Win32WindowHelper.GetWindowClassName(hwnd);
+                return cls.Equals("WeChatLogin", StringComparison.OrdinalIgnoreCase) ||
+                       cls.Equals("WeWorkLoginWindow", StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (trigger.TargetHwnd != nint.Zero)
+            {
+                if (!Win32WindowHelper.IsWindow(trigger.TargetHwnd) ||
+                    !Win32WindowHelper.IsWindowVisible(trigger.TargetHwnd) ||
+                    Win32WindowHelper.IsIconic(trigger.TargetHwnd) ||
+                    IsLoginWindow(trigger.TargetHwnd))
+                {
+                    AppServices.Logs.Warn("AUTO", $"[企微OCR读取] 指定目标窗口无效、不可见或为登录页 (0x{trigger.TargetHwnd:X})，已跳过。");
+                    return nint.Zero;
+                }
+
+                if (!Win32WindowHelper.GetVisibleWindowRect(trigger.TargetHwnd, out var rect) ||
+                    rect.Width < 240 || rect.Height < 200)
+                {
+                    AppServices.Logs.Warn("AUTO", $"[企微OCR读取] 指定目标窗口尺寸无效 (0x{trigger.TargetHwnd:X})，已跳过。");
+                    return nint.Zero;
+                }
+
+                return trigger.TargetHwnd;
+            }
+
+            var ensure = await AppServices.WeChatWindows.EnsureEnterpriseWeChatWindowReadyAsync(ct).ConfigureAwait(false);
+            if (!ensure.Success || ensure.Window is null || IsLoginWindow(ensure.Window.Hwnd))
+            {
+                AppServices.Logs.Info("AUTO", $"[企微OCR读取] 未检测到可用企业微信主窗口：{ensure.Message}");
+                return nint.Zero;
+            }
+
+            return ensure.Window.Hwnd;
+        }
+
+        private static async Task<OcrRpaHelper.WeComLeftRailGeometry> DetectWeComLeftRailGeometryAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT visRect,
+            double scale,
+            CancellationToken ct)
+        {
+            int stripW = Math.Clamp((int)Math.Ceiling(visRect.Width * 0.50), 160, visRect.Width);
+            using var leftStripBmp = await Task.Run(
+                () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(visRect.Left, visRect.Top, stripW, visRect.Height),
+                ct);
+
+            OcrRecognitionResult? railOcr = null;
+            Win32WindowHelper.RECT railCropRect = new()
+            {
+                Left = visRect.Left,
+                Top = visRect.Top + (int)Math.Floor(visRect.Height * 0.42),
+                Right = visRect.Left + Math.Max(64, (int)Math.Ceiling(visRect.Width * 0.17)),
+                Bottom = visRect.Bottom
+            };
+
+            if (AppServices.Ocr.RapidEngine.IsAvailable)
+            {
+                var railCap = await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                    hwnd, visRect, 0.0, 0.42, 0.17, 0.58,
+                    "企微OCR检测左侧分组栏", ct, settleDelayMs: 0, showOverlay: false, preferVisibleBounds: true);
+                if (railCap is { } rc)
+                {
+                    railOcr = rc.Ocr;
+                    railCropRect = rc.CropRect;
+                }
+            }
+
+            return OcrRpaHelper.DetectWeComLeftRailFromInputs(visRect, leftStripBmp, railOcr, railCropRect, scale);
+        }
+
+        private static void DismissWeComPopupSafely(nint hwnd, Win32WindowHelper.RECT visRect, double scale)
+        {
+            if (hwnd == nint.Zero || !Win32WindowHelper.IsWindowVisible(hwnd) || Win32WindowHelper.IsIconic(hwnd))
+            {
+                return;
+            }
+            int safeX = visRect.Left + (int)Math.Round(visRect.Width * 0.62);
+            int safeY = visRect.Top + (int)Math.Round(16 * Math.Max(0.4, scale));
+            if (Win32WindowHelper.IsPointOwnedByWindowProcess(safeX, safeY, hwnd))
+            {
+                Win32WindowHelper.LeftClickAt(safeX, safeY, hwnd, "企微OCR点击标题栏空白收起浮层", skipReactivate: true);
+            }
+        }
+
+        private static async Task EnsureWeComMessageTabActiveAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT visRect,
+            double scale,
+            double railRightFrac,
+            CancellationToken ct)
+        {
+            if (AppServices.Ocr.RapidEngine.IsAvailable)
+            {
+                double railFw = Math.Clamp(railRightFrac + 0.025, 0.08, 0.22);
+                var railCap = await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                    hwnd, visRect, 0.0, 0.06, railFw, 0.28,
+                    "企微OCR定位消息页签", ct, settleDelayMs: 0, showOverlay: false, preferVisibleBounds: true);
+                if (railCap is { } rc)
+                {
+                    var msgLine = rc.Ocr.Lines.FirstOrDefault(l => l.Text.Trim().Equals("消息", StringComparison.Ordinal));
+                    if (msgLine is not null)
+                    {
+                        var (mx, my) = OcrRpaHelper.ImageCenterToScreen(rc.CropRect, rc.Ocr, msgLine.Bounds);
+                        Win32WindowHelper.LeftClickAt(mx, my, hwnd, "企微OCR切回消息页签", skipReactivate: true, humanJitter: true);
+                        await OcrRpaHelper.DelayJitteredAsync(140, 210, ct);
+                        return;
+                    }
+                }
+            }
+
+            double s = scale > 0.4 ? scale : 1.0;
+            int fbX = railRightFrac >= 0.08
+                ? visRect.Left + (int)Math.Round(visRect.Width * Math.Max(0.03, railRightFrac * 0.45))
+                : visRect.Left + (int)Math.Round(Math.Clamp(28 * s, 16, Math.Max(28, visRect.Width * 0.04)));
+            int fbY = visRect.Top + (int)Math.Round(86 * s);
+            Win32WindowHelper.LeftClickAt(fbX, fbY, hwnd, "企微OCR切回消息图标(兜底)", skipReactivate: true, humanJitter: true);
+            await OcrRpaHelper.DelayJitteredAsync(140, 210, ct);
+        }
+
+        private static async Task ClickWeComUnreadFilterAndWaitAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT visRect,
+            OcrRpaHelper.WeComLeftRailGeometry rail,
+            double scale,
+            RectInt32 unreadRect,
+            CancellationToken ct)
+        {
+            var (listRect, _) = OcrRpaHelper.ComputeWeComSessionListBounds(visRect, rail, scale);
+            byte[]? beforeListBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                listRect.Left, listRect.Top, listRect.Width, listRect.Height);
+
+            int ux = unreadRect.X + unreadRect.Width / 2;
+            int uy = unreadRect.Y + unreadRect.Height / 2;
+            await OcrRpaHelper.DelayJitteredAsync(24, 52, ct);
+            Win32WindowHelper.LeftClickAt(ux, uy, hwnd, "点击企微左侧「未读」分组", skipReactivate: true, humanJitter: true);
+
+            _ = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                listRect,
+                beforeListBgra,
+                minDiffPixels: 28,
+                maxWaitMs: 420,
+                pollIntervalMs: 28,
+                settleMs: 48,
+                pixelStep: 2,
+                ct: ct,
+                jitterTiming: true);
+        }
+
+        private static async Task<(bool FoundBadge, int ScreenX, int ScreenY)> DetectWeComMessagesUnreadIconAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT visRect,
+            OcrRpaHelper.WeComLeftRailGeometry rail,
+            double scale,
+            CancellationToken ct)
+        {
+            double s = scale > 0.4 ? scale : 1.0;
+            int stripW = Math.Clamp(rail.RailRightX + (int)Math.Round(12 * s), 48, Math.Max(64, visRect.Width / 4));
+            int stripH = Math.Clamp((int)Math.Round(visRect.Height * 0.35), 140, visRect.Height);
+            using var bmp = await Task.Run(
+                () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(visRect.Left, visRect.Top, stripW, stripH),
+                ct);
+
+            if (bmp is not null)
+            {
+                byte[] pixels = CoreMediaImagingService.CopyBgraPixels(bmp);
+                int w = bmp.PixelWidth;
+                int h = bmp.PixelHeight;
+                int x0 = Math.Clamp((int)Math.Round(4 * s), 0, w - 1);
+                int x1 = Math.Clamp(rail.RailRightX, x0 + 1, w);
+                int y0 = Math.Clamp((int)Math.Round(44 * s), 0, h - 1);
+                int y1 = Math.Clamp((int)Math.Round(165 * s), y0 + 1, h);
+
+                long sumRedX = 0;
+                long sumRedY = 0;
+                int redPixels = 0;
+                for (int y = y0; y < y1; y++)
+                {
+                    int rowOff = y * w * 4;
+                    for (int x = x0; x < x1; x++)
+                    {
+                        int idx = rowOff + x * 4;
+                        byte b = pixels[idx];
+                        byte g = pixels[idx + 1];
+                        byte r = pixels[idx + 2];
+                        if (r >= 195 && g <= 110 && b <= 110 && (r - Math.Max(g, b)) >= 95)
+                        {
+                            sumRedX += x;
+                            sumRedY += y;
+                            redPixels++;
+                        }
+                    }
+                }
+
+                if (redPixels >= Math.Max(8, (int)Math.Round(10 * s * s)))
+                {
+                    int avgX = (int)(sumRedX / redPixels);
+                    int avgY = (int)(sumRedY / redPixels);
+                    int iconX = visRect.Left + Math.Clamp(avgX - (int)Math.Round(8 * s), (int)Math.Round(14 * s), Math.Max(16, rail.RailRightX - 10));
+                    int iconY = visRect.Top + Math.Clamp(avgY + (int)Math.Round(6 * s), y0, y1 - 4);
+                    return (true, iconX, iconY);
+                }
+            }
+
+            if (AppServices.Ocr.RapidEngine.IsAvailable)
+            {
+                double railFw = Math.Clamp(rail.RailRightFrac + 0.025, 0.08, 0.22);
+                var railCap = await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                    hwnd, visRect, 0.0, 0.06, railFw, 0.28,
+                    "企微定位消息图标", ct, settleDelayMs: 0, showOverlay: false, preferVisibleBounds: true);
+                if (railCap is { } rc)
+                {
+                    var msgLine = rc.Ocr.Lines.FirstOrDefault(l => l.Text.Trim().Equals("消息", StringComparison.Ordinal));
+                    if (msgLine is not null)
+                    {
+                        var (mx, my) = OcrRpaHelper.ImageCenterToScreen(rc.CropRect, rc.Ocr, msgLine.Bounds);
+                        return (false, mx, my);
+                    }
+                }
+            }
+
+            int fbX = visRect.Left + Math.Clamp((int)Math.Round(28 * s), 14, Math.Max(20, rail.RailRightX / 2));
+            int fbY = visRect.Top + (int)Math.Round(96 * s);
+            return (false, fbX, fbY);
         }
 
         private static async Task<nint> ResolveAndValidateTargetWindowAsync(
@@ -1378,7 +2023,9 @@ namespace Client.Services
                 ? trigger.SessionUsername
                 : (!string.IsNullOrWhiteSpace(trigger.DisplayName) ? trigger.DisplayName : "*");
             string session = raw.Trim().ToLowerInvariant();
-            return $"{trigger.TargetHwnd}:{session}";
+            return trigger.Platform == ImPlatform.WeChat
+                ? $"{trigger.TargetHwnd}:{session}"
+                : $"{trigger.Platform.ToString().ToLowerInvariant()}:{trigger.TargetHwnd}:{session}";
         }
 
         private static bool IsBackgroundAutoSource(string? source) =>
@@ -1413,7 +2060,9 @@ namespace Client.Services
                 MessagePreview = !string.IsNullOrWhiteSpace(incoming.MessagePreview) ? incoming.MessagePreview : existing.MessagePreview,
                 IsGroup = existing.IsGroup || incoming.IsGroup,
                 ScenarioMask = existing.ScenarioMask | incoming.ScenarioMask,
-                TriggerSource = !string.IsNullOrWhiteSpace(incoming.TriggerSource) ? incoming.TriggerSource : existing.TriggerSource
+                TriggerSource = !string.IsNullOrWhiteSpace(incoming.TriggerSource) ? incoming.TriggerSource : existing.TriggerSource,
+                AccountId = !string.IsNullOrWhiteSpace(incoming.AccountId) ? incoming.AccountId : existing.AccountId,
+                CorpName = !string.IsNullOrWhiteSpace(incoming.CorpName) ? incoming.CorpName : existing.CorpName
             };
         }
 

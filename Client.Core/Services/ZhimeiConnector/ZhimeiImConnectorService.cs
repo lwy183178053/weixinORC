@@ -2555,7 +2555,8 @@ namespace Client.Services.ZhimeiConnector
             if (ev.EventKind == "message" && ev.Message is not null)
             {
                 var m = ev.Message;
-                if (m.Kind == "system" || (m.Kind == "unknown" && string.IsNullOrWhiteSpace(m.Content)))
+                var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
+                if (WeComReader.EvaluateMessageEligibility(m, reader, BoundAccountId) == WeComSessionChatEligibility.RejectNonChat)
                 {
                     return;
                 }
@@ -2575,7 +2576,6 @@ namespace Client.Services.ZhimeiConnector
                     return; // Anti-echo
                 }
 
-                var reader = AppServices.WeComSync.GetExactReaderForAccount(BoundAccountId);
                 string contentValue = m.Content;
                 ImUploadFileResult? uploaded = null;
                 int durationSeconds = 0;
@@ -2666,6 +2666,78 @@ namespace Client.Services.ZhimeiConnector
                     string mediaNote = uploaded is { Success: true } ? $" [已上传 {uploaded.OriginalFilename}]" : string.Empty;
                     AddLog("INFO", "UP", $"上行企微{(m.IsGroup ? "群" : "私聊")}消息 ({contentType}){mediaNote} -> {extId}");
                     StateChanged?.Invoke();
+
+                    if (!m.IsOutgoing && AppServices.Settings.Current.RpaAutoOcrRead)
+                    {
+                        try
+                        {
+                            string sessionTitle;
+                            List<string>? altNames = null;
+                            if (m.IsGroup)
+                            {
+                                var grp = reader?.FindGroup(m.ConversationId);
+                                sessionTitle = grp?.DisplayName ?? m.ConversationId;
+                                if (grp is not null)
+                                {
+                                    var alts = new List<string>(2);
+                                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                    void AddAlt(string? val)
+                                    {
+                                        string t = (val ?? string.Empty).Trim();
+                                        if (!string.IsNullOrWhiteSpace(t) &&
+                                            !string.Equals(t, sessionTitle, StringComparison.OrdinalIgnoreCase) &&
+                                            seen.Add(t))
+                                        {
+                                            alts.Add(t);
+                                        }
+                                    }
+                                    AddAlt(grp.Name);
+                                    AddAlt(grp.Remark);
+                                    if (alts.Count > 0) altNames = alts;
+                                }
+                            }
+                            else
+                            {
+                                var user = reader?.FindUser(m.PeerId);
+                                sessionTitle = user?.DisplayName ?? (!string.IsNullOrWhiteSpace(m.SenderName) ? m.SenderName : m.PeerId);
+                                var alts = new List<string>(5);
+                                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                void AddAlt(string? val)
+                                {
+                                    string t = (val ?? string.Empty).Trim();
+                                    if (!string.IsNullOrWhiteSpace(t) &&
+                                        !string.Equals(t, sessionTitle, StringComparison.OrdinalIgnoreCase) &&
+                                        seen.Add(t))
+                                    {
+                                        alts.Add(t);
+                                    }
+                                }
+                                if (user is not null)
+                                {
+                                    AddAlt(user.Remark);
+                                    AddAlt(user.Name);
+                                    AddAlt(user.RealName);
+                                    AddAlt(user.EnglishName);
+                                }
+                                AddAlt(m.SenderName);
+                                if (alts.Count > 0) altNames = alts;
+                            }
+
+                            AppServices.WeChatOcrRead.EnqueueAutoRead(new WeChatOcrReadTrigger
+                            {
+                                Platform = ImPlatform.WeCom,
+                                SessionUsername = m.ConversationId,
+                                DisplayName = sessionTitle,
+                                AlternateDisplayNames = altNames,
+                                MessagePreview = m.Content,
+                                IsGroup = m.IsGroup,
+                                AccountId = BoundAccountId,
+                                CorpName = !string.IsNullOrWhiteSpace(BoundCorpName) ? BoundCorpName : reader?.SelfCorpName,
+                                TriggerSource = "connector_auto"
+                            });
+                        }
+                        catch { }
+                    }
                 }
             }
             else if (ev.EventKind == "group_name_changed")

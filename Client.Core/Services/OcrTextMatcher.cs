@@ -706,17 +706,118 @@ namespace Client.Services
             return (mentions, remaining.Trim());
         }
 
+        private static readonly HashSet<string> BlockedWeComNonChatCores = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "文件传输助手",
+            "企业微信团队",
+            "企微团队",
+            "微信团队",
+            "企微助手",
+            "审批",
+            "打卡",
+            "汇报",
+            "微盘",
+            "微文档",
+            "收集表",
+            "企业邮",
+            "应用提醒",
+            "应用通知",
+            "系统通知",
+            "系统消息",
+            "服务通知",
+            "安全通知",
+            "登录操作通知",
+            "安全中心",
+            "日程通知",
+            "会议通知",
+            "公告",
+            "微信客服",
+            "企业微信客服"
+        };
+
+        internal static bool IsWeComGroupFilterButtonText(string? raw, string expectedLabel)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || string.IsNullOrWhiteSpace(expectedLabel))
+            {
+                return false;
+            }
+
+            string expected = new string(expectedLabel.Where(c => !char.IsWhiteSpace(c)).ToArray());
+            if (expected.Length == 0) return false;
+
+            string compact = new string(raw.Trim()
+                .Where(c => !char.IsWhiteSpace(c) && c is not ('·' or '•' or '∙' or '⋅'))
+                .ToArray());
+            if (string.Equals(compact, expected, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (!compact.StartsWith(expected, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            string suffix = compact[expected.Length..];
+            if (string.IsNullOrEmpty(suffix))
+            {
+                return true;
+            }
+
+            if (string.Equals(expected, "未读", StringComparison.Ordinal))
+            {
+                return WeComFilterBadgeSuffixRegex().IsMatch(suffix);
+            }
+
+            return false;
+        }
+
+        internal static string ExtractWeComNormalizedCore(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            string s = raw.Trim();
+            for (int pass = 0; pass < 2; pass++)
+            {
+                s = WeComOfficialSuffixRegex().Replace(s, string.Empty).Trim();
+                s = TrailingWeComBadgeRegex().Replace(s, string.Empty).Trim();
+            }
+            return ExtractTitleCore(s);
+        }
+
+        internal static bool IsBlockedWeComNonChatTitle(string? raw)
+        {
+            string core = ExtractWeComNormalizedCore(raw);
+            return !string.IsNullOrEmpty(core) && BlockedWeComNonChatCores.Contains(core);
+        }
+
         /// <summary>
         /// Finds the bottom-right「发送」/「Send」button line in a composer-corner OCR capture.
         /// </summary>
         internal static OcrLineResult? LocateSendButtonInRoi(OcrRecognitionResult bottomRightOcr)
         {
+            static bool IsCompactSendButton(string text)
+            {
+                string t = text.Trim();
+                if (t.Equals("发送", StringComparison.Ordinal) ||
+                    t.Equals("发送(S)", StringComparison.OrdinalIgnoreCase) ||
+                    t.Equals("发送（S）", StringComparison.OrdinalIgnoreCase) ||
+                    t.Equals("Send", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                return t.Length <= 8 && t.Contains("发送", StringComparison.Ordinal);
+            }
+
             return bottomRightOcr.Lines
                 .Where(l =>
-                    l.Text.Trim().Equals("发送", StringComparison.Ordinal) ||
-                    l.Text.Trim().Equals("Send", StringComparison.OrdinalIgnoreCase) ||
-                    l.Text.Trim().Contains("发送", StringComparison.Ordinal))
-                .OrderByDescending(l => l.Bounds.Y)
+                {
+                    string t = l.Text.Trim();
+                    return t.Equals("发送", StringComparison.Ordinal) ||
+                           t.Equals("Send", StringComparison.OrdinalIgnoreCase) ||
+                           t.Contains("发送", StringComparison.Ordinal);
+                })
+                .OrderByDescending(l => IsCompactSendButton(l.Text))
+                .ThenByDescending(l => l.Bounds.Y)
                 .ThenByDescending(l => l.Bounds.X)
                 .FirstOrDefault();
         }
@@ -724,8 +825,14 @@ namespace Client.Services
         [GeneratedRegex(@"\s*[（(\[]\s*(\d+)\s*[)）\]]?(?:\s*(?:[^\p{L}\p{N}\s]{1,2}|[A-Za-z]))?\s*$")]
         private static partial Regex TrailingMemberCountRegex();
 
-        [GeneratedRegex(@"(\s*@[^\s()（）]{1,24}|\s*(企业微信|外部群?|企微))+$")]
+        [GeneratedRegex(@"(\s*@[^\s()（）]{1,24}|\s*(企业微信|外部群?|企微|全员|部门|内部群|客户群))+$")]
         private static partial Regex TrailingWeComBadgeRegex();
+
+        [GeneratedRegex(@"^[（(\[]?\d{1,3}\+?[)）\]]?$")]
+        private static partial Regex WeComFilterBadgeSuffixRegex();
+
+        [GeneratedRegex(@"\s*[（(]\s*(?:[^()（）]{0,12}(?:官方|official|系统|应用|通知|服务|机器人|bot)[^()（）]{0,12})\s*[)）]\s*$", RegexOptions.IgnoreCase)]
+        private static partial Regex WeComOfficialSuffixRegex();
 
         [GeneratedRegex(@"^(\d{1,2}[:/]\d{2}|昨天|前天|星期.|周[一二三四五六日天]|刚刚)$")]
         private static partial Regex SessionTimestampRegex();

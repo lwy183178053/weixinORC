@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Client.Models;
+using Windows.Graphics;
 
 namespace Client.Services
 {
@@ -661,8 +662,7 @@ namespace Client.Services
                             if (!EnsureWeComWindowStillForeground(ref hwnd, ref rawRect, ref scale, isStandalone)) return false;
 
                             AppServices.Logs.Warn("WECOM-RPA", $"本地 DB 监听未检测到企微「{cleanTitle}」落库，重新聚焦并全选覆盖补发一次...");
-                            int retryX = rawRect.Left + (int)Math.Round(rawRect.Width * (isStandalone ? 0.36 : 0.42));
-                            Win32WindowHelper.LeftClickAt(retryX, inputY, hwnd, "DB未落库重聚企微输入框", skipReactivate: true);
+                            Win32WindowHelper.LeftClickAt(inputX, inputY, hwnd, "DB未落库重聚企微输入框", skipReactivate: true);
                             await Task.Delay(120 + slowPad, ct);
                             await ComposeWeComTextInFocusedInputAsync();
                             if (hasSendBtn) Win32WindowHelper.LeftClickAt(sendX, sendY, hwnd, "DB未落库补发点击企微发送", skipReactivate: true);
@@ -737,10 +737,14 @@ namespace Client.Services
                 return (false, "企业微信主窗口不可见或已被遮挡，已中止导航。", false, hwnd, rawRect, scale, false);
             }
 
-            // Step 1: Fast Top-Bar check FIRST — if WXWork is ALREADY open on the target chat (even in multi-corp mode!),
+            var rail = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
+
+            // Step 1: Fast Top-Bar check FIRST (strictly past ListDividerFrac) — if WXWork is ALREADY open on the target chat,
             // skip enterprise switching & searching completely!
             bool clickedMsgTab = false;
-            var topCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.16, "企微顶部快检", ct);
+            double hdrFx = Math.Max(0.26, rail.ListDividerFrac + 0.005);
+            double hdrFw = Math.Max(0.40, 1.0 - hdrFx);
+            var topCap = await CaptureCropAndOcrAsync(hwnd, rawRect, hdrFx, 0.0, hdrFw, 0.16, "企微顶部快检", ct);
             if (topCap is not null)
             {
                 if (LooksLikeWeComSecurityVerifyScreen(topCap.Value.Ocr))
@@ -748,7 +752,7 @@ namespace Client.Services
                     return (false, "检测到企业微信安全验证界面，请先在手机端完成扫码验证后再试。", false, hwnd, rawRect, scale, false);
                 }
 
-                var (alreadyIn, header) = VerifyWeComTitle(topCap.Value.Ocr, cleanTitle, isGroup);
+                var (alreadyIn, header) = VerifyWeComTitle(topCap.Value.Ocr, cleanTitle, isGroup, rail.ListDividerFrac);
                 if (alreadyIn)
                 {
                     AppServices.Logs.Info("WECOM-RPA", $"企微免搜索直达：当前会话已是「{header}」。");
@@ -767,8 +771,9 @@ namespace Client.Services
                 if (looksNonMessageTab)
                 {
                     AppServices.Logs.Info("WECOM-RPA", "检测到企业微信停留在非消息页签，先切回左侧「消息」主界面...");
-                    await EnsureMessageTabActiveAsync(hwnd, rawRect, scale, slowPad, ct);
+                    await EnsureMessageTabActiveAsync(hwnd, rawRect, scale, rail.RailRightFrac, slowPad, ct);
                     clickedMsgTab = true;
+                    rail = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
                 }
             }
 
@@ -782,7 +787,7 @@ namespace Client.Services
             if (needPreSwitchCorp)
             {
                 var (corpOk, corpMsg, newHwnd, newRect, newScale) = await SwitchEnterpriseInWindowAsync(
-                    hwnd, rawRect, scale, desiredCorp, slowPad, ct);
+                    hwnd, rawRect, scale, desiredCorp, slowPad, ct, rail);
                 hwnd = newHwnd;
                 rawRect = newRect;
                 scale = newScale;
@@ -790,12 +795,16 @@ namespace Client.Services
                 if (!corpOk)
                 {
                     AppServices.Logs.Warn("WECOM-RPA", $"预切换企业「{desiredCorp}」未命中（{corpMsg}），继续在当前企业检索。");
+                    rail = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
                 }
                 else
                 {
+                    rail = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
+                    double postSwitchFx = Math.Max(0.26, rail.ListDividerFrac + 0.005);
+                    double postSwitchFw = Math.Max(0.40, 1.0 - postSwitchFx);
                     // Re-check if switching enterprise landed directly on the target chat
-                    var afterSwitchTop = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.16, "切企后顶部快检", ct);
-                    if (afterSwitchTop is not null && VerifyWeComTitle(afterSwitchTop.Value.Ocr, cleanTitle, isGroup).Ok)
+                    var afterSwitchTop = await CaptureCropAndOcrAsync(hwnd, rawRect, postSwitchFx, 0.0, postSwitchFw, 0.16, "切企后顶部快检", ct);
+                    if (afterSwitchTop is not null && VerifyWeComTitle(afterSwitchTop.Value.Ocr, cleanTitle, isGroup, rail.ListDividerFrac).Ok)
                     {
                         return (true, string.Empty, false, hwnd, rawRect, scale, false);
                     }
@@ -807,13 +816,16 @@ namespace Client.Services
                 return (false, "企业微信主窗口不可见或已被遮挡，已中止搜索。", false, hwnd, rawRect, scale, false);
             }
 
+            // Ensure「单聊」or「群聊」filter in left-side「分组」rail is selected before scanning/searching
+            rail = await EnsureWeComFilterSelectedAsync(hwnd, rawRect, scale, rail, isGroup, slowPad, ct);
+
             // Step 1.5 (Zero-Search Left-List Direct Hit + Optional Auto-Popout):
             // Active customers/groups who just messaged sit right at the top of WXWork's left chat list!
             // Scan once (~150ms); when RpaAutoPopoutActiveChats is enabled, double-click to pop out a standalone window!
             var cfg = AppServices.Settings.Current;
             bool wantAutoPopout = cfg.RpaAutoPopoutActiveChats && cfg.RpaMaxPopoutWindows > 0;
             var leftHit = await TryLocateWeComInSessionListAsync(
-                hwnd, rawRect, cleanTitle, isGroup, verifyConversationId, wantAutoPopout, slowPad, ct);
+                hwnd, rawRect, rail, cleanTitle, isGroup, verifyConversationId, wantAutoPopout, slowPad, ct);
             if (leftHit.Ok)
             {
                 return (true, string.Empty, false, leftHit.Hwnd, leftHit.Rect, leftHit.Scale, leftHit.IsStandalone);
@@ -821,7 +833,7 @@ namespace Client.Services
 
             // First search pass
             var (found, usedClip) = await SearchAndOpenInCurrentCorpAsync(
-                hwnd, rawRect, scale, cleanKey, cleanTitle, isGroup, slowPad, ct);
+                hwnd, rawRect, scale, rail, cleanKey, cleanTitle, isGroup, slowPad, ct);
             if (found) return (true, string.Empty, usedClip, hwnd, rawRect, scale, false);
 
             // If target enterprise was specified and we hadn't switched yet, switch via bottom-left「我的企业」and retry once!
@@ -829,20 +841,22 @@ namespace Client.Services
             {
                 AppServices.Logs.Info("WECOM-RPA", $"当前企业未搜到「{cleanTitle}」，尝试通过左下角切换至企业「{desiredCorp}」...");
                 var (corpOk, _, newHwnd, newRect, newScale) = await SwitchEnterpriseInWindowAsync(
-                    hwnd, rawRect, scale, desiredCorp, slowPad, ct);
+                    hwnd, rawRect, scale, desiredCorp, slowPad, ct, rail);
                 hwnd = newHwnd;
                 rawRect = newRect;
                 scale = newScale;
                 if (corpOk)
                 {
+                    rail = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
+                    rail = await EnsureWeComFilterSelectedAsync(hwnd, rawRect, scale, rail, isGroup, slowPad, ct);
                     var leftHitAfterSwitch = await TryLocateWeComInSessionListAsync(
-                        hwnd, rawRect, cleanTitle, isGroup, verifyConversationId, wantAutoPopout, slowPad, ct);
+                        hwnd, rawRect, rail, cleanTitle, isGroup, verifyConversationId, wantAutoPopout, slowPad, ct);
                     if (leftHitAfterSwitch.Ok)
                     {
                         return (true, string.Empty, usedClip, leftHitAfterSwitch.Hwnd, leftHitAfterSwitch.Rect, leftHitAfterSwitch.Scale, leftHitAfterSwitch.IsStandalone);
                     }
                     var (found2, usedClip2) = await SearchAndOpenInCurrentCorpAsync(
-                        hwnd, rawRect, scale, cleanKey, cleanTitle, isGroup, slowPad, ct);
+                        hwnd, rawRect, scale, rail, cleanKey, cleanTitle, isGroup, slowPad, ct);
                     if (found2) return (true, string.Empty, usedClip || usedClip2, hwnd, rawRect, scale, false);
                 }
             }
@@ -850,9 +864,11 @@ namespace Client.Services
             {
                 // Fallback: WXWork may have been on Calendar / Meetings / Approval tab where Ctrl+F behaved differently
                 AppServices.Logs.Info("WECOM-RPA", $"首次检索未命中「{cleanTitle}」，先强制切回企微「消息」页签后重试一次...");
-                await EnsureMessageTabActiveAsync(hwnd, rawRect, scale, slowPad, ct);
+                await EnsureMessageTabActiveAsync(hwnd, rawRect, scale, rail.RailRightFrac, slowPad, ct);
+                rail = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
+                rail = await EnsureWeComFilterSelectedAsync(hwnd, rawRect, scale, rail, isGroup, slowPad, ct);
                 var (foundRetry, usedClipRetry) = await SearchAndOpenInCurrentCorpAsync(
-                    hwnd, rawRect, scale, cleanKey, cleanTitle, isGroup, slowPad, ct);
+                    hwnd, rawRect, scale, rail, cleanKey, cleanTitle, isGroup, slowPad, ct);
                 if (foundRetry) return (true, string.Empty, usedClip || usedClipRetry, hwnd, rawRect, scale, false);
             }
 
@@ -860,9 +876,99 @@ namespace Client.Services
             return (false, $"未能在企业微信中定位「{cleanTitle}」，已中止操作。", usedClip, hwnd, rawRect, scale, false);
         }
 
+        private static async Task<OcrRpaHelper.WeComLeftRailGeometry> DetectWeComLeftRailAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            double scale,
+            CancellationToken ct)
+        {
+            var visRect = OcrRpaHelper.GetEffectiveWindowRect(hwnd, rawRect, preferVisibleBounds: true, minWidth: 300, minHeight: 240);
+            int stripW = Math.Clamp((int)Math.Ceiling(visRect.Width * 0.50), 160, visRect.Width);
+            using var leftStripBmp = await Task.Run(
+                () => Win32WindowHelper.CaptureScreenRectToSoftwareBitmap(visRect.Left, visRect.Top, stripW, visRect.Height),
+                ct);
+
+            OcrRecognitionResult? railOcr = null;
+            Win32WindowHelper.RECT railCropRect = new()
+            {
+                Left = visRect.Left,
+                Top = visRect.Top + (int)Math.Floor(visRect.Height * 0.42),
+                Right = visRect.Left + Math.Max(64, (int)Math.Ceiling(visRect.Width * 0.17)),
+                Bottom = visRect.Bottom
+            };
+
+            if (AppServices.Ocr.RapidEngine.IsAvailable)
+            {
+                var railCap = await OcrRpaHelper.CaptureWindowCropAndOcrAsync(
+                    hwnd, visRect, 0.0, 0.42, 0.17, 0.58,
+                    "检测企微左侧分组栏", ct, settleDelayMs: 0, showOverlay: false, preferVisibleBounds: true);
+                if (railCap is { } rc)
+                {
+                    railOcr = rc.Ocr;
+                    railCropRect = rc.CropRect;
+                }
+            }
+
+            return OcrRpaHelper.DetectWeComLeftRailFromInputs(visRect, leftStripBmp, railOcr, railCropRect, scale);
+        }
+
+        private static async Task<OcrRpaHelper.WeComLeftRailGeometry> EnsureWeComFilterSelectedAsync(
+            nint hwnd,
+            Win32WindowHelper.RECT rawRect,
+            double scale,
+            OcrRpaHelper.WeComLeftRailGeometry rail,
+            bool isGroup,
+            int slowPad,
+            CancellationToken ct)
+        {
+            string filterLabel = isGroup ? "群聊" : "单聊";
+            RectInt32? GetFilterRect(OcrRpaHelper.WeComLeftRailGeometry g) =>
+                isGroup ? g.GroupChatButtonRect : g.SingleChatButtonRect;
+
+            if (rail.IsExpanded && GetFilterRect(rail) is { } directRect)
+            {
+                int bx = directRect.X + directRect.Width / 2;
+                int by = directRect.Y + directRect.Height / 2;
+                Win32WindowHelper.LeftClickAt(bx, by, hwnd, $"点击企微左侧「{filterLabel}」分组", skipReactivate: true, humanJitter: true);
+                await Task.Delay(150 + slowPad / 2, ct);
+                return rail;
+            }
+
+            if (!rail.IsExpanded && rail.ExpandToggleFallbackPoint is { } expandPt)
+            {
+                Win32WindowHelper.LeftClickAt(expandPt.X, expandPt.Y, hwnd, "展开企微左侧分组栏", skipReactivate: true, humanJitter: true);
+                await Task.Delay(240 + slowPad / 2, ct);
+
+                double popFx = Math.Max(0.035, rail.RailRightFrac + 0.002);
+                var maybePop = await CaptureCropAndOcrAsync(hwnd, rawRect, popFx, 0.36, 0.38, 0.64, "企微展开栏状态检查", ct);
+                if (maybePop is { } mp &&
+                    mp.Ocr.Lines.Any(l => l.Text.Contains("创建", StringComparison.Ordinal) ||
+                                          l.Text.Contains("加入企业", StringComparison.Ordinal)))
+                {
+                    // Legacy collapsed layout opened「我的企业」popover instead of expanding rail; dismiss safely (NEVER VK_ESCAPE!)
+                    DismissWeComPopupSafely(hwnd, rawRect, scale);
+                    await Task.Delay(120, ct);
+                }
+
+                var refreshed = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
+                if (GetFilterRect(refreshed) is { } expRect)
+                {
+                    int bx = expRect.X + expRect.Width / 2;
+                    int by = expRect.Y + expRect.Height / 2;
+                    Win32WindowHelper.LeftClickAt(bx, by, hwnd, $"点击企微左侧「{filterLabel}」分组", skipReactivate: true, humanJitter: true);
+                    await Task.Delay(150 + slowPad / 2, ct);
+                    refreshed = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
+                }
+                return refreshed;
+            }
+
+            return rail;
+        }
+
         private static async Task<(bool Ok, nint Hwnd, Win32WindowHelper.RECT Rect, double Scale, bool IsStandalone)> TryLocateWeComInSessionListAsync(
             nint hwnd,
             Win32WindowHelper.RECT rawRect,
+            OcrRpaHelper.WeComLeftRailGeometry rail,
             string targetTitle,
             bool isGroup,
             string? verifyConversationId,
@@ -877,8 +983,10 @@ namespace Client.Services
                     return (false, hwnd, rawRect, 1.0, false);
                 }
 
-                // Crop WXWork's left chat list column (past ~56px left rail, below top search box)
-                var listCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.055, 0.085, 0.235, 0.88, "企微左侧会话直点快切", ct);
+                // Crop WXWork's left chat list column dynamically past left rail (~5% collapsed or ~12.5% expanded)
+                double listFx = rail.RailRightFrac + 0.004;
+                double listFw = Math.Max(0.16, rail.ListDividerFrac - rail.RailRightFrac - 0.006);
+                var listCap = await CaptureCropAndOcrAsync(hwnd, rawRect, listFx, 0.085, listFw, 0.88, "企微左侧会话直点快切", ct);
                 if (listCap is null || listCap.Value.Ocr.Lines.Count == 0)
                 {
                     return (false, hwnd, rawRect, 1.0, false);
@@ -903,6 +1011,10 @@ namespace Client.Services
                 double bestScore = 0;
                 foreach (var row in merged)
                 {
+                    if (!isGroup && OcrTextMatcher.LooksLikeGroupHeader(row.Text, targetTitle))
+                    {
+                        continue;
+                    }
                     double score = OcrTextMatcher.ComputeStrictChatTitleSimilarity(targetTitle, row.Text);
                     if (score > bestScore)
                     {
@@ -946,7 +1058,8 @@ namespace Client.Services
                     await Task.Delay(260 + slowPad, ct);
                 }
 
-                var (verified, detected) = await VerifyWeComHeaderWithEscalationAsync(hwnd, rawRect, targetTitle, isGroup, "企微左侧直点核验标题", ct);
+                var (verified, detected) = await VerifyWeComHeaderWithEscalationAsync(
+                    hwnd, rawRect, targetTitle, isGroup, rail.ListDividerFrac, "企微左侧直点核验标题", ct);
                 if (verified)
                 {
                     uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
@@ -969,25 +1082,84 @@ namespace Client.Services
             double scale,
             string targetCorpName,
             int slowPad,
-            CancellationToken ct)
+            CancellationToken ct,
+            OcrRpaHelper.WeComLeftRailGeometry? initialRail = null)
         {
             if (Win32WindowHelper.IsEscapePressed()) return (false, "用户按下 ESC 中止。", hwnd, rawRect, scale);
             if (!EnsureWeComWindowStillForeground(ref hwnd, ref rawRect, ref scale)) return (false, "企业微信主窗口不可见。", hwnd, rawRect, scale);
 
-            // WXWork left rail (~56px wide): bottom-left building icon（「我的企业」）sits around x=26*scale, y=bottom-26*scale
-            // NEVER send VK_ESCAPE here — pressing ESC in WXWork closes the main window to system tray!
-            int railBtnX = rawRect.Left + (int)Math.Round(Math.Clamp(26 * scale, 16, Math.Max(24, rawRect.Width * 0.04)));
-            int railBtnY = rawRect.Bottom - (int)Math.Round(Math.Clamp(26 * scale, 16, Math.Max(24, rawRect.Height * 0.05)));
+            var rail = initialRail ?? await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
 
-            var railClick = Win32WindowHelper.LeftClickAt(railBtnX, railBtnY, hwnd, "点击企微左下角「我的企业」", skipReactivate: true);
-            if (!railClick.HitTargetProcess)
+            static bool HasEnterprisePopoverFooter(OcrRecognitionResult ocrResult) =>
+                ocrResult.Lines.Any(l =>
+                    l.Text.Contains("创建", StringComparison.Ordinal) ||
+                    l.Text.Contains("加入企业", StringComparison.Ordinal));
+
+            async Task ClickMyEnterpriseInExpandedRailAsync(OcrRpaHelper.WeComLeftRailGeometry expRail)
             {
-                return (false, "点击「我的企业」未命中企业微信窗口。", hwnd, rawRect, scale);
-            }
-            await Task.Delay(340 + slowPad, ct);
+                double railWFrac = Math.Clamp(expRail.RailRightFrac + 0.02, 0.08, 0.24);
+                var bottomRailCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.0, 0.82, railWFrac, 0.18, "企微定位我的企业", ct);
+                if (bottomRailCap is { } bc)
+                {
+                    var corpBtn = bc.Ocr.Lines.FirstOrDefault(l =>
+                        l.Text.Contains("我的企业", StringComparison.Ordinal) ||
+                        l.Text.Trim().Equals("企业", StringComparison.Ordinal));
+                    if (corpBtn is not null)
+                    {
+                        var (bx, by) = OcrRpaHelper.ImageCenterToScreen(bc.CropRect, bc.Ocr, corpBtn.Bounds);
+                        Win32WindowHelper.LeftClickAt(bx, by, hwnd, "点击企微展开栏「我的企业」", skipReactivate: true);
+                        return;
+                    }
+                }
 
-            // Popover floats right next to bottom-left rail (fx: 0.035..0.38, fy: 0.36..1.0)
-            var popCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.035, 0.36, 0.36, 0.64, "企微多企业弹窗", ct);
+                int fbX = rawRect.Left + (int)Math.Round(rawRect.Width * Math.Max(0.025, expRail.RailRightFrac * 0.45));
+                int fbY = rawRect.Bottom - (int)Math.Round(Math.Clamp(26 * scale, 14, Math.Max(14, rawRect.Height * 0.05)));
+                Win32WindowHelper.LeftClickAt(fbX, fbY, hwnd, "点击企微展开栏「我的企业」(坐标)", skipReactivate: true);
+            }
+
+            (OcrRecognitionResult Ocr, Win32WindowHelper.RECT CropRect)? popCap = null;
+            if (!rail.IsExpanded)
+            {
+                // In collapsed (~5%) mode, bottom-left icon may be expand-rail toggle rather than「我的企业」.
+                // NEVER send VK_ESCAPE — pressing ESC in WXWork closes the main window to system tray!
+                int railBtnX = rail.ExpandToggleFallbackPoint is { } ep
+                    ? ep.X
+                    : rawRect.Left + (int)Math.Round(Math.Clamp(24 * scale, 12, Math.Max(20, rawRect.Width * 0.04)));
+                int railBtnY = rail.ExpandToggleFallbackPoint is { } ep2
+                    ? ep2.Y
+                    : rawRect.Bottom - (int)Math.Round(Math.Clamp(26 * scale, 14, Math.Max(20, rawRect.Height * 0.05)));
+
+                var railClick = Win32WindowHelper.LeftClickAt(railBtnX, railBtnY, hwnd, "点击企微左下角展开或我的企业", skipReactivate: true);
+                if (!railClick.HitTargetProcess)
+                {
+                    return (false, "点击「我的企业」未命中企业微信窗口。", hwnd, rawRect, scale);
+                }
+                await Task.Delay(340 + slowPad, ct);
+
+                double popFx1 = Math.Max(0.035, rail.RailRightFrac + 0.002);
+                popCap = await CaptureCropAndOcrAsync(hwnd, rawRect, popFx1, 0.36, 0.38, 0.64, "企微多企业弹窗", ct);
+                bool openedPopover = popCap is { } pc1 && HasEnterprisePopoverFooter(pc1.Ocr);
+                if (!openedPopover)
+                {
+                    var railAfterClick = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
+                    if (railAfterClick.IsExpanded)
+                    {
+                        rail = railAfterClick;
+                        await ClickMyEnterpriseInExpandedRailAsync(rail);
+                        await Task.Delay(340 + slowPad, ct);
+                        double popFx2 = Math.Max(0.035, rail.RailRightFrac + 0.002);
+                        popCap = await CaptureCropAndOcrAsync(hwnd, rawRect, popFx2, 0.36, 0.38, 0.64, "企微多企业弹窗", ct);
+                    }
+                }
+            }
+            else
+            {
+                await ClickMyEnterpriseInExpandedRailAsync(rail);
+                await Task.Delay(340 + slowPad, ct);
+                double popFx = Math.Max(0.035, rail.RailRightFrac + 0.002);
+                popCap = await CaptureCropAndOcrAsync(hwnd, rawRect, popFx, 0.36, 0.38, 0.64, "企微多企业弹窗", ct);
+            }
+
             if (popCap is null || popCap.Value.Ocr.Lines.Count == 0)
             {
                 return (false, "未识别到企业切换列表弹窗。", hwnd, rawRect, scale);
@@ -1036,8 +1208,9 @@ namespace Client.Services
             _ = TryRefreshLiveWeComWindow(ref hwnd, ref rawRect, ref scale, normalizeLayout: true);
             await Task.Delay(180 + slowPad / 2, ct);
 
+            var refreshedRail = await DetectWeComLeftRailAsync(hwnd, rawRect, scale, ct);
             // Ensure「消息」tab on left rail is active after workspace switch
-            await EnsureMessageTabActiveAsync(hwnd, rawRect, scale, slowPad, ct);
+            await EnsureMessageTabActiveAsync(hwnd, rawRect, scale, refreshedRail.RailRightFrac, slowPad, ct);
             AppServices.Logs.Success("WECOM-RPA", $"已切换企业微信工作空间至「{best.Text.Trim()}」。");
             return (true, $"已切换到企业「{best.Text.Trim()}」。", hwnd, rawRect, scale);
         }
@@ -1046,10 +1219,12 @@ namespace Client.Services
             nint hwnd,
             Win32WindowHelper.RECT rawRect,
             double scale,
+            double railRightFrac,
             int slowPad,
             CancellationToken ct)
         {
-            var railCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.0, 0.06, 0.08, 0.28, "企微定位消息页签", ct);
+            double railFw = Math.Clamp(railRightFrac + 0.025, 0.08, 0.22);
+            var railCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.0, 0.06, railFw, 0.28, "企微定位消息页签", ct);
             if (railCap is not null)
             {
                 var msgLine = railCap.Value.Ocr.Lines
@@ -1063,8 +1238,10 @@ namespace Client.Services
                 }
             }
 
-            // DPI-scaled fallback for WXWork left rail top「消息」icon (below avatar)
-            int fallbackX = rawRect.Left + (int)Math.Round(Math.Clamp(28 * scale, 16, Math.Max(28, rawRect.Width * 0.04)));
+            // DPI & rail-aware fallback for WXWork left rail top「消息」icon (below avatar)
+            int fallbackX = railRightFrac >= 0.08
+                ? rawRect.Left + (int)Math.Round(rawRect.Width * Math.Max(0.03, railRightFrac * 0.45))
+                : rawRect.Left + (int)Math.Round(Math.Clamp(28 * scale, 16, Math.Max(28, rawRect.Width * 0.04)));
             int fallbackY = rawRect.Top + (int)Math.Round(86 * scale);
             Win32WindowHelper.LeftClickAt(fallbackX, fallbackY, hwnd, "点击企微左侧「消息」图标(坐标兜底)", skipReactivate: true);
             await Task.Delay(180 + slowPad / 2, ct);
@@ -1074,6 +1251,7 @@ namespace Client.Services
             nint hwnd,
             Win32WindowHelper.RECT rawRect,
             double scale,
+            OcrRpaHelper.WeComLeftRailGeometry rail,
             string cleanKey,
             string cleanTitle,
             bool isGroup,
@@ -1081,56 +1259,102 @@ namespace Client.Services
             CancellationToken ct)
         {
             bool touchedClipboard = false;
-            var keysToTry = new List<string>(2) { cleanKey };
-            if (!cleanTitle.Equals(cleanKey, StringComparison.OrdinalIgnoreCase))
+            var keysToTry = new List<string>(4);
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddSearchKey(string? k)
             {
-                keysToTry.Add(cleanTitle);
+                string trimmed = (k ?? string.Empty).Trim();
+                if (!string.IsNullOrWhiteSpace(trimmed) && seenKeys.Add(trimmed))
+                {
+                    keysToTry.Add(trimmed);
+                }
             }
+            AddSearchKey(cleanKey);
+            AddSearchKey(cleanTitle);
+            foreach (string fb in OcrTextMatcher.BuildSearchFallbackKeywords(cleanTitle))
+            {
+                AddSearchKey(fb);
+            }
+
+            double dropFx = Math.Max(0.05, rail.RailRightFrac - 0.002);
+            double dropFw = Math.Min(0.58, 1.0 - dropFx);
+            var searchBoxRect = new Win32WindowHelper.RECT
+            {
+                Left = rawRect.Left + Math.Clamp((int)Math.Floor(rawRect.Width * rail.RailRightFrac), 20, rawRect.Width - 60),
+                Top = rawRect.Top + 4,
+                Right = Math.Min(rawRect.Right, rawRect.Left + Math.Max((int)Math.Ceiling(rawRect.Width * rail.ListDividerFrac), (int)Math.Floor(rawRect.Width * rail.RailRightFrac) + 80)),
+                Bottom = Math.Min(rawRect.Bottom, rawRect.Top + Math.Clamp((int)Math.Round(rawRect.Height * 0.09), 36, 90))
+            };
 
             foreach (string query in keysToTry)
             {
                 if (Win32WindowHelper.IsEscapePressed()) return (false, touchedClipboard);
                 if (!EnsureWeComWindowStillForeground(ref hwnd, ref rawRect, ref scale)) return (false, touchedClipboard);
 
-                // Focus WXWork top-left search box directly via Ctrl+F (NEVER send VK_ESCAPE — ESC hides WXWork to tray!)
+                byte[]? preCtrlFBgra = searchBoxRect.Width >= 24 && searchBoxRect.Height >= 16
+                    ? Win32WindowHelper.CaptureScreenRectBgra(searchBoxRect.Left, searchBoxRect.Top, searchBoxRect.Width, searchBoxRect.Height)
+                    : null;
+
+                // Focus WXWork top-left search box via Ctrl+F (NEVER send VK_ESCAPE — ESC hides WXWork to tray!)
                 Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_F);
                 await Task.Delay(160 + slowPad, ct);
 
-                if (query != keysToTry[0])
+                bool clickedSearchBox = false;
+                if (preCtrlFBgra is not null)
                 {
-                    await TryClickWeComSearchBoxAsync(hwnd, rawRect, scale, ct);
+                    byte[]? postCtrlFBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                        searchBoxRect.Left, searchBoxRect.Top, searchBoxRect.Width, searchBoxRect.Height);
+                    int boxDiff = postCtrlFBgra is not null
+                        ? OcrRpaHelper.CountDifferingPixels(preCtrlFBgra, postCtrlFBgra, threshold: 18, stopAt: 20, pixelStep: 2)
+                        : 0;
+                    if (boxDiff < 10)
+                    {
+                        await TryClickWeComSearchBoxAsync(hwnd, rawRect, rail, scale, ct);
+                        await Task.Delay(100, ct);
+                        clickedSearchBox = true;
+                    }
+                }
+                else if (query != keysToTry[0])
+                {
+                    await TryClickWeComSearchBoxAsync(hwnd, rawRect, rail, scale, ct);
                     await Task.Delay(100, ct);
+                    clickedSearchBox = true;
                 }
 
-                Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
-                await Task.Delay(40, ct);
-                Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_BACK);
-                await Task.Delay(50, ct);
+                async Task ClearAndPasteQueryAsync()
+                {
+                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_A);
+                    await Task.Delay(40, ct);
+                    Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_BACK);
+                    await Task.Delay(50, ct);
+
+                    touchedClipboard = true;
+                    if (Win32WindowHelper.SetClipboardUnicodeText(query))
+                    {
+                        await Task.Delay(40, ct);
+                        Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
+                    }
+                    else
+                    {
+                        Win32WindowHelper.SendUnicodeText(query);
+                    }
+                }
 
                 // Snapshot dropdown region right before pasting keyword so we react dynamically as soon as WXWork paints results!
                 var dropScreenRect = new Win32WindowHelper.RECT
                 {
-                    Left = rawRect.Left + (int)Math.Floor(rawRect.Width * 0.05),
+                    Left = rawRect.Left + (int)Math.Floor(rawRect.Width * dropFx),
                     Top = rawRect.Top + (int)Math.Floor(rawRect.Height * 0.06),
-                    Right = Math.Min(rawRect.Right, rawRect.Left + (int)Math.Ceiling(rawRect.Width * 0.67)),
+                    Right = Math.Min(rawRect.Right, rawRect.Left + (int)Math.Ceiling(rawRect.Width * (dropFx + dropFw))),
                     Bottom = Math.Min(rawRect.Bottom, rawRect.Top + (int)Math.Ceiling(rawRect.Height * 0.90))
                 };
                 byte[]? baselineDropBgra = Win32WindowHelper.CaptureScreenRectBgra(
                     dropScreenRect.Left, dropScreenRect.Top, dropScreenRect.Width, dropScreenRect.Height);
 
-                touchedClipboard = true;
-                if (Win32WindowHelper.SetClipboardUnicodeText(query))
-                {
-                    await Task.Delay(40, ct);
-                    Win32WindowHelper.SendKeyCombo(Win32WindowHelper.VK_CONTROL, Win32WindowHelper.VK_V);
-                }
-                else
-                {
-                    Win32WindowHelper.SendUnicodeText(query);
-                }
+                await ClearAndPasteQueryAsync();
 
-                // Dynamic pixel-driven dropdown polling — cropped starting at fx=0.05 (past left ~56px rail) so left nav labels
-                // like「邮件」「文档」「日程」「会议」never falsely trigger DropdownStopHeaders!
+                // Dynamic pixel-driven dropdown polling — cropped strictly past left rail so left nav labels
+                // like「分组」「群聊」「文档」「邮件」「日程」「会议」never pollute dropdown matching!
                 const int maxDynamicPolls = 4;
                 OcrLineResult? matchedLine = null;
                 Win32WindowHelper.RECT matchedRect = default;
@@ -1139,7 +1363,7 @@ namespace Client.Services
                 for (int p = 0; p < maxDynamicPolls; p++)
                 {
                     int maxWaitMs = p == 0 ? (600 + slowPad) : (420 + slowPad);
-                    var (_, latestBgra, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                    var (visualChanged, latestBgra, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
                         dropScreenRect, baselineDropBgra,
                         minDiffPixels: p == 0 ? 45 : 30,
                         maxWaitMs: maxWaitMs,
@@ -1150,8 +1374,26 @@ namespace Client.Services
                     if (latestBgra is not null) baselineDropBgra = latestBgra;
                     if (Win32WindowHelper.IsEscapePressed()) return (false, touchedClipboard);
 
-                    // Broad capture (fx=0.05..0.67, fy=0.06..0.90) so wide overhanging dropdowns & tall lists never clip
-                    var dropCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.05, 0.06, 0.62, 0.84, $"企微搜索下拉({p + 1})", ct);
+                    if (p == 0 && !visualChanged && !clickedSearchBox)
+                    {
+                        await TryClickWeComSearchBoxAsync(hwnd, rawRect, rail, scale, ct);
+                        await Task.Delay(100, ct);
+                        clickedSearchBox = true;
+                        baselineDropBgra = Win32WindowHelper.CaptureScreenRectBgra(
+                            dropScreenRect.Left, dropScreenRect.Top, dropScreenRect.Width, dropScreenRect.Height);
+                        await ClearAndPasteQueryAsync();
+                        var (_, retryBgra, _) = await OcrRpaHelper.WaitForRegionVisualChangeAndSettleAsync(
+                            dropScreenRect, baselineDropBgra,
+                            minDiffPixels: 35,
+                            maxWaitMs: 500 + slowPad,
+                            pollIntervalMs: 35,
+                            settleMs: 50,
+                            pixelStep: 2,
+                            ct: ct);
+                        if (retryBgra is not null) baselineDropBgra = retryBgra;
+                    }
+
+                    var dropCap = await CaptureCropAndOcrAsync(hwnd, rawRect, dropFx, 0.06, dropFw, 0.84, $"企微搜索下拉({p + 1})", ct);
                     if (dropCap is null) continue;
                     if (LooksLikeWeComSecurityVerifyScreen(dropCap.Value.Ocr))
                     {
@@ -1174,7 +1416,8 @@ namespace Client.Services
                     Win32WindowHelper.LeftClickAt(cx, cy, hwnd, $"点击企微目标「{cleanTitle}」", skipReactivate: true);
                     await Task.Delay(320 + slowPad, ct);
 
-                    var (verified, detected) = await VerifyWeComHeaderWithEscalationAsync(hwnd, rawRect, cleanTitle, isGroup, "企微核验标题", ct);
+                    var (verified, detected) = await VerifyWeComHeaderWithEscalationAsync(
+                        hwnd, rawRect, cleanTitle, isGroup, rail.ListDividerFrac, "企微核验标题", ct);
                     if (verified)
                     {
                         AppServices.Logs.Success("WECOM-RPA", $"企微已切换到目标会话「{detected}」。");
@@ -1183,7 +1426,8 @@ namespace Client.Services
 
                     Win32WindowHelper.SendVirtualKey(Win32WindowHelper.VK_RETURN);
                     await Task.Delay(300 + slowPad, ct);
-                    var (verified2, detected2) = await VerifyWeComHeaderWithEscalationAsync(hwnd, rawRect, cleanTitle, isGroup, "企微二次核验", ct);
+                    var (verified2, detected2) = await VerifyWeComHeaderWithEscalationAsync(
+                        hwnd, rawRect, cleanTitle, isGroup, rail.ListDividerFrac, "企微二次核验", ct);
                     if (verified2)
                     {
                         AppServices.Logs.Success("WECOM-RPA", $"企微已切换到目标会话「{detected2}」。");
@@ -1200,13 +1444,16 @@ namespace Client.Services
             Win32WindowHelper.RECT rawRect,
             string expectedTitle,
             bool isGroup,
+            double listDividerFrac,
             string stageLabel,
             CancellationToken ct)
         {
-            var verify = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.27, 0.0, 0.73, 0.16, stageLabel, ct);
+            double fx = Math.Max(0.26, listDividerFrac + 0.005);
+            double fw = Math.Max(0.40, 1.0 - fx);
+            var verify = await CaptureCropAndOcrAsync(hwnd, rawRect, fx, 0.0, fw, 0.16, stageLabel, ct);
             if (verify is not null)
             {
-                var (ok, header) = VerifyWeComTitle(verify.Value.Ocr, expectedTitle, isGroup);
+                var (ok, header) = VerifyWeComTitle(verify.Value.Ocr, expectedTitle, isGroup, listDividerFrac);
                 if (ok) return (true, header);
 
                 // Auto-escalate once to whole-window global OCR if the cropped strip couldn't read any header
@@ -1216,7 +1463,7 @@ namespace Client.Services
                     var fullCap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.0, 0.0, 1.0, 1.0, "企微整窗全局核验", ct);
                     if (fullCap is not null)
                     {
-                        return VerifyWeComTitle(fullCap.Value.Ocr, expectedTitle, isGroup, isFullWindow: true);
+                        return VerifyWeComTitle(fullCap.Value.Ocr, expectedTitle, isGroup, listDividerFrac, isFullWindow: true);
                     }
                 }
                 return (false, header);
@@ -1227,10 +1474,13 @@ namespace Client.Services
         private static async Task TryClickWeComSearchBoxAsync(
             nint hwnd,
             Win32WindowHelper.RECT rawRect,
+            OcrRpaHelper.WeComLeftRailGeometry rail,
             double scale,
             CancellationToken ct)
         {
-            var cap = await CaptureCropAndOcrAsync(hwnd, rawRect, 0.05, 0.0, 0.26, 0.10, "企微定位搜索框", ct);
+            double searchFx = rail.RailRightFrac;
+            double searchFw = Math.Max(0.20, rail.ListDividerFrac - rail.RailRightFrac + 0.02);
+            var cap = await CaptureCropAndOcrAsync(hwnd, rawRect, searchFx, 0.0, searchFw, 0.10, "企微定位搜索框", ct);
             if (cap is not null)
             {
                 var line = cap.Value.Ocr.Lines.FirstOrDefault(l => l.Text.Contains("搜索", StringComparison.Ordinal));
@@ -1242,8 +1492,9 @@ namespace Client.Services
                 }
             }
 
-            // Geometric fallback matching WXWork search box position (right of ~56px rail, top ~30px)
-            int fallbackX = rawRect.Left + (int)Math.Round(Math.Clamp(128 * scale, rawRect.Width * 0.09, rawRect.Width * 0.20));
+            // Geometric fallback cleanly inside [RailRightFrac .. ListDividerFrac] (never inside expanded ~12.5% rail)
+            double midFrac = Math.Clamp((rail.RailRightFrac + rail.ListDividerFrac) * 0.48, rail.RailRightFrac + 0.03, rail.ListDividerFrac - 0.03);
+            int fallbackX = rawRect.Left + (int)Math.Round(rawRect.Width * midFrac);
             int fallbackY = rawRect.Top + (int)Math.Round(Math.Clamp(30 * scale, 18, rawRect.Height * 0.07));
             Win32WindowHelper.LeftClickAt(fallbackX, fallbackY, hwnd, "点击企微搜索框(坐标)", skipReactivate: true);
         }
@@ -1274,14 +1525,14 @@ namespace Client.Services
 
             string[] preferredSections = isGroup
                 ? ["群聊", "客户群", "外部群"]
-                : ["联系人", "外部联系人", "客户", "同事", "微信联系人", "应用提醒", "机器人"];
+                : ["联系人", "外部联系人", "客户", "同事", "微信联系人"];
 
             // Only cut off below true non-conversation footers (「进入全局搜索」「查找所有聊天」「聊天记录」「网络搜索」)
             var hardStop = lines.FirstOrDefault(l =>
                 DropdownStopHeaders.Any(h => l.Text.Trim().Contains(h, StringComparison.Ordinal)));
             double maxAllowedY = hardStop is not null ? hardStop.Bounds.Y - 4 : ocr.ImageHeight * 0.94;
 
-            // Optional preferred-section band gets a ranking bonus (never hard-excludes valid results in other sections like「应用提醒」/「最常使用」!)
+            // Optional preferred-section band gets a ranking bonus AND enables #1-result fallback inside that confirmed section
             var prefHeader = lines.FirstOrDefault(l =>
                 l.Bounds.Y < maxAllowedY &&
                 preferredSections.Any(k => l.Text.Trim().Equals(k, StringComparison.Ordinal) ||
@@ -1295,6 +1546,13 @@ namespace Client.Services
                 : null;
             double prefBottom = nextSectionAfterPref is not null ? nextSectionAfterPref.Bounds.Y - 4 : maxAllowedY;
 
+            static bool IsEmptySearchNotice(string t) =>
+                t.Contains("无搜索结果", StringComparison.Ordinal) ||
+                t.Contains("无匹配", StringComparison.Ordinal) ||
+                t.Contains("未找到", StringComparison.Ordinal) ||
+                t.Contains("没有找到", StringComparison.Ordinal) ||
+                t.Contains("没有相关", StringComparison.Ordinal);
+
             var bandBoxes = lines
                 .Where(l =>
                 {
@@ -1305,6 +1563,7 @@ namespace Client.Services
                     if (DropdownSectionLabels.Any(s => t.Equals(s, StringComparison.Ordinal))) return false;
                     if (DropdownStopHeaders.Any(h => t.Contains(h, StringComparison.Ordinal))) return false;
                     if (t.StartsWith("包含", StringComparison.Ordinal)) return false;
+                    if (IsEmptySearchNotice(t)) return false;
                     return true;
                 })
                 .OrderBy(l => l.Bounds.Y)
@@ -1315,13 +1574,29 @@ namespace Client.Services
 
             OcrLineResult? bestLine = null;
             double bestWeightedScore = 0;
+            double avatarRightMinX = prefHeader is not null
+                ? Math.Max(ocr.ImageWidth * 0.03, prefHeader.Bounds.X + 14)
+                : ocr.ImageWidth * 0.06;
+            var validPreferredRows = new List<(string Text, PixelRect Bounds)>();
 
             foreach (var row in mergedRows)
             {
                 double cy = row.Bounds.Y + row.Bounds.Height * 0.5;
                 string t = row.Text.Trim();
                 if (string.IsNullOrWhiteSpace(t)) continue;
+                if (OcrTextMatcher.IsUnsearchableRawWeChatId(t)) continue;
+                if (IsEmptySearchNotice(t)) continue;
                 if (!isGroup && OcrTextMatcher.LooksLikeGroupHeader(t, expectedTitle)) continue;
+
+                bool inPreferred = prefHeader is not null && cy >= prefTop && cy <= prefBottom;
+                if (inPreferred &&
+                    row.Bounds.X >= avatarRightMinX &&
+                    !OcrTextMatcher.IsPureUnreadBadgeToken(t) &&
+                    !OcrTextMatcher.IsBlockedWeComNonChatTitle(t) &&
+                    !(t.Length == 1 && !char.IsLetterOrDigit(t[0])))
+                {
+                    validPreferredRows.Add((t, row.Bounds));
+                }
 
                 string remarkPrefix = OcrTextMatcher.ExtractRemarkPrefix(t);
                 double sTitle = Math.Max(
@@ -1333,7 +1608,6 @@ namespace Client.Services
                 double baseScore = Math.Max(sTitle, sKey);
                 if (baseScore < 0.70) continue;
 
-                bool inPreferred = prefHeader is not null && cy >= prefTop && cy <= prefBottom;
                 // Prefer results inside the dropdown popup (upper half) and preferred section
                 double weighted = baseScore + (inPreferred ? 0.15 : 0.0) + (cy < ocr.ImageHeight * 0.55 ? 0.04 : 0.0);
                 if (weighted > bestWeightedScore)
@@ -1343,16 +1617,32 @@ namespace Client.Services
                 }
             }
 
-            return bestLine;
+            if (bestLine is not null)
+            {
+                return bestLine;
+            }
+
+            // #1-result fallback ONLY inside a confirmed preferred section (e.g.「联系人」or「群聊」)
+            if (prefHeader is not null && validPreferredRows.Count > 0)
+            {
+                var first = validPreferredRows.OrderBy(r => r.Bounds.Y).First();
+                AppServices.Logs.Info("WECOM-RPA", $"企微搜索下拉「{prefHeader.Text.Trim()}」区选取首条结果：「{first.Text}」（目标=「{expectedTitle}」）");
+                return new OcrLineResult { Text = first.Text, Bounds = first.Bounds };
+            }
+
+            return null;
         }
 
         private static (bool Ok, string Header) VerifyWeComTitle(
             OcrRecognitionResult topOcr,
             string expectedTitle,
             bool isGroup,
+            double listDividerFrac = 0.275,
             bool isFullWindow = false)
         {
-            double minX = isFullWindow ? topOcr.ImageWidth * 0.24 : 0;
+            double minX = isFullWindow
+                ? Math.Max(topOcr.ImageWidth * (listDividerFrac + 0.005), topOcr.ImageWidth * 0.24)
+                : 0;
             double maxX = topOcr.ImageWidth * 0.88;
             double maxY = isFullWindow ? topOcr.ImageHeight * 0.14 : topOcr.ImageHeight * 0.74;
 
@@ -1416,28 +1706,37 @@ namespace Client.Services
             bool isStandalone = false)
         {
             uint dpi = Win32WindowHelper.GetDpiForWindow(hwnd);
-            lock (WeComComposerLock)
+            // Only cache standalone windows; in main windows, group chats may have the right sidebar
+            // (群看板 / 群成员) open or collapsed, shifting「发送(S)」horizontally by ~160px per chat!
+            if (isStandalone)
             {
-                foreach (var kv in WeComComposerCache)
+                lock (WeComComposerLock)
                 {
-                    if (kv.Key.IsStandalone == isStandalone &&
-                        kv.Key.Dpi == dpi &&
-                        Math.Abs(kv.Key.W - rawRect.Width) <= 8 &&
-                        Math.Abs(kv.Key.H - rawRect.Height) <= 8)
+                    foreach (var kv in WeComComposerCache)
                     {
-                        return (
-                            rawRect.Left + kv.Value.RelInputX,
-                            rawRect.Top + kv.Value.RelInputY,
-                            rawRect.Left + kv.Value.RelSendX,
-                            rawRect.Top + kv.Value.RelSendY,
-                            true);
+                        if (kv.Key.IsStandalone &&
+                            kv.Key.Dpi == dpi &&
+                            Math.Abs(kv.Key.W - rawRect.Width) <= 8 &&
+                            Math.Abs(kv.Key.H - rawRect.Height) <= 8)
+                        {
+                            return (
+                                rawRect.Left + kv.Value.RelInputX,
+                                rawRect.Top + kv.Value.RelInputY,
+                                rawRect.Left + kv.Value.RelSendX,
+                                rawRect.Top + kv.Value.RelSendY,
+                                true);
+                        }
                     }
                 }
             }
 
-            double fx = isStandalone ? 0.55 : 0.65;
-            double fw = isStandalone ? 0.45 : 0.35;
-            var cap = await CaptureCropAndOcrAsync(hwnd, rawRect, fx, 0.72, fw, 0.28, isStandalone ? "企微独立窗定位发送按钮" : "企微定位发送按钮", ct);
+            // Main-window ROI spans x=0.56..1.00, y=0.80..1.00 so「发送(S)」is captured accurately whether
+            // the right group sidebar is expanded (~x=0.80) or collapsed (~x=0.95).
+            double fx = isStandalone ? 0.55 : 0.56;
+            double fy = isStandalone ? 0.72 : 0.80;
+            double fw = isStandalone ? 0.45 : 0.44;
+            double fh = isStandalone ? 0.28 : 0.20;
+            var cap = await CaptureCropAndOcrAsync(hwnd, rawRect, fx, fy, fw, fh, isStandalone ? "企微独立窗定位发送按钮" : "企微定位发送按钮", ct);
             if (cap is not null)
             {
                 var (ocr, cropRect) = cap.Value;
@@ -1447,16 +1746,16 @@ namespace Client.Services
                 {
                     var (sx, sy) = OcrRpaHelper.ImageCenterToScreen(cropRect, ocr, sendLine.Bounds);
 
-                    // Target squarely inside WXWork 5.x's white text input box (standalone has no left sidebar)
+                    // Target squarely inside WXWork 5.x's white text input box (safe even when right sidebar is expanded)
                     int ix = isStandalone
                         ? (int)Math.Round(Math.Clamp(
                             rawRect.Left + rawRect.Width * 0.40,
                             rawRect.Left + rawRect.Width * 0.12,
                             Math.Max(rawRect.Left + rawRect.Width * 0.14, sx - 45 * scale)))
                         : (int)Math.Round(Math.Clamp(
-                            rawRect.Left + rawRect.Width * 0.56,
-                            rawRect.Left + rawRect.Width * 0.42,
-                            sx - 50 * scale));
+                            rawRect.Left + rawRect.Width * 0.44,
+                            rawRect.Left + rawRect.Width * 0.34,
+                            Math.Max(rawRect.Left + rawRect.Width * 0.35, sx - 50 * scale)));
                     int minIy = rawRect.Top + (int)Math.Round(rawRect.Height * (isStandalone ? 0.785 : 0.80));
                     int maxIy = Math.Max(minIy, sy - (int)Math.Round((isStandalone ? 34 : 26) * scale));
                     int prefIy = isStandalone
@@ -1464,18 +1763,21 @@ namespace Client.Services
                         : sy - (int)Math.Round(44 * scale);
                     int iy = Math.Clamp(prefIy, minIy, maxIy);
 
-                    lock (WeComComposerLock)
+                    if (isStandalone)
                     {
-                        if (WeComComposerCache.Count >= 16) WeComComposerCache.Clear();
-                        WeComComposerCache[new WeComComposerKey(isStandalone, rawRect.Width, rawRect.Height, dpi)] =
-                            new WeComComposerValue(ix - rawRect.Left, iy - rawRect.Top, sx - rawRect.Left, sy - rawRect.Top);
+                        lock (WeComComposerLock)
+                        {
+                            if (WeComComposerCache.Count >= 16) WeComComposerCache.Clear();
+                            WeComComposerCache[new WeComComposerKey(true, rawRect.Width, rawRect.Height, dpi)] =
+                                new WeComComposerValue(ix - rawRect.Left, iy - rawRect.Top, sx - rawRect.Left, sy - rawRect.Top);
+                        }
                     }
                     return (ix, iy, sx, sy, true);
                 }
             }
 
             return (
-                rawRect.Left + (int)Math.Round(rawRect.Width * (isStandalone ? 0.40 : 0.56)),
+                rawRect.Left + (int)Math.Round(rawRect.Width * (isStandalone ? 0.40 : 0.44)),
                 rawRect.Top + (int)Math.Round(rawRect.Height * (isStandalone ? 0.815 : 0.88)),
                 0, 0, false);
         }

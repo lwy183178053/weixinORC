@@ -634,6 +634,7 @@ namespace Client.Services
             "服务通知",
             "微信支付",
             "微信团队",
+            "企业微信团队",
             "腾讯新闻",
             "微信运动",
             "折叠的群聊",
@@ -2516,6 +2517,525 @@ namespace Client.Services
         }
 
         // =========================================================================
+        // WeCom (WXWork) Left-Rail Geometry & Unread Session Candidate Helpers
+        // =========================================================================
+
+        internal sealed record WeComLeftRailGeometry(
+            bool IsExpanded,
+            int RailRightX,
+            int ListDividerX,
+            double RailRightFrac,
+            double ListDividerFrac,
+            RectInt32? UnreadButtonRect,
+            RectInt32? SingleChatButtonRect,
+            RectInt32? GroupChatButtonRect,
+            PointInt32? ExpandToggleFallbackPoint);
+
+        internal sealed record WeComUnreadSessionCandidate(
+            string Title,
+            string RowSignature,
+            int ClickX,
+            int ClickY,
+            RectInt32 RowRect,
+            bool IsTargetMatch);
+
+        internal static WeComLeftRailGeometry DetectWeComLeftRailFromInputs(
+            Win32WindowHelper.RECT visRect,
+            SoftwareBitmap? leftStripBmp,
+            OcrRecognitionResult? railOcr,
+            Win32WindowHelper.RECT railCropRect,
+            double scale)
+        {
+            double s = double.IsFinite(scale) && scale > 0.4 ? scale : 1.0;
+            int w = Math.Max(1, visRect.Width);
+            int h = Math.Max(1, visRect.Height);
+
+            bool ocrSawExpanded = false;
+            RectInt32? unreadBtn = null;
+            RectInt32? singleChatBtn = null;
+            RectInt32? groupChatBtn = null;
+
+            if (railOcr is not null && railOcr.Lines.Count > 0)
+            {
+                double sxRatio = railOcr.ImageWidth > 0 ? (double)railCropRect.Width / railOcr.ImageWidth : 1.0;
+                double syRatio = railOcr.ImageHeight > 0 ? (double)railCropRect.Height / railOcr.ImageHeight : 1.0;
+
+                foreach (var line in railOcr.Lines
+                    .Where(l => l is not null && !string.IsNullOrWhiteSpace(l.Text))
+                    .OrderBy(l => l.Bounds.Y)
+                    .ThenBy(l => l.Bounds.X))
+                {
+                    string t = line.Text.Trim();
+                    double scrX = railCropRect.Left + line.Bounds.X * sxRatio;
+                    double scrY = railCropRect.Top + line.Bounds.Y * syRatio;
+                    double scrW = Math.Max(14, line.Bounds.Width * sxRatio);
+                    double scrH = Math.Max(14, line.Bounds.Height * syRatio);
+
+                    double relX = scrX - visRect.Left;
+                    double relY = scrY - visRect.Top;
+                    double relCenterY = relY + scrH * 0.5;
+
+                    if (relX < -4 || relX > w * 0.16)
+                    {
+                        continue;
+                    }
+                    if (relCenterY < h * 0.42)
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(t, "分组", StringComparison.Ordinal))
+                    {
+                        ocrSawExpanded = true;
+                        continue;
+                    }
+
+                    var rect = new RectInt32(
+                        (int)Math.Round(scrX),
+                        (int)Math.Round(scrY),
+                        (int)Math.Round(scrW),
+                        (int)Math.Round(scrH));
+
+                    if (OcrTextMatcher.IsWeComGroupFilterButtonText(t, "未读"))
+                    {
+                        ocrSawExpanded = true;
+                        unreadBtn ??= rect;
+                    }
+                    else if (OcrTextMatcher.IsWeComGroupFilterButtonText(t, "单聊"))
+                    {
+                        ocrSawExpanded = true;
+                        singleChatBtn ??= rect;
+                    }
+                    else if (OcrTextMatcher.IsWeComGroupFilterButtonText(t, "群聊"))
+                    {
+                        ocrSawExpanded = true;
+                        groupChatBtn ??= rect;
+                    }
+                }
+            }
+
+            byte[]? stripPixels = null;
+            int bmpW = 0;
+            int bmpH = 0;
+            if (leftStripBmp is not null && leftStripBmp.PixelWidth >= 80 && leftStripBmp.PixelHeight >= 48)
+            {
+                try
+                {
+                    stripPixels = CoreMediaImagingService.CopyBgraPixels(leftStripBmp);
+                    bmpW = leftStripBmp.PixelWidth;
+                    bmpH = leftStripBmp.PixelHeight;
+                }
+                catch
+                {
+                    stripPixels = null;
+                }
+            }
+
+            static (int X, double Score) FindVerticalBoundaryInRange(
+                byte[] pixels,
+                int width,
+                int height,
+                int xStart,
+                int xEnd,
+                double minScore)
+            {
+                int safeStart = Math.Max(3, xStart);
+                int safeEnd = Math.Min(width - 4, xEnd);
+                if (safeEnd < safeStart || height < 24)
+                {
+                    return (-1, 0);
+                }
+
+                int y0 = Math.Clamp((int)Math.Round(height * 0.15), 2, Math.Max(2, height - 10));
+                int y1 = Math.Clamp((int)Math.Round(height * 0.85), y0 + 8, height - 1);
+                int rows = y1 - y0;
+                if (rows < 8)
+                {
+                    return (-1, 0);
+                }
+
+                int yStep = rows > 220 ? Math.Max(1, rows / 140) : 1;
+                int bestX = -1;
+                double bestScore = 0;
+
+                for (int x = safeStart; x <= safeEnd; x++)
+                {
+                    double sumC = 0, sumSqC = 0;
+                    double sumL = 0, sumSqL = 0;
+                    double sumR = 0, sumSqR = 0;
+                    int sampled = 0, sepHits = 0, stepHits = 0;
+
+                    for (int y = y0; y < y1; y += yStep)
+                    {
+                        int rowBase = y * width * 4;
+                        int iC = rowBase + x * 4;
+                        int iL = rowBase + (x - 2) * 4;
+                        int iR = rowBase + (x + 2) * 4;
+
+                        double gC = (pixels[iC] + pixels[iC + 1] + pixels[iC + 2]) / 3.0;
+                        double gL = (pixels[iL] + pixels[iL + 1] + pixels[iL + 2]) / 3.0;
+                        double gR = (pixels[iR] + pixels[iR + 1] + pixels[iR + 2]) / 3.0;
+
+                        sampled++;
+                        sumC += gC;
+                        sumSqC += gC * gC;
+                        sumL += gL;
+                        sumSqL += gL * gL;
+                        sumR += gR;
+                        sumSqR += gR * gR;
+
+                        if (Math.Abs(gC - gL) >= 3.5 && Math.Abs(gC - gR) >= 3.5) sepHits++;
+                        if (Math.Abs(gL - gR) >= 4.5) stepHits++;
+                    }
+
+                    if (sampled == 0) continue;
+                    double meanC = sumC / sampled;
+                    double stdC = Math.Sqrt(Math.Max(0, sumSqC / sampled - meanC * meanC));
+                    if (stdC > 22.0) continue;
+
+                    double meanL = sumL / sampled;
+                    double stdL = Math.Sqrt(Math.Max(0, sumSqL / sampled - meanL * meanL));
+                    double meanR = sumR / sampled;
+                    double stdR = Math.Sqrt(Math.Max(0, sumSqR / sampled - meanR * meanR));
+
+                    double sepRatio = sepHits / (double)sampled;
+                    double stepRatio = (stdL <= 22.0 && stdR <= 22.0) ? stepHits / (double)sampled : 0;
+                    double sc = Math.Max(sepRatio, stepRatio * 0.96);
+                    if (sc >= minScore && sc > bestScore)
+                    {
+                        bestScore = sc;
+                        bestX = x;
+                    }
+                }
+
+                return (bestX, bestScore);
+            }
+
+            (int X, double Score) expRailHit = (-1, 0);
+            (int X, double Score) colRailHit = (-1, 0);
+            if (stripPixels is not null && bmpW >= 80 && bmpH >= 48)
+            {
+                expRailHit = FindVerticalBoundaryInRange(
+                    stripPixels,
+                    bmpW,
+                    bmpH,
+                    (int)Math.Round(w * 0.085),
+                    (int)Math.Round(w * 0.170),
+                    minScore: 0.65);
+
+                if (!ocrSawExpanded)
+                {
+                    colRailHit = FindVerticalBoundaryInRange(
+                        stripPixels,
+                        bmpW,
+                        bmpH,
+                        (int)Math.Round(w * 0.035),
+                        (int)Math.Round(w * 0.080),
+                        minScore: 0.65);
+                }
+            }
+
+            bool isExpanded = ocrSawExpanded || expRailHit.X > 0;
+
+            double railRightFrac;
+            if (isExpanded)
+            {
+                railRightFrac = expRailHit.X > 0
+                    ? Math.Clamp((double)expRailHit.X / w, 0.095, 0.165)
+                    : 0.125;
+            }
+            else
+            {
+                railRightFrac = colRailHit.X > 0
+                    ? Math.Clamp((double)colRailHit.X / w, 0.038, 0.075)
+                    : 0.05;
+            }
+
+            int railRightX = (int)Math.Round(w * railRightFrac);
+
+            double listDividerFrac;
+            if (stripPixels is not null && bmpW >= 160 && bmpH >= 48)
+            {
+                int divStart = railRightX + (int)Math.Round(140 * s);
+                int divEnd = (int)Math.Round(w * (isExpanded ? 0.48 : 0.42));
+                var divHit = FindVerticalBoundaryInRange(stripPixels, bmpW, bmpH, divStart, divEnd, minScore: 0.55);
+                if (divHit.X > 0)
+                {
+                    listDividerFrac = isExpanded
+                        ? Math.Clamp((double)divHit.X / w, 0.28, 0.46)
+                        : Math.Clamp((double)divHit.X / w, 0.22, 0.40);
+                }
+                else
+                {
+                    listDividerFrac = isExpanded
+                        ? Math.Clamp(railRightFrac + 0.215, 0.30, 0.42)
+                        : Math.Clamp(railRightFrac + 0.225, 0.24, 0.36);
+                }
+            }
+            else
+            {
+                listDividerFrac = isExpanded
+                    ? Math.Clamp(railRightFrac + 0.215, 0.30, 0.42)
+                    : Math.Clamp(railRightFrac + 0.225, 0.24, 0.36);
+            }
+
+            int listDividerX = (int)Math.Round(w * listDividerFrac);
+
+            PointInt32? expandToggleFallbackPoint = null;
+            if (!isExpanded)
+            {
+                int fbX = visRect.Left + Math.Clamp((int)Math.Round(24 * s), 12, Math.Max(16, railRightX - 6));
+                int fbY = visRect.Bottom - Math.Clamp((int)Math.Round(26 * s), 14, Math.Max(14, (int)Math.Round(h * 0.05)));
+                expandToggleFallbackPoint = new PointInt32(fbX, fbY);
+            }
+
+            return new WeComLeftRailGeometry(
+                IsExpanded: isExpanded,
+                RailRightX: railRightX,
+                ListDividerX: listDividerX,
+                RailRightFrac: railRightFrac,
+                ListDividerFrac: listDividerFrac,
+                UnreadButtonRect: unreadBtn,
+                SingleChatButtonRect: singleChatBtn,
+                GroupChatButtonRect: groupChatBtn,
+                ExpandToggleFallbackPoint: expandToggleFallbackPoint);
+        }
+
+        internal static (Win32WindowHelper.RECT ListRect, int SearchBottomY) ComputeWeComSessionListBounds(
+            Win32WindowHelper.RECT visRect,
+            WeComLeftRailGeometry rail,
+            double scale)
+        {
+            double s = double.IsFinite(scale) && scale > 0.4 ? scale : 1.0;
+            int minTopOff = (int)Math.Round(48 * s);
+            int maxTopOff = Math.Max(minTopOff, (int)Math.Round(96 * s));
+            int searchBottomY = visRect.Top + Math.Clamp((int)Math.Round(visRect.Height * 0.085), minTopOff, maxTopOff);
+
+            int left = visRect.Left + rail.RailRightX + 4;
+            int right = visRect.Left + Math.Max(rail.RailRightX + 44, rail.ListDividerX - 4);
+            if (visRect.Right > left + 40 && right > visRect.Right - 4)
+            {
+                right = visRect.Right - 4;
+            }
+            int top = searchBottomY;
+            int bottom = Math.Max(top + 48, visRect.Bottom - 4);
+
+            return (
+                new Win32WindowHelper.RECT
+                {
+                    Left = left,
+                    Top = top,
+                    Right = Math.Max(left + 40, right),
+                    Bottom = bottom
+                },
+                searchBottomY);
+        }
+
+        internal static List<WeComUnreadSessionCandidate> ExtractWeComUnreadSessionCandidates(
+            OcrRecognitionResult? listOcr,
+            Win32WindowHelper.RECT listCropRect,
+            string? targetDisplayName,
+            IReadOnlyList<string>? alternateDisplayNames = null,
+            string? expectedPreview = null)
+        {
+            var results = new List<WeComUnreadSessionCandidate>();
+            if (listOcr is null || listOcr.Lines.Count == 0 || listCropRect.Width <= 0 || listCropRect.Height <= 0)
+            {
+                return results;
+            }
+
+            static bool HasReadableLetterOrDigit(string s)
+            {
+                foreach (var rune in s.EnumerateRunes())
+                {
+                    if (System.Text.Rune.IsLetterOrDigit(rune)) return true;
+                }
+                return false;
+            }
+
+            var targetTitles = new List<string>(4);
+            var targetSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddTargetTitle(string? raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string t = raw.Trim();
+                if (OcrTextMatcher.IsUnsearchableRawWeChatId(t)) return;
+                if (targetSeen.Add(t)) targetTitles.Add(t);
+            }
+            AddTargetTitle(targetDisplayName);
+            if (alternateDisplayNames is not null)
+            {
+                foreach (string alt in alternateDisplayNames) AddTargetTitle(alt);
+            }
+
+            string cleanedExpectedPreview = OcrTextMatcher.StripSessionPreviewPrefix(expectedPreview);
+            string expectedPreviewCore = OcrTextMatcher.ExtractTitleCore(cleanedExpectedPreview);
+            bool hasUsablePreview =
+                expectedPreviewCore.Length >= 4 &&
+                HasReadableLetterOrDigit(expectedPreviewCore) &&
+                !GenericMediaPreviewCores.Contains(expectedPreviewCore);
+
+            int imgW = Math.Max(1, listOcr.ImageWidth);
+            var filteredLines = listOcr.Lines
+                .Where(l => l is not null && !string.IsNullOrWhiteSpace(l.Text))
+                .OrderBy(l => l.Bounds.Y)
+                .ThenBy(l => l.Bounds.X)
+                .Where(l =>
+                {
+                    string raw = l.Text.Trim();
+                    if (OcrTextMatcher.IsPureUnreadBadgeToken(raw) &&
+                        l.Bounds.X <= imgW * 0.28 &&
+                        l.Bounds.Width <= imgW * 0.22)
+                    {
+                        return false;
+                    }
+                    if (OcrTextMatcher.IsSessionTimestamp(raw))
+                    {
+                        return false;
+                    }
+                    return true;
+                })
+                .ToList();
+
+            if (filteredLines.Count == 0)
+            {
+                return results;
+            }
+
+            var mergedLines = OcrTextMatcher.MergeSameRowFragments(filteredLines)
+                .Select(m => (Text: OcrTextMatcher.StripTrailingSessionTimestamp(m.Text), m.Bounds))
+                .Where(m => !string.IsNullOrWhiteSpace(m.Text))
+                .ToList();
+
+            if (mergedLines.Count == 0)
+            {
+                return results;
+            }
+
+            // Group vertically into session rows (upper title band + optional lower preview band)
+            var rowGroups = new List<( (string Text, PixelRect Bounds) Title, (string Text, PixelRect Bounds)? Preview )>();
+            for (int i = 0; i < mergedLines.Count; i++)
+            {
+                var cur = mergedLines[i];
+                if (rowGroups.Count > 0 && rowGroups[^1].Preview is null)
+                {
+                    var prevTitle = rowGroups[^1].Title;
+                    double refH = Math.Max(12.0, Math.Max(prevTitle.Bounds.Height, cur.Bounds.Height));
+                    double gapY = cur.Bounds.Y - (prevTitle.Bounds.Y + prevTitle.Bounds.Height);
+                    double topDelta = cur.Bounds.Y - prevTitle.Bounds.Y;
+                    if (gapY <= Math.Max(18.0, refH * 1.25) && topDelta <= refH * 2.6)
+                    {
+                        rowGroups[^1] = (prevTitle, cur);
+                        continue;
+                    }
+                }
+                rowGroups.Add((cur, null));
+            }
+
+            double sxRatio = listOcr.ImageWidth > 0 ? (double)listCropRect.Width / listOcr.ImageWidth : 1.0;
+            double syRatio = listOcr.ImageHeight > 0 ? (double)listCropRect.Height / listOcr.ImageHeight : 1.0;
+
+            foreach (var (titleItem, previewItem) in rowGroups)
+            {
+                string title = titleItem.Text.Trim();
+                if (string.IsNullOrWhiteSpace(title)) continue;
+
+                string titleCore = OcrTextMatcher.ExtractTitleCore(title);
+                if (OcrTextMatcher.IsBlockedWeComNonChatTitle(title) ||
+                    (!string.IsNullOrEmpty(titleCore) &&
+                     (BlockedNonChatSessionCores.Contains(titleCore) ||
+                      BlockedNonChatPrefixes.Any(p => titleCore.StartsWith(p, StringComparison.OrdinalIgnoreCase)))))
+                {
+                    continue;
+                }
+
+                string previewText = previewItem?.Text.Trim() ?? string.Empty;
+                string previewClean = OcrTextMatcher.StripSessionPreviewPrefix(previewText);
+                string rowSig = $"{titleCore}|{OcrTextMatcher.ExtractTitleCore(previewClean)}";
+
+                double minX = titleItem.Bounds.X;
+                double minY = titleItem.Bounds.Y;
+                double maxR = titleItem.Bounds.X + titleItem.Bounds.Width;
+                double maxB = titleItem.Bounds.Y + titleItem.Bounds.Height;
+                if (previewItem is { } pItem)
+                {
+                    minX = Math.Min(minX, pItem.Bounds.X);
+                    maxR = Math.Max(maxR, pItem.Bounds.X + pItem.Bounds.Width);
+                    maxB = Math.Max(maxB, pItem.Bounds.Y + pItem.Bounds.Height);
+                }
+
+                int scrLeft = listCropRect.Left + (int)Math.Round(minX * sxRatio);
+                int scrTop = listCropRect.Top + (int)Math.Round(minY * syRatio);
+                int scrW = Math.Max(40, (int)Math.Round((maxR - minX) * sxRatio));
+                int scrH = Math.Max(24, (int)Math.Round((maxB - minY) * syRatio));
+
+                int clickX = listCropRect.Left + Math.Clamp(
+                    (int)Math.Round(listCropRect.Width * 0.55),
+                    24,
+                    Math.Max(24, listCropRect.Width - 16));
+                int clickY = Math.Clamp(
+                    scrTop + scrH / 2,
+                    listCropRect.Top + 8,
+                    Math.Max(listCropRect.Top + 8, listCropRect.Bottom - 8));
+
+                bool isMatch = false;
+                if (targetTitles.Count > 0)
+                {
+                    foreach (string target in targetTitles)
+                    {
+                        double sim = OcrTextMatcher.ComputeStrictChatTitleSimilarity(target, title);
+                        if (sim >= 0.72)
+                        {
+                            isMatch = true;
+                            break;
+                        }
+
+                        string tCore = OcrTextMatcher.ExtractTitleCore(target);
+                        if (tCore.Length >= 4 &&
+                            titleCore.Length >= 3 &&
+                            titleCore.Length < tCore.Length &&
+                            tCore.StartsWith(titleCore, StringComparison.Ordinal) &&
+                            (double)titleCore.Length / tCore.Length >= 0.55)
+                        {
+                            isMatch = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!isMatch && hasUsablePreview && !string.IsNullOrWhiteSpace(previewClean))
+                {
+                    string pCore = OcrTextMatcher.ExtractTitleCore(previewClean);
+                    if (pCore.Length >= 2 && pCore.Contains(expectedPreviewCore, StringComparison.Ordinal))
+                    {
+                        isMatch = true;
+                    }
+                    else if (pCore.Length >= 4 &&
+                             expectedPreviewCore.StartsWith(pCore, StringComparison.Ordinal) &&
+                             (double)pCore.Length / expectedPreviewCore.Length >= 0.45)
+                    {
+                        isMatch = true;
+                    }
+                }
+
+                results.Add(new WeComUnreadSessionCandidate(
+                    Title: title,
+                    RowSignature: rowSig,
+                    ClickX: clickX,
+                    ClickY: clickY,
+                    RowRect: new RectInt32(scrLeft, scrTop, scrW, scrH),
+                    IsTargetMatch: isMatch));
+            }
+
+            if (results.Count > 1)
+            {
+                results = results.OrderByDescending(static r => r.IsTargetMatch).ToList();
+            }
+
+            return results;
+        }
+
+        // =========================================================================
         // Real Group @Mention Input (Type '@' + name -> wait popup -> Enter)
         // =========================================================================
 
@@ -2561,11 +3081,11 @@ namespace Client.Services
                     Math.Max((int)Math.Round(52 * s), visRect.Width / 2));
             int widthBudget = isStandalone
                 ? Math.Max((int)Math.Round(360 * s), (int)Math.Round(visRect.Width * 0.88))
-                : Math.Max((int)Math.Round(460 * s), (int)Math.Round(visRect.Width * 0.54));
+                : Math.Max((int)Math.Round(520 * s), (int)Math.Round(visRect.Width * 0.62));
             int right = Math.Min(visRect.Right - 6, left + widthBudget);
 
             int top = Math.Max(visRect.Top + (int)Math.Round(52 * s), inputY - (int)Math.Round(320 * s));
-            int bottom = Math.Clamp(inputY + (int)Math.Round(12 * s), top + 48, Math.Max(top + 48, visRect.Bottom - 14));
+            int bottom = Math.Clamp(inputY + (int)Math.Round(18 * s), top + 48, Math.Max(top + 48, visRect.Bottom - 14));
             return new Win32WindowHelper.RECT
             {
                 Left = left,
@@ -2573,6 +3093,31 @@ namespace Client.Services
                 Right = Math.Max(left + 80, right),
                 Bottom = Math.Max(top + 48, bottom)
             };
+        }
+
+        private static bool IsAtPopupIgnoredLine(string text)
+        {
+            string t = text.Trim();
+            if (string.IsNullOrEmpty(t)) return true;
+            // Ignore composer toolbar / button labels that sit at the same vertical band as WeCom's @ popup
+            if (t.Equals("快速会议", StringComparison.Ordinal) ||
+                t.Equals("发送", StringComparison.Ordinal) ||
+                t.Equals("发送(S)", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("发送（S）", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("Send", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            // Ignore empty-search notices so Enter is never pressed on a "no match" banner
+            if (t.Contains("无搜索结果", StringComparison.Ordinal) ||
+                t.Contains("无匹配", StringComparison.Ordinal) ||
+                t.Contains("未找到", StringComparison.Ordinal) ||
+                t.Contains("没有找到", StringComparison.Ordinal) ||
+                t.Contains("没有相关", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            return false;
         }
 
         internal static AtPopupEvaluation EvaluateAtPopupCandidates(
@@ -2589,6 +3134,7 @@ namespace Client.Services
             double s = double.IsFinite(scale) && scale > 0.4 ? scale : 1.0;
             var candidateLines = new List<OcrLineResult>();
             bool sawAtTypedLine = false;
+            bool sawEmptyNotice = false;
 
             if (popupOcr is not null && popupOcr.Lines.Count > 0)
             {
@@ -2621,6 +3167,18 @@ namespace Client.Services
                         sawAtTypedLine = true;
                         continue;
                     }
+                    if (IsAtPopupIgnoredLine(t))
+                    {
+                        if (t.Contains("无搜索结果", StringComparison.Ordinal) ||
+                            t.Contains("无匹配", StringComparison.Ordinal) ||
+                            t.Contains("未找到", StringComparison.Ordinal) ||
+                            t.Contains("没有找到", StringComparison.Ordinal) ||
+                            t.Contains("没有相关", StringComparison.Ordinal))
+                        {
+                            sawEmptyNotice = true;
+                        }
+                        continue;
+                    }
                     // For in-window captures, ignore any stray text at or below the typed "@xxx" input line
                     if (!hasSeparatePopupHwnd && atTypedLineY < double.MaxValue && l.Bounds.Y >= atTypedLineY - 6 * s)
                     {
@@ -2628,6 +3186,15 @@ namespace Client.Services
                     }
                     candidateLines.Add(l);
                 }
+            }
+
+            if (sawEmptyNotice && candidateLines.Count == 0)
+            {
+                return new AtPopupEvaluation(
+                    PopupVisible: false,
+                    SelectedRowIndex: 0,
+                    MatchedCandidateText: null,
+                    CandidateCount: 0);
             }
 
             // Build match targets (public label + typed token + alternate names such as local Remark)
@@ -2693,12 +3260,13 @@ namespace Client.Services
                     CandidateCount: candidateLines.Count);
             }
 
+            // Calibrated for both WeChat 4.x (avatar rows ~38px) and WeCom 5.x (slim text rows ~28-34px)
             bool bigVisualPopup =
-                diffHeight >= (int)Math.Round(34 * s) &&
-                diffWidth >= (int)Math.Round(72 * s) &&
-                diffPixels >= 240;
+                diffHeight >= (int)Math.Round(28 * s) &&
+                diffWidth >= (int)Math.Round(68 * s) &&
+                diffPixels >= 180;
 
-            if (candidateLines.Count > 0 && (diffPixels >= 120 || diffHeight >= (int)Math.Round(24 * s)))
+            if (candidateLines.Count > 0 && (diffPixels >= 85 || diffHeight >= (int)Math.Round(20 * s)))
             {
                 return new AtPopupEvaluation(
                     PopupVisible: true,
@@ -2707,7 +3275,7 @@ namespace Client.Services
                     CandidateCount: candidateLines.Count);
             }
 
-            if (bigVisualPopup && !(sawAtTypedLine && candidateLines.Count == 0 && diffHeight < (int)Math.Round(52 * s)))
+            if (bigVisualPopup && !(sawAtTypedLine && candidateLines.Count == 0 && diffHeight < (int)Math.Round(48 * s)))
             {
                 return new AtPopupEvaluation(
                     PopupVisible: true,
@@ -2863,8 +3431,8 @@ namespace Client.Services
 
                     OcrRecognitionResult? popupOcr = null;
                     bool shouldRunOcr = AppServices.Ocr.RapidEngine.IsAvailable &&
-                        (popupWin is not null || (diffPx >= 120 && diffH >= (int)Math.Round(22 * s))) &&
-                        ocrRect.Width >= 40 && ocrRect.Height >= 20;
+                        (popupWin is not null || (diffPx >= 90 && diffH >= (int)Math.Round(18 * s))) &&
+                        ocrRect.Width >= 40 && ocrRect.Height >= 18;
                     if (shouldRunOcr)
                     {
                         using var popBmp = await Task.Run(
@@ -2920,10 +3488,11 @@ namespace Client.Services
                 }
 
                 // Popup did not appear for this search token
+                int tokenTextElements = Math.Max(1, new System.Globalization.StringInfo(token).LengthInTextElements);
                 if (tokenIdx + 1 < tokens.Count)
                 {
                     // Erase typed token + '@' so the next candidate re-triggers '@' fresh
-                    await SendBackspacesAsync(token.Length + 1, ct);
+                    await SendBackspacesAsync(tokenTextElements + 1, ct);
                     await DelayJitteredAsync(40, 70, ct);
                 }
                 else
@@ -2932,7 +3501,7 @@ namespace Client.Services
                     // Ensure private remark fallback is replaced with safe publicLabel + space before body.
                     if (!string.Equals(token, publicLabel, StringComparison.OrdinalIgnoreCase))
                     {
-                        await SendBackspacesAsync(token.Length, ct);
+                        await SendBackspacesAsync(tokenTextElements, ct);
                         await DelayJitteredAsync(25, 45, ct);
                         Win32WindowHelper.SendUnicodeText(publicLabel);
                     }

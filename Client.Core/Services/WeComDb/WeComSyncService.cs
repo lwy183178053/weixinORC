@@ -29,8 +29,28 @@ namespace Client.Services.WeComDb
         private readonly Dictionary<string, FileSystemWatcher> _watchersByAccount = new(StringComparer.OrdinalIgnoreCase);
         private CancellationTokenSource? _watchCts;
         private CancellationTokenSource? _debounceCts;
+        private DateTimeOffset _debounceBurstStartedUtc = DateTimeOffset.MinValue;
         private bool _wasProcessRunning;
         private volatile bool _disposed;
+
+        internal static bool CanHotReloadUpdatedFiles(IReadOnlyCollection<string>? updatedFiles)
+        {
+            if (updatedFiles is null || updatedFiles.Count == 0) return true;
+            foreach (string raw in updatedFiles)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string name = Path.GetFileName(raw.Trim());
+                if (name.StartsWith("user", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("session", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("company", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("contact", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("group", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
 
         public WeComAccountDir? ActiveAccount => _activeAccount;
         public WeComReader? ActiveReader => _activeReader;
@@ -427,8 +447,7 @@ namespace Client.Services.WeComDb
             if (!await _gate.WaitAsync(TimeSpan.FromSeconds(3), ct)) return (false, 0, CurrentMessageDbChangeGen);
             try
             {
-                await RefreshUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
-                await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
+                await SyncMessagesOnlyForVerificationUnlockedAsync(accountId, ct);
                 var (anyReady, maxId) = CaptureWatermarkFromLoadedAccounts(conversationId, accountId);
                 return (anyReady, maxId, CurrentMessageDbChangeGen);
             }
@@ -529,8 +548,7 @@ namespace Client.Services.WeComDb
                 {
                     try
                     {
-                        await RefreshUnlockedAsync(forceRefresh: true, emitEvents: false, ct);
-                        await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
+                        await SyncMessagesOnlyForVerificationUnlockedAsync(accountId, ct);
                         var (matchedNow, hadAccountReader) = TryMatchOutgoingInLoadedAccounts(
                             conversationId, expectedText, minUnix, minExclusiveMessageId, accountId);
                         if (!matchedNow && alternateExpectedTexts is { Count: > 0 })
@@ -794,6 +812,7 @@ namespace Client.Services.WeComDb
             {
                 try { _debounceCts?.Cancel(); _debounceCts?.Dispose(); } catch { }
                 _debounceCts = null;
+                _debounceBurstStartedUtc = DateTimeOffset.MinValue;
                 DetachFileWatcher();
                 try { _watchCts?.Cancel(); _watchCts?.Dispose(); } catch { }
                 _watchCts = null;
@@ -887,20 +906,37 @@ namespace Client.Services.WeComDb
             SignalMessageDbChanged();
 
             CancellationToken token;
+            int delayMs;
+            var nowUtc = DateTimeOffset.UtcNow;
             lock (_watchLock)
             {
                 if (_watchCts is null || _watchCts.IsCancellationRequested) return;
+                if (_debounceBurstStartedUtc == DateTimeOffset.MinValue)
+                {
+                    _debounceBurstStartedUtc = nowUtc;
+                }
+                double burstElapsedMs = (nowUtc - _debounceBurstStartedUtc).TotalMilliseconds;
+                if (burstElapsedMs >= 450)
+                {
+                    // Cap burst starvation: allow the already-scheduled debounce tick to run immediately
+                    return;
+                }
                 try { _debounceCts?.Cancel(); _debounceCts?.Dispose(); } catch { }
                 var linked = CancellationTokenSource.CreateLinkedTokenSource(_watchCts.Token);
                 _debounceCts = linked;
                 token = linked.Token;
+                delayMs = Math.Clamp((int)(450 - burstElapsedMs), 60, 180);
             }
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(750, token);
+                    await Task.Delay(delayMs, token);
+                    lock (_watchLock)
+                    {
+                        _debounceBurstStartedUtc = DateTimeOffset.MinValue;
+                    }
                     await _gate.WaitAsync(token);
                     try
                     {
@@ -930,6 +966,44 @@ namespace Client.Services.WeComDb
                 dirs = WeComPaths.ListAccountDirs();
             }
             return dirs.FirstOrDefault();
+        }
+
+        /// <summary>
+        /// Lightweight scoped sync for outbound delivery watermark capture &amp; WAL confirmation:
+        /// syncs ONLY the target account's changed DB files with <c>IncludeSnapshot = false</c>
+        /// so post-send confirmation avoids full user/group JSON serialization and unrelated enterprises.
+        /// Falls back to full load only if the account has no active reader yet.
+        /// </summary>
+        private async Task SyncMessagesOnlyForVerificationUnlockedAsync(string? accountId, CancellationToken ct)
+        {
+            var scoped = GetScopedAccountsForVerification(accountId);
+            if (scoped.Count == 0)
+            {
+                await RefreshUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
+                await LoadAllAccessibleAccountsUnlockedAsync(forceRefresh: false, emitEvents: false, ct);
+                return;
+            }
+
+            var reqAccounts = scoped
+                .Select(s => new WeComSyncAcctReq
+                {
+                    AccountId = s.AccountId,
+                    DataDir = s.Reader.DataPath,
+                    CacheDir = s.Reader.CachePath,
+                })
+                .ToList();
+
+            await Task.Run(() =>
+            {
+                _ = OcrFrameRuntimeBridge.WeComSync(new WeComSyncReq
+                {
+                    Accounts = reqAccounts,
+                    UseKeyCache = true,
+                    ProbeLiveOnly = false,
+                    IncludeSnapshot = false,
+                    Retries = 2,
+                }, ct);
+            }, ct);
         }
 
         private Task<(bool Ok, string Message)> RefreshUnlockedAsync(bool forceRefresh, bool emitEvents, CancellationToken ct)
@@ -972,6 +1046,32 @@ namespace Client.Services.WeComDb
                     if (!chk.Changed)
                     {
                         return (true, $"企业微信已就绪（{account.AccountId}）");
+                    }
+
+                    // Hot message-only reload fast path: sync changed DBs without serializing full user/group snapshots.
+                    // If ONLY message/file DBs changed (no user/session/company metadata change), keep _activeReader alive!
+                    var hotSnap = OcrFrameRuntimeBridge.WeComSync(new WeComSyncReq
+                    {
+                        Accounts =
+                        [
+                            new WeComSyncAcctReq
+                            {
+                                AccountId = account.AccountId,
+                                DataDir = account.DataPath,
+                                CacheDir = account.CachePath,
+                            }
+                        ],
+                        UseKeyCache = true,
+                        ProbeLiveOnly = false,
+                        IncludeSnapshot = false,
+                        Retries = 2,
+                    }, ct);
+                    var hotAcc = hotSnap.Results.FirstOrDefault();
+                    if (hotSnap.Ok && hotAcc is { KeyFound: true, Ok: true } &&
+                        CanHotReloadUpdatedFiles(hotAcc.Updated))
+                    {
+                        EmitIncrementalChangesForReader(account.AccountId, _activeReader, emitEvents, hotReloadOnly: true);
+                        return (true, StatusText);
                     }
                 }
 
@@ -1061,7 +1161,11 @@ namespace Client.Services.WeComDb
             }, ct);
         }
 
-        internal void EmitIncrementalChangesForReader(string accountId, WeComReader reader, bool emitEvents)
+        internal void EmitIncrementalChangesForReader(
+            string accountId,
+            WeComReader reader,
+            bool emitEvents,
+            bool hotReloadOnly = false)
         {
             if (!_lastObservedMessageIdByAccount.TryGetValue(accountId, out long lastMsgId) || lastMsgId <= 0)
             {
@@ -1091,7 +1195,10 @@ namespace Client.Services.WeComDb
                 });
             }
             _lastObservedMessageIdByAccount[accountId] = lastMsgId;
-            CaptureGroupSnapshots(accountId, reader, emitDiffs: true);
+            if (!hotReloadOnly)
+            {
+                CaptureGroupSnapshots(accountId, reader, emitDiffs: true);
+            }
         }
 
         private Task<bool> LoadAllAccessibleAccountsUnlockedAsync(bool forceRefresh, bool emitEvents, CancellationToken ct)
@@ -1170,6 +1277,32 @@ namespace Client.Services.WeComDb
                         if (!chk.Changed)
                         {
                             existing.IsPrimary = false;
+                            continue;
+                        }
+
+                        // Hot message-only reload for secondary enterprise accounts too
+                        var hotSnap = OcrFrameRuntimeBridge.WeComSync(new WeComSyncReq
+                        {
+                            Accounts =
+                            [
+                                new WeComSyncAcctReq
+                                {
+                                    AccountId = dir.AccountId,
+                                    DataDir = dir.DataPath,
+                                    CacheDir = dir.CachePath,
+                                }
+                            ],
+                            UseKeyCache = true,
+                            ProbeLiveOnly = false,
+                            IncludeSnapshot = false,
+                            Retries = 2,
+                        }, ct);
+                        var hotAcc = hotSnap.Results.FirstOrDefault();
+                        if (hotSnap.Ok && hotAcc is { KeyFound: true, Ok: true } &&
+                            CanHotReloadUpdatedFiles(hotAcc.Updated))
+                        {
+                            existing.IsPrimary = false;
+                            EmitIncrementalChangesForReader(dir.AccountId, existing.Reader, emitEvents, hotReloadOnly: true);
                             continue;
                         }
                     }

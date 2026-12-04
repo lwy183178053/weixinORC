@@ -3,8 +3,36 @@ using System.Net.Http;
 
 namespace Client.Services.WeComDb
 {
+    public enum WeComSessionChatEligibility
+    {
+        AllowGroup,
+        AllowPersonalChat,
+        RejectNonChat
+    }
+
     public sealed class WeComReader : IDisposable
     {
+        private static readonly HashSet<string> KnownNonChatExactIdentifiersOrTitles = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "文件传输助手", "filehelper", "file_helper", "fileassistant", "file_assistant", "filetransfer", "ww_filehelper",
+            "企业微信团队", "wxworkteam", "wecomteam", "wxwork_team", "wecom_team", "企微团队",
+            "微信团队", "weixin", "notifymessage", "notification_messages", "newsapp", "fmessage",
+            "微信客服", "企业微信客服", "企微助手",
+            "应用提醒", "应用通知", "系统通知", "系统消息", "服务通知", "安全通知", "登录操作通知", "安全中心",
+            "审批", "打卡", "汇报", "微盘", "微文档", "收集表", "企业邮", "日程通知", "会议通知", "公告"
+        };
+
+        private static readonly string[] KnownNonChatPrefixes =
+        [
+            "sys_", "system_", "app_", "notify_", "official_", "service_", "fake_", "gh_", "bot_",
+            "sys:", "app:", "notify:"
+        ];
+
+        private static readonly string[] KnownNonChatSuffixes =
+        [
+            "@app", "_app", "sessionholder", "session_holder", "session_box"
+        ];
+
         private static readonly HttpClient AvatarHttp = new()
         {
             Timeout = TimeSpan.FromSeconds(10),
@@ -64,6 +92,261 @@ namespace Client.Services.WeComDb
                 return g;
             }
             return null;
+        }
+
+        public static bool IsSelfConversationId(
+            string? conversationId,
+            string? selfUserId = null,
+            string? accountId = null)
+        {
+            if (string.IsNullOrWhiteSpace(conversationId)) return false;
+            string conv = conversationId.Trim();
+            if (!conv.StartsWith("S:", StringComparison.OrdinalIgnoreCase)) return false;
+
+            string body = conv[2..].Trim();
+            if (string.IsNullOrWhiteSpace(body)) return false;
+
+            if (!string.IsNullOrWhiteSpace(selfUserId))
+            {
+                string self = selfUserId.Trim();
+                if (body.Equals($"{self}_{self}", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(accountId))
+            {
+                string acct = accountId.Trim();
+                if (body.Equals($"{acct}_{acct}", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            if (body.Length >= 3 && body.Length % 2 == 1 && body[body.Length / 2] == '_')
+            {
+                int half = body.Length / 2;
+                if (body.AsSpan(0, half).Equals(body.AsSpan(half + 1), StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            string[] parts = body.Split('_');
+            if (parts.Length == 2 &&
+                !string.IsNullOrWhiteSpace(parts[0]) &&
+                parts[0].Trim().Equals(parts[1].Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        public static bool IsKnownNonChatIdentifierOrTitle(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            string trimmed = value.Trim();
+
+            if (KnownNonChatExactIdentifiersOrTitles.Contains(trimmed))
+            {
+                return true;
+            }
+
+            string normalizedCore = OcrTextMatcher.ExtractWeComNormalizedCore(trimmed);
+            if (!string.IsNullOrEmpty(normalizedCore) &&
+                KnownNonChatExactIdentifiersOrTitles.Contains(normalizedCore))
+            {
+                return true;
+            }
+
+            foreach (string prefix in KnownNonChatPrefixes)
+            {
+                if (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            foreach (string suffix in KnownNonChatSuffixes)
+            {
+                if (trimmed.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static WeComSessionChatEligibility EvaluateChatSessionEligibility(
+            string? conversationId,
+            string? peerId,
+            string? senderId,
+            string? senderName,
+            string? displayName,
+            bool isGroup,
+            string? selfUserId = null,
+            string? accountId = null,
+            string? messageKind = null,
+            string? messageContent = null)
+        {
+            string kind = (messageKind ?? string.Empty).Trim();
+            if (string.Equals(kind, "system", StringComparison.OrdinalIgnoreCase) ||
+                (string.Equals(kind, "unknown", StringComparison.OrdinalIgnoreCase) &&
+                 string.IsNullOrWhiteSpace(messageContent)))
+            {
+                return WeComSessionChatEligibility.RejectNonChat;
+            }
+
+            if (string.IsNullOrWhiteSpace(conversationId) && string.IsNullOrWhiteSpace(peerId))
+            {
+                return WeComSessionChatEligibility.RejectNonChat;
+            }
+
+            string conv = (conversationId ?? string.Empty).Trim();
+            string peer = (peerId ?? string.Empty).Trim();
+
+            if (IsSelfConversationId(conv, selfUserId, accountId))
+            {
+                return WeComSessionChatEligibility.RejectNonChat;
+            }
+
+            bool effectiveIsGroup = isGroup || conv.StartsWith("R:", StringComparison.OrdinalIgnoreCase);
+
+            if (!effectiveIsGroup && !string.IsNullOrWhiteSpace(peer))
+            {
+                if ((!string.IsNullOrWhiteSpace(selfUserId) &&
+                     peer.Equals(selfUserId.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(accountId) &&
+                     peer.Equals(accountId.Trim(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    return WeComSessionChatEligibility.RejectNonChat;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(conv) &&
+                !conv.StartsWith("S:", StringComparison.OrdinalIgnoreCase) &&
+                !conv.StartsWith("R:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (conv.StartsWith("A:", StringComparison.OrdinalIgnoreCase) ||
+                    conv.StartsWith("N:", StringComparison.OrdinalIgnoreCase) ||
+                    conv.StartsWith("B:", StringComparison.OrdinalIgnoreCase) ||
+                    conv.StartsWith("APP:", StringComparison.OrdinalIgnoreCase) ||
+                    conv.StartsWith("SYS:", StringComparison.OrdinalIgnoreCase) ||
+                    IsKnownNonChatIdentifierOrTitle(conv))
+                {
+                    return WeComSessionChatEligibility.RejectNonChat;
+                }
+            }
+
+            if (effectiveIsGroup)
+            {
+                if (IsKnownNonChatIdentifierOrTitle(conv) ||
+                    IsKnownNonChatIdentifierOrTitle(displayName))
+                {
+                    return WeComSessionChatEligibility.RejectNonChat;
+                }
+                return WeComSessionChatEligibility.AllowGroup;
+            }
+
+            if (IsKnownNonChatIdentifierOrTitle(conv) ||
+                IsKnownNonChatIdentifierOrTitle(peer) ||
+                IsKnownNonChatIdentifierOrTitle(senderId) ||
+                IsKnownNonChatIdentifierOrTitle(senderName) ||
+                IsKnownNonChatIdentifierOrTitle(displayName))
+            {
+                return WeComSessionChatEligibility.RejectNonChat;
+            }
+
+            if (conv.StartsWith("S:", StringComparison.OrdinalIgnoreCase))
+            {
+                string body = conv[2..].Trim();
+                if (!body.Contains('_') && IsKnownNonChatIdentifierOrTitle(body))
+                {
+                    return WeComSessionChatEligibility.RejectNonChat;
+                }
+            }
+
+            return WeComSessionChatEligibility.AllowPersonalChat;
+        }
+
+        public static WeComSessionChatEligibility EvaluateMessageEligibility(
+            WeComMessage? message,
+            WeComReader? reader = null,
+            string? accountIdFallback = null)
+        {
+            if (message is null)
+            {
+                return WeComSessionChatEligibility.RejectNonChat;
+            }
+
+            string? selfUserId = reader?.SelfUser?.UserId;
+            string? accountId = !string.IsNullOrWhiteSpace(reader?.AccountId)
+                ? reader.AccountId
+                : accountIdFallback;
+
+            bool effectiveIsGroup = message.IsGroup ||
+                (!string.IsNullOrWhiteSpace(message.ConversationId) &&
+                 message.ConversationId.Trim().StartsWith("R:", StringComparison.OrdinalIgnoreCase));
+
+            if (effectiveIsGroup)
+            {
+                var grp = reader?.FindGroup(message.ConversationId);
+                if (grp is not null && IsKnownNonChatIdentifierOrTitle(grp.DisplayName))
+                {
+                    return WeComSessionChatEligibility.RejectNonChat;
+                }
+
+                string? groupDisplayName = !string.IsNullOrWhiteSpace(grp?.Name)
+                    ? grp.Name
+                    : grp?.DisplayName;
+
+                return EvaluateChatSessionEligibility(
+                    message.ConversationId,
+                    message.PeerId,
+                    message.SenderId,
+                    message.SenderName,
+                    groupDisplayName,
+                    isGroup: true,
+                    selfUserId: selfUserId,
+                    accountId: accountId,
+                    messageKind: message.Kind,
+                    messageContent: message.Content);
+            }
+
+            var peerUser = reader?.FindUser(message.PeerId);
+            var senderUser = !string.Equals(message.SenderId, message.PeerId, StringComparison.OrdinalIgnoreCase)
+                ? reader?.FindUser(message.SenderId)
+                : null;
+
+            static bool HasBlockedUserField(WeComUser? user) =>
+                user is not null &&
+                (IsKnownNonChatIdentifierOrTitle(user.UserId) ||
+                 IsKnownNonChatIdentifierOrTitle(user.Name) ||
+                 IsKnownNonChatIdentifierOrTitle(user.RealName) ||
+                 IsKnownNonChatIdentifierOrTitle(user.DisplayName) ||
+                 IsKnownNonChatIdentifierOrTitle(user.Account) ||
+                 IsKnownNonChatIdentifierOrTitle(user.Remark));
+
+            if (HasBlockedUserField(peerUser) || HasBlockedUserField(senderUser))
+            {
+                return WeComSessionChatEligibility.RejectNonChat;
+            }
+
+            string? personalDisplayName = peerUser?.DisplayName ?? senderUser?.DisplayName;
+            return EvaluateChatSessionEligibility(
+                message.ConversationId,
+                message.PeerId,
+                message.SenderId,
+                message.SenderName,
+                personalDisplayName,
+                isGroup: false,
+                selfUserId: selfUserId,
+                accountId: accountId,
+                messageKind: message.Kind,
+                messageContent: message.Content);
         }
 
         public long GetLatestMessageId()
